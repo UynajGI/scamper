@@ -64,60 +64,72 @@ impl GaussianScale {
             ));
         }
         match self {
-            Self::Isotropic(scale) if scale.is_finite() && *scale > 0.0 => Ok(()),
-            Self::Isotropic(_) => Err(McmcError::InvalidConfig(
+            Self::Isotropic(scale) => Self::validate_isotropic_scale(*scale),
+            Self::Diagonal(scales) => Self::validate_diagonal_scales(scales, dimension),
+            Self::Dense {
+                dimension: stored,
+                cholesky,
+            } => Self::validate_dense_cholesky(*stored, cholesky, dimension),
+        }
+    }
+
+    fn validate_isotropic_scale(scale: f64) -> Result<(), McmcError> {
+        if scale.is_finite() && scale > 0.0 {
+            Ok(())
+        } else {
+            Err(McmcError::InvalidConfig(
                 "isotropic proposal scale must be finite and positive".to_string(),
-            )),
-            Self::Diagonal(scales) if scales.len() != dimension => {
-                Err(McmcError::DimensionMismatch {
-                    expected: dimension,
-                    actual: scales.len(),
-                })
-            }
-            Self::Diagonal(scales)
-                if scales.iter().all(|scale| scale.is_finite() && *scale > 0.0) =>
-            {
-                Ok(())
-            }
-            Self::Diagonal(_) => Err(McmcError::InvalidConfig(
-                "diagonal proposal scales must be finite and positive".to_string(),
-            )),
-            Self::Dense {
-                dimension: stored,
-                cholesky: _,
-            } if *stored != dimension => Err(McmcError::DimensionMismatch {
+            ))
+        }
+    }
+
+    fn validate_diagonal_scales(scales: &[f64], dimension: usize) -> Result<(), McmcError> {
+        if scales.len() != dimension {
+            return Err(McmcError::DimensionMismatch {
                 expected: dimension,
-                actual: *stored,
-            }),
-            Self::Dense {
-                dimension: stored,
-                cholesky,
-            } if cholesky.len() != (*stored).saturating_mul(*stored) => {
-                Err(McmcError::DimensionMismatch {
-                    expected: (*stored).saturating_mul(*stored),
-                    actual: cholesky.len(),
-                })
-            }
-            Self::Dense {
-                dimension: stored,
-                cholesky,
-            } => {
-                for row in 0..*stored {
-                    for column in 0..*stored {
-                        let value = cholesky[row * *stored + column];
-                        if !value.is_finite()
-                            || (column > row && value != 0.0)
-                            || (column == row && value <= 0.0)
-                        {
-                            return Err(McmcError::InvalidConfig(
-                                "dense proposal Cholesky factor is invalid".to_string(),
-                            ));
-                        }
-                    }
+                actual: scales.len(),
+            });
+        }
+        if scales.iter().all(|scale| scale.is_finite() && *scale > 0.0) {
+            Ok(())
+        } else {
+            Err(McmcError::InvalidConfig(
+                "diagonal proposal scales must be finite and positive".to_string(),
+            ))
+        }
+    }
+
+    fn validate_dense_cholesky(
+        stored: usize,
+        cholesky: &[f64],
+        dimension: usize,
+    ) -> Result<(), McmcError> {
+        if stored != dimension {
+            return Err(McmcError::DimensionMismatch {
+                expected: dimension,
+                actual: stored,
+            });
+        }
+        if cholesky.len() != stored.saturating_mul(stored) {
+            return Err(McmcError::DimensionMismatch {
+                expected: stored.saturating_mul(stored),
+                actual: cholesky.len(),
+            });
+        }
+        for row in 0..stored {
+            for column in 0..stored {
+                let value = cholesky[row * stored + column];
+                if !value.is_finite()
+                    || (column > row && value != 0.0)
+                    || (column == row && value <= 0.0)
+                {
+                    return Err(McmcError::InvalidConfig(
+                        "dense proposal Cholesky factor is invalid".to_string(),
+                    ));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Marginal standard deviation for one coordinate.

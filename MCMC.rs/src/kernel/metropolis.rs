@@ -145,25 +145,8 @@ impl RandomWalkMetropolis {
             adaptation.freeze();
         }
     }
-}
 
-impl<T> TransitionKernel<T> for RandomWalkMetropolis
-where
-    T: LogDensity<[f64]> + ?Sized,
-{
-    fn transition<R>(
-        &mut self,
-        target: &mut T,
-        state: &mut EuclideanState,
-        rng: &mut R,
-        phase: SamplingPhase,
-    ) -> Result<TransitionReport, McmcError>
-    where
-        R: Rng + ?Sized,
-    {
-        if phase == SamplingPhase::Sampling && !self.adaptation_is_frozen() {
-            self.freeze_adaptation();
-        }
+    fn validate_transition_state(&mut self, state: &EuclideanState) -> Result<(), McmcError> {
         state.validate()?;
         let dimension = state.dimension();
         self.scale.validate(dimension)?;
@@ -181,7 +164,19 @@ where
                 actual: dimension,
             });
         }
+        Ok(())
+    }
 
+    fn propose_step<T, R>(
+        &mut self,
+        target: &mut T,
+        state: &mut EuclideanState,
+        rng: &mut R,
+    ) -> Result<MetropolisStep, McmcError>
+    where
+        T: LogDensity<[f64]> + ?Sized,
+        R: Rng + ?Sized,
+    {
         self.scale
             .fill_displacement(rng, &mut self.normal_buffer, &mut self.proposed_position)?;
         let multiplier = self.effective_global_multiplier();
@@ -218,30 +213,76 @@ where
             state.mark_rejected_transition();
         }
 
+        Ok(MetropolisStep {
+            accepted,
+            log_acceptance,
+            acceptance_probability,
+            target_evaluations,
+            multiplier,
+        })
+    }
+
+    fn observe_adaptation(
+        &mut self,
+        state: &EuclideanState,
+        acceptance_probability: f64,
+    ) -> Result<(), McmcError> {
+        if let Some(adaptation) = &mut self.scale_adaptation {
+            adaptation.observe(acceptance_probability)?;
+        }
+        if let Some(adaptation) = &mut self.covariance_adaptation {
+            adaptation.observe(state.position())?;
+        }
+        if let Some(adaptation) = &mut self.dense_covariance_adaptation {
+            adaptation.observe(state.position())?;
+        }
+        Ok(())
+    }
+}
+
+struct MetropolisStep {
+    accepted: bool,
+    log_acceptance: f64,
+    acceptance_probability: f64,
+    target_evaluations: u32,
+    multiplier: f64,
+}
+
+impl<T> TransitionKernel<T> for RandomWalkMetropolis
+where
+    T: LogDensity<[f64]> + ?Sized,
+{
+    fn transition<R>(
+        &mut self,
+        target: &mut T,
+        state: &mut EuclideanState,
+        rng: &mut R,
+        phase: SamplingPhase,
+    ) -> Result<TransitionReport, McmcError>
+    where
+        R: Rng + ?Sized,
+    {
+        if phase == SamplingPhase::Sampling && !self.adaptation_is_frozen() {
+            self.freeze_adaptation();
+        }
+        self.validate_transition_state(state)?;
+        let step = self.propose_step(target, state, rng)?;
         if phase == SamplingPhase::Warmup {
-            if let Some(adaptation) = &mut self.scale_adaptation {
-                adaptation.observe(acceptance_probability)?;
-            }
-            if let Some(adaptation) = &mut self.covariance_adaptation {
-                adaptation.observe(state.position())?;
-            }
-            if let Some(adaptation) = &mut self.dense_covariance_adaptation {
-                adaptation.observe(state.position())?;
-            }
+            self.observe_adaptation(state, step.acceptance_probability)?;
         }
 
         Ok(TransitionReport {
-            accepted: Some(accepted),
-            log_acceptance_probability: if log_acceptance.is_finite() {
-                Some(log_acceptance.min(0.0))
+            accepted: Some(step.accepted),
+            log_acceptance_probability: if step.log_acceptance.is_finite() {
+                Some(step.log_acceptance.min(0.0))
             } else {
                 None
             },
-            acceptance_statistic: Some(acceptance_probability),
+            acceptance_statistic: Some(step.acceptance_probability),
             proposals: 1,
-            acceptances: if accepted { 1 } else { 0 },
-            target_evaluations,
-            proposal_scale: Some(multiplier),
+            acceptances: if step.accepted { 1 } else { 0 },
+            target_evaluations: step.target_evaluations,
+            proposal_scale: Some(step.multiplier),
             subtransitions: 1,
             ..TransitionReport::default()
         })

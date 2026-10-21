@@ -259,198 +259,38 @@ where
             self.prepare_sampling()?;
         }
         state.validate()?;
-        let dimension = state.dimension();
-        self.ensure_workspace(dimension)?;
+        self.ensure_workspace(state.dimension())?;
 
-        let mut target_evaluations = 0_u32;
-        let mut gradient_evaluations = 0_u32;
-        if let Some(gradient) = state.cache().gradient() {
-            self.current_gradient.copy_from_slice(gradient);
-        } else {
-            let log_density =
-                target.log_density_and_gradient(state.position(), &mut self.current_gradient);
-            target_evaluations = target_evaluations.saturating_add(1);
-            gradient_evaluations = gradient_evaluations.saturating_add(1);
-            if !log_density.is_finite()
-                || self.current_gradient.iter().any(|value| !value.is_finite())
-            {
-                return Err(McmcError::InvalidConfig(
-                    "differentiable target returned a non-finite accepted-state gradient"
-                        .to_string(),
-                ));
-            }
-            state.synchronize_gradient(log_density, &self.current_gradient)?;
-        }
-
-        if let Some(search) = self.step_size_search {
-            if self.step_size_search_complete {
-                // already searched; skip
-            } else if phase != SamplingPhase::Warmup || self.warmup.is_none() {
-                return Err(McmcError::InvalidConfig(
-                    "automatic NUTS step-size search requires configured warmup".to_string(),
-                ));
-            } else {
-                let result = find_reasonable_step_size(
-                    target,
-                    &self.metric,
-                    state.position(),
-                    state.log_density(),
-                    &self.current_gradient,
-                    self.step_size,
-                    search,
-                    rng,
-                    &mut self.integrator,
-                )?;
-                target_evaluations = target_evaluations.saturating_add(result.target_evaluations);
-                gradient_evaluations =
-                    gradient_evaluations.saturating_add(result.gradient_evaluations);
-                self.step_size = result.step_size;
-                self.warmup
-                    .as_mut()
-                    .expect("checked NUTS warmup")
-                    .restart_step_size(result.step_size)?;
-                self.step_size_search_complete = true;
-            }
-        }
+        let mut evaluations = Evaluations::default();
+        self.prepare_gradient(target, state, &mut evaluations)?;
+        self.maybe_search_step_size(target, state, rng, phase, &mut evaluations)?;
         let used_step_size = self.step_size;
+        let initial_energy = self.initialize_phase_point(state, rng)?;
+        let mut tree = self.build_nuts_tree(
+            target,
+            rng,
+            initial_energy,
+            used_step_size,
+            &mut evaluations,
+        )?;
 
-        self.initial.position.copy_from_slice(state.position());
-        self.initial
-            .gradient
-            .copy_from_slice(&self.current_gradient);
-        self.initial.log_density = state.log_density();
-        self.metric
-            .sample_momentum(&mut self.initial.momentum, rng)?;
-        let initial_energy =
-            -state.log_density() + self.metric.kinetic_energy(&self.initial.momentum)?;
-        if !initial_energy.is_finite() {
-            return Err(McmcError::InvalidConfig(
-                "NUTS initial Hamiltonian is non-finite".to_string(),
-            ));
-        }
-
-        let mut left = self.initial.clone();
-        let mut right = self.initial.clone();
-        let mut proposal = self.initial.clone();
-        let mut log_weight = 0.0;
-        let mut momentum_sum = self.initial.momentum.clone();
-        let mut acceptance_sum = 0.0;
-        let mut acceptance_count = 0_u32;
-        let mut leapfrog_steps = 0_u32;
-        let mut divergent = false;
-        let mut energy_error = None;
-        let mut depth_reached = 0_u16;
-        let mut stopped_early = false;
-
-        for depth in 0..self.max_tree_depth {
-            let direction = if rng.random::<bool>() { 1.0 } else { -1.0 };
-            let start = if direction > 0.0 { &right } else { &left };
-            let subtree = build_tree(
-                target,
-                &self.metric,
-                &mut self.integrator,
-                start,
-                depth,
-                direction,
-                used_step_size,
-                initial_energy,
-                self.max_energy_error,
-                rng,
-            )?;
-
-            target_evaluations = target_evaluations.saturating_add(subtree.target_evaluations);
-            gradient_evaluations =
-                gradient_evaluations.saturating_add(subtree.gradient_evaluations);
-            leapfrog_steps = leapfrog_steps.saturating_add(subtree.leapfrog_steps);
-            acceptance_sum += subtree.acceptance_sum;
-            acceptance_count = acceptance_count.saturating_add(subtree.acceptance_count);
-            divergent |= subtree.divergent;
-            energy_error = worst_energy_error(energy_error, subtree.energy_error);
-
-            // A subtree that already terminated internally contributes
-            // diagnostics, but not a candidate or weight to the valid tree.
-            if !subtree.continue_tree {
-                stopped_early = true;
-                break;
-            }
-
-            depth_reached = depth.saturating_add(1);
-            if let Some(candidate) = subtree.proposal.as_ref() {
-                let combined_weight = log_add_exp(log_weight, subtree.log_weight);
-                if select_right(log_weight, subtree.log_weight, combined_weight, rng) {
-                    proposal = candidate.clone();
-                }
-                log_weight = combined_weight;
-            }
-
-            let continues = if direction > 0.0 {
-                merged_trajectory_continues(
-                    &self.metric,
-                    &left,
-                    &right,
-                    &momentum_sum,
-                    &subtree.left,
-                    &subtree.right,
-                    &subtree.momentum_sum,
-                )?
-            } else {
-                merged_trajectory_continues(
-                    &self.metric,
-                    &subtree.left,
-                    &subtree.right,
-                    &subtree.momentum_sum,
-                    &left,
-                    &right,
-                    &momentum_sum,
-                )?
-            };
-            add_assign(&mut momentum_sum, &subtree.momentum_sum)?;
-            if direction > 0.0 {
-                right = subtree.right;
-            } else {
-                left = subtree.left;
-            }
-
-            if !continues {
-                stopped_early = true;
-                break;
-            }
-        }
-
-        let moved = proposal.position.as_slice() != state.position();
+        let moved = tree.proposal.position.as_slice() != state.position();
         if moved {
             state.commit_hamiltonian_proposal(
-                &mut proposal.position,
-                proposal.log_density,
-                &proposal.gradient,
+                &mut tree.proposal.position,
+                tree.proposal.log_density,
+                &tree.proposal.gradient,
             )?;
         } else {
             state.mark_rejected_transition();
         }
 
-        let acceptance_statistic = if acceptance_count == 0 {
+        let acceptance_statistic = if tree.acceptance_count == 0 {
             0.0
         } else {
-            (acceptance_sum / f64::from(acceptance_count)).clamp(0.0, 1.0)
+            (tree.acceptance_sum / f64::from(tree.acceptance_count)).clamp(0.0, 1.0)
         };
-        if phase == SamplingPhase::Warmup {
-            let mut metric_updated = false;
-            if let Some(warmup) = &mut self.warmup {
-                let observation = warmup.observe(acceptance_statistic, state.position())?;
-                self.step_size = observation.step_size;
-                if let Some(update) = observation.metric_update {
-                    self.apply_metric_update(update)?;
-                    metric_updated = true;
-                }
-            }
-            if metric_updated
-                && self
-                    .step_size_search
-                    .is_some_and(|search| search.repeat_after_metric_update)
-            {
-                self.step_size_search_complete = false;
-            }
-        }
+        self.adapt_after_transition(state, acceptance_statistic, phase)?;
 
         Ok(TransitionReport {
             accepted: None,
@@ -458,14 +298,15 @@ where
             acceptance_statistic: Some(acceptance_statistic),
             proposals: 0,
             acceptances: 0,
-            target_evaluations,
-            gradient_evaluations,
-            divergent,
+            target_evaluations: evaluations.target,
+            gradient_evaluations: evaluations.gradient,
+            divergent: tree.divergent,
             energy: Some(initial_energy),
-            energy_error,
-            leapfrog_steps,
-            tree_depth: Some(depth_reached),
-            max_tree_depth_reached: !stopped_early && depth_reached == self.max_tree_depth,
+            energy_error: tree.energy_error,
+            leapfrog_steps: tree.leapfrog_steps,
+            tree_depth: Some(tree.depth_reached),
+            max_tree_depth_reached: !tree.stopped_early
+                && tree.depth_reached == self.max_tree_depth,
             proposal_scale: Some(used_step_size),
             subtransitions: 1,
         })
@@ -497,6 +338,291 @@ where
 
     fn name(&self, _target: &T) -> &'static str {
         "Nuts"
+    }
+}
+
+impl<M> Nuts<M>
+where
+    M: Metric,
+{
+    fn prepare_gradient<T>(
+        &mut self,
+        target: &mut T,
+        state: &mut EuclideanState,
+        evaluations: &mut Evaluations,
+    ) -> Result<(), McmcError>
+    where
+        T: DifferentiableLogDensity + ?Sized,
+    {
+        if let Some(gradient) = state.cache().gradient() {
+            self.current_gradient.copy_from_slice(gradient);
+            return Ok(());
+        }
+        let log_density =
+            target.log_density_and_gradient(state.position(), &mut self.current_gradient);
+        evaluations.add(1, 1);
+        if !log_density.is_finite() || self.current_gradient.iter().any(|value| !value.is_finite())
+        {
+            return Err(McmcError::InvalidConfig(
+                "differentiable target returned a non-finite accepted-state gradient".to_string(),
+            ));
+        }
+        state.synchronize_gradient(log_density, &self.current_gradient)
+    }
+
+    fn maybe_search_step_size<T, R>(
+        &mut self,
+        target: &mut T,
+        state: &EuclideanState,
+        rng: &mut R,
+        phase: SamplingPhase,
+        evaluations: &mut Evaluations,
+    ) -> Result<(), McmcError>
+    where
+        T: DifferentiableLogDensity + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let Some(search) = self.step_size_search else {
+            return Ok(());
+        };
+        if self.step_size_search_complete {
+            return Ok(());
+        }
+        if phase != SamplingPhase::Warmup || self.warmup.is_none() {
+            return Err(McmcError::InvalidConfig(
+                "automatic NUTS step-size search requires configured warmup".to_string(),
+            ));
+        }
+        let result = find_reasonable_step_size(
+            target,
+            &self.metric,
+            state.position(),
+            state.log_density(),
+            &self.current_gradient,
+            self.step_size,
+            search,
+            rng,
+            &mut self.integrator,
+        )?;
+        evaluations.add(result.target_evaluations, result.gradient_evaluations);
+        self.step_size = result.step_size;
+        self.warmup
+            .as_mut()
+            .expect("checked NUTS warmup")
+            .restart_step_size(result.step_size)?;
+        self.step_size_search_complete = true;
+        Ok(())
+    }
+
+    fn initialize_phase_point<R>(
+        &mut self,
+        state: &EuclideanState,
+        rng: &mut R,
+    ) -> Result<f64, McmcError>
+    where
+        R: Rng + ?Sized,
+    {
+        self.initial.position.copy_from_slice(state.position());
+        self.initial
+            .gradient
+            .copy_from_slice(&self.current_gradient);
+        self.initial.log_density = state.log_density();
+        self.metric
+            .sample_momentum(&mut self.initial.momentum, rng)?;
+        let initial_energy =
+            -state.log_density() + self.metric.kinetic_energy(&self.initial.momentum)?;
+        if !initial_energy.is_finite() {
+            return Err(McmcError::InvalidConfig(
+                "NUTS initial Hamiltonian is non-finite".to_string(),
+            ));
+        }
+        Ok(initial_energy)
+    }
+
+    fn build_nuts_tree<T, R>(
+        &mut self,
+        target: &mut T,
+        rng: &mut R,
+        initial_energy: f64,
+        used_step_size: f64,
+        evaluations: &mut Evaluations,
+    ) -> Result<TreeState, McmcError>
+    where
+        T: DifferentiableLogDensity + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let mut state = TreeState::new(&self.initial);
+        for depth in 0..self.max_tree_depth {
+            let direction = if rng.random::<bool>() { 1.0 } else { -1.0 };
+            let start = if direction > 0.0 {
+                &state.right
+            } else {
+                &state.left
+            };
+            let subtree = build_tree(
+                target,
+                &self.metric,
+                &mut self.integrator,
+                start,
+                depth,
+                direction,
+                used_step_size,
+                initial_energy,
+                self.max_energy_error,
+                rng,
+            )?;
+            evaluations.add(subtree.target_evaluations, subtree.gradient_evaluations);
+            let continued = state.absorb(subtree, direction, &self.metric, rng)?;
+            if continued {
+                state.depth_reached = depth.saturating_add(1);
+            }
+            if state.stopped_early {
+                break;
+            }
+        }
+        Ok(state)
+    }
+
+    fn adapt_after_transition(
+        &mut self,
+        state: &EuclideanState,
+        acceptance_statistic: f64,
+        phase: SamplingPhase,
+    ) -> Result<(), McmcError> {
+        if phase != SamplingPhase::Warmup {
+            return Ok(());
+        }
+        let mut metric_updated = false;
+        if let Some(warmup) = &mut self.warmup {
+            let observation = warmup.observe(acceptance_statistic, state.position())?;
+            self.step_size = observation.step_size;
+            if let Some(update) = observation.metric_update {
+                self.apply_metric_update(update)?;
+                metric_updated = true;
+            }
+        }
+        if metric_updated
+            && self
+                .step_size_search
+                .is_some_and(|search| search.repeat_after_metric_update)
+        {
+            self.step_size_search_complete = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Evaluations {
+    target: u32,
+    gradient: u32,
+}
+
+impl Evaluations {
+    fn add(&mut self, target: u32, gradient: u32) {
+        self.target = self.target.saturating_add(target);
+        self.gradient = self.gradient.saturating_add(gradient);
+    }
+}
+
+struct TreeState {
+    left: PhasePoint,
+    right: PhasePoint,
+    proposal: PhasePoint,
+    log_weight: f64,
+    momentum_sum: Vec<f64>,
+    acceptance_sum: f64,
+    acceptance_count: u32,
+    leapfrog_steps: u32,
+    divergent: bool,
+    energy_error: Option<f64>,
+    depth_reached: u16,
+    stopped_early: bool,
+}
+
+impl TreeState {
+    fn new(initial: &PhasePoint) -> Self {
+        Self {
+            left: initial.clone(),
+            right: initial.clone(),
+            proposal: initial.clone(),
+            log_weight: 0.0,
+            momentum_sum: initial.momentum.clone(),
+            acceptance_sum: 0.0,
+            acceptance_count: 0,
+            leapfrog_steps: 0,
+            divergent: false,
+            energy_error: None,
+            depth_reached: 0,
+            stopped_early: false,
+        }
+    }
+
+    fn absorb<M, R>(
+        &mut self,
+        subtree: Tree,
+        direction: f64,
+        metric: &M,
+        rng: &mut R,
+    ) -> Result<bool, McmcError>
+    where
+        M: Metric,
+        R: Rng + ?Sized,
+    {
+        self.leapfrog_steps = self.leapfrog_steps.saturating_add(subtree.leapfrog_steps);
+        self.acceptance_sum += subtree.acceptance_sum;
+        self.acceptance_count = self
+            .acceptance_count
+            .saturating_add(subtree.acceptance_count);
+        self.divergent |= subtree.divergent;
+        self.energy_error = worst_energy_error(self.energy_error, subtree.energy_error);
+
+        // A subtree that already terminated internally contributes
+        // diagnostics, but not a candidate or weight to the valid tree.
+        if !subtree.continue_tree {
+            self.stopped_early = true;
+            return Ok(false);
+        }
+
+        if let Some(candidate) = subtree.proposal.as_ref() {
+            let combined_weight = log_add_exp(self.log_weight, subtree.log_weight);
+            if select_right(self.log_weight, subtree.log_weight, combined_weight, rng) {
+                self.proposal = candidate.clone();
+            }
+            self.log_weight = combined_weight;
+        }
+
+        let continues = if direction > 0.0 {
+            merged_trajectory_continues(
+                metric,
+                &self.left,
+                &self.right,
+                &self.momentum_sum,
+                &subtree.left,
+                &subtree.right,
+                &subtree.momentum_sum,
+            )?
+        } else {
+            merged_trajectory_continues(
+                metric,
+                &subtree.left,
+                &subtree.right,
+                &subtree.momentum_sum,
+                &self.left,
+                &self.right,
+                &self.momentum_sum,
+            )?
+        };
+        add_assign(&mut self.momentum_sum, &subtree.momentum_sum)?;
+        if direction > 0.0 {
+            self.right = subtree.right;
+        } else {
+            self.left = subtree.left;
+        }
+        if !continues {
+            self.stopped_early = true;
+        }
+        Ok(true)
     }
 }
 

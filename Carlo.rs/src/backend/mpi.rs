@@ -759,104 +759,120 @@ fn restore_persisted_runs(
 ) -> Result<(), CarloError> {
     for task in &config.tasks {
         let task_dir = config.job_dir.join(format!("task_{:04}", task.id));
-        let entries = match fs::read_dir(&task_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(CarloError::IoError {
-                    path: task_dir,
-                    source,
-                })
-            }
+        let Some(entries) = read_task_entries(&task_dir)? else {
+            continue;
         };
-
         for entry in entries {
             let entry = entry.map_err(|source| CarloError::IoError {
                 path: task_dir.clone(),
                 source,
             })?;
-            if !entry
-                .file_type()
-                .map_err(|source| CarloError::IoError {
-                    path: entry.path(),
-                    source,
-                })?
-                .is_dir()
-            {
-                continue;
-            }
-            let assignment_file = entry.path().join("mpi-assignment.json");
-            if !assignment_file.exists() {
-                continue;
-            }
-            let assignment: Assignment =
-                serde_json::from_slice(&fs::read(&assignment_file).map_err(|source| {
-                    CarloError::IoError {
-                        path: assignment_file.clone(),
-                        source,
-                    }
-                })?)?;
-            if assignment.task_id != task.id {
-                return Err(CarloError::InvalidConfig {
-                    field: "job_dir".into(),
-                    reason: format!(
-                        "persisted assignment in task_{:04} belongs to task {}",
-                        task.id, assignment.task_id
-                    ),
-                });
-            }
-            if assignment.task_target_sweeps != 0
-                && assignment.task_target_sweeps != task.target_sweeps
-            {
-                return Err(CarloError::InvalidConfig {
-                    field: "job_dir".into(),
-                    reason: format!(
-                        "task {} target changed from {} to {} while restart data exists",
-                        task.id, assignment.task_target_sweeps, task.target_sweeps
-                    ),
-                });
-            }
-            if assignment.ranks_per_run != 0 && assignment.ranks_per_run != config.ranks_per_run {
-                return Err(CarloError::InvalidConfig {
-                    field: "ranks_per_run".into(),
-                    reason: format!(
-                        "task {} was checkpointed with {} ranks per run, not {}",
-                        task.id, assignment.ranks_per_run, config.ranks_per_run
-                    ),
-                });
-            }
-            if assignment.thermalization_sweeps != task.thermalization
-                || assignment.binsize != config.run_config.binsize
-                || assignment.base_seed != config.run_config.base_seed
-                || assignment.params != task.params
-            {
-                return Err(CarloError::InvalidConfig {
-                    field: "job_dir".into(),
-                    reason: format!(
-                        "task {} parameters or run configuration changed while restart data exists",
-                        task.id
-                    ),
-                });
-            }
-            let result_file = entry.path().join("result.json");
-            if result_file.exists() {
-                let results: Results =
-                    serde_json::from_slice(&fs::read(&result_file).map_err(|source| {
-                        CarloError::IoError {
-                            path: result_file.clone(),
-                            source,
-                        }
-                    })?)?;
-                stream.restore_completed(
-                    assignment.task_id,
-                    assignment.run_id,
-                    assignment.measurement_sweeps,
-                );
-                aggregator.add_for_task(assignment.task_id, results);
-            } else {
-                stream.restore_assignment(assignment)?;
-            }
+            restore_persisted_entry(stream, aggregator, task, entry, config)?;
         }
+    }
+    Ok(())
+}
+
+fn read_task_entries(task_dir: &Path) -> Result<Option<fs::ReadDir>, CarloError> {
+    match fs::read_dir(task_dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(CarloError::IoError {
+            path: task_dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn restore_persisted_entry(
+    stream: &mut TaskStream,
+    aggregator: &mut ResultsAggregator,
+    task: &TaskSpec,
+    entry: fs::DirEntry,
+    config: &DistributedConfig,
+) -> Result<(), CarloError> {
+    let entry_path = entry.path();
+    let file_type = entry.file_type().map_err(|source| CarloError::IoError {
+        path: entry_path.clone(),
+        source,
+    })?;
+    if !file_type.is_dir() {
+        return Ok(());
+    }
+    let assignment_file = entry_path.join("mpi-assignment.json");
+    if !assignment_file.exists() {
+        return Ok(());
+    }
+    let assignment = read_json_file::<Assignment>(&assignment_file)?;
+    validate_persisted_assignment(&assignment, task, config)?;
+
+    let result_file = entry_path.join("result.json");
+    if result_file.exists() {
+        let results = read_json_file::<Results>(&result_file)?;
+        stream.restore_completed(
+            assignment.task_id,
+            assignment.run_id,
+            assignment.measurement_sweeps,
+        );
+        aggregator.add_for_task(assignment.task_id, results);
+    } else {
+        stream.restore_assignment(assignment)?;
+    }
+    Ok(())
+}
+
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, CarloError> {
+    let bytes = fs::read(path).map_err(|source| CarloError::IoError {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn validate_persisted_assignment(
+    assignment: &Assignment,
+    task: &TaskSpec,
+    config: &DistributedConfig,
+) -> Result<(), CarloError> {
+    if assignment.task_id != task.id {
+        return Err(CarloError::InvalidConfig {
+            field: "job_dir".into(),
+            reason: format!(
+                "persisted assignment in task_{:04} belongs to task {}",
+                task.id, assignment.task_id
+            ),
+        });
+    }
+    if assignment.task_target_sweeps != 0 && assignment.task_target_sweeps != task.target_sweeps {
+        return Err(CarloError::InvalidConfig {
+            field: "job_dir".into(),
+            reason: format!(
+                "task {} target changed from {} to {} while restart data exists",
+                task.id, assignment.task_target_sweeps, task.target_sweeps
+            ),
+        });
+    }
+    if assignment.ranks_per_run != 0 && assignment.ranks_per_run != config.ranks_per_run {
+        return Err(CarloError::InvalidConfig {
+            field: "ranks_per_run".into(),
+            reason: format!(
+                "task {} was checkpointed with {} ranks per run, not {}",
+                task.id, assignment.ranks_per_run, config.ranks_per_run
+            ),
+        });
+    }
+    if assignment.thermalization_sweeps != task.thermalization
+        || assignment.binsize != config.run_config.binsize
+        || assignment.base_seed != config.run_config.base_seed
+        || assignment.params != task.params
+    {
+        return Err(CarloError::InvalidConfig {
+            field: "job_dir".into(),
+            reason: format!(
+                "task {} parameters or run configuration changed while restart data exists",
+                task.id
+            ),
+        });
     }
     Ok(())
 }
@@ -1112,26 +1128,7 @@ fn run_controller(
     config: &DistributedConfig,
 ) -> Result<Vec<Results>, CarloError> {
     let group_count = leader_comm.size() - 1;
-    let initialized = (|| {
-        let mut stream = TaskStream::with_parallelism(config.tasks.clone(), group_count)?;
-        let mut aggregator = ResultsAggregator::new();
-        fs::create_dir_all(&config.job_dir).map_err(|source| CarloError::IoError {
-            path: config.job_dir.clone(),
-            source,
-        })?;
-        restore_persisted_runs(&mut stream, &mut aggregator, config)?;
-        Ok::<_, CarloError>((stream, aggregator))
-    })();
-
-    let (mut stream, mut aggregator) = match initialized {
-        Ok(state) => state,
-        Err(error) => {
-            // Worker groups have already sent Ready and are blocked waiting for
-            // a command. Release every group before returning the local error.
-            stop_ready_groups(leader_comm, group_count)?;
-            return Err(error);
-        }
-    };
+    let (mut stream, mut aggregator) = initialize_controller(leader_comm, config, group_count)?;
 
     let mut live_groups = group_count;
     let mut stopping = stream.all_done();
@@ -1140,42 +1137,9 @@ fn run_controller(
     while live_groups > 0 {
         let (report, source) = recv_json_any::<WorkerReport>(leader_comm, tags::WORKER_REPORT)?;
 
-        let report_result: Result<(), CarloError> = match report {
-            WorkerReport::Ready => Ok(()),
-            WorkerReport::Completed {
-                task_id,
-                run_id,
-                measurement_sweeps,
-                results,
-            } => (|| {
-                stream.complete_assignment(task_id, measurement_sweeps)?;
-                write_json_atomic(&result_path(&config.job_dir, task_id, run_id), &results)?;
-                #[cfg(feature = "hdf5")]
-                cleanup_checkpoint_artifacts(config, task_id, run_id);
-                aggregator.add_for_task(task_id, results);
-                Ok(())
-            })(),
-            WorkerReport::Interrupted {
-                task_id,
-                run_id: _,
-                measurement_sweeps,
-            } => {
-                stopping = true;
-                stream
-                    .interrupt_assignment(task_id, measurement_sweeps)
-                    .map_err(CarloError::from)
-            }
-            WorkerReport::Failed {
-                task_id: _,
-                run_id: _,
-                message,
-            } => {
-                stopping = true;
-                Err(MpiError::Worker(message).into())
-            }
-        };
-
-        if let Err(error) = report_result {
+        if let Err(error) =
+            handle_worker_report(report, &mut stream, &mut aggregator, config, &mut stopping)
+        {
             if first_error.is_none() {
                 first_error = Some(error.to_string());
             }
@@ -1213,6 +1177,77 @@ fn run_controller(
         return Err(MpiError::Worker(message).into());
     }
     Ok(aggregator.finalize_ordered(&config.tasks))
+}
+
+#[cfg(feature = "mpi")]
+fn initialize_controller(
+    leader_comm: &SimpleCommunicator,
+    config: &DistributedConfig,
+    group_count: i32,
+) -> Result<(TaskStream, ResultsAggregator), CarloError> {
+    let initialized = (|| {
+        let mut stream = TaskStream::with_parallelism(config.tasks.clone(), group_count)?;
+        let mut aggregator = ResultsAggregator::new();
+        fs::create_dir_all(&config.job_dir).map_err(|source| CarloError::IoError {
+            path: config.job_dir.clone(),
+            source,
+        })?;
+        restore_persisted_runs(&mut stream, &mut aggregator, config)?;
+        Ok::<_, CarloError>((stream, aggregator))
+    })();
+    match initialized {
+        Ok(state) => Ok(state),
+        Err(error) => {
+            // Worker groups have already sent Ready and are blocked waiting for
+            // a command. Release every group before returning the local error.
+            stop_ready_groups(leader_comm, group_count)?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(feature = "mpi")]
+fn handle_worker_report(
+    report: WorkerReport,
+    stream: &mut TaskStream,
+    aggregator: &mut ResultsAggregator,
+    config: &DistributedConfig,
+    stopping: &mut bool,
+) -> Result<(), CarloError> {
+    match report {
+        WorkerReport::Ready => Ok(()),
+        WorkerReport::Completed {
+            task_id,
+            run_id,
+            measurement_sweeps,
+            results,
+        } => {
+            stream.complete_assignment(task_id, measurement_sweeps)?;
+            write_json_atomic(&result_path(&config.job_dir, task_id, run_id), &results)?;
+            #[cfg(feature = "hdf5")]
+            cleanup_checkpoint_artifacts(config, task_id, run_id);
+            aggregator.add_for_task(task_id, results);
+            Ok(())
+        }
+        WorkerReport::Interrupted {
+            task_id,
+            run_id: _,
+            measurement_sweeps,
+        } => {
+            *stopping = true;
+            stream
+                .interrupt_assignment(task_id, measurement_sweeps)
+                .map_err(CarloError::from)
+        }
+        WorkerReport::Failed {
+            task_id: _,
+            run_id: _,
+            message,
+        } => {
+            *stopping = true;
+            Err(MpiError::Worker(message).into())
+        }
+    }
 }
 
 #[cfg(feature = "mpi")]
@@ -1331,22 +1366,58 @@ where
     R: MpiRng,
 {
     let rank_in_run = run_comm.rank();
-    let run_config = RunConfig {
+    let run_config = assignment_run_config(config, assignment);
+    let seed = assignment_seed(assignment, rank_in_run);
+    // Identity failures must be part of the group-wide init decision so every
+    // rank agrees before entering model collectives.
+    let run_result = prepare_assignment_run::<MC, R>(
+        run_comm,
+        config,
+        assignment,
+        &run_config,
+        seed,
+        rank_in_run,
+    )
+    .and_then(|run| validate_run_identity(run, assignment));
+    let run = ensure_group_init_success(run_comm, run_result)?;
+    drive_run_group(run_comm, config, assignment, rank_in_run, job_started, run)
+}
+
+#[cfg(feature = "mpi")]
+fn assignment_run_config(config: &DistributedConfig, assignment: &Assignment) -> RunConfig {
+    RunConfig {
         thermalization_sweeps: assignment.thermalization_sweeps,
         measurement_sweeps: assignment.measurement_sweeps,
         binsize: assignment.binsize,
         base_seed: assignment.base_seed,
         progress_interval: config.run_config.progress_interval,
         checkpoint_interval: config.run_config.checkpoint_interval,
-    };
-    let seed = RngStreamKey::new(assignment.base_seed)
+    }
+}
+
+#[cfg(feature = "mpi")]
+fn assignment_seed(assignment: &Assignment, rank_in_run: i32) -> u64 {
+    RngStreamKey::new(assignment.base_seed)
         .with_task(assignment.task_id as u64)
         .with_run(assignment.run_id)
         .with_replica(rank_in_run as u64)
         .with_phase(RngPhase::Initialization)
-        .seed();
+        .seed()
+}
 
-    #[cfg(feature = "hdf5")]
+#[cfg(feature = "hdf5")]
+fn prepare_assignment_run<MC, R>(
+    run_comm: &SimpleCommunicator,
+    config: &DistributedConfig,
+    assignment: &Assignment,
+    run_config: &RunConfig,
+    seed: u64,
+    rank_in_run: i32,
+) -> Result<Run<MC, R>, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
     let checkpoint = checkpoint_path(
         &config.job_dir,
         assignment.task_id,
@@ -1354,13 +1425,10 @@ where
         rank_in_run,
         config.ranks_per_run,
     );
-    #[cfg(feature = "hdf5")]
     let checkpoint_staging = checkpoint_staging_path(&checkpoint);
-    #[cfg(feature = "hdf5")]
     let checkpoint_commit =
         checkpoint_commit_path(&config.job_dir, assignment.task_id, assignment.run_id);
 
-    #[cfg(feature = "hdf5")]
     let checkpoint_decision: CheckpointDecision = {
         let root_decision = if rank_in_run == 0 {
             Some(read_checkpoint_decision(
@@ -1374,84 +1442,129 @@ where
         broadcast_json(run_comm, 0, root_decision.as_ref())?
     };
 
-    #[cfg(feature = "hdf5")]
-    let run_result: Result<Run<MC, R>, CarloError> = match &checkpoint_decision {
+    match checkpoint_decision {
         CheckpointDecision::Error(message) => Err(CarloError::CheckpointCorrupted {
             detail: message.clone(),
         }),
-        CheckpointDecision::Fresh => (|| {
+        CheckpointDecision::Fresh => {
             remove_if_exists(&checkpoint)?;
             remove_if_exists(&checkpoint_staging)?;
             Run::new(
                 &assignment.params,
                 TaskId::new(assignment.task_id),
                 RunId::new(assignment.run_id),
-                &run_config,
+                run_config,
                 seed,
             )
-        })(),
-        CheckpointDecision::Resume(commit) => {
-            match Run::<MC, R>::read_checkpoint(&checkpoint, &assignment.params, &run_config, seed)
-            {
-                Ok(Some(run)) => {
-                    if run.sweep_count() != commit.sweep_count
-                        || run.sweeps_done() != commit.measurement_sweeps_done
-                    {
-                        Err(CarloError::CheckpointCorrupted {
-                            detail: format!(
-                                "rank {rank_in_run} checkpoint counters ({}, {}) do not match committed counters ({}, {})",
-                                run.sweep_count(),
-                                run.sweeps_done(),
-                                commit.sweep_count,
-                                commit.measurement_sweeps_done
-                            ),
-                        })
-                    } else {
-                        Ok(run)
-                    }
-                }
-                Ok(None) => Err(CarloError::CheckpointCorrupted {
-                    detail: format!(
-                        "committed checkpoint is missing for rank {rank_in_run}: {}",
-                        checkpoint.display()
-                    ),
-                }),
-                Err(error) => Err(error),
-            }
         }
-    };
+        CheckpointDecision::Resume(commit) => resume_run(
+            &checkpoint,
+            assignment,
+            run_config,
+            seed,
+            &commit,
+            rank_in_run,
+        ),
+    }
+}
 
-    #[cfg(not(feature = "hdf5"))]
-    let run_result: Result<Run<MC, R>, CarloError> = Run::new(
+#[cfg(not(feature = "hdf5"))]
+fn prepare_assignment_run<MC, R>(
+    _run_comm: &SimpleCommunicator,
+    _config: &DistributedConfig,
+    assignment: &Assignment,
+    run_config: &RunConfig,
+    seed: u64,
+    _rank_in_run: i32,
+) -> Result<Run<MC, R>, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    Run::new(
         &assignment.params,
         TaskId::new(assignment.task_id),
         RunId::new(assignment.run_id),
-        &run_config,
+        run_config,
         seed,
-    );
+    )
+}
 
-    let run_result = run_result.and_then(|run| {
-        if run.task_id().as_usize() != assignment.task_id
-            || run.run_id().as_u64() != assignment.run_id
-            || run.target_sweeps() != assignment.measurement_sweeps
-        {
-            return Err(CarloError::CheckpointCorrupted {
-                detail: format!(
-                    "checkpoint identity/target ({}, {}, {}) does not match assignment ({}, {}, {})",
-                    run.task_id().as_usize(),
-                    run.run_id().as_u64(),
-                    run.target_sweeps(),
-                    assignment.task_id,
-                    assignment.run_id,
-                    assignment.measurement_sweeps
-                ),
-            });
-        }
-        Ok(run)
-    });
+#[cfg(feature = "hdf5")]
+fn resume_run<MC, R>(
+    checkpoint: &Path,
+    assignment: &Assignment,
+    run_config: &RunConfig,
+    seed: u64,
+    commit: &CheckpointCommit,
+    rank_in_run: i32,
+) -> Result<Run<MC, R>, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    let run = Run::<MC, R>::read_checkpoint(checkpoint, &assignment.params, run_config, seed)?;
+    let Some(run) = run else {
+        return Err(CarloError::CheckpointCorrupted {
+            detail: format!(
+                "committed checkpoint is missing for rank {rank_in_run}: {}",
+                checkpoint.display()
+            ),
+        });
+    };
+    if run.sweep_count() != commit.sweep_count
+        || run.sweeps_done() != commit.measurement_sweeps_done
+    {
+        return Err(CarloError::CheckpointCorrupted {
+            detail: format!(
+                "rank {rank_in_run} checkpoint counters ({}, {}) do not match committed counters ({}, {})",
+                run.sweep_count(),
+                run.sweeps_done(),
+                commit.sweep_count,
+                commit.measurement_sweeps_done
+            ),
+        });
+    }
+    Ok(run)
+}
 
-    // Construction/checkpoint errors must be turned into a group-wide decision
-    // before any rank enters model collectives.
+#[cfg(feature = "mpi")]
+fn validate_run_identity<MC, R>(
+    run: Run<MC, R>,
+    assignment: &Assignment,
+) -> Result<Run<MC, R>, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    if run.task_id().as_usize() != assignment.task_id
+        || run.run_id().as_u64() != assignment.run_id
+        || run.target_sweeps() != assignment.measurement_sweeps
+    {
+        return Err(CarloError::CheckpointCorrupted {
+            detail: format!(
+                "checkpoint identity/target ({}, {}, {}) does not match assignment ({}, {}, {})",
+                run.task_id().as_usize(),
+                run.run_id().as_u64(),
+                run.target_sweeps(),
+                assignment.task_id,
+                assignment.run_id,
+                assignment.measurement_sweeps
+            ),
+        });
+    }
+    Ok(run)
+}
+
+#[cfg(feature = "mpi")]
+fn ensure_group_init_success<MC, R>(
+    run_comm: &SimpleCommunicator,
+    run_result: Result<Run<MC, R>, CarloError>,
+) -> Result<Run<MC, R>, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
     let local_init_ok = if run_result.is_ok() { 1i32 } else { 0i32 };
     let mut init_ok = vec![0i32; run_comm.size() as usize];
     run_comm.all_gather_into(&local_init_ok, init_ok.as_mut_slice());
@@ -1464,7 +1577,35 @@ where
             .into()),
         };
     }
-    let mut run = run_result?;
+    run_result
+}
+
+#[cfg(feature = "mpi")]
+fn drive_run_group<MC, R>(
+    run_comm: &SimpleCommunicator,
+    config: &DistributedConfig,
+    assignment: &Assignment,
+    rank_in_run: i32,
+    job_started: Instant,
+    mut run: Run<MC, R>,
+) -> Result<GroupOutcome, CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    #[cfg(feature = "hdf5")]
+    let checkpoint = checkpoint_path(
+        &config.job_dir,
+        assignment.task_id,
+        assignment.run_id,
+        rank_in_run,
+        config.ranks_per_run,
+    );
+    #[cfg(feature = "hdf5")]
+    let checkpoint_staging = checkpoint_staging_path(&checkpoint);
+    #[cfg(feature = "hdf5")]
+    let checkpoint_commit =
+        checkpoint_commit_path(&config.job_dir, assignment.task_id, assignment.run_id);
 
     #[allow(unused_mut)]
     let mut limits = TimeLimits::from_start(config.checkpoint_time, config.run_time, job_started);
@@ -1484,24 +1625,16 @@ where
             }
         }
 
-        let mut control = [0u64; 2]; // action: 0=continue, 1=complete, 2=interrupt
-        if rank_in_run == 0 {
-            control[0] = if run.is_complete() {
-                1
-            } else if limits.should_finish() {
-                2
-            } else {
-                0
-            };
-            let sweep_checkpoint_due = config.run_config.checkpoint_interval > 0
-                && run.sweep_count().saturating_sub(last_checkpoint_sweep)
-                    >= config.run_config.checkpoint_interval;
-            control[1] = if limits.should_checkpoint() || sweep_checkpoint_due || control[0] == 2 {
-                1
-            } else {
-                0
-            };
-        }
+        let mut control = if rank_in_run == 0 {
+            group_control(
+                &run,
+                &limits,
+                config.run_config.checkpoint_interval,
+                last_checkpoint_sweep,
+            )
+        } else {
+            [0u64; 2] // action: 0=continue, 1=complete, 2=interrupt; [1]=checkpoint
+        };
         run_comm
             .process_at_rank(0)
             .broadcast_into(control.as_mut_slice());
@@ -1545,6 +1678,35 @@ where
             }
         }
     }
+}
+
+#[cfg(feature = "mpi")]
+fn group_control<MC, R>(
+    run: &Run<MC, R>,
+    limits: &TimeLimits,
+    checkpoint_interval: u64,
+    last_checkpoint_sweep: u64,
+) -> [u64; 2]
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    let mut control = [0u64; 2];
+    control[0] = if run.is_complete() {
+        1
+    } else if limits.should_finish() {
+        2
+    } else {
+        0
+    };
+    let sweep_checkpoint_due = checkpoint_interval > 0
+        && run.sweep_count().saturating_sub(last_checkpoint_sweep) >= checkpoint_interval;
+    control[1] = if limits.should_checkpoint() || sweep_checkpoint_due || control[0] == 2 {
+        1
+    } else {
+        0
+    };
+    control
 }
 
 #[cfg(feature = "hdf5")]
@@ -1621,6 +1783,42 @@ where
 {
     let rank_in_run = run_comm.rank();
 
+    invalidate_previous_checkpoint(run_comm, commit_path, rank_in_run)?;
+
+    let local_write = stage_local_checkpoint(run, staging);
+    gather_checkpoint_step(
+        run_comm,
+        local_write,
+        || {
+            let _ = remove_if_exists(staging);
+        },
+        "another MPI rank failed to stage its checkpoint",
+    )?;
+
+    let local_publish = publish_local_checkpoint(checkpoint, staging);
+    gather_checkpoint_step(
+        run_comm,
+        local_publish,
+        || {},
+        "another MPI rank failed to publish its checkpoint",
+    )?;
+
+    commit_checkpoint_generation(
+        run_comm,
+        commit_path,
+        assignment,
+        ranks_per_run,
+        run,
+        rank_in_run,
+    )
+}
+
+#[cfg(feature = "hdf5")]
+fn invalidate_previous_checkpoint(
+    run_comm: &SimpleCommunicator,
+    commit_path: &Path,
+    rank_in_run: i32,
+) -> Result<(), CarloError> {
     // Invalidate the previous generation before any final file is replaced.
     // A crash from this point until the new marker is written causes a clean
     // restart from the assignment, never a mixed-rank resume.
@@ -1644,51 +1842,73 @@ where
             }),
         };
     }
+    Ok(())
+}
 
-    let local_write: Result<(), CarloError> = (|| {
-        if let Some(parent) = staging.parent() {
-            fs::create_dir_all(parent).map_err(|source| CarloError::IoError {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        remove_if_exists(staging)?;
-        run.write_checkpoint(staging)
-    })();
-    let local_write_ok = if local_write.is_ok() { 1i32 } else { 0i32 };
-    let mut write_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_write_ok, write_ok.as_mut_slice());
-    if write_ok.contains(&0) {
-        let _ = remove_if_exists(staging);
-        return match local_write {
-            Err(error) => Err(error),
-            Ok(()) => Err(CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: "another MPI rank failed to stage its checkpoint".into(),
-            }),
-        };
-    }
-
-    let local_publish: Result<(), CarloError> = (|| {
-        remove_if_exists(checkpoint)?;
-        fs::rename(staging, checkpoint).map_err(|source| CarloError::IoError {
-            path: checkpoint.to_path_buf(),
+#[cfg(feature = "hdf5")]
+fn stage_local_checkpoint<MC, R>(run: &mut Run<MC, R>, staging: &Path) -> Result<(), CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
+    if let Some(parent) = staging.parent() {
+        fs::create_dir_all(parent).map_err(|source| CarloError::IoError {
+            path: parent.to_path_buf(),
             source,
-        })
-    })();
-    let local_publish_ok = if local_publish.is_ok() { 1i32 } else { 0i32 };
-    let mut publish_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_publish_ok, publish_ok.as_mut_slice());
-    if publish_ok.contains(&0) {
-        return match local_publish {
+        })?;
+    }
+    remove_if_exists(staging)?;
+    run.write_checkpoint(staging)
+}
+
+#[cfg(feature = "hdf5")]
+fn publish_local_checkpoint(checkpoint: &Path, staging: &Path) -> Result<(), CarloError> {
+    remove_if_exists(checkpoint)?;
+    fs::rename(staging, checkpoint).map_err(|source| CarloError::IoError {
+        path: checkpoint.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(feature = "hdf5")]
+fn gather_checkpoint_step<F>(
+    run_comm: &SimpleCommunicator,
+    local: Result<(), CarloError>,
+    cleanup: F,
+    failure_reason: &'static str,
+) -> Result<(), CarloError>
+where
+    F: FnOnce(),
+{
+    let local_ok = if local.is_ok() { 1i32 } else { 0i32 };
+    let mut all_ok = vec![0i32; run_comm.size() as usize];
+    run_comm.all_gather_into(&local_ok, all_ok.as_mut_slice());
+    if all_ok.contains(&0) {
+        cleanup();
+        return match local {
             Err(error) => Err(error),
             Ok(()) => Err(CarloError::InvalidConfig {
                 field: "checkpoint".into(),
-                reason: "another MPI rank failed to publish its checkpoint".into(),
+                reason: failure_reason.into(),
             }),
         };
     }
+    Ok(())
+}
 
+#[cfg(feature = "hdf5")]
+fn commit_checkpoint_generation<MC, R>(
+    run_comm: &SimpleCommunicator,
+    commit_path: &Path,
+    assignment: &Assignment,
+    ranks_per_run: i32,
+    run: &Run<MC, R>,
+    rank_in_run: i32,
+) -> Result<(), CarloError>
+where
+    MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
+    R: MpiRng,
+{
     let mut commit_written = 1i32;
     let mut commit_error = None;
     if rank_in_run == 0 {
@@ -1716,7 +1936,6 @@ where
             }),
         };
     }
-
     Ok(())
 }
 

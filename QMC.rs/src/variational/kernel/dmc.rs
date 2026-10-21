@@ -275,6 +275,18 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
         let sqrt_tau = tau.sqrt();
         let clamp = CLAMP_COEFF / sqrt_tau;
 
+        let local_energies = self.diffuse_walkers(salt, tau, sqrt_tau, clamp);
+        let population_mean =
+            local_energies.iter().sum::<f64>() / local_energies.len().max(1) as f64;
+        self.record_mixed_energy(population_mean);
+        self.branch_walkers(salt, tau, &local_energies)?;
+        self.update_trial_energy(population_mean, tau);
+        self.credit_matured_measurements();
+        self.stats.steps += 1;
+        Ok(())
+    }
+
+    fn diffuse_walkers(&mut self, salt: u64, tau: f64, sqrt_tau: f64, clamp: f64) -> Vec<f64> {
         // 1. Drift-diffusion move + local energies (mixed measurement
         //    happens pre-branching on the moved walkers).
         let mut local_energies = Vec::with_capacity(self.walkers.len());
@@ -353,14 +365,21 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
             walker.last_energy = sample.value;
             self.grad_scratch = grad;
         }
+        local_energies
+    }
 
-        // Mixed estimator on the moved, pre-branching population.
-        let population_mean =
-            local_energies.iter().sum::<f64>() / local_energies.len().max(1) as f64;
+    fn record_mixed_energy(&mut self, population_mean: f64) {
         self.stats.energy_sum += population_mean;
         self.stats.energy_squared_sum += population_mean * population_mean;
         self.stats.n_energy_samples += 1;
+    }
 
+    fn branch_walkers(
+        &mut self,
+        salt: u64,
+        tau: f64,
+        local_energies: &[f64],
+    ) -> Result<(), VariationalError> {
         // 2. Branching: floor(g + u) copies, g = exp(-tau (E_L - E_T)),
         // with a population-safety cap (`MAX_BRANCH`; the E_T feedback
         // keeps growth O(1) in the validated regime, where the cap is
@@ -368,7 +387,7 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
         let mut branched: Vec<DmcWalker> = Vec::with_capacity(self.walkers.len() * 2);
         let mut branch_stream: Xoshiro256PlusPlus =
             RngStreamKey::new(salt.rotate_left(32) ^ 0xD0C0_FFEE).seeded();
-        for (walker, &energy) in self.walkers.iter().zip(&local_energies) {
+        for (walker, &energy) in self.walkers.iter().zip(local_energies) {
             if !energy.is_finite() {
                 return Err(VariationalError::invalid(
                     "local_energy",
@@ -401,12 +420,17 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
                  the initial energy estimate)",
             ));
         }
+        Ok(())
+    }
 
+    fn update_trial_energy(&mut self, population_mean: f64, tau: f64) {
         // 3. Population control feedback on the trial energy.
         self.reference_energy += EMA_RATE * (population_mean - self.reference_energy);
         let ratio = self.walkers.len() as f64 / self.target_population as f64;
         self.trial_energy = self.reference_energy - (ratio.ln() / tau).clamp(-50.0, 50.0);
+    }
 
+    fn credit_matured_measurements(&mut self) {
         // 4. Forward-walking ledger. Fresh ids for every surviving
         // lineage; the value measured this step (the moved parent's E_L)
         // rides with each child under its fresh id.
@@ -440,9 +464,6 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
             }
         }
         self.pending.push_back(this_step);
-
-        self.stats.steps += 1;
-        Ok(())
     }
 }
 
@@ -487,125 +508,183 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
     /// mismatches loudly (`CheckpointCorrupted`), never panics on
     /// snapshot data.
     pub fn load_snapshot(&mut self, snapshot: &serde_json::Value) -> Result<(), VariationalError> {
-        let corrupt = |detail: &str| VariationalError::CheckpointCorrupted {
-            detail: detail.to_string(),
-        };
         if snapshot.get("format").and_then(|f| f.as_str()) != Some(DMC_CHECKPOINT_FORMAT) {
             return Err(corrupt("unknown or missing format tag"));
         }
         let n_flat_expected = self.grad_scratch.as_slice().len();
+        let restored = self.parse_dmc_walkers(snapshot, n_flat_expected)?;
+        if restored.is_empty() {
+            return Err(corrupt("empty walker population"));
+        }
+        let pending = self.parse_pending_records(snapshot)?;
+        let scalars = parse_dmc_scalars(snapshot)?;
+        let stats = parse_dmc_stats(
+            snapshot
+                .get("stats")
+                .ok_or_else(|| corrupt("missing stats"))?,
+        )?;
+
+        self.time_step = scalars.time_step;
+        self.target_population = scalars.target_population;
+        self.n_delay = scalars.n_delay;
+        self.reference_energy = scalars.reference_energy;
+        self.trial_energy = scalars.trial_energy;
+        self.next_id = scalars.next_id;
+        self.walkers = restored;
+        self.pending = pending;
+        self.stats = stats;
+        Ok(())
+    }
+
+    fn parse_dmc_walkers(
+        &self,
+        snapshot: &serde_json::Value,
+        n_flat_expected: usize,
+    ) -> Result<Vec<DmcWalker>, VariationalError> {
         let walkers = snapshot
             .get("walkers")
             .and_then(|w| w.as_array())
             .ok_or_else(|| corrupt("missing walkers array"))?;
-        let mut restored = Vec::with_capacity(walkers.len());
-        for walker in walkers {
-            let configuration = walker
-                .get("configuration")
-                .and_then(|c| c.as_array())
-                .ok_or_else(|| corrupt("missing walker configuration"))?;
-            let coords: Result<Vec<f64>, _> = configuration
-                .iter()
-                .map(|x| x.as_f64().ok_or_else(|| corrupt("non-numeric coordinate")))
-                .collect();
-            let cfg =
-                Positions::from_flat(coords?).map_err(|_| corrupt("invalid configuration"))?;
-            if cfg.as_slice().len() != n_flat_expected {
-                return Err(corrupt("particle-count mismatch with this kernel"));
-            }
-            Self::validate_walker(&self.wave_function, &cfg)?;
-            let mut built = Self::build_walker(&self.wave_function, &cfg, 0, 0);
-            let history = walker
-                .get("id_history")
-                .and_then(|h| h.as_array())
-                .ok_or_else(|| corrupt("missing id history"))?;
-            for id in history {
-                built.id_history.push_back(
-                    id.as_u64()
-                        .ok_or_else(|| corrupt("non-numeric lineage id"))?,
-                );
-            }
-            built.current_id = walker
-                .get("current_id")
-                .and_then(|i| i.as_u64())
-                .ok_or_else(|| corrupt("missing current id"))?;
-            restored.push(built);
+        walkers
+            .iter()
+            .map(|walker| self.parse_dmc_walker(walker, n_flat_expected))
+            .collect()
+    }
+
+    fn parse_dmc_walker(
+        &self,
+        walker: &serde_json::Value,
+        n_flat_expected: usize,
+    ) -> Result<DmcWalker, VariationalError> {
+        let configuration = walker
+            .get("configuration")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| corrupt("missing walker configuration"))?;
+        let coords: Result<Vec<f64>, _> = configuration
+            .iter()
+            .map(|x| x.as_f64().ok_or_else(|| corrupt("non-numeric coordinate")))
+            .collect();
+        let cfg = Positions::from_flat(coords?).map_err(|_| corrupt("invalid configuration"))?;
+        if cfg.as_slice().len() != n_flat_expected {
+            return Err(corrupt("particle-count mismatch with this kernel"));
         }
-        if restored.is_empty() {
-            return Err(corrupt("empty walker population"));
+        Self::validate_walker(&self.wave_function, &cfg)?;
+        let mut built = Self::build_walker(&self.wave_function, &cfg, 0, 0);
+        let history = walker
+            .get("id_history")
+            .and_then(|h| h.as_array())
+            .ok_or_else(|| corrupt("missing id history"))?;
+        for id in history {
+            built.id_history.push_back(
+                id.as_u64()
+                    .ok_or_else(|| corrupt("non-numeric lineage id"))?,
+            );
         }
+        built.current_id = walker
+            .get("current_id")
+            .and_then(|i| i.as_u64())
+            .ok_or_else(|| corrupt("missing current id"))?;
+        Ok(built)
+    }
+
+    fn parse_pending_records(
+        &self,
+        snapshot: &serde_json::Value,
+    ) -> Result<VecDeque<Vec<PendingMeasurement>>, VariationalError> {
         let mut pending = VecDeque::with_capacity(self.n_delay + 1);
         let records = snapshot
             .get("pending")
             .and_then(|p| p.as_array())
             .ok_or_else(|| corrupt("missing pending ring"))?;
         for record in records {
-            let entries = record
-                .as_array()
-                .ok_or_else(|| corrupt("malformed pending record"))?;
-            let mut decoded = Vec::with_capacity(entries.len());
-            for entry in entries {
-                decoded.push((
-                    entry
-                        .get("id")
-                        .and_then(|i| i.as_u64())
-                        .ok_or_else(|| corrupt("malformed pending id"))?,
-                    entry
-                        .get("value")
-                        .and_then(|v| v.as_f64())
-                        .ok_or_else(|| corrupt("malformed pending value"))?,
-                ));
-            }
-            pending.push_back(decoded);
+            pending.push_back(parse_pending_record(record)?);
         }
+        Ok(pending)
+    }
+}
 
-        let f64_of = |key: &str| -> Result<f64, VariationalError> {
-            snapshot
-                .get(key)
+fn parse_pending_record(
+    record: &serde_json::Value,
+) -> Result<Vec<PendingMeasurement>, VariationalError> {
+    let entries = record
+        .as_array()
+        .ok_or_else(|| corrupt("malformed pending record"))?;
+    let mut decoded = Vec::with_capacity(entries.len());
+    for entry in entries {
+        decoded.push((
+            entry
+                .get("id")
+                .and_then(|i| i.as_u64())
+                .ok_or_else(|| corrupt("malformed pending id"))?,
+            entry
+                .get("value")
                 .and_then(|v| v.as_f64())
-                .ok_or_else(|| corrupt("missing numeric field"))
-        };
-        let stats = snapshot
-            .get("stats")
-            .ok_or_else(|| corrupt("missing stats"))?;
-        let stat_of = |key: &str| -> Result<f64, VariationalError> {
-            stats
-                .get(key)
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| corrupt("missing stats field"))
-        };
+                .ok_or_else(|| corrupt("malformed pending value"))?,
+        ));
+    }
+    Ok(decoded)
+}
 
-        self.time_step = f64_of("time_step")?;
-        self.target_population = snapshot
+struct DmcScalars {
+    time_step: f64,
+    target_population: usize,
+    n_delay: usize,
+    reference_energy: f64,
+    trial_energy: f64,
+    next_id: u64,
+}
+
+fn parse_dmc_scalars(snapshot: &serde_json::Value) -> Result<DmcScalars, VariationalError> {
+    let f64_of = |key: &str| -> Result<f64, VariationalError> {
+        snapshot
+            .get(key)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| corrupt("missing numeric field"))
+    };
+    Ok(DmcScalars {
+        time_step: f64_of("time_step")?,
+        target_population: snapshot
             .get("target_population")
             .and_then(|t| t.as_u64())
             .ok_or_else(|| corrupt("missing target population"))?
-            as usize;
-        self.n_delay = snapshot
+            as usize,
+        n_delay: snapshot
             .get("n_delay")
             .and_then(|t| t.as_u64())
-            .ok_or_else(|| corrupt("missing n_delay"))? as usize;
-        self.reference_energy = f64_of("reference_energy")?;
-        self.trial_energy = f64_of("trial_energy")?;
-        self.next_id = snapshot
+            .ok_or_else(|| corrupt("missing n_delay"))? as usize,
+        reference_energy: f64_of("reference_energy")?,
+        trial_energy: f64_of("trial_energy")?,
+        next_id: snapshot
             .get("next_id")
             .and_then(|t| t.as_u64())
-            .ok_or_else(|| corrupt("missing next_id"))?;
-        self.walkers = restored;
-        self.pending = pending;
-        self.stats = DmcStats {
-            steps: stat_of("steps")? as u64,
-            energy_sum: stat_of("energy_sum")?,
-            energy_squared_sum: stat_of("energy_squared_sum")?,
-            n_energy_samples: stat_of("n_energy_samples")? as u64,
-            pure_energy_sum: stat_of("pure_energy_sum")?,
-            pure_energy_squared_sum: stat_of("pure_energy_squared_sum")?,
-            n_pure_samples: stat_of("n_pure_samples")? as u64,
-            total_births: stat_of("total_births")? as u64,
-            total_deaths: stat_of("total_deaths")? as u64,
-            attempted_moves: stat_of("attempted_moves")? as u64,
-            accepted_moves: stat_of("accepted_moves")? as u64,
-        };
-        Ok(())
+            .ok_or_else(|| corrupt("missing next_id"))?,
+    })
+}
+
+fn parse_dmc_stats(stats: &serde_json::Value) -> Result<DmcStats, VariationalError> {
+    let stat_of = |key: &str| -> Result<f64, VariationalError> {
+        stats
+            .get(key)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| corrupt("missing stats field"))
+    };
+    Ok(DmcStats {
+        steps: stat_of("steps")? as u64,
+        energy_sum: stat_of("energy_sum")?,
+        energy_squared_sum: stat_of("energy_squared_sum")?,
+        n_energy_samples: stat_of("n_energy_samples")? as u64,
+        pure_energy_sum: stat_of("pure_energy_sum")?,
+        pure_energy_squared_sum: stat_of("pure_energy_squared_sum")?,
+        n_pure_samples: stat_of("n_pure_samples")? as u64,
+        total_births: stat_of("total_births")? as u64,
+        total_deaths: stat_of("total_deaths")? as u64,
+        attempted_moves: stat_of("attempted_moves")? as u64,
+        accepted_moves: stat_of("accepted_moves")? as u64,
+    })
+}
+
+fn corrupt(detail: &str) -> VariationalError {
+    VariationalError::CheckpointCorrupted {
+        detail: detail.to_string(),
     }
 }
