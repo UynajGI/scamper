@@ -8,8 +8,10 @@
 #
 # Crate layout:
 #   Carlo.rs/ -> carlo-rs   QMC.rs/ -> qmc-rs   CMC.rs/ -> cmc-rs
+#   MCMC.rs/  -> mcmc-rs    scamper/ -> scamper
 #
-# Used by lefthook.yml to scope `cargo clippy` / `cargo test` to touched crates.
+# Used by lefthook.yml to scope `cargo clippy` / `cargo test` to touched crates
+# and by `just test-changed`.
 set -eu
 
 # Collect args (may be empty when nothing staged in a known crate dir).
@@ -19,6 +21,8 @@ for f in "$@"; do
         Carlo.rs/*) crates="${crates}carlo-rs " ;;
         QMC.rs/*)   crates="${crates}qmc-rs " ;;
         CMC.rs/*)   crates="${crates}cmc-rs " ;;
+        MCMC.rs/*)  crates="${crates}mcmc-rs " ;;
+        scamper/*)  crates="${crates}scamper " ;;
     esac
 done
 

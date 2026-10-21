@@ -52,7 +52,7 @@ jobs:
 
       # Gate 3: all tests including ignored
       - name: Full test suite (release, all features, include ignored)
-        run: cargo test --release --workspace --all-features -- --nocapture
+        run: cargo test --release --workspace --all-features --no-fail-fast -- --include-ignored --nocapture
 
       # On failure: capture diagnostics for offline analysis.
       - name: Upload diagnostics on failure
