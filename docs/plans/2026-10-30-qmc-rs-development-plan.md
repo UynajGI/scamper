@@ -695,6 +695,48 @@ F1–F6/层级，标注状态、伪代码可用性、验证锚点与优先级；
 MaxEnt/Bryan）见
 [2026-10-30-qmc-textbook-coverage.md](2026-10-30-qmc-textbook-coverage.md)。
 
+### 9.11 目标完成度审计（2026-10-30）
+
+> 结论：目标**尚未完成**。F1–F4 的主要算法已落地并有 ED/解析验证；
+> F5 仅有图展开种子与 quantum quasi-MC；F2/F3/F6 仍有明确缺口。
+> 本节把原始目标的每个显式条目映射到代码与测试证据，避免用“测试全绿”
+> 代替需求覆盖。
+
+| 目标条目 | 代码证据 | 测试/验证证据 | 状态 |
+|---|---|---|---|
+| F1 directed loop | `src/lattice/updates.rs` | `tests/lattice/lattice_continuous.rs`、`lattice_ed.rs` | done |
+| F1 SSE（TFIM/Heisenberg） | `src/lattice/sse/`、`sse_heisenberg/` | `tests/lattice/sse.rs`、`sse_heisenberg.rs`（2/4 格点 ED） | done |
+| F1 loop / worm | directed loop 为闭合 loop；无独立 worm | 覆盖矩阵 §5.2.6 | partial（worm 缺） |
+| F1 晶格玻色子 / PIMC | `src/lattice/boson/` canonical 精确核；`pimc/` | `tests/lattice/boson_pimc.rs`、`pimc.rs` | partial（worldline/worm 缺；连续时间尝试已撤回） |
+| F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/post_measurement.rs` | Gutzwiller 2/4 格点 ED；post-measurement 4 格点 ED | done（对角测量） |
+| F2 自旋-玻色三 solver | `src/impurity/spin_boson/` | `tests/impurity/` 簇/占据/wormhole | done |
+| F2 CT-INT / CT-AUX | `src/impurity/fermionic/{ctint,ctaux}.rs` | ED 密度/双占据/Green | done |
+| F2 CT-HYB | `src/impurity/fermionic/cthyb.rs` | 单/双浴 ED、无限 U、同种子 | done（密度/双占据；Green 缺，阻塞见 §9.9） |
+| F2 IncHworm | — | — | missing |
+| F3 DQMC / Hirsch–Fye / 稳定化 | `src/fermion/{dqmc,hubbard,stabilization}.rs` | `tests/fermion/dqmc.rs`（2/4 格点 ED、β=8） | done |
+| F3 晶格 CT-INT / CT-AUX | `src/fermion/{ctint,ctaux}.rs` | `tests/fermion/` 2/4 格点 ED | done |
+| F3 AFQMC | `src/fermion/afqmc.rs` + `AfqmcHubbard` | 2/4/6 格点半满 ED；U=0 精确 | done（mixed double 有 trial bias） |
+| F3 determinant-free FFT | — | 文献在 `docs/ref/Kong...`，未实现 | missing |
+| F4 VMC/DMC/fixed-node/GFMC/PIGS/reptation | `src/variational/` | `tests/variational/`（解析/ED/方差） | done/partial（GFMC 为核心，完整 GFMC 待补） |
+| F4 NQS / t-VMC | `src/lattice/nqs/`（RBM、SR、复 RBM、adapter） | 2/4 格点 ED；2 格点淬火；轨迹平均 | done（更大体系/更高阶积分待补） |
+| F4 Gutzwiller / correlated sampling | `lattice/gutzwiller/`、`variational/estimators/correlated.rs` | 2/4 格点半满 ED；谐振子方差比 | done |
+| F4 激发态 | — | — | missing |
+| F5 图展开种子 | `src/diagrammatic/holstein.rs`（tadpole+sunset、SCBA） | 声子 Fock ED（固定阶/弱耦合 SCBA） | partial |
+| F5 quantum quasi-MC | `src/diagrammatic/quasi_mc.rs` | 解析 Gaussian、2-bead 稠密网格、伪随机对照 | done |
+| F5 全阶 DiagMC / CDet | — | — | missing |
+| F6 稳态 QMC | `src/steady/`（两能级量子轨迹） | Lindblad/Bloch 稳态 | done（两能级） |
+| F6 post-measurement | `sse_heisenberg/post_measurement.rs` | 4 格点 Heisenberg ED（对角测量） | partial（非对角缺） |
+| F6 Keldysh | — | — | missing |
+
+**验证证据（本审计时点）**：166 单元 + 192 集成（7 ignored）+ 4 架构 +
+6 特征化 + 8 输入校验 + 5 lattice observable + 5 impurity cluster +
+1 doctest 全绿；`cargo fmt --check`、`cargo clippy --all-targets` 干净；
+分支 `feat/qmc-federated-families`，未 push。
+
+**未完成项优先级**（下一轮）：F5 全阶 DiagMC / CDet；F2 IncHworm 与
+CT-HYB Green；F1 worm 与玻色子 worldline；F3 determinant-free FFT；
+F6 Keldysh 与非对角 post-measurement。目标在这些项补齐前不应标记完成。
+
 ## 10. 非目标
 
 - 拆 workspace crate（D1）。
