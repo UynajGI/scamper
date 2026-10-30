@@ -13,6 +13,7 @@
 pub mod boson;
 pub mod configuration;
 pub mod error;
+pub mod gutzwiller;
 pub mod local_space;
 pub mod mc;
 pub mod model;
@@ -28,6 +29,7 @@ pub mod vertex;
 pub use boson::{BoseHubbardModel, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
 pub use error::LatticeQmcError;
+pub use gutzwiller::{GutzwillerHubbard, GutzwillerHubbardModel, GutzwillerHubbardSampler};
 pub use local_space::{
     BasisState, LocalHilbertSpace, LocalSpaceError, ParticleStatistics, SpinSpace,
 };

@@ -26,6 +26,8 @@ mod lattice_custom_model;
 mod lattice_ed;
 #[path = "lattice/lattice_ergodicity.rs"]
 mod lattice_ergodicity;
+#[path = "lattice/gutzwiller.rs"]
+mod lattice_gutzwiller;
 #[path = "lattice/lattice_limits.rs"]
 mod lattice_limits;
 #[path = "lattice/pimc.rs"]

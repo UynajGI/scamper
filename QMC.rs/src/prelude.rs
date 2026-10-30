@@ -15,9 +15,9 @@ pub use crate::fermion::{CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel};
 pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
     BoseHubbardModel, BosonPimc, BuiltinObservable, CtTfim, CustomSpinModel,
-    CustomSpinModelBuilder, EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc,
-    LatticeQmcError, PimcTfim, PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder,
-    SpinSpace, SseHeisenberg, SseTfim,
+    CustomSpinModelBuilder, EdgeCoupling, GutzwillerHubbard, LatticeObservable,
+    LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim, PimcTfimModel, SiteCoupling,
+    SpinLatticeModel, SpinModelBuilder, SpinSpace, SseHeisenberg, SseTfim,
 };
 
 pub use crate::impurity::{
