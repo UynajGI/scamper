@@ -93,6 +93,8 @@ mod steady_two_level;
 
 // ── Variational — continuum VMC (L0) ─────────────────────────────────────
 
+#[path = "variational/correlated.rs"]
+mod variational_correlated;
 #[path = "variational/dmc.rs"]
 mod variational_dmc;
 #[path = "variational/fixed_node.rs"]

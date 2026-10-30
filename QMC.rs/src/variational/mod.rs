@@ -28,7 +28,7 @@ pub mod optimizer;
 pub mod wavefunction;
 
 pub use error::VariationalError;
-pub use estimators::{local_energy, LocalEnergy};
+pub use estimators::{correlated_energy, local_energy, CorrelatedEnergy, LocalEnergy};
 pub use hamiltonian::{ContinuumHamiltonian, HarmonicTrap, PairPotential};
 pub use kernel::{
     DmcKernel, DmcStats, PigsKernel, PigsStats, VmcKernel, VmcStats, Walker, DMC_CHECKPOINT_FORMAT,
