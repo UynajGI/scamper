@@ -80,7 +80,7 @@
 | 11.3 | Constrained-path | F3/F4 | — | missing | 小 Hubbard ED | P1 |
 | 11.4 | 估计器（mixed/forward walking） | F4 | done | done | 解析 | — |
 | 11.6 | Constrained-phase | F3/F4 | — | missing | 小体系 ED | P2 |
-| 12 | 解析延拓（MaxEnt/Bayesian） | C/analysis | — | missing | 合成谱函数 | **P0** |
+| 12 | 解析延拓（MaxEnt） | analysis | `analysis::maximum_entropy` | partial（Newton；Bryan SVD 待补） | 合成双峰谱 | P0（部分完成） |
 | 13 | 并行化 / union-find loop | C/F1 | Carlo.rs backend；loop 串行 | partial | 同种子/加速比 | P2 |
 | A | Alias 法 | C | — | external | — | — |
 | B | 拒绝采样 | C | Carlo.rs/CMC | external | — | — |
@@ -107,9 +107,9 @@
    谐振子解析差 + 方差比测试通过。
 4. **Gutzwiller 投影态（§9.2.2）**：VMC 的轻量 trial state；
    小格点 ED 能量下界；预计 1–2 轮。
-5. **解析延拓 MaxEnt/Bryan（§12 + 附录 O）**：独立 `analysis/` 能力，
-   合成谱函数恢复测试；为 DMFT/CT-HYB Green 函数准备后处理；
-   预计 2–3 轮。
+5. **解析延拓 MaxEnt/Bryan（§12 + 附录 O）**：MaxEnt（Newton + χ² 选 α）
+   已落地 `analysis::maximum_entropy`；合成双峰谱测试通过；Bryan SVD
+   与小 α 鲁棒性待补。
 
 ## 避免重复实现
 

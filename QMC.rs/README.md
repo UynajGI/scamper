@@ -859,6 +859,28 @@ Not there yet: reptation (L4), NQS/t-VMC (L5,
 mature-crate autodiff decision).
 Architecture and layer plan: [`research/vmc/DESIGN.md`](../research/vmc/DESIGN.md).
 
+## Analytic continuation (Maximum Entropy)
+
+`qmc_rs::analysis::maximum_entropy` recovers a non-negative spectral
+function from `G = K A` with Gaussian errors by maximizing
+`Q = alpha S(A) - chi^2/2`, where `S` is the relative entropy with respect
+to a supplied default model. The Newton iteration works in `u = ln(A/m)`,
+and `alpha` is selected from a grid by the classical `chi^2 ~ N_tau`
+criterion.
+
+```rust
+use qmc_rs::analysis::{maximum_entropy, MaxEntInput};
+// omega, kernel (row-major, includes the frequency quadrature weight),
+// values, errors, default, and the alpha grid are caller-supplied.
+let solution = maximum_entropy(&input).expect("Maximum Entropy");
+```
+
+Validated on a synthetic two-peak spectrum: the selected `alpha` gives
+`chi^2` near the number of data points, the spectrum stays non-negative,
+and the first moment is recovered within the default-model tolerance.
+Limitation: the plain Newton iteration can fail for very small `alpha` on
+ill-conditioned kernels; the Bryan SVD variant is the planned refinement.
+
 ## Coupling conventions
 
 An explicit `lambda`, `lambda_xy`, `lambda_x`, `lambda_y`, or `lambda_z`

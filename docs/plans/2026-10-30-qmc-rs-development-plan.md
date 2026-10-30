@@ -30,7 +30,7 @@
 > 新增 F1 的 canonical Bose–Hubbard 路径积分求解器（共享 CSR 图、小体系精确核、
 > heat-bath 路径采样）、TFIM SSE（有限 M、对角更新 + 空间-时间簇更新）与
 > **连续时间 TFIM worldline**（连续翻转时间、无 Trotter），均已与 2/4 格点 ED 对齐。
-> 全部 QMC 测试（163 单元 + 156 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（163 单元 + 158 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -92,6 +92,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数与 ED 验证的 CT-HYB；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX 已落地；AFQMC 与 determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
 | F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS 已落地） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；reptation/NQS/t-VMC 待补 |
+| A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
 | F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 未实现 | 新 family `diagrammatic/` |
 | F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态） | 新 family `steady/`；Keldysh CT-QMC 与 post-measurement 待补 |
 | C | 横切能力 | 费米子行列式线性代数、虚时间/围道网格、符号记账、improved estimators、统计与误差分析、图拓扑、bath 离散化 | 跨多篇 | 零散存在 | 规则二抽取到 `capabilities/`，或留在首个消费者内部 |
