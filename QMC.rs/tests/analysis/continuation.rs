@@ -1,6 +1,6 @@
 //! Maximum Entropy continuation validation on a synthetic two-peak spectrum.
 
-use qmc_rs::analysis::{maximum_entropy, MaxEntInput};
+use qmc_rs::analysis::{maximum_entropy, maximum_entropy_svd, MaxEntInput};
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -104,4 +104,46 @@ fn rejects_dimension_mismatches() {
         alphas: vec![1.0],
     };
     assert!(maximum_entropy(&input).is_err());
+}
+
+#[test]
+fn svd_variant_recovers_the_synthetic_two_peak_spectrum() {
+    let input = synthetic_input();
+    let solution = maximum_entropy_svd(&input, 1e-10).expect("SVD Maximum Entropy");
+    let spacing = input.omega[1] - input.omega[0];
+    let true_spectral: Vec<f64> = input
+        .omega
+        .iter()
+        .map(|&value| 0.7 * gaussian(value, 1.0, 0.25) + 0.3 * gaussian(value, 2.8, 0.35))
+        .collect();
+    assert!(
+        solution.chi_squared > 0.2 * 24.0 && solution.chi_squared < 5.0 * 24.0,
+        "chi^2 {} is not near N",
+        solution.chi_squared
+    );
+    assert!(solution.spectral.iter().all(|&value| value >= 0.0));
+    let true_moment: f64 = input
+        .omega
+        .iter()
+        .zip(&true_spectral)
+        .map(|(frequency, value)| frequency * value * spacing)
+        .sum();
+    let recovered_moment: f64 = input
+        .omega
+        .iter()
+        .zip(&solution.spectral)
+        .map(|(frequency, value)| frequency * value * spacing)
+        .sum();
+    assert!(
+        (recovered_moment - true_moment).abs() < 0.25,
+        "first moment {recovered_moment} vs true {true_moment} (alpha {})",
+        solution.alpha
+    );
+}
+
+#[test]
+fn svd_rejects_invalid_rcond() {
+    let input = synthetic_input();
+    assert!(maximum_entropy_svd(&input, -1.0).is_err());
+    assert!(maximum_entropy_svd(&input, 1.0).is_err());
 }

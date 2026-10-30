@@ -10,7 +10,7 @@ use std::fmt;
 
 pub mod continuation;
 
-pub use continuation::{maximum_entropy, MaxEntInput, MaxEntSolution};
+pub use continuation::{maximum_entropy, maximum_entropy_svd, MaxEntInput, MaxEntSolution};
 
 /// Errors raised by the analysis helpers.
 #[derive(Debug, Clone, PartialEq)]

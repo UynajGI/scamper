@@ -8,11 +8,15 @@
 //! `S = sum_j d_omega [A_j - m_j - A_j ln(A_j / m_j)]`, with a flat or
 //! user-supplied default model `m`. The Newton iteration works in
 //! `u = ln(A/m)`, so positivity is automatic. `alpha` is selected from the
-//! supplied grid by the classical `chi^2 ~ N_tau` criterion. This is the
-//! standard Maximum Entropy method; the full Bryan SVD variant is a
-//! numerical refinement of the same functional.
+//! supplied grid by the classical `chi^2 ~ N_tau` criterion.
+//!
+//! [`maximum_entropy`] searches the full frequency space. [`maximum_entropy_svd`]
+//! is the Bryan variant: it rotates `u` onto the right singular vectors of the
+//! whitened kernel and keeps only the significant singular values, which
+//! removes the null-space directions that make the full Newton system
+//! ill-conditioned at small `alpha`.
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, SymmetricEigen};
 
 use super::AnalysisError;
 
@@ -49,8 +53,43 @@ pub struct MaxEntSolution {
     pub iterations: usize,
 }
 
+struct Prepared {
+    kernel: DMatrix<f64>,
+    data: DVector<f64>,
+    errors: DVector<f64>,
+    default: DVector<f64>,
+    weighted_kernel: DMatrix<f64>,
+    spacing: f64,
+    n_values: usize,
+}
+
 /// Recover a non-negative spectrum by Maximum Entropy continuation.
 pub fn maximum_entropy(input: &MaxEntInput) -> Result<MaxEntSolution, AnalysisError> {
+    let prepared = prepare(input)?;
+    let basis = DMatrix::<f64>::identity(prepared.default.len(), prepared.default.len());
+    scan_alphas(input, &prepared, &basis)
+}
+
+/// Recover a non-negative spectrum with the Bryan SVD variant.
+///
+/// `rcond` keeps singular values above `rcond * sigma_max`; the default
+/// full-space method is recovered in the limit of a full-rank basis.
+pub fn maximum_entropy_svd(
+    input: &MaxEntInput,
+    rcond: f64,
+) -> Result<MaxEntSolution, AnalysisError> {
+    if !rcond.is_finite() || !(0.0..1.0).contains(&rcond) {
+        return Err(AnalysisError::invalid(
+            "rcond",
+            "must be finite and in [0, 1)",
+        ));
+    }
+    let prepared = prepare(input)?;
+    let basis = singular_basis(&prepared.weighted_kernel, rcond)?;
+    scan_alphas(input, &prepared, &basis)
+}
+
+fn prepare(input: &MaxEntInput) -> Result<Prepared, AnalysisError> {
     let n_omega = input.omega.len();
     let n_values = input.values.len();
     if n_omega == 0 || n_values == 0 {
@@ -122,24 +161,60 @@ pub fn maximum_entropy(input: &MaxEntInput) -> Result<MaxEntSolution, AnalysisEr
             })
             .sum::<f64>()
     });
+    Ok(Prepared {
+        kernel,
+        data,
+        errors,
+        default,
+        weighted_kernel,
+        spacing,
+        n_values,
+    })
+}
 
+fn singular_basis(
+    weighted_kernel: &DMatrix<f64>,
+    rcond: f64,
+) -> Result<DMatrix<f64>, AnalysisError> {
+    let eigen = SymmetricEigen::new(weighted_kernel.clone());
+    let mut order: Vec<usize> = (0..eigen.eigenvalues.len()).collect();
+    order.sort_by(|&left, &right| eigen.eigenvalues[right].total_cmp(&eigen.eigenvalues[left]));
+    let largest = eigen.eigenvalues[order[0]];
+    if !largest.is_finite() || largest <= 0.0 {
+        return Err(AnalysisError::invalid(
+            "kernel",
+            "the weighted kernel has no positive singular values",
+        ));
+    }
+    let threshold = largest * rcond;
+    let kept: Vec<usize> = order
+        .into_iter()
+        .filter(|&index| eigen.eigenvalues[index] > threshold)
+        .collect();
+    let mut basis = DMatrix::<f64>::zeros(weighted_kernel.nrows(), kept.len());
+    for (column, &index) in kept.iter().enumerate() {
+        for row in 0..weighted_kernel.nrows() {
+            basis[(row, column)] = eigen.eigenvectors[(row, index)];
+        }
+    }
+    Ok(basis)
+}
+
+fn scan_alphas(
+    input: &MaxEntInput,
+    prepared: &Prepared,
+    basis: &DMatrix<f64>,
+) -> Result<MaxEntSolution, AnalysisError> {
     let mut best: Option<(MaxEntSolution, f64)> = None;
     for &alpha in &input.alphas {
         if !alpha.is_finite() || alpha <= 0.0 {
             continue;
         }
-        let Ok((spectral, chi_squared, entropy, iterations)) = solve_alpha(
-            &kernel,
-            &data,
-            &errors,
-            &default,
-            &weighted_kernel,
-            spacing,
-            alpha,
-        ) else {
+        let Ok((spectral, chi_squared, entropy, iterations)) = solve_alpha(prepared, basis, alpha)
+        else {
             continue;
         };
-        let distance = (chi_squared - n_values as f64).abs();
+        let distance = (chi_squared - prepared.n_values as f64).abs();
         let solution = MaxEntSolution {
             alpha,
             spectral,
@@ -167,40 +242,39 @@ fn entropy_term(value: f64, prior: f64, spacing: f64) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_alpha(
-    kernel: &DMatrix<f64>,
-    data: &DVector<f64>,
-    errors: &DVector<f64>,
-    default: &DVector<f64>,
-    weighted_kernel: &DMatrix<f64>,
-    spacing: f64,
+    prepared: &Prepared,
+    basis: &DMatrix<f64>,
     alpha: f64,
 ) -> Result<(Vec<f64>, f64, f64, usize), AnalysisError> {
-    let n_omega = default.len();
-    let mut u = DVector::<f64>::zeros(n_omega);
-    let mut spectral = default.clone();
+    let n_omega = prepared.default.len();
+    let rank = basis.ncols();
+    let mut coefficients = DVector::<f64>::zeros(rank);
+    let mut spectral = prepared.default.clone();
     for iteration in 0..500 {
         let iterations = iteration + 1;
-        let model = kernel * &spectral;
-        let residual = data - model;
+        let model = &prepared.kernel * &spectral;
+        let residual = &prepared.data - model;
         let chi_squared: f64 = residual
             .iter()
-            .zip(errors.iter())
+            .zip(prepared.errors.iter())
             .map(|(value, error)| (value / error).powi(2))
             .sum();
         let entropy: f64 = (0..n_omega)
-            .map(|index| entropy_term(spectral[index], default[index], spacing))
+            .map(|index| entropy_term(spectral[index], prepared.default[index], prepared.spacing))
             .sum();
         let weighted_residual: DVector<f64> = DVector::from_iterator(
             n_omega,
             (0..n_omega).map(|column| {
-                (0..data.len())
-                    .map(|row| kernel[(row, column)] * residual[row] / (errors[row] * errors[row]))
+                (0..prepared.data.len())
+                    .map(|row| {
+                        prepared.kernel[(row, column)] * residual[row]
+                            / (prepared.errors[row] * prepared.errors[row])
+                    })
                     .sum()
             }),
         );
-        let gradient = weighted_residual - alpha * &u;
+        let gradient = basis.transpose() * &weighted_residual - alpha * &coefficients;
         let norm = gradient
             .iter()
             .fold(0.0_f64, |norm, &value| norm.max(value.abs()));
@@ -212,10 +286,11 @@ fn solve_alpha(
                 iterations,
             ));
         }
-        let hessian = DMatrix::from_fn(n_omega, n_omega, |row, column| {
-            -alpha * if row == column { 1.0 } else { 0.0 }
-                - weighted_kernel[(row, column)] * spectral[column]
-        });
+        let projected_hessian = {
+            let weighted = &prepared.weighted_kernel * DMatrix::from_diagonal(&spectral);
+            basis.transpose() * (weighted * basis)
+        };
+        let hessian = -alpha * DMatrix::<f64>::identity(rank, rank) - projected_hessian;
         let mut step = hessian
             .lu()
             .solve(&(-gradient.clone()))
@@ -225,18 +300,18 @@ fn solve_alpha(
         }
         let slope = gradient.dot(&step);
         let quality = |spectral: &DVector<f64>| -> f64 {
-            let model = kernel * spectral;
-            let residual = data - model;
+            let model = &prepared.kernel * spectral;
+            let residual = &prepared.data - model;
             let chi_squared: f64 = residual
                 .iter()
-                .zip(errors.iter())
+                .zip(prepared.errors.iter())
                 .map(|(value, error)| (value / error).powi(2))
                 .sum();
             let entropy: f64 = (0..n_omega)
                 .map(|index| {
                     let value = spectral[index];
-                    let prior = default[index];
-                    spacing * (value - prior - value * (value / prior).ln())
+                    let prior = prepared.default[index];
+                    prepared.spacing * (value - prior - value * (value / prior).ln())
                 })
                 .sum();
             alpha * entropy - 0.5 * chi_squared
@@ -245,15 +320,16 @@ fn solve_alpha(
         let mut step_size = 1.0;
         let mut accepted = false;
         while step_size > 1e-12 {
-            let trial_u = &u + step_size * &step;
+            let trial_coefficients = &coefficients + step_size * &step;
+            let trial_u = basis * &trial_coefficients;
             let trial: DVector<f64> = DVector::from_iterator(
                 n_omega,
-                (0..n_omega).map(|index| default[index] * trial_u[index].exp()),
+                (0..n_omega).map(|index| prepared.default[index] * trial_u[index].exp()),
             );
             if trial.iter().all(|value| value.is_finite())
                 && quality(&trial) >= current + 1e-4 * step_size * slope
             {
-                u = trial_u;
+                coefficients = trial_coefficients;
                 spectral = trial;
                 accepted = true;
                 break;
