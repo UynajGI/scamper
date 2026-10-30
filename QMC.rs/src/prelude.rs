@@ -11,6 +11,7 @@ pub use carlo_rs::{
 };
 
 pub use crate::algorithm::{QmcKernel, UpdateSchedule};
+pub use crate::diagrammatic::{second_order_self_energy, HolsteinModel};
 pub use crate::fermion::{
     AfqmcHubbard, AfqmcSampler, CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel,
 };

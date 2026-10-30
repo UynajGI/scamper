@@ -9,6 +9,9 @@
 #[path = "zscore_seeds.rs"]
 mod zscore_seeds;
 
+#[path = "diagrammatic/second_order.rs"]
+mod diagrammatic_second_order;
+
 // ── Analysis — Maximum Entropy continuation ──────────────────────────────
 
 #[path = "analysis/continuation.rs"]
