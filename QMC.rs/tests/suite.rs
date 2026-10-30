@@ -30,6 +30,8 @@ mod lattice_ergodicity;
 mod lattice_gutzwiller;
 #[path = "lattice/lattice_limits.rs"]
 mod lattice_limits;
+#[path = "lattice/nqs.rs"]
+mod lattice_nqs;
 #[path = "lattice/pimc.rs"]
 mod lattice_pimc;
 #[path = "lattice/lattice_scattering_generic_s.rs"]

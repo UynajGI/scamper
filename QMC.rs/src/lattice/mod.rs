@@ -17,6 +17,7 @@ pub mod gutzwiller;
 pub mod local_space;
 pub mod mc;
 pub mod model;
+pub mod nqs;
 pub mod observables;
 pub mod pimc;
 pub mod scattering;
@@ -38,6 +39,7 @@ pub use model::{
     CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GaugePolicy, OperatorTerm,
     PositiveOperatorModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, TermLocation,
 };
+pub use nqs::{RbmTfim, RbmTfimModel, RbmTfimSampler};
 pub use observables::{
     measure_observables, site_time_averaged_magnetizations, BuiltinObservable, LatticeMeasureView,
     LatticeObservable, LatticeObservablePlan, LatticeObservables,
