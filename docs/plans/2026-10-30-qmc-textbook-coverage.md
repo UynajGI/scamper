@@ -68,6 +68,7 @@
 | 9.2.2 | Gutzwiller 投影态 | F1/F4 | `lattice::gutzwiller` 半满 Hubbard VMC | done | 2/4 格点半满 ED | — |
 | 9.2.3 | Valence-bond 态 | F4 | — | missing | 小格点 ED | P1 |
 | 9.2.4 | Tensor-network 态 | F4 | — | missing | 小格点 ED | P2 |
+| — | NQS（RBM + SR，现代扩展） | F1/F4 | `lattice::nqs` | done | 2/4 格点 TFIM ED | — |
 | 9.3 | 线性/Newton/方差优化 | F4 | optimizer 已有线性路径 | partial | 解析极小 | P1 |
 | 10.1 | 确定性 power 法 | F4 | — | missing | 小矩阵解析 | P2 |
 | 10.2 | MC power 法 | F4 | — | missing | 谐振子解析 | P1 |

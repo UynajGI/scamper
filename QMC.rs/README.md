@@ -360,6 +360,43 @@ and the four-site chain; the variational energy stays above the exact
 ground state. Limitations: half filling only, and the sweep length is
 randomized by one move to avoid a double-occupancy parity alias on dimers.
 
+## Neural quantum states (RBM + stochastic reconfiguration)
+
+`qmc_rs::lattice::nqs` provides a restricted Boltzmann machine wavefunction
+for the ferromagnetic TFIM,
+
+```text
+psi(s) = exp(sum_i a_i s_i) prod_j 2 cosh(b_j + sum_i W_ji s_i),
+```
+
+sampled by single-spin Metropolis. Training uses the natural-gradient step
+`theta <- theta - eta (S + lambda I)^-1 g`, with the quantum geometric
+metric `S` and the energy gradient estimated on the same samples.
+
+```rust
+use qmc_rs::prelude::*;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(4, false)?;
+let model = RbmTfimModel::new(graph, 1.0, 0.8, 4)?;
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+let mut sampler = RbmTfimSampler::new(model, 8, &mut rng)?;
+for _ in 0..250 {
+    sampler.train_step(&mut rng, 400, 0.05, 1e-3)?;
+}
+let variational = sampler.exact_energy();
+```
+
+The `RbmTfim` adapter trains once at construction and then reports
+`RbmEnergy`, `RbmAcceptance`, `RbmNearestNeighborZ`, and
+`RbmAbsMagnetizationZ`. Validated against TFIM ED for the two-site dimer and
+the four-site chain (the four-site variational energy is within `1e-4` of
+ED); an untrained RBM is checked to stay above the ground state. The exact
+energy enumeration makes the validation independent of Monte Carlo noise.
+Limitations: real RBM and ferromagnetic TFIM only; t-VMC (real-time
+dynamics) is the planned follow-up.
+
 ## Canonical Bose–Hubbard path-integral QMC
 
 `qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR
