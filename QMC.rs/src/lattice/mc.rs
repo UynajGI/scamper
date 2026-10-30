@@ -4,29 +4,36 @@ use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 use crate::graph::{CsrGraph, EdgeSpec};
-use crate::local_space::SpinSpace;
+use crate::lattice::local_space::SpinSpace;
 
 use super::configuration::LatticeConfiguration;
 use super::error::LatticeQmcError;
-use super::model::{EdgeCoupling, GaugePolicy, SiteCoupling, SpinLatticeModel, SpinModelBuilder};
-use super::observables::measure_observables;
+use super::model::{
+    EdgeCoupling, GaugePolicy, PositiveOperatorModel, SiteCoupling, SpinLatticeModel,
+    SpinModelBuilder,
+};
+use super::observables::{LatticeMeasureView, LatticeObservablePlan};
 use super::scattering::ScatteringPolicy;
 use super::updates::ContinuousLatticeEngine;
 
-/// Runnable continuous-time spin-lattice simulation.
-pub struct LatticeSpinQmc {
+/// Runnable continuous-time lattice simulation.
+///
+/// The default model is [`SpinLatticeModel`]; custom models implement
+/// [`PositiveOperatorModel`] and use [`crate::carlo_rs::Run::from_parts`].
+pub struct LatticeQmc<M: PositiveOperatorModel + 'static = SpinLatticeModel> {
     configuration: LatticeConfiguration,
-    engine: ContinuousLatticeEngine,
+    engine: ContinuousLatticeEngine<M>,
+    observables: LatticeObservablePlan<M>,
     adaptive_schedule: bool,
     adaptation_interval: usize,
     adaptation_samples: usize,
     adaptation_order_sum: usize,
 }
 
-impl LatticeSpinQmc {
+impl<M: PositiveOperatorModel + 'static> LatticeQmc<M> {
     /// Construct from a compiled model.
     pub fn new(
-        model: SpinLatticeModel,
+        model: M,
         beta: f64,
         schedule: UpdateSchedule,
         rng: &mut rand_xoshiro::Xoshiro256PlusPlus,
@@ -35,6 +42,7 @@ impl LatticeSpinQmc {
         Ok(Self {
             configuration,
             engine: ContinuousLatticeEngine::new(model, schedule),
+            observables: LatticeObservablePlan::default_set(),
             adaptive_schedule: false,
             adaptation_interval: 100,
             adaptation_samples: 0,
@@ -48,8 +56,24 @@ impl LatticeSpinQmc {
     }
 
     /// Update engine and compiled model.
-    pub fn engine(&self) -> &ContinuousLatticeEngine {
+    pub fn engine(&self) -> &ContinuousLatticeEngine<M> {
         &self.engine
+    }
+
+    /// Current observable plan.
+    pub fn observables(&self) -> &LatticeObservablePlan<M> {
+        &self.observables
+    }
+
+    /// Replace the observable plan.
+    pub fn set_observables(&mut self, observables: LatticeObservablePlan<M>) {
+        self.observables = observables;
+    }
+
+    /// Replace the observable plan, consuming the simulation.
+    pub fn with_observables(mut self, observables: LatticeObservablePlan<M>) -> Self {
+        self.observables = observables;
+        self
     }
 
     /// Enable warmup-only schedule adaptation.
@@ -79,7 +103,7 @@ impl LatticeSpinQmc {
     }
 }
 
-impl MonteCarlo for LatticeSpinQmc {
+impl<M: PositiveOperatorModel + 'static> MonteCarlo for LatticeQmc<M> {
     type Rng = rand_xoshiro::Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
@@ -90,52 +114,24 @@ impl MonteCarlo for LatticeSpinQmc {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let observables = measure_observables(&self.configuration, self.engine.model())
+        let Self {
+            configuration,
+            engine,
+            observables,
+            ..
+        } = self;
+        let mut view = LatticeMeasureView::new(configuration, engine.model(), engine.stats());
+        observables
+            .measure_all(&mut view, |name, value| ctx.measure(name, value))
             .unwrap_or_else(|error| panic!("lattice measurement failed: {error}"));
-        ctx.measure("MagnetizationZ", observables.magnetization_z);
-        ctx.measure("AbsMagnetizationZ", observables.abs_magnetization_z);
-        ctx.measure("M2Z", observables.magnetization_z_squared);
-        ctx.measure("M4Z", observables.magnetization_z_fourth);
-        ctx.measure(
-            "StaggeredMagnetizationZ",
-            observables.staggered_magnetization_z,
-        );
-        ctx.measure(
-            "StaggeredM2Z",
-            observables.staggered_magnetization_z_squared,
-        );
-        ctx.measure("ChiZRaw", observables.susceptibility_z_raw);
-        ctx.measure(
-            "StaggeredChiZRaw",
-            observables.staggered_susceptibility_z_raw,
-        );
-        ctx.measure("Energy", observables.energy_total);
-        ctx.measure("EnergyPerSite", observables.energy_per_site);
-        ctx.measure("ExpansionOrder", observables.expansion_order);
-        ctx.measure("DiagonalOrder", observables.diagonal_order);
-        ctx.measure("OffDiagonalOrder", observables.offdiagonal_order);
-        ctx.measure("VertexDensity", observables.vertex_density);
-        ctx.measure(
-            "NearestNeighborSzCorrelation",
-            observables.nearest_neighbor_sz_correlation,
-        );
-        ctx.measure("EdgeVertexFraction", observables.edge_vertex_fraction);
-        ctx.measure("AverageSign", observables.average_sign);
-
-        let stats = self.engine.stats();
-        ctx.measure("DiagonalAcceptance", stats.diagonal_acceptance());
-        ctx.measure("MeanLoopSteps", stats.mean_loop_steps());
-        ctx.measure("BounceFraction", stats.bounce_fraction());
-        ctx.measure("SpatialExitFraction", stats.spatial_exit_fraction());
-        ctx.measure("AbortedLoops", stats.aborted_loops as f64);
     }
 
     fn name(&self) -> &'static str {
-        "LatticeSpinQmc"
+        "LatticeQmc"
     }
 }
 
-impl FromParams for LatticeSpinQmc {
+impl FromParams for LatticeQmc<SpinLatticeModel> {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
         let graph = graph_from_params(params).map_err(to_carlo_error)?;
@@ -197,7 +193,9 @@ impl FromParams for LatticeSpinQmc {
             params.get::<usize>("max_loop_steps_factor").unwrap_or(32),
         );
         let beta = required::<f64>(params, "beta")?;
+        let observables = observable_plan_from_params(params)?;
         let mut simulation = Self::new(model, beta, schedule, rng).map_err(to_carlo_error)?;
+        simulation.observables = observables;
         simulation
             .engine
             .set_validate_each_sweep(params.get::<bool>("validate_each_sweep").unwrap_or(false));
@@ -226,11 +224,40 @@ impl FromParams for LatticeSpinQmc {
             .unwrap_or_else(|| "heisenberg".into())
             .to_ascii_lowercase();
         edge_coupling_from_params(params, &model_name)?;
+        observable_plan_from_params(params)?;
         Ok(())
     }
 }
 
-fn graph_from_params(params: &Params) -> Result<CsrGraph, LatticeQmcError> {
+fn observable_plan_from_params(
+    params: &Params,
+) -> Result<LatticeObservablePlan<SpinLatticeModel>, CarloError> {
+    let Some(raw) = params.get::<String>("observables") else {
+        return Ok(LatticeObservablePlan::default_set());
+    };
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => Err(CarloError::InvalidConfig {
+            field: "observables".into(),
+            reason: "empty value; use `default`, `none`, or a comma-separated list".into(),
+        }),
+        "default" | "all" => Ok(LatticeObservablePlan::default_set()),
+        "none" => Ok(LatticeObservablePlan::none()),
+        _ => {
+            let names: Vec<&str> = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect();
+            LatticeObservablePlan::from_names(&names).map_err(|error| CarloError::InvalidConfig {
+                field: "observables".into(),
+                reason: error.to_string(),
+            })
+        }
+    }
+}
+
+pub(crate) fn graph_from_params(params: &Params) -> Result<CsrGraph, LatticeQmcError> {
     let topology = params
         .get::<String>("topology")
         .unwrap_or_else(|| "chain".into())
@@ -483,7 +510,10 @@ fn parse_adjacency(encoded: &str) -> Result<Vec<Vec<usize>>, LatticeQmcError> {
         .collect()
 }
 
-fn required<T: std::str::FromStr>(params: &Params, field: &str) -> Result<T, CarloError> {
+pub(crate) fn required<T: std::str::FromStr>(
+    params: &Params,
+    field: &str,
+) -> Result<T, CarloError> {
     params
         .get::<T>(field)
         .ok_or_else(|| CarloError::InvalidConfig {
@@ -501,7 +531,7 @@ fn required_lattice<T: std::str::FromStr>(
         .ok_or_else(|| LatticeQmcError::parameter(field, "missing or unparsable"))
 }
 
-fn to_carlo_error(error: LatticeQmcError) -> CarloError {
+pub(crate) fn to_carlo_error(error: LatticeQmcError) -> CarloError {
     CarloError::InvalidConfig {
         field: "lattice_qmc".into(),
         reason: error.to_string(),

@@ -10,23 +10,34 @@
 //! single-ion anisotropy. Fermionic local spaces are reserved at the trait
 //! boundary but require a future sign/determinant backend.
 
+pub mod boson;
 pub mod configuration;
 pub mod error;
+pub mod local_space;
 pub mod mc;
 pub mod model;
 pub mod observables;
+pub mod pimc;
 pub mod scattering;
 pub mod updates;
 pub mod vertex;
 
+pub use boson::{BoseHubbardModel, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
 pub use error::LatticeQmcError;
-pub use mc::LatticeSpinQmc;
-pub use model::{
-    EdgeCoupling, GaugePolicy, OperatorTerm, PositiveOperatorModel, SiteCoupling, SpinLatticeModel,
-    SpinModelBuilder, TermLocation,
+pub use local_space::{
+    BasisState, LocalHilbertSpace, LocalSpaceError, ParticleStatistics, SpinSpace,
 };
-pub use observables::{measure_observables, site_time_averaged_magnetizations, LatticeObservables};
+pub use mc::LatticeQmc;
+pub use model::{
+    CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GaugePolicy, OperatorTerm,
+    PositiveOperatorModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, TermLocation,
+};
+pub use observables::{
+    measure_observables, site_time_averaged_magnetizations, BuiltinObservable, LatticeMeasureView,
+    LatticeObservable, LatticeObservablePlan, LatticeObservables,
+};
+pub use pimc::{PimcObservables, PimcTfim, PimcTfimModel};
 pub use scattering::{ScatteringChoice, ScatteringDiagnostics, ScatteringPolicy, ScatteringTable};
 pub use updates::{ContinuousLatticeEngine, LatticeUpdateStats};
 pub use vertex::{Event, Vertex, VertexKind};
