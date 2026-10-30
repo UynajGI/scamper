@@ -6,6 +6,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::capabilities::determinant::MatrixError;
 use crate::graph::{CsrGraph, EdgeSpec};
 
+use super::afqmc::AfqmcSampler;
 use super::ctaux::LatticeAuxSampler;
 use super::ctint::CtintLatticeSampler;
 use super::dqmc::DqmcSampler;
@@ -236,6 +237,100 @@ impl FromParams for CtauxHubbard {
             });
         }
         Ok(())
+    }
+}
+
+/// Runnable constrained-path AFQMC for the Hubbard model.
+pub struct AfqmcHubbard {
+    sampler: AfqmcSampler,
+}
+
+impl AfqmcHubbard {
+    /// Construct from a validated model and walker population.
+    pub fn new(model: HubbardModel, walkers: usize) -> Result<Self, String> {
+        Ok(Self {
+            sampler: AfqmcSampler::new(model, walkers)?,
+        })
+    }
+
+    /// Current sampler state.
+    pub const fn sampler(&self) -> &AfqmcSampler {
+        &self.sampler
+    }
+}
+
+impl MonteCarlo for AfqmcHubbard {
+    type Rng = Xoshiro256PlusPlus;
+
+    /// One imaginary-time projection step.
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.sampler.sweep(&mut ctx.rng);
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        ctx.measure("AfqmcEnergy", self.sampler.current_energy());
+        ctx.measure("AfqmcPopulation", self.sampler.population() as f64);
+    }
+
+    fn name(&self) -> &'static str {
+        "AfqmcHubbard"
+    }
+}
+
+impl FromParams for AfqmcHubbard {
+    fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
+        let (model, walkers) = afqmc_from_params(params)?;
+        Self::new(model, walkers).map_err(afqmc_error)
+    }
+
+    fn validate_params(params: &Params) -> Result<(), CarloError> {
+        afqmc_from_params(params).map(|_| ())
+    }
+}
+
+fn afqmc_from_params(params: &Params) -> Result<(HubbardModel, usize), CarloError> {
+    let delta_tau = params.get::<f64>("delta_tau").unwrap_or(0.025);
+    if !delta_tau.is_finite() || delta_tau <= 0.0 {
+        return Err(CarloError::InvalidConfig {
+            field: "delta_tau".into(),
+            reason: "must be finite and positive".into(),
+        });
+    }
+    let walkers = params.get::<usize>("walkers").unwrap_or(200);
+    if walkers == 0 {
+        return Err(CarloError::InvalidConfig {
+            field: "walkers".into(),
+            reason: "must be at least 1".into(),
+        });
+    }
+    let interaction = params.get::<f64>("U").unwrap_or(1.0);
+    if !interaction.is_finite() || interaction < 0.0 {
+        return Err(CarloError::InvalidConfig {
+            field: "U".into(),
+            reason: "must be finite and non-negative".into(),
+        });
+    }
+    let hopping = params.get::<f64>("t").unwrap_or(1.0);
+    let chemical_potential = params.get::<f64>("mu").unwrap_or(0.0);
+    let graph = graph_from_params(params)?;
+    // The AFQMC only reads `delta_tau`; beta/slices are placeholders.
+    let model = HubbardModel::new(
+        graph,
+        hopping,
+        interaction,
+        chemical_potential,
+        2.0 * delta_tau,
+        2,
+    )
+    .map_err(model_error)?;
+    Ok((model, walkers))
+}
+
+fn afqmc_error(error: String) -> CarloError {
+    CarloError::InvalidConfig {
+        field: "afqmc_hubbard".into(),
+        reason: error,
     }
 }
 

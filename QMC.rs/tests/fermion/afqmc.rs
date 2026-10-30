@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 
+use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
-use qmc_rs::fermion::{AfqmcSampler, HubbardModel};
+use qmc_rs::fermion::{AfqmcHubbard, AfqmcSampler, HubbardModel};
 use qmc_rs::graph::CsrGraph;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -114,4 +115,31 @@ fn rejects_odd_site_count() {
     let graph = CsrGraph::chain(3, false).expect("chain");
     let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 0.1, 2).expect("model");
     assert!(AfqmcSampler::new(model, 10).is_err());
+}
+
+#[test]
+fn adapter_six_site_chain_matches_ed() {
+    let mut params = Params::new();
+    params.set("t", 1.0);
+    params.set("U", 2.0);
+    params.set("mu", 0.0);
+    params.set("delta_tau", 0.025);
+    params.set("walkers", 200);
+    params.set("topology", "chain");
+    params.set("L", 6);
+    params.set("pbc", false);
+    let config = RunConfig {
+        thermalization_sweeps: 150,
+        measurement_sweeps: 200,
+        binsize: 20,
+        base_seed: 47,
+        ..Default::default()
+    };
+    let results = Scheduler::new(RayonBackend::new(1), config).run_one::<AfqmcHubbard>(&params);
+    let energy = results.get("AfqmcEnergy").expect("energy").mean;
+    let exact = exact_ground(6, 2.0);
+    assert!(
+        (energy - exact).abs() < 0.06,
+        "AFQMC {energy} vs ED {exact}"
+    );
 }

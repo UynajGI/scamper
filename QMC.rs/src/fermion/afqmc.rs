@@ -80,6 +80,27 @@ impl AfqmcSampler {
         self.walkers.len()
     }
 
+    /// Current weighted mixed ground energy.
+    pub fn current_energy(&self) -> f64 {
+        let mut weighted = 0.0;
+        let mut norm = 0.0;
+        for walker in &self.walkers {
+            let weight = walker.weight.max(0.0);
+            if weight == 0.0 {
+                continue;
+            }
+            if let Some(energy) = self.mixed_energy(walker) {
+                weighted += weight * energy;
+                norm += weight;
+            }
+        }
+        if norm > 0.0 {
+            weighted / norm
+        } else {
+            f64::NAN
+        }
+    }
+
     /// One projection step: sample HS fields, constrain, and resample.
     pub fn sweep(&mut self, rng: &mut impl Rng) {
         let sites = self.model.site_count();
