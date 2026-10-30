@@ -11,7 +11,7 @@ pub use carlo_rs::{
 };
 
 pub use crate::algorithm::{QmcKernel, UpdateSchedule};
-pub use crate::fermion::{CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel};
+pub use crate::fermion::{AfqmcSampler, CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel};
 pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
     BoseHubbardModel, BosonPimc, BuiltinObservable, CtTfim, CustomSpinModel,

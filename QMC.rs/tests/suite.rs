@@ -90,6 +90,8 @@ mod wormhole_interacting_ed;
 
 // ── Fermion — determinant / auxiliary-field QMC ──────────────────────────
 
+#[path = "fermion/afqmc.rs"]
+mod fermion_afqmc;
 #[path = "fermion/ctaux.rs"]
 mod fermion_ctaux;
 #[path = "fermion/ctint.rs"]
