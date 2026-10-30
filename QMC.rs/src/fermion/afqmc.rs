@@ -82,6 +82,20 @@ impl AfqmcSampler {
 
     /// Current weighted mixed ground energy.
     pub fn current_energy(&self) -> f64 {
+        self.weighted_average(Self::mixed_energy)
+    }
+
+    /// Current weighted mixed total density per site.
+    pub fn current_density(&self) -> f64 {
+        self.weighted_average(Self::mixed_density)
+    }
+
+    /// Current weighted mixed double occupancy per site.
+    pub fn current_double_occupancy(&self) -> f64 {
+        self.weighted_average(Self::mixed_double_occupancy)
+    }
+
+    fn weighted_average(&self, evaluate: impl Fn(&Self, &Walker) -> Option<f64>) -> f64 {
         let mut weighted = 0.0;
         let mut norm = 0.0;
         for walker in &self.walkers {
@@ -89,8 +103,8 @@ impl AfqmcSampler {
             if weight == 0.0 {
                 continue;
             }
-            if let Some(energy) = self.mixed_energy(walker) {
-                weighted += weight * energy;
+            if let Some(value) = evaluate(self, walker) {
+                weighted += weight * value;
                 norm += weight;
             }
         }
@@ -99,6 +113,28 @@ impl AfqmcSampler {
         } else {
             f64::NAN
         }
+    }
+
+    fn mixed_density(&self, walker: &Walker) -> Option<f64> {
+        let up = mixed_green(&self.trial_up, &walker.up)?;
+        let down = mixed_green(&self.trial_down, &walker.down)?;
+        let sites = self.model.site_count();
+        let mut density = 0.0;
+        for site in 0..sites {
+            density += up[(site, site)] + down[(site, site)];
+        }
+        Some(density / sites as f64)
+    }
+
+    fn mixed_double_occupancy(&self, walker: &Walker) -> Option<f64> {
+        let up = mixed_green(&self.trial_up, &walker.up)?;
+        let down = mixed_green(&self.trial_down, &walker.down)?;
+        let sites = self.model.site_count();
+        let mut double = 0.0;
+        for site in 0..sites {
+            double += up[(site, site)] * down[(site, site)];
+        }
+        Some(double / sites as f64)
     }
 
     /// One projection step: sample HS fields, constrain, and resample.

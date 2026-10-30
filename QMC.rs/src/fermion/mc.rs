@@ -269,6 +269,11 @@ impl MonteCarlo for AfqmcHubbard {
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
         ctx.measure("AfqmcEnergy", self.sampler.current_energy());
+        ctx.measure("AfqmcDensity", self.sampler.current_density());
+        ctx.measure(
+            "AfqmcDoubleOccupancy",
+            self.sampler.current_double_occupancy(),
+        );
         ctx.measure("AfqmcPopulation", self.sampler.population() as f64);
     }
 
