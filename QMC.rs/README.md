@@ -323,6 +323,37 @@ against exact diagonalization for the two-site dimer and the four-site chain
 (energy and `S_i^z S_j^z`); every loop update is valid, the loop flip rate is
 1/2, and same-seed runs are bitwise reproducible.
 
+## Post-measurement conditioning (Heisenberg SSE)
+
+`qmc_rs::lattice::sse_heisenberg::post_measurement` conditions the thermal
+Heisenberg SSE on local `S^z` measurement outcomes at a fixed time slice.
+For diagonal measurements the post-measurement density matrix is
+`P_m rho P_m / Tr(P_m rho)`, so the thermal SSE samples it by reweighting:
+the conditional `S_a^z S_b^z` is the thermal average restricted to
+configurations whose measured spins match the outcomes.
+
+```rust
+use qmc_rs::prelude::*;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(4, false)?;
+let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128)?;
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(37);
+let mut post =
+    PostMeasurementHeisenberg::new(model, 42, vec![(0, 1), (1, -1)], &mut rng)?;
+let probability = post.outcome_probability(2_000, 20_000, &mut rng);
+let correlation = post
+    .conditioned_correlation(2, 3, 100, 40_000, &mut rng)?
+    .expect("matching samples");
+```
+
+Validated against exact diagonalization for the four-site Heisenberg chain
+(outcome probability and conditional correlation). Limitation: only
+measurements diagonal in the `S^z` basis; non-diagonal measurements require
+the generalized post-measurement SSE (Baweja, Luitz & Garratt 2025) and a
+measurement-modified operator string.
+
 ## Gutzwiller VMC for the half-filled Hubbard model
 
 `qmc_rs::lattice::gutzwiller` samples the projected state

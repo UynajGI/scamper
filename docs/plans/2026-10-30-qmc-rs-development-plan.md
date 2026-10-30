@@ -37,8 +37,9 @@
 > CT-HYB 增加无限 U 约束段（禁止双重占据，大 U ED 对照）；新增 RBM 神经
 > 量子态（SR 训练，4 格点 TFIM 变分能量与 ED 差 ~1e-5）与 t-VMC 实时演化
 > （2 格点淬火与精确时间演化差 <0.05）；新增 F3 的约束路径 AFQMC，
-> 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02。
-> 全部 QMC 测试（166 单元 + 181 集成 + 架构/特征化/observable 套件）通过。
+> 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
+> 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
+> 全部 QMC 测试（166 单元 + 183 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -102,7 +103,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC；晶格 Gutzwiller VMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
 | F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 未实现 | 新 family `diagrammatic/` |
-| F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态） | 新 family `steady/`；Keldysh CT-QMC 与 post-measurement 待补 |
+| F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态；Heisenberg SSE 对角测量的 post-measurement 条件化） | 新 family `steady/`；Keldysh CT-QMC 与非对角 post-measurement 待补 |
 | C | 横切能力 | 费米子行列式线性代数、虚时间/围道网格、符号记账、improved estimators、统计与误差分析、图拓扑、bath 离散化 | 跨多篇 | 零散存在 | 规则二抽取到 `capabilities/`，或留在首个消费者内部 |
 
 ### 2.3 三种落位方式

@@ -57,6 +57,7 @@
 | 7.3 | Hirsch–Fye | F3 | DQMC 离散 HS | done | ED | — |
 | 7.4 | 矩阵乘积稳定化 | F3 | QR 重正交的最终乘积（interval Q/R 缓存待补） | done | 大 β ED | — |
 | — | AFQMC（约束路径，现代扩展） | F3 | `fermion::afqmc` 半满 Hubbard | done | 2/4 格点 ED | — |
+| — | Post-measurement QMC（对角测量，现代扩展） | F6/F1 | `sse_heisenberg::post_measurement` | done（对角测量） | 4 格点 Heisenberg ED | — |
 | 8.1 | 杂质链/作用量 | F2 | SIAM finite bath | done | ED | — |
 | 8.2.3 | DMFT 自洽 | F2 | — | missing | DMFT benchmark | P1 |
 | 8.4 | CT-INT（弱耦合） | F2/F3 | SIAM + lattice | done | ED/Green | — |
