@@ -9,6 +9,9 @@
 
 use rand::{Rng, RngExt};
 
+use nalgebra::DMatrix;
+
+use super::stabilization::StabilizedProduct;
 use crate::capabilities::determinant::{DenseMatrix, InverseMatrix, MatrixError};
 use crate::fermion::hubbard::{DqmcObservables, HubbardModel};
 
@@ -35,13 +38,21 @@ struct SpinState {
 }
 
 impl SpinState {
-    fn build(model: &HubbardModel, spin: f64, fields: &[i8]) -> Result<Self, MatrixError> {
-        let (prefix, suffix) = spin_products(model, spin, fields);
-        let mut matrix = prefix[model.slices()].clone();
-        for site in 0..model.site_count() {
-            matrix[(site, site)] += 1.0;
-        }
-        let green = InverseMatrix::new(&matrix)?;
+    fn build(
+        model: &HubbardModel,
+        spin: f64,
+        fields: &[i8],
+        stabilize: bool,
+    ) -> Result<Self, MatrixError> {
+        let (mut prefix, mut suffix) = spin_products(model, spin, fields);
+        let final_product = if stabilize {
+            stabilized_final_product(model, spin, fields)?
+        } else {
+            prefix[model.slices()].clone()
+        };
+        prefix[model.slices()] = final_product.clone();
+        suffix[0] = final_product.clone();
+        let green = green_from(final_product, model)?;
         Ok(Self {
             prefix,
             suffix,
@@ -55,14 +66,52 @@ impl SpinState {
         self.suffix = suffix;
     }
 
-    fn rebuild_green(&mut self, model: &HubbardModel) -> Result<(), MatrixError> {
-        let mut matrix = self.prefix[model.slices()].clone();
-        for site in 0..model.site_count() {
-            matrix[(site, site)] += 1.0;
-        }
-        self.green = InverseMatrix::new(&matrix)?;
+    fn rebuild_green(
+        &mut self,
+        model: &HubbardModel,
+        spin: f64,
+        fields: &[i8],
+        stabilize: bool,
+    ) -> Result<(), MatrixError> {
+        let final_product = if stabilize {
+            stabilized_final_product(model, spin, fields)?
+        } else {
+            self.prefix[model.slices()].clone()
+        };
+        self.prefix[model.slices()] = final_product.clone();
+        self.suffix[0] = final_product.clone();
+        self.green = green_from(final_product, model)?;
         Ok(())
     }
+}
+
+fn green_from(mut matrix: DenseMatrix, model: &HubbardModel) -> Result<InverseMatrix, MatrixError> {
+    for site in 0..model.site_count() {
+        matrix[(site, site)] += 1.0;
+    }
+    InverseMatrix::new(&matrix)
+}
+
+fn stabilized_final_product(
+    model: &HubbardModel,
+    spin: f64,
+    fields: &[i8],
+) -> Result<DenseMatrix, MatrixError> {
+    let sites = model.site_count();
+    let mut product = StabilizedProduct::new(sites, 8)?;
+    for slice in 0..model.slices() {
+        let slice_matrix = model.slice_matrix(spin, slice, fields);
+        let nalgebra = DMatrix::from_fn(sites, sites, |row, column| slice_matrix.get(row, column));
+        product.push(&nalgebra)?;
+    }
+    let product = product.product();
+    let mut dense = DenseMatrix::zeros(sites, sites);
+    for row in 0..sites {
+        for column in 0..sites {
+            dense[(row, column)] = product[(row, column)];
+        }
+    }
+    Ok(dense)
 }
 
 fn spin_products(
@@ -102,19 +151,29 @@ pub struct DqmcSampler {
     accepted: u64,
     proposed: u64,
     updates_since_rebuild: usize,
+    stabilize: bool,
 }
 
 impl DqmcSampler {
     /// Construct a random HS configuration.
     pub fn new(model: HubbardModel, rng: &mut impl Rng) -> Result<Self, MatrixError> {
+        Self::with_stabilization(model, rng, false)
+    }
+
+    /// Construct with optional QR-stabilized periodic rebuilds.
+    pub fn with_stabilization(
+        model: HubbardModel,
+        rng: &mut impl Rng,
+        stabilize: bool,
+    ) -> Result<Self, MatrixError> {
         for _ in 0..INITIAL_ATTEMPTS {
             let fields: Vec<i8> = (0..model.field_count())
                 .map(|_| if rng.random::<bool>() { 1 } else { -1 })
                 .collect();
-            let Ok(up) = SpinState::build(&model, 1.0, &fields) else {
+            let Ok(up) = SpinState::build(&model, 1.0, &fields, stabilize) else {
                 continue;
             };
-            let Ok(down) = SpinState::build(&model, -1.0, &fields) else {
+            let Ok(down) = SpinState::build(&model, -1.0, &fields, stabilize) else {
                 continue;
             };
             return Ok(Self {
@@ -125,6 +184,7 @@ impl DqmcSampler {
                 accepted: 0,
                 proposed: 0,
                 updates_since_rebuild: 0,
+                stabilize,
             });
         }
         Err(MatrixError::Singular)
@@ -186,8 +246,12 @@ impl DqmcSampler {
             self.accepted += 1;
             self.updates_since_rebuild += 1;
             if self.updates_since_rebuild >= REBUILD_INTERVAL {
-                let _ = self.up.rebuild_green(&self.model);
-                let _ = self.down.rebuild_green(&self.model);
+                let _ = self
+                    .up
+                    .rebuild_green(&self.model, 1.0, &self.fields, self.stabilize);
+                let _ = self
+                    .down
+                    .rebuild_green(&self.model, -1.0, &self.fields, self.stabilize);
                 self.updates_since_rebuild = 0;
             }
         }
@@ -240,8 +304,8 @@ impl DqmcSampler {
     }
 
     fn rebuild_all(&mut self) -> Result<(), MatrixError> {
-        self.up = SpinState::build(&self.model, 1.0, &self.fields)?;
-        self.down = SpinState::build(&self.model, -1.0, &self.fields)?;
+        self.up = SpinState::build(&self.model, 1.0, &self.fields, self.stabilize)?;
+        self.down = SpinState::build(&self.model, -1.0, &self.fields, self.stabilize)?;
         Ok(())
     }
 }

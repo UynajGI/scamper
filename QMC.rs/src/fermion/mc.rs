@@ -58,7 +58,10 @@ impl FromParams for DqmcHubbard {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
         let model = hubbard_from_params(params)?;
-        Self::new(model, rng).map_err(matrix_error)
+        let stabilize = params.get::<bool>("stabilize").unwrap_or(false);
+        DqmcSampler::with_stabilization(model, rng, stabilize)
+            .map(|sampler| Self { sampler })
+            .map_err(matrix_error)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {

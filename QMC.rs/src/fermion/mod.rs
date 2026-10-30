@@ -10,9 +10,11 @@ pub mod ctint;
 pub mod dqmc;
 pub mod hubbard;
 pub mod mc;
+pub mod stabilization;
 
 pub use ctaux::{LatticeAuxSampler, LatticeAuxSweepReport, LatticeAuxVertex};
 pub use ctint::{CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex};
 pub use dqmc::{DqmcSampler, DqmcSweepReport};
 pub use hubbard::{DqmcObservables, HubbardModel};
 pub use mc::{CtauxHubbard, CtintHubbard, DqmcHubbard};
+pub use stabilization::StabilizedProduct;

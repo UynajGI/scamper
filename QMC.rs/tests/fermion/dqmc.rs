@@ -102,6 +102,27 @@ fn exact_hubbard(sites: usize, beta: f64, hopping: f64, interaction: f64, mu: f6
 }
 
 #[test]
+fn low_temperature_dimer_matches_ed() {
+    let (beta, interaction) = (8.0, 1.0);
+    let (exact_density, exact_double) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
+    let mut run_params = params(beta, interaction, 32);
+    run_params.set("stabilize", true);
+    let results = run(&run_params, 0xBEE, 6_000);
+    let density = signed(&results, "DqmcDensitySigned");
+    let double = signed(&results, "DqmcDoubleOccupancySigned");
+    assert!(
+        (density - exact_density).abs() < 0.04,
+        "density {density} vs exact {exact_density}"
+    );
+    assert!(
+        (double - exact_double).abs() < 0.04,
+        "double {double} vs exact {exact_double}"
+    );
+    let sign = results.get("DqmcAverageSign").expect("sign").mean;
+    assert!(sign.abs() > 0.4, "average sign {sign}");
+}
+
+#[test]
 fn noninteracting_limit_matches_ed() {
     let (beta, interaction) = (2.0, 0.0);
     let (exact_density, exact_double) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
