@@ -39,7 +39,8 @@
 > （2 格点淬火与精确时间演化差 <0.05）；新增 F3 的约束路径 AFQMC，
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
 > 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
-> 全部 QMC 测试（166 单元 + 185 集成 + 架构/特征化/observable 套件）通过。
+> 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。
+> 全部 QMC 测试（166 单元 + 186 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -102,7 +103,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX + 约束路径 AFQMC（Carlo adapter、2/4/6 格点半满 ED）已落地；determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
 | F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC；晶格 Gutzwiller VMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
-| F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 未实现 | 新 family `diagrammatic/` |
+| F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 部分实现（`diagrammatic::holstein`：tadpole + sunset 自能，声子 Fock ED 验证） | `diagrammatic/` family 已建立；全阶 DiagMC/CDet/quantum quasi-MC 待补 |
 | F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态；Heisenberg SSE 对角测量的 post-measurement 条件化） | 新 family `steady/`；Keldysh CT-QMC 与非对角 post-measurement 待补 |
 | C | 横切能力 | 费米子行列式线性代数、虚时间/围道网格、符号记账、improved estimators、统计与误差分析、图拓扑、bath 离散化 | 跨多篇 | 零散存在 | 规则二抽取到 `capabilities/`，或留在首个消费者内部 |
 

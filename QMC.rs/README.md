@@ -323,6 +323,28 @@ against exact diagonalization for the two-site dimer and the four-site chain
 (energy and `S_i^z S_j^z`); every loop update is valid, the loop flip rate is
 1/2, and same-seed runs are bitwise reproducible.
 
+## Diagrammatic self-energy (single-site Holstein)
+
+`qmc_rs::diagrammatic` starts the F5 diagrammatic family with the
+single-site Holstein model. At `g^2` the self-energy is the polaron
+tadpole `-g^2/Omega` plus the sunset diagram
+
+```text
+Sigma_sunset(iw_n) = -g^2 (1/beta) sum_m D(i nu_m) G0(iw_n - i nu_m),
+D(i nu) = 2 Omega / ((i nu)^2 - Omega^2),  G0(z) = 1/(z - epsilon).
+```
+
+```rust
+use qmc_rs::diagrammatic::{second_order_self_energy, HolsteinModel};
+
+let model = HolsteinModel::new(0.0, 1.0, 0.3, 4.0)?;
+let sigma = second_order_self_energy(&model, 3, 200);
+```
+
+Validated against exact diagonalization of the phonon Fock space at
+`g = 0.1, 0.3` (norm error `< 0.02`). The all-order DiagMC sampler that sums
+the remaining rainbow and crossed diagrams is the next step.
+
 ## Post-measurement conditioning (Heisenberg SSE)
 
 `qmc_rs::lattice::sse_heisenberg::post_measurement` conditions the thermal
