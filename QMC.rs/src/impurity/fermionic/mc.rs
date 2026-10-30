@@ -179,8 +179,18 @@ pub struct CthybSiam {
 impl CthybSiam {
     /// Construct from a validated model.
     pub fn new(model: SiamModel, proposals_per_sweep: usize) -> Result<Self, ImpurityError> {
+        Self::with_infinite_u(model, proposals_per_sweep, false)
+    }
+
+    /// Construct from a validated model, optionally forbidding double
+    /// occupancy (the `U -> infinity` limit).
+    pub fn with_infinite_u(
+        model: SiamModel,
+        proposals_per_sweep: usize,
+        infinite_u: bool,
+    ) -> Result<Self, ImpurityError> {
         Ok(Self {
-            sampler: CthybSampler::new(model, proposals_per_sweep)?,
+            sampler: CthybSampler::with_infinite_u(model, proposals_per_sweep, infinite_u)?,
         })
     }
 
@@ -222,7 +232,8 @@ impl FromParams for CthybSiam {
         Self::validate_params(params)?;
         let model = siam_from_params(params)?;
         let proposals = params.get::<usize>("proposals_per_sweep").unwrap_or(16);
-        Self::new(model, proposals).map_err(to_carlo_error)
+        let infinite_u = params.get::<bool>("infinite_u").unwrap_or(false);
+        Self::with_infinite_u(model, proposals, infinite_u).map_err(to_carlo_error)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {

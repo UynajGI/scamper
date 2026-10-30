@@ -17,7 +17,10 @@
 //! with `mu = -epsilon_d`, `L_sigma` the occupied length, `O` the up/down
 //! overlap, and `Delta_ij = Delta(e_i - s_j)` the hybridization function of
 //! Eq. (91) in Gull et al. (2011) with the antiperiodic negative-time
-//! branch. The determinant is recomputed for each proposal; production codes
+//! branch. Setting `infinite_u` forbids every up/down overlap (the
+//! `U -> infinity` limit); allowed configurations have `O = 0`, so the
+//! weight is unchanged. The determinant is recomputed for each proposal;
+//! production codes
 //! keep the inverse and use fast-update formulas.
 
 use rand::{Rng, RngExt};
@@ -55,11 +58,22 @@ pub struct CthybSampler {
     proposals_per_sweep: usize,
     proposed: u64,
     accepted: u64,
+    infinite_u: bool,
 }
 
 impl CthybSampler {
     /// Construct an empty sampler.
     pub fn new(model: SiamModel, proposals_per_sweep: usize) -> Result<Self, ImpurityError> {
+        Self::with_infinite_u(model, proposals_per_sweep, false)
+    }
+
+    /// Construct a sampler, optionally in the infinite-`U` limit where any
+    /// up/down overlap (double occupancy) is forbidden.
+    pub fn with_infinite_u(
+        model: SiamModel,
+        proposals_per_sweep: usize,
+        infinite_u: bool,
+    ) -> Result<Self, ImpurityError> {
         if proposals_per_sweep == 0 {
             return Err(ImpurityError::parameter(
                 "proposals_per_sweep",
@@ -73,7 +87,13 @@ impl CthybSampler {
             proposals_per_sweep,
             proposed: 0,
             accepted: 0,
+            infinite_u,
         })
+    }
+
+    /// Whether the infinite-`U` constraint is active.
+    pub const fn infinite_u(&self) -> bool {
+        self.infinite_u
     }
 
     /// Model parameters.
@@ -151,7 +171,10 @@ impl CthybSampler {
         let start = rng.random::<f64>() * beta;
         let length = rng.random::<f64>() * beta;
         let end = start + length;
-        if length <= 1e-12 || self.overlaps(spin, start, end) {
+        if length <= 1e-12
+            || self.overlaps(spin, start, end)
+            || (self.infinite_u && self.cross_spin_overlap(spin, start, end))
+        {
             return false;
         }
         let (_, log_weight_before) = self.weight();
@@ -191,13 +214,22 @@ impl CthybSampler {
         self.segments[spin].swap_remove(position);
         let beta = self.model.beta();
         let becomes_trivial = self.segments[spin].is_empty();
+        let other = 1 - spin;
+        let forced_empty =
+            self.infinite_u && (self.full[other] || !self.segments[other].is_empty());
         if becomes_trivial {
             // Removing the last segment leaves a full or an empty line; the
-            // proposal chooses between them with probability 1/2.
-            self.full[spin] = rng.random::<bool>();
+            // proposal chooses between them with probability 1/2. In the
+            // infinite-U sector a full line is forbidden while the other
+            // flavor is occupied, so the choice is deterministic.
+            self.full[spin] = if forced_empty {
+                false
+            } else {
+                rng.random::<bool>()
+            };
         }
         let (_, log_weight_after) = self.weight();
-        let ratio = if becomes_trivial {
+        let ratio = if becomes_trivial && !forced_empty {
             total as f64 / (beta * beta)
         } else {
             total as f64 / (2.0 * beta * beta)
@@ -226,7 +258,10 @@ impl CthybSampler {
         let start = rng.random::<f64>() * beta;
         let length = rng.random::<f64>() * beta;
         let end = start + length;
-        if length <= 1e-12 || self.overlaps(spin, start, end) {
+        if length <= 1e-12
+            || self.overlaps(spin, start, end)
+            || (self.infinite_u && self.cross_spin_overlap(spin, start, end))
+        {
             self.segments[spin].push(previous);
             return false;
         }
@@ -251,6 +286,13 @@ impl CthybSampler {
             return false;
         }
         let spin = empty[rng.random_range(0..empty.len())];
+        let other = 1 - spin;
+        if self.infinite_u
+            && !self.full[spin]
+            && (self.full[other] || !self.segments[other].is_empty())
+        {
+            return false;
+        }
         let (_, log_weight_before) = self.weight();
         self.full[spin] = !self.full[spin];
         let (_, log_weight_after) = self.weight();
@@ -371,6 +413,18 @@ impl CthybSampler {
                     .any(|&(other_start, other_end)| start < other_end && other_start < end)
             })
         })
+    }
+
+    fn cross_spin_overlap(&self, spin: usize, start: f64, end: f64) -> bool {
+        let beta = self.model.beta();
+        let candidate = split_interval(start, end, beta);
+        self.intervals(1 - spin)
+            .iter()
+            .any(|&(other_start, other_end)| {
+                candidate
+                    .iter()
+                    .any(|&(start, end)| start < other_end && other_start < end)
+            })
     }
 
     fn locate(&self, mut index: usize) -> (usize, usize) {

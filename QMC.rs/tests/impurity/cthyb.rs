@@ -201,3 +201,30 @@ fn zero_proposals_are_rejected() {
     assert!(CthybSiam::new(model.clone(), 0).is_err());
     assert!(CthybSampler::new(model, 0).is_err());
 }
+
+#[test]
+fn infinite_u_forbids_double_occupancy_and_matches_large_u_ed() {
+    let beta = 4.0;
+    let interaction = 40.0;
+    let impurity_energy = -0.5;
+    let bath = [(0.0, 0.5)];
+    let (expected_density, expected_double) =
+        exact_observables(beta, interaction, impurity_energy, &bath);
+    assert!(
+        expected_double < 0.01,
+        "the large-U reference should be nearly double-free, got {expected_double}"
+    );
+    let mut run_params = params(beta, 1.0, impurity_energy, &bath);
+    run_params.set("infinite_u", true);
+    let results = run(&run_params, 13);
+    let density = sign_corrected(&results, "CthybDensitySigned");
+    let double = sign_corrected(&results, "CthybDoubleOccupancySigned");
+    assert!(
+        (density - expected_density).abs() < 0.05,
+        "density {density} vs large-U ED {expected_density}"
+    );
+    assert!(
+        double.abs() < 1e-12,
+        "infinite U must forbid double occupancy, got {double}"
+    );
+}
