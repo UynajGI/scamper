@@ -39,7 +39,7 @@
 > （2 格点淬火与精确时间演化差 <0.05）；新增 F3 的约束路径 AFQMC，
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
 > 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
-> 全部 QMC 测试（166 单元 + 184 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（166 单元 + 185 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 

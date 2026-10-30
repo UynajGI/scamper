@@ -713,8 +713,10 @@ let energy = sampler.run(&mut rng, 200, 200);
 
 The `AfqmcHubbard` adapter exposes the projection as a Carlo run:
 `delta_tau` and `walkers` are parameters, and the scheduler's thermalization
-and measurement sweeps count projection steps. It reports `AfqmcEnergy` and
-`AfqmcPopulation`. The model's `beta / slices` only set `delta_tau`; the
+and measurement sweeps count projection steps. It reports `AfqmcEnergy`,
+`AfqmcDensity`, `AfqmcDoubleOccupancy`, and `AfqmcPopulation`. The density is
+ED-validated; the double occupancy is a mixed two-body estimator with a
+larger trial-state bias (back-propagation is future work). The model's `beta / slices` only set `delta_tau`; the
 projection length is set by the step counts. Validated on the half-filled
 two-, four-, and six-site Hubbard chains against ED (within `0.06` at
 `delta_tau = 0.025`, projection `beta = 10`), and at `U = 0` the projection
