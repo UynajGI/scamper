@@ -17,7 +17,7 @@ pub use crate::lattice::{
     BoseHubbardModel, BosonPimc, BuiltinObservable, CtTfim, CustomSpinModel,
     CustomSpinModelBuilder, EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc,
     LatticeQmcError, PimcTfim, PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder,
-    SpinSpace, SseTfim,
+    SpinSpace, SseHeisenberg, SseTfim,
 };
 
 pub use crate::impurity::{

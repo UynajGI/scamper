@@ -1,0 +1,334 @@
+//! Deterministic-loop SSE sampler for the antiferromagnetic Heisenberg model.
+//!
+//! The operator string alternates diagonal `H_1 = J(1/4 - S_i^z S_j^z)` and
+//! off-diagonal `H_2 = -(J/2)(S_i^+ S_j^- + S_i^- S_j^+)` bond operators. In
+//! the rotated basis both have the positive matrix element `J/2`, so the loop
+//! flip is weight-neutral. A loop follows the propagation direction and turns
+//! back onto the other site at every bond operator; flipping a loop flips its
+//! spins and toggles each crossed operator between the two types. All loops
+//! are flipped independently with probability 1/2 (Swendsen-Wang).
+
+use rand::{Rng, RngExt};
+
+use crate::lattice::error::LatticeQmcError;
+
+use super::model::SseHeisenbergModel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Null,
+    Diagonal { bond: usize },
+    OffDiagonal { bond: usize },
+}
+
+impl Operator {
+    const fn bond(self) -> Option<usize> {
+        match self {
+            Self::Null => None,
+            Self::Diagonal { bond } | Self::OffDiagonal { bond } => Some(bond),
+        }
+    }
+}
+
+/// SSE sampler state and updates.
+#[derive(Debug, Clone)]
+pub struct SseHeisenbergSampler {
+    model: SseHeisenbergModel,
+    operators: Vec<Operator>,
+    /// Spin at each time slice (`slices` rows); slice 0 is the trace state.
+    spins: Vec<Vec<i8>>,
+    initial: Vec<i8>,
+    diagonal_proposed: u64,
+    diagonal_accepted: u64,
+    loop_proposed: u64,
+    loop_accepted: u64,
+    loops_visited: u64,
+    loops_flipped: u64,
+}
+
+impl SseHeisenbergSampler {
+    /// Initialize a random spin state with an empty operator string.
+    pub fn new(model: SseHeisenbergModel, rng: &mut impl Rng) -> Result<Self, LatticeQmcError> {
+        let sites = model.sites();
+        let initial: Vec<i8> = (0..sites)
+            .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+            .collect();
+        let slices = model.slices();
+        let spins = vec![initial.clone(); slices];
+        let mut sampler = Self {
+            operators: vec![Operator::Null; slices],
+            model,
+            spins,
+            initial,
+            diagonal_proposed: 0,
+            diagonal_accepted: 0,
+            loop_proposed: 0,
+            loop_accepted: 0,
+            loops_visited: 0,
+            loops_flipped: 0,
+        };
+        if !sampler.recompute_spins() {
+            return Err(LatticeQmcError::parameter(
+                "initial_state",
+                "the initial SSE trace is inconsistent",
+            ));
+        }
+        Ok(sampler)
+    }
+
+    /// Model parameters.
+    pub const fn model(&self) -> &SseHeisenbergModel {
+        &self.model
+    }
+
+    /// Expansion order `n` (non-null operators).
+    pub fn order(&self) -> usize {
+        self.operators
+            .iter()
+            .filter(|operator| !matches!(operator, Operator::Null))
+            .count()
+    }
+
+    /// Acceptance rate of the diagonal update.
+    pub fn acceptance(&self) -> f64 {
+        if self.diagonal_proposed == 0 {
+            0.0
+        } else {
+            self.diagonal_accepted as f64 / self.diagonal_proposed as f64
+        }
+    }
+
+    /// Fraction of loop updates that left a consistent configuration
+    /// (should be close to 1).
+    pub fn loop_acceptance(&self) -> f64 {
+        if self.loop_proposed == 0 {
+            0.0
+        } else {
+            self.loop_accepted as f64 / self.loop_proposed as f64
+        }
+    }
+
+    /// Fraction of constructed loops that were flipped (should be 1/2).
+    pub fn loop_flip_rate(&self) -> f64 {
+        if self.loops_visited == 0 {
+            0.0
+        } else {
+            self.loops_flipped as f64 / self.loops_visited as f64
+        }
+    }
+
+    /// One sweep: diagonal update followed by the deterministic loop update.
+    pub fn sweep(&mut self, rng: &mut impl Rng) {
+        self.diagonal_update(rng);
+        self.loop_update(rng);
+    }
+
+    /// Physical Heisenberg energy `-<n>/beta + J N_b/4`.
+    pub fn energy(&self) -> f64 {
+        -(self.order() as f64) / self.model.beta() + self.model.energy_shift()
+    }
+
+    /// Slice-averaged nearest-neighbor `S_i^z S_j^z`.
+    pub fn nearest_neighbor_z(&self) -> f64 {
+        let mut sum = 0.0;
+        for spins in &self.spins {
+            for edge in self.model.graph().edges() {
+                sum += (spins[edge.source] * spins[edge.target]) as f64;
+            }
+        }
+        sum / (4.0 * (self.spins.len() * self.model.bonds()) as f64)
+    }
+
+    /// Slice-averaged absolute uniform magnetization `|sum_i S_i^z| / N`.
+    pub fn abs_magnetization_z(&self) -> f64 {
+        let sites = self.model.sites();
+        let mut sum = 0.0;
+        for spins in &self.spins {
+            let total: i32 = spins.iter().map(|&spin| spin as i32).sum();
+            sum += (total as f64 / (2.0 * sites as f64)).abs();
+        }
+        sum / self.spins.len() as f64
+    }
+
+    fn diagonal_update(&mut self, rng: &mut impl Rng) {
+        let slices = self.model.slices();
+        let bonds = self.model.bonds();
+        let beta = self.model.beta();
+        let weight_sum = self.model.diagonal_weight_sum();
+        let mut order = self.order();
+        for slot in 0..slices {
+            match self.operators[slot] {
+                Operator::Null => {
+                    self.diagonal_proposed += 1;
+                    let insertion = (beta * weight_sum / (slices - order) as f64).min(1.0);
+                    if rng.random::<f64>() >= insertion {
+                        continue;
+                    }
+                    let bond = rng.random_range(0..bonds);
+                    let edge = self.model.graph().edge(bond);
+                    if self.spins[slot][edge.source] != self.spins[slot][edge.target] {
+                        self.operators[slot] = Operator::Diagonal { bond };
+                        order += 1;
+                        self.diagonal_accepted += 1;
+                    }
+                }
+                Operator::Diagonal { .. } => {
+                    self.diagonal_proposed += 1;
+                    let removal = ((slices - order + 1) as f64 / (beta * weight_sum)).min(1.0);
+                    if rng.random::<f64>() < removal {
+                        self.operators[slot] = Operator::Null;
+                        order -= 1;
+                        self.diagonal_accepted += 1;
+                    }
+                }
+                Operator::OffDiagonal { .. } => {}
+            }
+        }
+    }
+
+    fn loop_update(&mut self, rng: &mut impl Rng) {
+        let slices = self.model.slices();
+        let sites = self.model.sites();
+        let nodes = slices * sites;
+        let mut parent: Vec<usize> = (0..nodes).collect();
+        for slot in 0..slices {
+            let next = (slot + 1) % slices;
+            match self.operators[slot] {
+                Operator::Null => {
+                    for site in 0..sites {
+                        union(&mut parent, slot * sites + site, next * sites + site);
+                    }
+                }
+                Operator::Diagonal { bond } | Operator::OffDiagonal { bond } => {
+                    let edge = self.model.graph().edge(bond);
+                    for site in 0..sites {
+                        if site != edge.source && site != edge.target {
+                            union(&mut parent, slot * sites + site, next * sites + site);
+                        }
+                    }
+                    union(
+                        &mut parent,
+                        slot * sites + edge.source,
+                        slot * sites + edge.target,
+                    );
+                    union(
+                        &mut parent,
+                        next * sites + edge.source,
+                        next * sites + edge.target,
+                    );
+                }
+            }
+        }
+        let mut root = vec![0; nodes];
+        for (node, root_slot) in root.iter_mut().enumerate() {
+            *root_slot = find(&mut parent, node);
+        }
+        let mut flip = vec![false; nodes];
+        let mut decided = vec![false; nodes];
+        for &root_node in &root {
+            if !decided[root_node] {
+                decided[root_node] = true;
+                flip[root_node] = rng.random::<bool>();
+                self.loops_visited += 1;
+                if flip[root_node] {
+                    self.loops_flipped += 1;
+                }
+            }
+        }
+        let old_spins = self.spins.clone();
+        let old_operators = self.operators.clone();
+        let old_initial = self.initial.clone();
+        let mut new_spins = self.spins.clone();
+        for slot in 0..slices {
+            for site in 0..sites {
+                if flip[root[slot * sites + site]] {
+                    new_spins[slot][site] = -new_spins[slot][site];
+                }
+            }
+        }
+        let mut new_operators = self.operators.clone();
+        for slot in 0..slices {
+            let Some(bond) = self.operators[slot].bond() else {
+                continue;
+            };
+            let next = (slot + 1) % slices;
+            let edge = self.model.graph().edge(bond);
+            let input_flipped = flip[root[slot * sites + edge.source]];
+            let output_flipped = flip[root[next * sites + edge.source]];
+            if input_flipped ^ output_flipped {
+                new_operators[slot] = match self.operators[slot] {
+                    Operator::Diagonal { bond } => Operator::OffDiagonal { bond },
+                    Operator::OffDiagonal { bond } => Operator::Diagonal { bond },
+                    Operator::Null => unreachable!("bond() returned for null"),
+                };
+            }
+        }
+        self.operators = new_operators;
+        self.spins = new_spins.clone();
+        self.initial = new_spins[0].clone();
+        self.loop_proposed += 1;
+        let trace_ok = self.recompute_spins();
+        let consistent = trace_ok && self.spins == new_spins && self.operators_valid();
+        if consistent {
+            self.loop_accepted += 1;
+        } else {
+            self.spins = old_spins;
+            self.operators = old_operators;
+            self.initial = old_initial;
+        }
+    }
+
+    fn recompute_spins(&mut self) -> bool {
+        let sites = self.model.sites();
+        let mut state = self.initial.clone();
+        for slot in 0..self.spins.len() {
+            self.spins[slot].copy_from_slice(&state);
+            if let Operator::OffDiagonal { bond } = self.operators[slot] {
+                let edge = self.model.graph().edge(bond);
+                state.swap(edge.source, edge.target);
+            }
+        }
+        state == self.initial && state.len() == sites
+    }
+
+    fn operators_valid(&self) -> bool {
+        for (slot, operator) in self.operators.iter().enumerate() {
+            let Some(bond) = operator.bond() else {
+                continue;
+            };
+            let edge = self.model.graph().edge(bond);
+            if self.spins[slot][edge.source] == self.spins[slot][edge.target] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Diagnostic map of the current operator string (for tests).
+    pub fn operator_kinds(&self) -> Vec<(u8, usize)> {
+        self.operators
+            .iter()
+            .map(|operator| match operator {
+                Operator::Null => (0, 0),
+                Operator::Diagonal { bond } => (1, *bond),
+                Operator::OffDiagonal { bond } => (2, *bond),
+            })
+            .collect()
+    }
+}
+
+fn find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+fn union(parent: &mut [usize], first: usize, second: usize) {
+    let first_root = find(parent, first);
+    let second_root = find(parent, second);
+    if first_root != second_root {
+        parent[second_root] = first_root;
+    }
+}

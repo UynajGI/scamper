@@ -1,0 +1,203 @@
+//! SSE validation for the antiferromagnetic Heisenberg model.
+
+use carlo_rs::{Params, RayonBackend, Results, RunConfig, Scheduler};
+use nalgebra::{DMatrix, SymmetricEigen};
+use qmc_rs::graph::{CsrGraph, EdgeSpec};
+use qmc_rs::lattice::{SseHeisenberg, SseHeisenbergModel, SseHeisenbergSampler};
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+/// Exact thermal `(<H>, <S_i^z S_j^z>_NN)` for `H = J sum_b S_i . S_j`.
+fn exact(model: &SseHeisenbergModel) -> (f64, f64) {
+    let sites = model.sites();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in model.graph().edges() {
+            let source = if (basis >> edge.source) & 1 == 1 {
+                0.5
+            } else {
+                -0.5
+            };
+            let target = if (basis >> edge.target) & 1 == 1 {
+                0.5
+            } else {
+                -0.5
+            };
+            hamiltonian[(basis, basis)] += model.coupling() * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += model.coupling() * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let beta = model.beta();
+    let mut partition = 0.0;
+    let mut energy = 0.0;
+    let mut correlation = 0.0;
+    for level in 0..dimension {
+        let weight = (-beta * eigen.eigenvalues[level]).exp();
+        partition += weight;
+        energy += weight * eigen.eigenvalues[level];
+        for basis in 0..dimension {
+            let probability = eigen.eigenvectors[(basis, level)].powi(2);
+            for edge in model.graph().edges() {
+                let source = if (basis >> edge.source) & 1 == 1 {
+                    0.5
+                } else {
+                    -0.5
+                };
+                let target = if (basis >> edge.target) & 1 == 1 {
+                    0.5
+                } else {
+                    -0.5
+                };
+                correlation += weight * probability * source * target;
+            }
+        }
+    }
+    (
+        energy / partition,
+        correlation / (partition * model.bonds() as f64),
+    )
+}
+
+fn run_sampler(
+    model: SseHeisenbergModel,
+    seed: u64,
+    burn_in: usize,
+    samples: usize,
+) -> (f64, f64, f64, f64, f64) {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..burn_in {
+        sampler.sweep(&mut rng);
+    }
+    let mut energy = 0.0;
+    let mut correlation = 0.0;
+    let mut diagonal_acceptance = 0.0;
+    let mut loop_acceptance = 0.0;
+    let mut flip_rate = 0.0;
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        energy += sampler.energy();
+        correlation += sampler.nearest_neighbor_z();
+        diagonal_acceptance += sampler.acceptance();
+        loop_acceptance += sampler.loop_acceptance();
+        flip_rate += sampler.loop_flip_rate();
+    }
+    (
+        energy / samples as f64,
+        correlation / samples as f64,
+        diagonal_acceptance / samples as f64,
+        loop_acceptance / samples as f64,
+        flip_rate / samples as f64,
+    )
+}
+
+#[test]
+fn two_site_dimer_matches_ed() {
+    let graph = CsrGraph::chain(2, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 4.0, 64).expect("model");
+    let (expected_energy, expected_correlation) = exact(&model);
+    let (energy, correlation, diagonal, loop_update, flip_rate) =
+        run_sampler(model, 17, 2_000, 20_000);
+    assert!(
+        (energy - expected_energy).abs() < 0.04,
+        "energy {energy} vs ED {expected_energy} (diag {diagonal})"
+    );
+    assert!(
+        (correlation - expected_correlation).abs() < 0.04,
+        "NN {correlation} vs ED {expected_correlation}"
+    );
+    assert!(
+        loop_update > 0.99,
+        "loop updates must be valid, got {loop_update}"
+    );
+    assert!(
+        (0.3..0.7).contains(&flip_rate),
+        "loop flip rate should be near 1/2, got {flip_rate}"
+    );
+}
+
+#[test]
+fn four_site_chain_matches_ed() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
+    let (expected_energy, expected_correlation) = exact(&model);
+    let (energy, correlation, diagonal, loop_update, flip_rate) =
+        run_sampler(model, 23, 5_000, 30_000);
+    assert!(
+        (energy - expected_energy).abs() < 0.06,
+        "energy {energy} vs ED {expected_energy} (diag {diagonal})"
+    );
+    assert!(
+        (correlation - expected_correlation).abs() < 0.06,
+        "NN {correlation} vs ED {expected_correlation}"
+    );
+    assert!(
+        loop_update > 0.99,
+        "loop updates must be valid, got {loop_update}"
+    );
+    assert!(
+        (0.3..0.7).contains(&flip_rate),
+        "loop flip rate should be near 1/2, got {flip_rate}"
+    );
+}
+
+#[test]
+fn non_bipartite_topology_is_rejected() {
+    let graph = CsrGraph::from_edges(
+        3,
+        [
+            EdgeSpec::new(0, 1),
+            EdgeSpec::new(1, 2),
+            EdgeSpec::new(2, 0),
+        ],
+    )
+    .expect("triangle");
+    assert!(SseHeisenbergModel::new(graph, 1.0, 2.0, 16).is_err());
+}
+
+#[test]
+fn adapter_is_bitwise_reproducible() {
+    let mut params = Params::new();
+    params.set("beta", 3.0);
+    params.set("J", 1.0);
+    params.set("slices", 96);
+    params.set("topology", "chain");
+    params.set("L", 4);
+    params.set("pbc", false);
+    let config = RunConfig {
+        thermalization_sweeps: 200,
+        measurement_sweeps: 1_000,
+        binsize: 20,
+        base_seed: 31,
+        ..Default::default()
+    };
+    let first: Results =
+        Scheduler::new(RayonBackend::new(1), config.clone()).run_one::<SseHeisenberg>(&params);
+    let second: Results =
+        Scheduler::new(RayonBackend::new(1), config).run_one::<SseHeisenberg>(&params);
+    assert_eq!(
+        first
+            .get("SseHeisenbergEnergy")
+            .expect("energy")
+            .mean
+            .to_bits(),
+        second
+            .get("SseHeisenbergEnergy")
+            .expect("energy")
+            .mean
+            .to_bits()
+    );
+}
+
+#[test]
+fn rejects_invalid_parameters() {
+    let graph = CsrGraph::chain(2, false).expect("chain");
+    assert!(SseHeisenbergModel::new(graph.clone(), 0.0, 2.0, 16).is_err());
+    assert!(SseHeisenbergModel::new(graph.clone(), 1.0, 0.0, 16).is_err());
+    assert!(SseHeisenbergModel::new(graph, 1.0, 2.0, 1).is_err());
+}
