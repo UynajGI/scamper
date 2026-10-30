@@ -17,11 +17,18 @@ CSR adjacency graphs with arbitrary quantum spin `S`.
 ### Architecture
 
 ```text
-CsrGraph → LocalHilbertSpace → PositiveOperatorModel (sparse K=C-H catalog)
+CsrGraph (shared CSR adjacency-list topology)
+  → LocalHilbertSpace → PositiveOperatorModel (sparse K=C-H catalog)
   → LatticeConfiguration + WorldlineIndex
   → diagonal add/remove + low-bounce directed loops
-  → estimators → LatticeSpinQmc (Carlo.rs adapter)
+  → LatticeObservablePlan (selectable built-ins + custom observables)
+  → LatticeQmc<M = SpinLatticeModel> (Carlo.rs adapter)
 ```
+
+`CsrGraph` is shared with future lattice-based families (SSE, lattice
+bosons, determinantal methods). `LatticeQmc<M>` is generic over
+`PositiveOperatorModel`: the built-in `SpinLatticeModel` is the default, and
+external models plug in through the same engine and observable plan.
 
 ### Implemented models
 
@@ -40,8 +47,8 @@ Set parameter `topology` to: `chain`, `square`, `hypercubic`, `edges` (edge list
 ### Carlo.rs usage
 
 ```rust
-use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
-use qmc_rs::LatticeSpinQmc;
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
 
 let mut params = Params::new();
 params.set("beta", 8.0);
@@ -51,13 +58,79 @@ params.set("Lx", 4);
 params.set("Ly", 4);
 params.set("spin", 0.5);
 params.set("J", 1.0);
+params.set("observables", "energy,m2z,chi_z_raw"); // optional subset
 
 let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
-    .run_one::<LatticeSpinQmc>(&params);
+    .run_one::<LatticeQmc>(&params);
 ```
 
 A complete runnable example is in
 [`examples/lattice_continuous.rs`](examples/lattice_continuous.rs).
+
+### Observable selection
+
+`observables` is optional:
+
+```text
+observables=default|all       historical 22-column output (default)
+observables=none              run updates without measuring
+observables=Energy,M2Z        emit only the requested columns, in order
+```
+
+Built-in names (the default order):
+
+```text
+MagnetizationZ, AbsMagnetizationZ, M2Z, M4Z, StaggeredMagnetizationZ,
+StaggeredM2Z, ChiZRaw, StaggeredChiZRaw, Energy, EnergyPerSite,
+ExpansionOrder, DiagonalOrder, OffDiagonalOrder, VertexDensity,
+NearestNeighborSzCorrelation, EdgeVertexFraction, AverageSign,
+DiagonalAcceptance, MeanLoopSteps, BounceFraction, SpatialExitFraction,
+AbortedLoops
+```
+
+Custom observables implement `LatticeObservable<M>` and are appended with
+`LatticeObservablePlan::with_custom`; they are available through the builder
+path, not through `FromParams` (a string map cannot name a Rust type).
+
+### Custom Hamiltonians
+
+Implement `PositiveOperatorModel` (graph, local space, sparse operator
+catalog, diagonal magnetization) and run the generic adapter:
+
+```rust
+use carlo_rs::{Context, Run, RunConfig, RunId, TaskId};
+use qmc_rs::lattice::{LatticeQmc, LatticeObservablePlan, PositiveOperatorModel};
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+impl PositiveOperatorModel for MyModel { /* ... */ }
+
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+let simulation = LatticeQmc::new(my_model, beta, schedule, &mut rng)?;
+let plan = LatticeObservablePlan::from_names(&["Energy", "MagnetizationZ"])?;
+let config = RunConfig {
+    thermalization_sweeps: 100,
+    measurement_sweeps: 1_000,
+    binsize: 10,
+    ..Default::default()
+};
+let mut run = Run::from_parts(
+    Context::new_with_binsize(rng, 100, 10),
+    simulation.with_observables(plan),
+    TaskId::new(0),
+    RunId::new(0),
+    config,
+);
+run.run(1_100);
+let results = run.finalize(seed);
+```
+
+A lower-friction path is `CustomSpinModel::builder(graph, space).terms(...)`,
+which compiles public `OperatorTerm` values without a hand-written trait
+implementation.
+
+A complete external-style example is the `lattice_custom_model` test in
+[`tests/lattice/custom_model.rs`](tests/lattice/custom_model.rs).
 
 ### Common parameters
 
@@ -71,6 +144,7 @@ h_x / h_z               transverse/longitudinal fields
 D                       single-ion anisotropy
 gauge                   auto (Marshall Z2) | identity
 scattering              low_bounce | metropolis
+observables             default | all | none | comma-separated names
 adaptive_schedule       warmup-only work adaptation
 diagonal_proposals      per measured sweep
 directed_loops          per measured sweep
@@ -93,6 +167,93 @@ trusted** without independent verification.
 **Sign-problem-free requirement:** the solver auto-detects and rejects
 frustrated (non-stoquastic) models via the Marshall Z2 gauge solver.
 Fermionic statistics are reserved but not implemented.
+
+## Path-integral TFIM (PIMC)
+
+`qmc_rs::lattice::pimc` provides a Trotterized transverse-field Ising solver:
+
+```text
+H = -J sum_<ij> sz_i sz_j - h sum_i sx_i
+```
+
+The symmetric decomposition maps it onto a ferromagnetic Ising model on the
+`slices x sites` space-time lattice; `PimcTfim` samples it with Wolff cluster
+updates. It shares `CsrGraph` with the directed-loop solver but keeps its own
+state representation and estimators.
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 2.0);
+params.set("J", 1.0);
+params.set("h", 1.0);
+params.set("slices", 64);
+params.set("topology", "chain");
+params.set("L", 8);
+params.set("pbc", true);
+params.set("clusters_per_sweep", 2);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<PimcTfim>(&params);
+```
+
+Parameters: `beta` (required), `J`, `h`, `slices` (at least 2),
+`clusters_per_sweep`, plus the shared topology keys (`topology`,
+`L`/`Lx`/`Ly`, `pbc`, `edges`, `adjacency`).
+
+Observables: `PimcMagnetizationZ`, `PimcAbsMagnetizationZ`, `PimcM2Z`,
+`PimcNearestNeighborZ`, `PimcClusterFraction`, `PimcSlices`, `PimcDeltaTau`.
+
+Validated against exact Boltzmann enumeration of the `2 x 2` space-time model
+and exact diagonalization of the two-site TFIM at fine Trotter step.
+Limitations: ferromagnetic `J >= 0`, `h >= 0`; Trotter error is controlled by
+`slices`; there is no transverse-energy estimator yet.
+
+## Canonical Bose–Hubbard path-integral QMC
+
+`qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR
+graph,
+
+```text
+H = -t sum_<ij> (b_i^dag b_j + h.c.) + U/2 sum_i n_i (n_i - 1) - mu sum_i n_i,
+```
+
+restricted to a fixed particle number and a per-site occupation cutoff. For
+small canonical sectors the exact kernel `K = exp(-tau H)` is built densely
+(dimension up to 512) and sampled as `Tr K^M` by a heat-bath sweep over the
+periodic time slices. A single-slice Metropolis update freezes at fine
+`tau` because the off-diagonal kernel entries are tiny, so the conditional
+resampling is load-bearing. The energy uses the link estimator `(H K) / K`;
+densities and pair correlations use the equal-time slice average.
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 2.0);
+params.set("t", 1.0);
+params.set("U", 3.0);
+params.set("particles", 2);
+params.set("max_occupation", 2);
+params.set("slices", 4);
+params.set("topology", "chain");
+params.set("L", 2);
+params.set("pbc", false);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<BosonPimc>(&params);
+```
+
+Observables: `BosonEnergy`, `BosonDensity`, `BosonDoubleOccupancy`,
+`BosonAcceptance`, `BosonParticles`, `BosonSlices`, `BosonDeltaTau`.
+
+Validated against exact diagonalization for the two-site canonical model and
+the four-site hard-core chain (density, nearest-neighbor density correlation,
+and energy). Limitations: canonical ensemble only (no worm/grand-canonical
+updates); the dense kernel caps the dimension at 512, so a worldline/worm
+kernel is the production follow-up for larger lattices.
 
 ## Continuous-time impurity wormhole QMC
 
@@ -140,8 +301,8 @@ Set parameter `bath` to:
 ### Carlo.rs usage
 
 ```rust
-use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
-use qmc_rs::ImpurityQmc;
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
 
 let mut params = Params::new();
 params.set("model", "jc");
@@ -158,11 +319,319 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
 A complete runnable example is in
 [`examples/impurity_wormhole.rs`](examples/impurity_wormhole.rs).
 
+## CT-INT fermionic impurity QMC
+
+`qmc_rs::impurity::ctint` implements continuous-time interaction-expansion
+QMC for the single-impurity Anderson model with a finite bath:
+
+```text
+H = eps_d (n_up + n_down) + U n_up n_down
+  + sum_k eps_k n_k + sum_k V_k (d^dag c_k + c_k^dag d)
+```
+
+The expansion is in `U`; the weight is
+`(-U)^n / n! det[G0(tau_i - tau_j)]^2` for a spin-symmetric bath. The sampled
+order carries the sign `(-1)^n`, and the physical double occupancy is the
+sign-corrected ratio stored in `CtiDoubleOccupancySigned / CtiAverageSign`.
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 1.0);
+params.set("U", 0.5);
+params.set("epsilon_d", -0.25);
+params.set("bath_energies", "0.0");
+params.set("bath_couplings", "0.25");
+params.set("proposals_per_sweep", 16);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CtiSiam>(&params);
+```
+
+Observables: `CtiAverageSign`, `CtiExpansionOrder`,
+`CtiSignedExpansionOrder`, `CtiDoubleOccupancySigned`, `CtiAcceptance`, plus
+the `CtiGreen` array on an eight-point midpoint grid. The Green's array is
+sign-weighted; the physical `G(tau)` is the elementwise ratio
+`CtiGreen / CtiAverageSign`.
+
+Validated against exact diagonalization of the atomic limit and of a
+one-bath-level model, including the impurity Green's function against its
+exact spectral representation. Known limitations: the CT-INT sign problem
+grows at low temperature / strong coupling (measure and report
+`CtiAverageSign`); the determinant is recomputed per proposal (the production
+follow-up is a Schur-complement / Sherman-Morrison inverse update).
+
+## CT-AUX fermionic impurity QMC
+
+`qmc_rs::impurity::ctaux` implements continuous-time auxiliary-field QMC for
+the same single-impurity Anderson model. The interaction vertex is decomposed
+with an auxiliary Ising spin; the configuration weight is
+`det N_up^-1 det N_down^-1` with `N^-1 = e^V - G0 (e^V - 1)` and
+`cosh(gamma) = 1 + U beta / (2K)`.
+
+The expansion order is itself a physical estimator (Gull et al. 2011,
+Eq. 86):
+
+```text
+K - <k> = beta U <n_up n_down - (n_up+n_down)/2>.
+```
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 1.0);
+params.set("U", 0.5);
+params.set("epsilon_d", -0.25);
+params.set("bath_energies", "0.0");
+params.set("bath_couplings", "0.25");
+params.set("proposals_per_sweep", 16);
+// Optional; defaults to U * beta / 2.
+params.set("K", 0.25);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CauxSiam>(&params);
+```
+
+Observables: `CauxAverageSign`, `CauxExpansionOrder`,
+`CauxInteractionEnergySigned`, `CauxAcceptance`, plus the `CauxGreen` array
+on an eight-point midpoint grid. The Green's array is sign-weighted and uses
+the paper convention `G(0^+) = 1 - <n>`; the physical `G(tau)` is
+`CauxGreen / CauxAverageSign` (negate to compare with `-<T d d^dag>`).
+
+Validated against exact diagonalization of the atomic limit and a
+one-bath-level model, including the impurity Green's function. As with
+CT-INT, the sign is monitored and must be reported; the auxiliary-field
+parameter `K` is exposed for tuning.
+
+## CT-HYB segment solver
+
+`qmc_rs::impurity::cthyb` implements the hybridization expansion in the
+segment representation. A configuration is a set of imaginary-time segments
+on the up/down spin lines plus full-line flags for flavors without operator
+insertions; the weight is
+
+```text
+det Delta_up det Delta_down exp(mu (L_up + L_down) - U O),
+mu = -epsilon_d,
+```
+
+with the hybridization function of Gull et al. (2011), Eq. (91), using the
+antiperiodic negative-time branch (entries with a negative
+annihilation-minus-creation time carry a minus sign).
+Updates are segment insert/remove, segment shift, and full/empty-line flips;
+the determinant is recomputed per proposal.
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 4.0);
+params.set("U", 2.0);
+params.set("epsilon_d", -1.0);
+params.set("bath_energies", "0.0");
+params.set("bath_couplings", "0.5");
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CthybSiam>(&params);
+```
+
+Observables: `CthybAverageSign`, `CthybExpansionOrder`,
+`CthybDensitySigned`, `CthybDoubleOccupancySigned`, `CthybAcceptance`.
+
+Validated against exact diagonalization of the atomic limit, a one-level
+bath, and a two-level bath (density and double occupancy); same-seed runs are
+bitwise reproducible. The antiperiodic negative-time sign in the
+hybridization matrix is load-bearing: without it the multi-segment
+determinant is trivial and the finite-bath sector is biased. The determinant
+is recomputed per proposal; a Schur/Sherman–Morrison update is the
+production follow-up. The impurity Green's function estimator (Gull 2011,
+Eq. 104) is not implemented yet; CT-INT and CT-AUX provide it.
+
+## Hubbard DQMC (determinant / auxiliary field)
+
+`qmc_rs::fermion` provides finite-temperature determinant QMC for the
+Hubbard model
+
+```text
+H = -t sum_<ij>,s (c^dag c + h.c.) - mu sum n
+  + U sum_i (n_up - 1/2)(n_down - 1/2)
+```
+
+with a Hirsch-Hubbard-Stratonovich Ising field on the `slices x sites`
+space-time lattice. `HubbardModel` owns the single-particle propagator and
+the Green's-function/determinant weights; `DqmcHubbard` is the Carlo adapter.
+The shared determinant capability (`DenseMatrix`, `InverseMatrix`, LU,
+Sherman-Morrison) lives in `qmc_rs::capabilities::determinant` and is shared
+with CT-INT/CT-AUX.
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 2.0);
+params.set("U", 1.0);
+params.set("t", 1.0);
+params.set("mu", 0.0);
+params.set("slices", 16);
+params.set("topology", "chain");
+params.set("L", 2);
+params.set("pbc", false);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<DqmcHubbard>(&params);
+```
+
+Observables: `DqmcAverageSign`, `DqmcDensitySigned`,
+`DqmcDoubleOccupancySigned`, `DqmcAcceptance`. The physical estimators are
+the signed columns divided by `DqmcAverageSign`.
+
+Validated against exact diagonalization of two- and four-site Hubbard chains
+at half filling, both non-interacting and `U = 1`. Local flips use the
+equal-time Green's-function ratio: prefix/suffix propagators supply the
+rank-one vectors, `InverseMatrix::rank_one_update` applies the
+Sherman-Morrison update, and the inverse is rebuilt periodically to control
+drift. Known limitations: repulsive `U`, the half-filled/bipartite sign is
+monitored but not eliminated, and the impurity/optical Green's functions are
+not measured yet.
+
+### Lattice CT-INT
+
+`qmc_rs::fermion::CtintHubbard` is the interaction-expansion sibling for the
+same Hubbard model:
+
+```text
+Z = sum_n (-U)^n/n! sum_{i_k} int dtau_k det[G0(i_k,tau_k; i_l,tau_l)]^2.
+```
+
+Half filling for `H = ... + U n n` corresponds to `mu = U/2`. The expansion
+order is the double-occupancy estimator:
+
+```text
+<sum_i n_i_up n_i_down> = <order> / (beta U sites).
+```
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 1.0);
+params.set("U", 0.5);
+params.set("t", 1.0);
+params.set("mu", 0.25); // U/2, half filling
+params.set("topology", "chain");
+params.set("L", 4);
+params.set("pbc", false);
+params.set("proposals_per_sweep", 16);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CtintHubbard>(&params);
+```
+
+Observables: `CtintAverageSign`, `CtintExpansionOrder`,
+`CtintDoubleOccupancySigned`, `CtintAcceptance`. The physical double
+occupancy is the signed column divided by `CtintAverageSign`.
+
+Validated on two- and four-site half-filled Hubbard chains against exact
+diagonalization. The CT-INT sign `(-1)^n` is measured and reported; the sign
+problem grows with lattice size, lower temperature, and stronger coupling.
+
+### Lattice CT-AUX
+
+`qmc_rs::fermion::CtauxHubbard` is the auxiliary-field sibling for the same
+Hubbard model. Vertices carry `(site, tau, auxiliary_spin)`; the shifted
+non-interacting model uses `mu + U/2`, and
+
+```text
+cosh(gamma) = 1 + U beta N / (2K).
+```
+
+The expansion order gives the total interaction energy:
+
+```text
+(K - <k>) / beta
+  = U <sum_i [n_i_up n_i_down - (n_i_up+n_i_down)/2]>.
+```
+
+```rust
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 1.0);
+params.set("U", 0.5);
+params.set("t", 1.0);
+params.set("mu", 0.25); // U/2, half filling
+params.set("topology", "chain");
+params.set("L", 2);
+params.set("pbc", false);
+// Optional; defaults to U * beta * N / 2.
+// params.set("K", 0.5);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CtauxHubbard>(&params);
+```
+
+Observables: `CtauxAverageSign`, `CtauxExpansionOrder`,
+`CtauxInteractionEnergySigned`, `CtauxAcceptance`. The signed interaction
+column is per site; the physical value is `CtauxInteractionEnergySigned /
+CtauxAverageSign`.
+
+Validated on two- and four-site half-filled Hubbard chains against exact
+diagonalization. The auxiliary parameter `K` is exposed for tuning; the sign
+is monitored and reported.
+
+## Steady-state two-level quantum-jump QMC (F6)
+
+`qmc_rs::steady` is the first non-equilibrium/steady-state entry: a
+quantum-jump (stochastic wave-function) Monte Carlo for a driven, damped
+two-level system,
+
+```text
+H = (Omega/2) sigma_x + (Delta/2) sigma_z,
+L_decay = sqrt(gamma) sigma_-,  L_dephase = sqrt(gamma_phi) sigma_z.
+```
+
+Each step applies the exact no-jump evolution
+`exp(-i (H - i/2 sum L^dag L) dt)` and then either renormalizes or applies a
+Lindblad jump according to the norm-loss survival test. The time average of
+one long trajectory converges to the Lindblad steady state.
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("drive", 1.0);
+params.set("detuning", 0.4);
+params.set("decay", 0.8);
+params.set("dephasing", 0.3);
+params.set("time_step", 0.05); // (decay + dephasing) * time_step <= 0.2
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<SteadyTwoLevel>(&params);
+```
+
+Observables: `SteadySigmaZ`, `SteadySigmaX`, `SteadyJumpRate`, `SteadyNorm`.
+`TwoLevelModel::lindblad_steady_state` returns the analytic Bloch solution
+used by the tests. The solver is validated against that solution for a
+driven/damped/dephased trajectory and against the closed-form ground state
+for pure decay; same-seed runs are bitwise reproducible.
+
+Scope note: this is the stochastic-wave-function route to a steady state, not
+the Keldysh continuous-time QMC of Erpenbeck–Gull–Cohen (2023); the latter
+and post-measurement QMC remain roadmap items.
+
 ## Variational family (L0–L3)
 
 Continuum variational QMC lives in the `variational/` module family
-(`qmc_rs::variational`, flat re-exports at the crate root), hosted by the
-same Carlo.rs `sweep`/`measure` contract as the lattice solvers: the walker
+(`qmc_rs::variational`, with the common entry types also in
+`qmc_rs::prelude`), hosted by the same Carlo.rs `sweep`/`measure` contract as
+the lattice solvers: the walker
 population is solver-internal state and one sweep is one epoch of
 single-particle Metropolis over all walkers, on per-walker RNG streams
 derived through `RngStreamKey` (walker index in the replica field).
@@ -273,6 +742,10 @@ What exists (layer L3, diffusion Monte Carlo):
   per surviving descendant line — descendant weighting by construction).
   Versioned checkpoints (`qmc-rs-dmc-v1`) serialize the full state
   including lineage for bit-identical replay.
+- Fixed-node enforcement: `WaveFunction::sign` exposes the trial amplitude
+  sign (default `+1` for nodeless ansätze; Slater determinants return the
+  determinant sign). `DmcKernel` rejects drift-diffusion proposals that flip
+  the sign, and counts them via `node_rejections()`.
 - Validated: DMC converges to the **derived** exact ground state
   `E₀ = (3/2)(ω + √(ω²+2k))` of the two-particle trap-plus-repulsive-pair
   system from a deliberately approximate nodeless trial state (CM/relative
@@ -281,13 +754,28 @@ What exists (layer L3, diffusion Monte Carlo):
   (mixed = pure = E₀ at 1e-10); the population-control bias shrinks from
   N_w = 8 to 64 at equal walker-step budgets; same-seed bit-identical
   runs, checkpoint round-trip/replay, and loud rejection of corrupt or
-  mismatched snapshots and invalid constructor inputs.
-- Validated domain: **nodeless (bosonic) trial states**. The
-  fixed-node constraint for fermionic determinants — sign tracking plus
-  node-crossing rejection, which needs a signed-amplitude extension of
-  the `WaveFunction` trait — is the named follow-up.
+  mismatched snapshots and invalid constructor inputs. Fixed-node DMC
+  reproduces the exact two-spinless-fermion harmonic-trap energy
+  `1s + 2p = 4ω` from the signed determinant, with node crossings rejected.
+- Validated domain: nodeless (bosonic) trial states and the fixed-node
+  two-fermion trap anchor. The systematic fixed-node error for approximate
+  multi-fermion nodal surfaces is not characterized yet.
 
-Not there yet: fixed-node enforcement, reptation (L4), NQS/t-VMC (L5,
+What exists (layer L4, path-integral ground state):
+
+- `PigsKernel<W>`: a path of `M+1` beads with `Ψ_T` at both ends, a
+  trapezoid potential rule, single-bead uniform-displacement Metropolis, a
+  collective half-path translation (reptation-style slithering move), and
+  fixed-node rejection of end-bead sign changes. `measure_energy()`
+  returns the center-bead local energy.
+- Validated on the 3-D harmonic trap `ω = 1.2`: the exact Gaussian trial
+  gives `E_L = 3ω/2` to machine precision for every configuration; a
+  deliberately wrong trial (`α = 0.3` instead of `0.6`) still projects the
+  center-bead variance to the ground-state `1/(2ω)` (sampled within the
+  0.06 test tolerance; the exact discretized path variance for `M = 64`,
+  `β = 6` is 0.4162 versus the ground-state 0.4167).
+
+Not there yet: reptation (L4), NQS/t-VMC (L5,
 mature-crate autodiff decision).
 Architecture and layer plan: [`research/vmc/DESIGN.md`](../research/vmc/DESIGN.md).
 
@@ -380,11 +868,14 @@ production status of the existing solvers.
 
 ### Bosonic family
 
-- **Lattice bosons** (Bose–Hubbard worldline + worm) — the lattice side has
-  `SpinSpace` only; occupation bases exist only inside the cavity-QED
-  impurity solver.
-- **Continuous-space PIMC** (permutation cycles), **superfluid density /
-  one-body density matrix** worm estimators, **PIGS**.
+- **Canonical Bose–Hubbard path integral** — implemented in
+  `qmc_rs::lattice::boson` with a shared CSR graph, an exact small-system
+  kernel, and a heat-bath path sampler; validated against ED on two- and
+  four-site chains.
+- Remaining: **worldline + worm** for larger lattices and the
+  grand-canonical ensemble, **continuous-space PIMC** (permutation cycles),
+  and **superfluid density / one-body density matrix** worm estimators.
+  (PIGS lives in the variational family and is implemented.)
 
 ### Discrete-time SSE and improved estimators
 
@@ -415,11 +906,11 @@ production status of the existing solvers.
 
 ### Configuration-space projection family
 
-- **DMC** (fixed-node), **GFMC**, **reptation QMC**, **AFQMC** (phaseless —
-  straddles auxiliary-field sampling and a variational trial-state
-  constraint). Complementary to the worldline solvers: ground-state focus,
-  continuum and lattice, fermions via fixed-node rather than the sign
-  problem.
+- **DMC** (fixed-node; its branching/population-control kernel is the GFMC
+  core), **PIGS**, **reptation QMC**, **AFQMC** (phaseless — straddles
+  auxiliary-field sampling and a variational trial-state constraint).
+  Complementary to the worldline solvers: ground-state focus, continuum and
+  lattice, fermions via fixed-node rather than the sign problem.
 
 ### Sign-problem machinery beyond Marshall
 
