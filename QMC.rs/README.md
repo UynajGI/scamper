@@ -593,12 +593,16 @@ Observables: `CthybAverageSign`, `CthybExpansionOrder`,
 
 Validated against exact diagonalization of the atomic limit, a one-level
 bath, and a two-level bath (density and double occupancy); same-seed runs are
-bitwise reproducible. The antiperiodic negative-time sign in the
-hybridization matrix is load-bearing: without it the multi-segment
-determinant is trivial and the finite-bath sector is biased. The determinant
-is recomputed per proposal; a Schur/Sherman–Morrison update is the
-production follow-up. The impurity Green's function estimator (Gull 2011,
-Eq. 104) is not implemented yet; CT-INT and CT-AUX provide it.
+bitwise reproducible. Setting `infinite_u` to `true` imposes the
+`U -> infinity` constraint by rejecting every up/down overlap (a full line is
+also forbidden while the other flavor is occupied); the density then matches
+a large-`U` ED reference and the double occupancy vanishes exactly. The
+antiperiodic negative-time sign in the hybridization matrix is load-bearing:
+without it the multi-segment determinant is trivial and the finite-bath
+sector is biased. The determinant is recomputed per proposal; a
+Schur/Sherman–Morrison update is the production follow-up. The impurity
+Green's function estimator (Gull 2011, Eq. 104) is not implemented yet;
+CT-INT and CT-AUX provide it.
 
 ## Hubbard DQMC (determinant / auxiliary field)
 

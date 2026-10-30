@@ -61,7 +61,7 @@
 | 8.4 | CT-INT（弱耦合） | F2/F3 | SIAM + lattice | done | ED/Green | — |
 | 8.5 | CT-HYB（强耦合） | F2 | segment solver | done | 单/双浴 ED | — |
 | 8.5.3 | 一般相互作用（矩阵/Krylov） | F2 | 仅密度-密度 | missing | 多轨道 ED | P1 |
-| 8.6 | Kondo / 无限 U | F2 | — | missing | 解析极限 | P2 |
+| 8.6 | Kondo / 无限 U | F2 | CT-HYB 约束段（禁止双重占据） | done | 大 U ED | — |
 | 8.7 | 行列式与符号 | F2/F3 | 符号测量 | partial | ED | P1 |
 | 9.1 | VMC | F4 | `VmcKernel` | done | 解析 | — |
 | 9.2.1 | Slater–Jastrow | F4 | `SlaterDeterminant × Jastrow` | done | 解析 | — |

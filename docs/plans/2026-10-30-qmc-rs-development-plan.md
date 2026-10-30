@@ -33,8 +33,9 @@
 > 新增 Heisenberg SSE 确定性 loop（对角 + 交换算子串、逐 loop 1/2 翻转），
 > 2 格点二聚体与 4 格点链 ED 对照通过；解析延拓补齐 Bryan 奇异值截断
 > （`analysis::maximum_entropy_svd`）；新增半满 Hubbard 的 Gutzwiller
-> 投影 VMC（Slater 行列式 × `g^{N_double}`），2/4 格点半满 ED 对照通过。
-> 全部 QMC 测试（166 单元 + 170 集成 + 架构/特征化/observable 套件）通过。
+> 投影 VMC（Slater 行列式 × `g^{N_double}`），2/4 格点半满 ED 对照通过；
+> CT-HYB 增加无限 U 约束段（禁止双重占据，大 U ED 对照）。
+> 全部 QMC 测试（166 单元 + 171 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -93,7 +94,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | 编号 | Family | 代表方法 | 语料依据 | 状态 | 落位方式 |
 |---|---|---|---|---|---|
 | F1 | 晶格 worldline / path-integral | 连续时间 directed loop、连续时间 TFIM worldline、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + CT TFIM worldline + PIMC/Wolff + TFIM/Heisenberg SSE + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；worm、lattice boson worldline 与大体系核待补 |
-| F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数与 ED 验证的 CT-HYB；CT-HYB Green 函数与 IncHworm 待补 |
+| F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB + 无限 U 约束段） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数、ED 验证的 CT-HYB 与无限 U 约束段；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX 已落地；AFQMC 与 determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
 | F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS 已落地） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；reptation/NQS/t-VMC 待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
