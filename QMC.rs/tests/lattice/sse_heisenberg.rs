@@ -3,7 +3,9 @@
 use carlo_rs::{Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::graph::{CsrGraph, EdgeSpec};
-use qmc_rs::lattice::{SseHeisenberg, SseHeisenbergModel, SseHeisenbergSampler};
+use qmc_rs::lattice::{
+    PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel, SseHeisenbergSampler,
+};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -200,4 +202,102 @@ fn rejects_invalid_parameters() {
     assert!(SseHeisenbergModel::new(graph.clone(), 0.0, 2.0, 16).is_err());
     assert!(SseHeisenbergModel::new(graph.clone(), 1.0, 0.0, 16).is_err());
     assert!(SseHeisenbergModel::new(graph, 1.0, 2.0, 1).is_err());
+}
+
+fn spin_of(basis: usize, site: usize) -> i8 {
+    if (basis >> site) & 1 == 1 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Exact `(<S_a^z S_b^z>, P(outcome))` of the post-measurement state at
+/// inverse temperature beta.
+fn exact_post_measurement(
+    model: &SseHeisenbergModel,
+    measured: &[(usize, i8)],
+    site_a: usize,
+    site_b: usize,
+) -> (f64, f64) {
+    let sites = model.sites();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in model.graph().edges() {
+            let source = spin_of(basis, edge.source) as f64 * 0.5;
+            let target = spin_of(basis, edge.target) as f64 * 0.5;
+            hamiltonian[(basis, basis)] += model.coupling() * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += model.coupling() * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let beta = model.beta();
+    let partition: f64 = (0..dimension)
+        .map(|level| (-beta * eigen.eigenvalues[level]).exp())
+        .sum();
+    let mut probability = 0.0;
+    let mut correlation = 0.0;
+    for basis in 0..dimension {
+        let weight: f64 = (0..dimension)
+            .map(|level| {
+                (-beta * eigen.eigenvalues[level]).exp()
+                    * eigen.eigenvectors[(basis, level)].powi(2)
+            })
+            .sum::<f64>()
+            / partition;
+        if measured
+            .iter()
+            .all(|&(site, outcome)| spin_of(basis, site) == outcome)
+        {
+            probability += weight;
+            correlation += weight * (spin_of(basis, site_a) * spin_of(basis, site_b)) as f64 / 4.0;
+        }
+    }
+    (correlation / probability, probability)
+}
+
+#[test]
+fn post_measurement_conditioning_matches_ed() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+    let measured = [(0, 1), (1, -1)];
+    let (expected_correlation, expected_probability) =
+        exact_post_measurement(&model, &measured, 2, 3);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(37);
+    let mut post = PostMeasurementHeisenberg::new(model, 42, measured.to_vec(), &mut rng)
+        .expect("post-measurement");
+    let probability = post.outcome_probability(2_000, 20_000, &mut rng);
+    let correlation = post
+        .conditioned_correlation(2, 3, 100, 40_000, &mut rng)
+        .expect("correlation")
+        .expect("matching samples");
+    assert!(
+        (probability - expected_probability).abs() < 0.02,
+        "outcome probability {probability} vs ED {expected_probability}"
+    );
+    assert!(
+        (correlation - expected_correlation).abs() < 0.03,
+        "conditional correlation {correlation} vs ED {expected_correlation}"
+    );
+}
+
+#[test]
+fn post_measurement_rejects_invalid_input() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph.clone(), 1.0, 2.0, 16).expect("model");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+    assert!(PostMeasurementHeisenberg::new(model.clone(), 99, vec![(0, 1)], &mut rng).is_err());
+    assert!(PostMeasurementHeisenberg::new(model.clone(), 0, vec![], &mut rng).is_err());
+    assert!(PostMeasurementHeisenberg::new(model.clone(), 0, vec![(0, 2)], &mut rng).is_err());
+    assert!(
+        PostMeasurementHeisenberg::new(model.clone(), 0, vec![(0, 1), (0, -1)], &mut rng).is_err()
+    );
+    let mut post =
+        PostMeasurementHeisenberg::new(model, 0, vec![(0, 1)], &mut rng).expect("post-measurement");
+    assert!(post.conditioned_correlation(0, 1, 1, 1, &mut rng).is_err());
+    assert!(post.conditioned_correlation(1, 9, 1, 1, &mut rng).is_err());
 }

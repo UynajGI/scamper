@@ -128,6 +128,11 @@ impl SseHeisenbergSampler {
         -(self.order() as f64) / self.model.beta() + self.model.energy_shift()
     }
 
+    /// Spin at one time slice and site (`+1` or `-1`, i.e. `S^z = ±1/2`).
+    pub fn spin_at(&self, slice: usize, site: usize) -> i8 {
+        self.spins[slice][site]
+    }
+
     /// Slice-averaged nearest-neighbor `S_i^z S_j^z`.
     pub fn nearest_neighbor_z(&self) -> f64 {
         let mut sum = 0.0;

@@ -9,8 +9,10 @@
 
 pub mod mc;
 pub mod model;
+pub mod post_measurement;
 pub mod sampler;
 
 pub use mc::SseHeisenberg;
 pub use model::SseHeisenbergModel;
+pub use post_measurement::PostMeasurementHeisenberg;
 pub use sampler::SseHeisenbergSampler;
