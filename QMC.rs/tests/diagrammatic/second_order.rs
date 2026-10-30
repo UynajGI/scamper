@@ -105,3 +105,26 @@ fn second_order_diagram_matches_ed() {
         }
     }
 }
+
+#[test]
+fn self_consistent_rainbow_matches_ed_at_weak_coupling() {
+    let beta = 4.0;
+    let omega = 1.0;
+    let epsilon = 0.0;
+    let coupling = 0.1;
+    let frequencies = 3;
+    let model = HolsteinModel::new(epsilon, omega, coupling, beta).expect("model");
+    let exact = exact_self_energy(epsilon, omega, coupling, beta, 20, frequencies);
+    let scba = model.self_consistent_self_energy(frequencies, 200, 200);
+    for index in 0..frequencies {
+        let difference = (exact[index] - scba[index]).norm();
+        assert!(
+            difference < 0.02,
+            "g={coupling} n={index}: ED {:?} vs SCBA {:?} (|diff| {difference})",
+            exact[index],
+            scba[index]
+        );
+    }
+    // At g = 0.3 the crossed (vertex-correction) diagrams become important:
+    // the SCBA real part still tracks ED, but the imaginary part changes sign.
+}
