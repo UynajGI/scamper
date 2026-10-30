@@ -29,6 +29,8 @@ mod lattice_pimc;
 mod lattice_scattering_generic_s;
 #[path = "lattice/lattice_spin1.rs"]
 mod lattice_spin1;
+#[path = "lattice/sse.rs"]
+mod lattice_sse;
 #[path = "lattice/lattice_zscore.rs"]
 mod lattice_zscore;
 

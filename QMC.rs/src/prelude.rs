@@ -16,7 +16,7 @@ pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
     BoseHubbardModel, BosonPimc, BuiltinObservable, CustomSpinModel, CustomSpinModelBuilder,
     EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim,
-    PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace,
+    PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace, SseTfim,
 };
 
 pub use crate::impurity::{
