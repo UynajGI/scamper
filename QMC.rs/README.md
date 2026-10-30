@@ -323,6 +323,43 @@ against exact diagonalization for the two-site dimer and the four-site chain
 (energy and `S_i^z S_j^z`); every loop update is valid, the loop flip rate is
 1/2, and same-seed runs are bitwise reproducible.
 
+## Gutzwiller VMC for the half-filled Hubbard model
+
+`qmc_rs::lattice::gutzwiller` samples the projected state
+`prod_i [1 - (1-g) n_i^up n_i^down] |FS>` on a `CsrGraph`. `|FS>` is the
+half-filled non-interacting Fermi sea of the hopping matrix; `g = 1` is the
+bare Slater determinant and `g = 0` removes every double occupancy. Moves
+hop one electron between sites of the same spin; the local energy uses the
+determinant ratios of the hopping terms and `U N_double`.
+
+```rust
+use qmc_rs::prelude::*;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(4, false)?;
+let model = GutzwillerHubbardModel::new(graph, 1.0, 4.0, 0.0, 0.5)?;
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+let mut sampler = GutzwillerHubbardSampler::new(model, 8, &mut rng)?;
+for _ in 0..2_000 {
+    sampler.sweep(&mut rng);
+}
+let mut energy = 0.0;
+for _ in 0..10_000 {
+    sampler.sweep(&mut rng);
+    energy += sampler.local_energy();
+}
+let variational = energy / 10_000.0;
+```
+
+The `GutzwillerHubbard` adapter reports `GutzwillerEnergy`,
+`GutzwillerAcceptance`, `GutzwillerDoubleOccupancy`, and
+`GutzwillerDensity`. Validated at `U = 0` (zero variance, exact
+non-interacting energy) and against half-filled ED for the two-site dimer
+and the four-site chain; the variational energy stays above the exact
+ground state. Limitations: half filling only, and the sweep length is
+randomized by one move to avoid a double-occupancy parity alias on dimers.
+
 ## Canonical Bose–Hubbard path-integral QMC
 
 `qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR

@@ -65,13 +65,13 @@
 | 8.7 | 行列式与符号 | F2/F3 | 符号测量 | partial | ED | P1 |
 | 9.1 | VMC | F4 | `VmcKernel` | done | 解析 | — |
 | 9.2.1 | Slater–Jastrow | F4 | `SlaterDeterminant × Jastrow` | done | 解析 | — |
-| 9.2.2 | Gutzwiller 投影态 | F4 | — | missing | 小格点 ED | **P0** |
+| 9.2.2 | Gutzwiller 投影态 | F1/F4 | `lattice::gutzwiller` 半满 Hubbard VMC | done | 2/4 格点半满 ED | — |
 | 9.2.3 | Valence-bond 态 | F4 | — | missing | 小格点 ED | P1 |
 | 9.2.4 | Tensor-network 态 | F4 | — | missing | 小格点 ED | P2 |
 | 9.3 | 线性/Newton/方差优化 | F4 | optimizer 已有线性路径 | partial | 解析极小 | P1 |
 | 10.1 | 确定性 power 法 | F4 | — | missing | 小矩阵解析 | P2 |
 | 10.2 | MC power 法 | F4 | — | missing | 谐振子解析 | P1 |
-| 10.3 | Stochastic reconfiguration | F4 | — | missing | 变分极小 | P2 |
+| 10.3 | Stochastic reconfiguration | F4 | `variational/optimizer/sr.rs` | done | 变分极小 | — |
 | 10.4 | GFMC/DMC/重要性采样 | F4 | DMC 含分支/forward walking | partial | 谐振子/ED | P1 |
 | 10.5 | 测量/forward walking | F4 | DMC pure estimator | done | 解析 | — |
 | 10.6 | 激发态 | F4 | — | missing | 谐振子 | P2 |
@@ -107,8 +107,9 @@
    QR 重正交最终乘积，DQMC 以 `stabilize` 参数启用；β=8 二聚体 ED 对照通过。
 3. ~~**Correlated sampling（附录 N）**~~：已完成 `variational::correlated_energy`；
    谐振子解析差 + 方差比测试通过。
-4. **Gutzwiller 投影态（§9.2.2）**：VMC 的轻量 trial state；
-   小格点 ED 能量下界；预计 1–2 轮。
+4. ~~**Gutzwiller 投影态（§9.2.2）**~~：已落地 `lattice::gutzwiller`
+   半满 Hubbard VMC（Slater 行列式 × `g^{N_double}`、单电子 hopping
+   Metropolis、行列式比值局域能）；2 格点二聚体与 4 格点链半满 ED 对照通过。
 5. ~~**解析延拓 MaxEnt/Bryan（§12 + 附录 O）**~~：`analysis::maximum_entropy`
    （Newton + χ² 选 α）与 `maximum_entropy_svd`（Bryan 奇异值截断）均已落地；
    合成双峰谱测试通过。

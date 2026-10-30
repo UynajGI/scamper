@@ -32,8 +32,9 @@
 > **连续时间 TFIM worldline**（连续翻转时间、无 Trotter），均已与 2/4 格点 ED 对齐。
 > 新增 Heisenberg SSE 确定性 loop（对角 + 交换算子串、逐 loop 1/2 翻转），
 > 2 格点二聚体与 4 格点链 ED 对照通过；解析延拓补齐 Bryan 奇异值截断
-> （`analysis::maximum_entropy_svd`）。
-> 全部 QMC 测试（166 单元 + 166 集成 + 架构/特征化/observable 套件）通过。
+> （`analysis::maximum_entropy_svd`）；新增半满 Hubbard 的 Gutzwiller
+> 投影 VMC（Slater 行列式 × `g^{N_double}`），2/4 格点半满 ED 对照通过。
+> 全部 QMC 测试（166 单元 + 170 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -81,7 +82,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 
 | Family | Solver | 状态 |
 |---|---|---|
-| lattice | 连续时间 directed loop（自旋）；连续时间 TFIM worldline；Trotterized TFIM PIMC（Wolff）；TFIM SSE（对角 + 簇）；Heisenberg SSE（确定性 loop）；canonical Bose–Hubbard 路径积分（精确核） | 已实现 |
+| lattice | 连续时间 directed loop（自旋）；连续时间 TFIM worldline；Trotterized TFIM PIMC（Wolff）；TFIM SSE（对角 + 簇）；Heisenberg SSE（确定性 loop）；canonical Bose–Hubbard 路径积分（精确核）；Gutzwiller 投影 VMC（半满 Hubbard） | 已实现 |
 | impurity | wormhole（自旋-玻色）、cluster（纵向自旋-玻色）、occupation（cavity QED）、CT-INT（SIAM）、CT-AUX（SIAM）、CT-HYB（SIAM） | 已实现 |
 | variational | VMC、DMC（nodeless + fixed-node；含分支/种群 = GFMC 核心）、PIGS | 已实现 |
 | fermion | Hubbard DQMC（HS 场、Green 函数比值更新）；Hubbard CT-INT；Hubbard CT-AUX | 已实现 |
@@ -664,10 +665,11 @@ P5 最后
 ### 9.9 下一轮的具体入口（已排序）
 
 1. **CT-HYB Green 函数（F2 收尾）**：Gull 2011 Eq. (104) 的段估计器
-   `G(τ) = (1/β) ⟨Σ_ij M_ji δ̃(τ, s_j − e_i)⟩`，`M = Δ^{-1}` 用
-   `capabilities::determinant`；ED 参照
-   `tests/impurity/ctint.rs::exact_green_function`；adapter 增加 8 点
-   `CthybGreen` 数组，验证后同步 README/plan。
+   `G(τ) = Σ_ij M_ji δ̃(τ, s_j − e_i)`，`M = Δ^{-1}`，只覆盖连通段贡献；
+   full-line/trivial 线的散射项与 Δ 的正负时间分支需要额外项。上一次
+   仅用 `M` 的实验在单浴通过、双浴失败，已撤回；在补齐 full-line 项之前
+   保持 density/double occupancy 的已验证状态。ED 参照
+   `tests/impurity/ctint.rs::exact_green_function`。
 2. **F1 SSE**：从 Avella–Melko 2013 Eq. (1.32)–(1.38) 的 TFIM 算子分解出发，
    先做小体系 pair-update 并精确对角化；必须同时确定 AFM/FM 幺正等价下的
    常数能移与 `|M|` 对照，现有 `PimcTfim` 作为交叉验证锚点。
