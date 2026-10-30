@@ -9,6 +9,8 @@
 #[path = "zscore_seeds.rs"]
 mod zscore_seeds;
 
+#[path = "diagrammatic/quasi_mc.rs"]
+mod diagrammatic_quasi_mc;
 #[path = "diagrammatic/second_order.rs"]
 mod diagrammatic_second_order;
 

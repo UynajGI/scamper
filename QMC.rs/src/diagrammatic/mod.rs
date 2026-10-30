@@ -7,8 +7,10 @@
 //! remaining rainbow and crossed diagrams is the next step.
 
 pub mod holstein;
+pub mod quasi_mc;
 
 pub use holstein::{second_order_self_energy, HolsteinModel};
+pub use quasi_mc::PathIntegralModel;
 
 use std::fmt;
 
