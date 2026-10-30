@@ -670,6 +670,14 @@ P5 最后
 3. **F5 首个条目**：先评估以现有 CT-INT 图展开为参照的最小 DiagMC/自能估计器
    范围，再决定新建 `diagrammatic/` family。
 
+### 9.10 教材算法覆盖矩阵
+
+Gubernatis–Kawashima–Werner 2016（502 页）的 50+ 算法已逐项映射到
+F1–F6/层级，标注状态、伪代码可用性、验证锚点与优先级；P0 清单
+（Heisenberg loop、矩阵乘积稳定化、correlated sampling、Gutzwiller、
+MaxEnt/Bryan）见
+[2026-10-30-qmc-textbook-coverage.md](2026-10-30-qmc-textbook-coverage.md)。
+
 ## 10. 非目标
 
 - 拆 workspace crate（D1）。
