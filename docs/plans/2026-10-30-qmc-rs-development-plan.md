@@ -28,8 +28,9 @@
 > 稳态 Monte Carlo，已与 Lindblad/Bloch 稳态对齐，并建立独立 `steady/` family。
 > 新增 F4 的 PIGS 路径积分基态内核（谐振子中心 bead 的方差投影到 1/(2ω)）；
 > 新增 F1 的 canonical Bose–Hubbard 路径积分求解器（共享 CSR 图、小体系精确核、
-> heat-bath 路径采样），已与 2/4 格点 ED 对齐。
-> 全部 QMC 测试（163 单元 + 147 集成 + 架构/特征化/observable 套件）通过。
+> heat-bath 路径采样）与 TFIM SSE（有限 M、对角更新 + 空间-时间簇更新），均已与
+> 2/4 格点 ED 对齐。
+> 全部 QMC 测试（163 单元 + 151 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -73,11 +74,11 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 - **Solver**：family 内的具体实现。例如 impurity 目前有 wormhole / cluster / occupation 三个 solver。
 - **Capability**：被两个及以上 family 使用的数学或数据能力（如行列式线性代数、虚时间网格）。只有第二个消费者出现时才抽取。
 
-当前代码的实际构成是 **5 个 family、16 个 solver**：
+当前代码的实际构成是 **5 个 family、17 个 solver**：
 
 | Family | Solver | 状态 |
 |---|---|---|
-| lattice | 连续时间 directed loop（自旋）；Trotterized TFIM PIMC（Wolff）；canonical Bose–Hubbard 路径积分（精确核） | 已实现 |
+| lattice | 连续时间 directed loop（自旋）；Trotterized TFIM PIMC（Wolff）；TFIM SSE（对角 + 簇）；canonical Bose–Hubbard 路径积分（精确核） | 已实现 |
 | impurity | wormhole（自旋-玻色）、cluster（纵向自旋-玻色）、occupation（cavity QED）、CT-INT（SIAM）、CT-AUX（SIAM）、CT-HYB（SIAM） | 已实现 |
 | variational | VMC、DMC（nodeless + fixed-node；含分支/种群 = GFMC 核心）、PIGS | 已实现 |
 | fermion | Hubbard DQMC（HS 场、Green 函数比值更新）；Hubbard CT-INT；Hubbard CT-AUX | 已实现 |
@@ -87,7 +88,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 
 | 编号 | Family | 代表方法 | 语料依据 | 状态 | 落位方式 |
 |---|---|---|---|---|---|
-| F1 | 晶格 worldline / path-integral | 连续时间 directed loop、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + PIMC/Wolff + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；lattice boson 的 worldline/worm 与大体系核待补 |
+| F1 | 晶格 worldline / path-integral | 连续时间 directed loop、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + PIMC/Wolff + TFIM SSE + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；Heisenberg loop、worm、lattice boson worldline 与大体系核待补 |
 | F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数与 ED 验证的 CT-HYB；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX 已落地；AFQMC 与 determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
 | F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS 已落地） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；reptation/NQS/t-VMC 待补 |
@@ -640,7 +641,7 @@ P5 最后
 
 | 阶段 | Family / 能力 | 代表方法 | 依赖 | 复用点 |
 |---|---|---|---|---|
-| E1 | F1 扩展：离散 SSE + loop improved estimators | SSE、loop 改进估计器 | P2 观测计划 | 复用 `PositiveOperatorModel` 算子目录与 scattering 表；验证"同族扩展"模板 |
+| E1 | F1 扩展：离散 SSE + loop improved estimators | SSE、loop 改进估计器 | P2 观测计划 | TFIM SSE 已落地（有限 M、对角 + 空间-时间簇更新，2/4 格点 ED 验证）；Heisenberg loop 与 loop 改进估计器待补 |
 | E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff 与 canonical Bose–Hubbard 精确核路径积分已落地；worldline/worm 待补 |
 | E3 | F3 新 family：行列式能力 + DQMC | DQMC（HS 场、Green 函数比值、符号测量） | 无（但建议在 E1/E2 之后） | `fermion/` 已建立；共享行列式、等时 Green 函数比值更新与 2/4 格点半填充 ED 验证已完成。下一步：掺杂/更大晶格、impurity Green 函数 |
 | E4 | F3 扩展：CT-INT / CT-AUX / CT-HYB | 相互作用展开、辅助场展开、杂化展开、IncHworm | E3 | CT-INT 与 CT-AUX 的 SIAM 版本、晶格 CT-INT 与晶格 CT-AUX 均已落地；CT-HYB 已落地并与单浴/双浴 ED 对齐；IncHworm 待补 |

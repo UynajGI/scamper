@@ -211,6 +211,46 @@ and exact diagonalization of the two-site TFIM at fine Trotter step.
 Limitations: ferromagnetic `J >= 0`, `h >= 0`; Trotter error is controlled by
 `slices`; there is no transverse-energy estimator yet.
 
+## SSE for the transverse-field Ising model
+
+`qmc_rs::lattice::sse` implements a finite-`M` stochastic-series-expansion
+solver. The operator string is sampled by a diagonal update
+(`H_0 = h`, `H_1 = J(sigma_z sigma_z + 1)`) and a space-time cluster update:
+clusters form through null time links and `H_1` bonds, terminate on site
+operators, are flipped with probability 1/2, and toggle the site operators
+(`H_0`/`H_-1`) on the boundary. The positive-weight basis is the rotated
+ferromagnetic TFIM; the physical energy is
+
+```text
+E_F = -<n> / beta + (J N_b + h N),
+```
+
+and the on-site correlations are the negative of the antiferromagnetic
+correlations.
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 2.0);
+params.set("J", 1.0);
+params.set("h", 0.5);
+params.set("slices", 64);
+params.set("topology", "chain");
+params.set("L", 4);
+params.set("pbc", false);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<SseTfim>(&params);
+```
+
+Observables: `SseEnergy`, `SseOrder`, `SseAcceptance`,
+`SseClusterAcceptance`, `SseNearestNeighborZ`, `SseAbsMagnetizationZ`.
+Validated against exact diagonalization for two- and four-site chains
+(energy and rotated correlation); the cluster flips are always valid and
+same-seed runs are bitwise reproducible. Limitations: the Heisenberg loop
+update and loop-improved estimators are not implemented yet.
+
 ## Canonical Bose–Hubbard path-integral QMC
 
 `qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR
