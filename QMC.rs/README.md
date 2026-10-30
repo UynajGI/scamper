@@ -342,8 +342,11 @@ let sigma = second_order_self_energy(&model, 3, 200);
 ```
 
 Validated against exact diagonalization of the phonon Fock space at
-`g = 0.1, 0.3` (norm error `< 0.02`). The all-order DiagMC sampler that sums
-the remaining rainbow and crossed diagrams is the next step.
+`g = 0.1, 0.3` (norm error `< 0.02`). The self-consistent rainbow
+(Migdal/SCBA) resummation `Sigma = tadpole + g^2 G D` is also available via
+`self_consistent_self_energy`; it matches ED at `g = 0.1` but the crossed
+diagrams change the imaginary part at `g = 0.3`, which is why the full
+DiagMC sampler is the next step.
 
 ## Post-measurement conditioning (Heisenberg SSE)
 
