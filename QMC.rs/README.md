@@ -658,8 +658,10 @@ column is per site; the physical value is `CtauxInteractionEnergySigned /
 CtauxAverageSign`.
 
 Validated on two- and four-site half-filled Hubbard chains against exact
-diagonalization. The auxiliary parameter `K` is exposed for tuning; the sign
-is monitored and reported.
+diagonalization. The optional `stabilize` parameter QR-re-orthogonalizes the
+propagator product at the periodic Green's-function rebuild (Gubernatis et
+al. 2016, §7.4); it is off by default and exercised by the low-temperature
+dimer test.
 
 ## Steady-state two-level quantum-jump QMC (F6)
 

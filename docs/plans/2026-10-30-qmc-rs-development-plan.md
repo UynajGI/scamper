@@ -30,7 +30,7 @@
 > 新增 F1 的 canonical Bose–Hubbard 路径积分求解器（共享 CSR 图、小体系精确核、
 > heat-bath 路径采样）、TFIM SSE（有限 M、对角更新 + 空间-时间簇更新）与
 > **连续时间 TFIM worldline**（连续翻转时间、无 Trotter），均已与 2/4 格点 ED 对齐。
-> 全部 QMC 测试（163 单元 + 158 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（166 单元 + 159 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
