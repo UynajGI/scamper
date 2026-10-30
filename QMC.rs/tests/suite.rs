@@ -9,6 +9,11 @@
 #[path = "zscore_seeds.rs"]
 mod zscore_seeds;
 
+// ── Analysis — Maximum Entropy continuation ──────────────────────────────
+
+#[path = "analysis/continuation.rs"]
+mod analysis_continuation;
+
 // ── Lattice — continuous-time lattice QMC ────────────────────────────────
 
 #[path = "lattice/boson_pimc.rs"]

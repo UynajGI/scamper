@@ -25,6 +25,7 @@
 //!   Hubbard DQMC, lattice CT-INT, and lattice CT-AUX.
 //! - [`steady`] — non-equilibrium/steady-state family: quantum-jump
 //!   trajectories for a driven, damped two-level system.
+//! - [`analysis`] — post-processing: Maximum Entropy analytic continuation.
 //!
 //! Families are independent product lines. They share the Carlo.rs hosting
 //! contract ([`carlo_rs::MonteCarlo`], [`carlo_rs::FromParams`],
@@ -62,6 +63,7 @@
 //! `use carlo_rs::RayonBackend;` in runnable code.
 
 pub mod algorithm;
+pub mod analysis;
 pub mod capabilities;
 pub mod fermion;
 pub mod graph;
