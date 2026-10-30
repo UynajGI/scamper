@@ -31,8 +31,9 @@
 > heat-bath 路径采样）、TFIM SSE（有限 M、对角更新 + 空间-时间簇更新）与
 > **连续时间 TFIM worldline**（连续翻转时间、无 Trotter），均已与 2/4 格点 ED 对齐。
 > 新增 Heisenberg SSE 确定性 loop（对角 + 交换算子串、逐 loop 1/2 翻转），
-> 2 格点二聚体与 4 格点链 ED 对照通过。
-> 全部 QMC 测试（166 单元 + 164 集成 + 架构/特征化/observable 套件）通过。
+> 2 格点二聚体与 4 格点链 ED 对照通过；解析延拓补齐 Bryan 奇异值截断
+> （`analysis::maximum_entropy_svd`）。
+> 全部 QMC 测试（166 单元 + 166 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 

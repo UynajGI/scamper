@@ -908,17 +908,22 @@ and `alpha` is selected from a grid by the classical `chi^2 ~ N_tau`
 criterion.
 
 ```rust
-use qmc_rs::analysis::{maximum_entropy, MaxEntInput};
+use qmc_rs::analysis::{maximum_entropy, maximum_entropy_svd, MaxEntInput};
 // omega, kernel (row-major, includes the frequency quadrature weight),
 // values, errors, default, and the alpha grid are caller-supplied.
 let solution = maximum_entropy(&input).expect("Maximum Entropy");
+let regularized = maximum_entropy_svd(&input, 1e-10).expect("Bryan SVD");
 ```
 
-Validated on a synthetic two-peak spectrum: the selected `alpha` gives
-`chi^2` near the number of data points, the spectrum stays non-negative,
-and the first moment is recovered within the default-model tolerance.
-Limitation: the plain Newton iteration can fail for very small `alpha` on
-ill-conditioned kernels; the Bryan SVD variant is the planned refinement.
+`maximum_entropy_svd` is the Bryan variant: it projects `u = ln(A/m)` onto
+the right singular vectors of the whitened kernel and keeps singular values
+above `rcond * sigma_max`, which removes the null-space directions that make
+the plain Newton system ill-conditioned at small `alpha`.
+
+Both variants are validated on a synthetic two-peak spectrum: the selected
+`alpha` gives `chi^2` near the number of data points, the spectrum stays
+non-negative, and the first moment is recovered within the default-model
+tolerance.
 
 ## Coupling conventions
 
