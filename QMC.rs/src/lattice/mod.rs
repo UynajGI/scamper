@@ -20,6 +20,7 @@ pub mod observables;
 pub mod pimc;
 pub mod scattering;
 pub mod sse;
+pub mod tfim_ct;
 pub mod updates;
 pub mod vertex;
 
@@ -41,5 +42,6 @@ pub use observables::{
 pub use pimc::{PimcObservables, PimcTfim, PimcTfimModel};
 pub use scattering::{ScatteringChoice, ScatteringDiagnostics, ScatteringPolicy, ScatteringTable};
 pub use sse::{SseTfim, SseTfimModel, SseTfimSampler};
+pub use tfim_ct::{CtTfim, CtTfimSampler};
 pub use updates::{ContinuousLatticeEngine, LatticeUpdateStats};
 pub use vertex::{Event, Vertex, VertexKind};

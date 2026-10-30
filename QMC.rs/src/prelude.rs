@@ -14,9 +14,10 @@ pub use crate::algorithm::{QmcKernel, UpdateSchedule};
 pub use crate::fermion::{CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel};
 pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
-    BoseHubbardModel, BosonPimc, BuiltinObservable, CustomSpinModel, CustomSpinModelBuilder,
-    EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim,
-    PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace, SseTfim,
+    BoseHubbardModel, BosonPimc, BuiltinObservable, CtTfim, CustomSpinModel,
+    CustomSpinModelBuilder, EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc,
+    LatticeQmcError, PimcTfim, PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder,
+    SpinSpace, SseTfim,
 };
 
 pub use crate::impurity::{
