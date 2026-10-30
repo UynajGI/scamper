@@ -485,10 +485,16 @@ for _ in 0..100 {
 let correlation = tvmc.measure_correlation_z(0, 1, 1_000, &mut rng);
 ```
 
+The `TvmcTfim` adapter exposes the quench as a Carlo run: `h_initial` and
+`h` set the preparation and evolution fields, `time_step` sets `dt`, and
+each scheduler sweep is one t-VMC step. It reports `TvmcCorrelation` (the
+trajectory average over the measurement sweeps) and `TvmcAcceptance`.
+
 Validated on the two-site TFIM quench (`h: 0.5 -> 1.0`): `⟨sigma_z0
 sigma_z1⟩(t)` at `t = 0.1, 0.3, 0.5, 0.8` matches exact time evolution
-within `0.05`. The integrator is first-order Euler; higher-order
-integrators and larger systems are the next steps.
+within `0.05`, and the adapter's trajectory average matches the exact time
+average. The integrator is first-order Euler; higher-order integrators and
+larger systems are the next steps.
 
 ## Canonical Bose–Hubbard path-integral QMC
 
