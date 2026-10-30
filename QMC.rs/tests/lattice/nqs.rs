@@ -3,7 +3,7 @@
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use qmc_rs::graph::CsrGraph;
-use qmc_rs::lattice::{RbmTfim, RbmTfimModel, RbmTfimSampler, TvmcTfimSampler};
+use qmc_rs::lattice::{RbmTfim, RbmTfimModel, RbmTfimSampler, TvmcTfim, TvmcTfimSampler};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -247,4 +247,45 @@ fn tvmc_tracks_a_two_site_quench() {
             "t={target}: measured <sz0 sz1> {measured} vs ED {exact}"
         );
     }
+}
+
+#[test]
+fn tvmc_adapter_tracks_the_quench() {
+    let mut params = Params::new();
+    params.set("J", 1.0);
+    params.set("h", 1.0);
+    params.set("h_initial", 0.5);
+    params.set("hidden", 4);
+    params.set("training_steps", 300);
+    params.set("training_samples", 400);
+    params.set("time_step", 0.01);
+    params.set("step_samples", 400);
+    params.set("regularization", 1e-3);
+    params.set("measure_samples", 1_000);
+    params.set("moves_per_sweep", 8);
+    params.set("topology", "chain");
+    params.set("L", 2);
+    params.set("pbc", false);
+    let config = RunConfig {
+        thermalization_sweeps: 0,
+        measurement_sweeps: 50,
+        binsize: 10,
+        base_seed: 59,
+        ..Default::default()
+    };
+    let results = Scheduler::new(RayonBackend::new(1), config).run_one::<TvmcTfim>(&params);
+    let correlation = results.get("TvmcCorrelation").expect("correlation").mean;
+    let initial =
+        RbmTfimModel::new(CsrGraph::chain(2, false).expect("chain"), 1.0, 0.5, 4).expect("initial");
+    let evolved =
+        RbmTfimModel::new(CsrGraph::chain(2, false).expect("chain"), 1.0, 1.0, 4).expect("evolved");
+    // The adapter reports the trajectory average over the 50 measurement
+    // times, not only the final time.
+    let times: Vec<f64> = (1..=50).map(|step| step as f64 * 0.01).collect();
+    let exact = exact_quench(&initial, &evolved, &times, 0, 1);
+    let expected = exact.iter().sum::<f64>() / exact.len() as f64;
+    assert!(
+        (correlation - expected).abs() < 0.1,
+        "t-VMC adapter {correlation} vs ED time average {expected}"
+    );
 }

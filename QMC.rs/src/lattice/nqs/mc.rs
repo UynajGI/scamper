@@ -11,6 +11,7 @@ use crate::lattice::mc::{graph_from_params, required, to_carlo_error};
 
 use super::model::RbmTfimModel;
 use super::sampler::RbmTfimSampler;
+use super::tvmc::TvmcTfimSampler;
 
 /// Runnable RBM TFIM solver.
 pub struct RbmTfim {
@@ -84,4 +85,141 @@ fn model_from_params(params: &Params) -> Result<RbmTfimModel, CarloError> {
         .get::<usize>("hidden")
         .unwrap_or(2 * graph.site_count());
     RbmTfimModel::new(graph, coupling, field, hidden).map_err(to_carlo_error)
+}
+
+/// Runnable t-VMC quench solver.
+pub struct TvmcTfim {
+    sampler: TvmcTfimSampler,
+    site_a: usize,
+    site_b: usize,
+    step_samples: usize,
+    regularization: f64,
+    measure_samples: usize,
+}
+
+impl TvmcTfim {
+    /// Wrap a prepared complex-RBM sampler.
+    pub fn new(
+        sampler: TvmcTfimSampler,
+        site_a: usize,
+        site_b: usize,
+        step_samples: usize,
+        regularization: f64,
+        measure_samples: usize,
+    ) -> Result<Self, LatticeQmcError> {
+        let sites = sampler.model().sites();
+        if site_a >= sites || site_b >= sites {
+            return Err(LatticeQmcError::parameter(
+                "sites",
+                "correlation sites are outside the lattice",
+            ));
+        }
+        if step_samples == 0 || measure_samples == 0 {
+            return Err(LatticeQmcError::parameter("samples", "must be at least 1"));
+        }
+        if !regularization.is_finite() || regularization < 0.0 {
+            return Err(LatticeQmcError::parameter(
+                "regularization",
+                "must be finite and non-negative",
+            ));
+        }
+        Ok(Self {
+            sampler,
+            site_a,
+            site_b,
+            step_samples,
+            regularization,
+            measure_samples,
+        })
+    }
+
+    /// Current sampler state.
+    pub const fn sampler(&self) -> &TvmcTfimSampler {
+        &self.sampler
+    }
+}
+
+impl MonteCarlo for TvmcTfim {
+    type Rng = Xoshiro256PlusPlus;
+
+    /// One t-VMC time step.
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.sampler
+            .step(&mut ctx.rng, self.step_samples, self.regularization)
+            .expect("t-VMC step");
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        let correlation = self.sampler.measure_correlation_z(
+            self.site_a,
+            self.site_b,
+            self.measure_samples,
+            &mut ctx.rng,
+        );
+        ctx.measure("TvmcCorrelation", correlation);
+        ctx.measure("TvmcAcceptance", self.sampler.acceptance());
+    }
+
+    fn name(&self) -> &'static str {
+        "TvmcTfim"
+    }
+}
+
+impl FromParams for TvmcTfim {
+    fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
+        let graph = graph_from_params(params).map_err(to_carlo_error)?;
+        let coupling = required::<f64>(params, "J")?;
+        let field = required::<f64>(params, "h")?;
+        let initial_field = params.get::<f64>("h_initial").unwrap_or(field);
+        let hidden = params
+            .get::<usize>("hidden")
+            .unwrap_or(2 * graph.site_count());
+        let steps = params.get::<usize>("training_steps").unwrap_or(200);
+        let samples = params.get::<usize>("training_samples").unwrap_or(400);
+        let learning_rate = params.get::<f64>("learning_rate").unwrap_or(0.05);
+        let time_step = params.get::<f64>("time_step").unwrap_or(0.01);
+        let moves = params
+            .get::<usize>("moves_per_sweep")
+            .unwrap_or(graph.site_count());
+        let step_samples = params.get::<usize>("step_samples").unwrap_or(400);
+        let regularization = params.get::<f64>("regularization").unwrap_or(1e-3);
+        let measure_samples = params.get::<usize>("measure_samples").unwrap_or(500);
+        let site_a = params.get::<usize>("site_a").unwrap_or(0);
+        let site_b = params.get::<usize>("site_b").unwrap_or(1);
+        let initial_model = RbmTfimModel::new(graph.clone(), coupling, initial_field, hidden)
+            .map_err(to_carlo_error)?;
+        let evolved_model =
+            RbmTfimModel::new(graph, coupling, field, hidden).map_err(to_carlo_error)?;
+        let mut real = RbmTfimSampler::new(initial_model, moves, rng).map_err(to_carlo_error)?;
+        for _ in 0..steps {
+            real.train_step(rng, samples, learning_rate, 1e-3)
+                .map_err(to_carlo_error)?;
+        }
+        let sampler = TvmcTfimSampler::from_real(evolved_model, &real, moves, time_step, rng)
+            .map_err(to_carlo_error)?;
+        Self::new(
+            sampler,
+            site_a,
+            site_b,
+            step_samples,
+            regularization,
+            measure_samples,
+        )
+        .map_err(to_carlo_error)
+    }
+
+    fn validate_params(params: &Params) -> Result<(), CarloError> {
+        let graph = graph_from_params(params).map_err(to_carlo_error)?;
+        let coupling = required::<f64>(params, "J")?;
+        let field = required::<f64>(params, "h")?;
+        let initial_field = params.get::<f64>("h_initial").unwrap_or(field);
+        let hidden = params
+            .get::<usize>("hidden")
+            .unwrap_or(2 * graph.site_count());
+        RbmTfimModel::new(graph.clone(), coupling, initial_field, hidden)
+            .map_err(to_carlo_error)?;
+        RbmTfimModel::new(graph, coupling, field, hidden).map_err(to_carlo_error)?;
+        Ok(())
+    }
 }
