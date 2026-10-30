@@ -348,6 +348,25 @@ Validated against exact diagonalization of the phonon Fock space at
 diagrams change the imaginary part at `g = 0.3`, which is why the full
 DiagMC sampler is the next step.
 
+## Quantum quasi-Monte Carlo path integral
+
+`qmc_rs::diagrammatic::quasi_mc` evaluates the Trotterized
+harmonic-plus-quartic path integral with a Halton sequence in the bead
+coordinates. The Gaussian part is integrated exactly through the Cholesky
+factor of `A^-1`; the quartic weight is averaged over
+inverse-normal-transformed Halton points.
+
+```rust
+use qmc_rs::diagrammatic::PathIntegralModel;
+
+let model = PathIntegralModel::new(1.0, 1.0, 0.1, 4.0, 8)?;
+let z = model.quasi_monte_carlo_partition(200_000)?;
+```
+
+Validated against the analytic Gaussian partition (10-digit agreement), a
+dense-grid two-bead anharmonic reference (relative error `< 0.5%`), and a
+plain pseudo-random Monte Carlo with the same Gaussian transform.
+
 ## Post-measurement conditioning (Heisenberg SSE)
 
 `qmc_rs::lattice::sse_heisenberg::post_measurement` conditions the thermal

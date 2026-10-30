@@ -59,6 +59,7 @@
 | — | AFQMC（约束路径，现代扩展） | F3 | `fermion::afqmc` 半满 Hubbard；mixed density/double（double 有 trial bias） | done | 2/4/6 格点 ED | — |
 | — | Post-measurement QMC（对角测量，现代扩展） | F6/F1 | `sse_heisenberg::post_measurement` | done（对角测量） | 4 格点 Heisenberg ED | — |
 | — | 图展开（Holstein tadpole + sunset、SCBA rainbow，F5 种子） | F5 | `diagrammatic::holstein` | partial | 声子 Fock ED | P1 |
+| — | Quantum quasi-MC（Halton 路径积分） | F5/F1 | `diagrammatic::quasi_mc` | done | 解析 Gaussian + 2-bead 稠密网格 | — |
 | 8.1 | 杂质链/作用量 | F2 | SIAM finite bath | done | ED | — |
 | 8.2.3 | DMFT 自洽 | F2 | — | missing | DMFT benchmark | P1 |
 | 8.4 | CT-INT（弱耦合） | F2/F3 | SIAM + lattice | done | ED/Green | — |
