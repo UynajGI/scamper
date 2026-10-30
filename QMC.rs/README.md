@@ -211,6 +211,41 @@ and exact diagonalization of the two-site TFIM at fine Trotter step.
 Limitations: ferromagnetic `J >= 0`, `h >= 0`; Trotter error is controlled by
 `slices`; there is no transverse-energy estimator yet.
 
+## Continuous-time TFIM worldline QMC
+
+`qmc_rs::lattice::tfim_ct` is the continuous-time sibling of the PIMC and
+SSE TFIM solvers. The transverse field is expanded at continuous flip times:
+
+```text
+H = -J sum_b sigma_z sigma_z - h sum_i sigma_x,
+W = h^n exp(J integral sum_b s_i(tau) s_j(tau) dtau).
+```
+
+A configuration is the initial spin plus an even set of field flips per
+site; updates are pair insertion/removal/move of flips and single-site
+initial-spin flips (the even count preserves the trace). There is **no
+Trotter discretization**.
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("beta", 2.0);
+params.set("J", 1.0);
+params.set("h", 0.5);
+params.set("topology", "chain");
+params.set("L", 4);
+params.set("pbc", false);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<CtTfim>(&params);
+```
+
+Observables: `CtTfimEnergy`, `CtTfimNearestNeighborZ`, `CtTfimOrder`,
+`CtTfimAcceptance`, `CtTfimAbsMagnetizationZ`. Validated against exact
+diagonalization for two- and four-site chains; same-seed runs are bitwise
+reproducible.
+
 ## SSE for the transverse-field Ising model
 
 `qmc_rs::lattice::sse` implements a finite-`M` stochastic-series-expansion
