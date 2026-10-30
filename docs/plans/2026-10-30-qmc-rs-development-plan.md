@@ -670,8 +670,10 @@ P5 最后
 
 1. **CT-HYB Green 函数（F2 收尾）**：Gull 2011 Eq. (104) 的段估计器
    `G(τ) = Σ_ij M_ji δ̃(τ, s_j − e_i)`，`M = Δ^{-1}`，只覆盖连通段贡献；
-   full-line/trivial 线的散射项与 Δ 的正负时间分支需要额外项。上一次
-   仅用 `M` 的实验在单浴通过、双浴失败，已撤回；在补齐 full-line 项之前
+   full-line/trivial 线的散射项与 Δ 的正负时间分支需要额外项。实测
+   connected 段求和叠加 G0/full-line 的 5 种加性组合都无法复现 ED 的符号
+   与形状（~1.6 vs -0.4），说明 trivial-line 是依赖空区间的非连通贡献，
+   不是常数项；需要 Werner 2006 的完整段构造或独立 worm 采样。在补齐前
    保持 density/double occupancy 的已验证状态。ED 参照
    `tests/impurity/ctint.rs::exact_green_function`。
 2. **F1 SSE**：从 Avella–Melko 2013 Eq. (1.32)–(1.38) 的 TFIM 算子分解出发，
