@@ -9,7 +9,13 @@
 use thiserror::Error;
 
 pub mod core;
+pub mod fermionic;
 pub mod spin_boson;
+
+pub use fermionic::{
+    BathLevel, CauxSampler, CauxSiam, CauxSweepReport, CauxVertex, CthybSampler, CthybSiam,
+    CthybSweepReport, CtiSampler, CtiSiam, CtiSweepReport, SiamModel,
+};
 
 /// Impurity-solver construction and runtime errors.
 #[derive(Debug, Error, Clone, PartialEq)]
