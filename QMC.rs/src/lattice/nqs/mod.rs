@@ -8,7 +8,9 @@
 pub mod mc;
 pub mod model;
 pub mod sampler;
+pub mod tvmc;
 
 pub use mc::RbmTfim;
 pub use model::RbmTfimModel;
 pub use sampler::RbmTfimSampler;
+pub use tvmc::TvmcTfimSampler;

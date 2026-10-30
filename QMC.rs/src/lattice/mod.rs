@@ -39,7 +39,7 @@ pub use model::{
     CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GaugePolicy, OperatorTerm,
     PositiveOperatorModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, TermLocation,
 };
-pub use nqs::{RbmTfim, RbmTfimModel, RbmTfimSampler};
+pub use nqs::{RbmTfim, RbmTfimModel, RbmTfimSampler, TvmcTfimSampler};
 pub use observables::{
     measure_observables, site_time_averaged_magnetizations, BuiltinObservable, LatticeMeasureView,
     LatticeObservable, LatticeObservablePlan, LatticeObservables,

@@ -18,7 +18,7 @@ pub use crate::lattice::{
     CustomSpinModelBuilder, EdgeCoupling, GutzwillerHubbard, LatticeObservable,
     LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim, PimcTfimModel, RbmTfim,
     RbmTfimModel, RbmTfimSampler, SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace,
-    SseHeisenberg, SseTfim,
+    SseHeisenberg, SseTfim, TvmcTfimSampler,
 };
 
 pub use crate::impurity::{
