@@ -7,6 +7,10 @@ the comparison evidence lives in the stage section of `CMC.rs/PERCOLATION.md`.
 A claim counts as correct only when our measurement agrees with the paper's
 result within its stated statistical convention.
 
+> **Local-only corpus.** The PDFs and the converted `md/` tree under
+> `docs/ref/` are not tracked by git. The links below resolve only on a
+> machine that has the local corpus; a fresh clone does not contain them.
+
 | Stage | Paper | Local copy | What is compared | Agreement |
 |---|---|---|---|---|
 | Z1 Newman-Ziff scans | M. E. J. Newman, R. M. Ziff, *Efficient Monte Carlo Algorithm and High-Precision Results for Percolation*, Phys. Rev. Lett. **85**, 4104 (2000) | [pdf](NewmanZiff_2000_PRL_percolation.pdf) · [md](md/NewmanZiff_2000_PRL_percolation.md) · arXiv:cond-mat/0005264 | Incremental-activation scan + binomial reweighting reproduces direct Bernoulli estimates; square site threshold `p_c = 0.592746...` anchors benchmark operating points (`p_site = 0.5927`) | Scan-vs-direct CI overlap at 17 comparison `p` values; 1.83-4.65x scan speedup (PERCOLATION.md, Z1) |

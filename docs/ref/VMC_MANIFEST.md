@@ -6,7 +6,7 @@ serialized with 10–15 s spacing; no HTTP 429 rate-limit hits encountered).
 Updated 2026-08-21: three non-arXiv classics added from legitimate open mirrors (see table notes);
 no paywalled or shadow-library sources were used.
 
-Layout: `docs/ref/<slug>.pdf` = source (local-only, not tracked); `docs/ref/md/vmc/<slug>/<slug>.md` = converted markdown.
+Layout: `docs/ref/<slug>.pdf` = source (local-only, not tracked); `docs/ref/md/vmc/<slug>/<slug>.md` = converted markdown (local-only, not tracked).
 Page counts are estimates parsed from PDF internals (`/Type /Page` objects).
 
 | file | arXiv id | title | authors | year | topic tags | pages | status |
