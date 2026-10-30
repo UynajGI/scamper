@@ -838,6 +838,10 @@ What exists (layer L3, diffusion Monte Carlo):
 
 What exists (layer L4, path-integral ground state):
 
+- `correlated_energy`: shared-configuration energy differences with
+  reweighting (Gubernatis et al. 2016, Appendix N), batch-means stderr and
+  Kish effective samples; validated on the Gaussian trap against the
+  analytic difference with a variance below independent sampling.
 - `PigsKernel<W>`: a path of `M+1` beads with `Ψ_T` at both ends, a
   trapezoid potential rule, single-bead uniform-displacement Metropolis, a
   collective half-path slithering move, a true end-regrowth reptation move

@@ -94,7 +94,7 @@
 | J/K | 杂质链/作用量 | F2 | SIAM | done | ED | — |
 | L | CT-AUX | F2/F3 | SIAM + lattice | done | ED | — |
 | M | CT-INT | F2/F3 | SIAM + lattice | done | ED | — |
-| N | Correlated sampling | F4 | — | missing | 方差比 | **P0** |
+| N | Correlated sampling | F4 | `variational::correlated_energy` | done | 谐振子解析差 + 方差比 | — |
 | O | Bryan 算法 | C/analysis | — | missing | 合成谱 | P1 |
 
 ## P0 下一批（按“伪代码直接 / 验证明确 / 成本低”排序）
@@ -103,8 +103,8 @@
    复用现有固定 `M` 算子串和 ED 锚点；预计 2–3 轮。
 2. **矩阵乘积稳定化（§7.4）**：DQMC 的定期逆重建升级为 SVD/QR 稳定化；
    大 β/掺杂小体系 ED 对照；预计 1 轮。
-3. **Correlated sampling（附录 N）**：变分/优化器的低方差差分估计；
-   与独立采样方差比对照；预计 1 轮。
+3. ~~**Correlated sampling（附录 N）**~~：已完成 `variational::correlated_energy`；
+   谐振子解析差 + 方差比测试通过。
 4. **Gutzwiller 投影态（§9.2.2）**：VMC 的轻量 trial state；
    小格点 ED 能量下界；预计 1–2 轮。
 5. **解析延拓 MaxEnt/Bryan（§12 + 附录 O）**：独立 `analysis/` 能力，
