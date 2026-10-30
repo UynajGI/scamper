@@ -43,7 +43,7 @@
 | 6.2.4 | 关联函数 | F1 | observable plan | done | ED | — |
 | 6.2.5 | 磁场 | F1 | 模型字段 | partial | ED | P2 |
 | 6.2.6 | 大自旋 | F1 | `SpinSpace` S>1/2 | done | lattice ED | — |
-| 6.3.1 | SSE | F1 | TFIM SSE；Heisenberg loop 缺 | partial | ED | **P0** |
+| 6.3.1 | SSE | F1 | TFIM SSE + Heisenberg 确定性 loop | done | 2/4 格点 ED | — |
 | 6.3.2 | SSE 连续时间极限 | F1 | CT worldline 覆盖 | done | ED | — |
 | 6.4.2 | Directed loop | F1 | directed loop | done | ED | — |
 | 6.4.3 | 细致平衡 | F1 | 测试覆盖 | done | — | — |
@@ -99,8 +99,10 @@
 
 ## P0 下一批（按“伪代码直接 / 验证明确 / 成本低”排序）
 
-1. **Heisenberg loop/cluster（§6.3.1 + §6.2.2）**：补齐 SSE 的 loop 项；
-   复用现有固定 `M` 算子串和 ED 锚点；预计 2–3 轮。
+1. ~~**Heisenberg loop/cluster（§6.3.1 + §6.2.2）**~~：已落地
+   `lattice::sse_heisenberg` 确定性 loop（对角 + off-diagonal 算子串、
+   逐 loop 以 1/2 翻转、穿过算子类型互换）；2 格点二聚体与 4 格点链 ED
+   对照通过。
 2. ~~**矩阵乘积稳定化（§7.4）**~~：已完成 `fermion::stabilization` 的
    QR 重正交最终乘积，DQMC 以 `stabilize` 参数启用；β=8 二聚体 ED 对照通过。
 3. ~~**Correlated sampling（附录 N）**~~：已完成 `variational::correlated_energy`；

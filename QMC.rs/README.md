@@ -283,8 +283,45 @@ Observables: `SseEnergy`, `SseOrder`, `SseAcceptance`,
 `SseClusterAcceptance`, `SseNearestNeighborZ`, `SseAbsMagnetizationZ`.
 Validated against exact diagonalization for two- and four-site chains
 (energy and rotated correlation); the cluster flips are always valid and
-same-seed runs are bitwise reproducible. Limitations: the Heisenberg loop
-update and loop-improved estimators are not implemented yet.
+same-seed runs are bitwise reproducible. Limitations: loop-improved
+estimators are not implemented yet.
+
+## SSE for the antiferromagnetic Heisenberg model
+
+`qmc_rs::lattice::sse_heisenberg` adds the deterministic-loop SSE solver for
+`H = J sum_b S_i . S_j`. The operator string mixes the diagonal
+`J(1/4 - S_i^z S_j^z)` and exchange `-(J/2)(S_i^+ S_j^- + S_i^- S_j^+)` bond
+operators; in the sublattice-rotated basis both have the positive matrix
+element `J/2`. A diagonal update samples the operator positions, then every
+deterministic loop is flipped with probability 1/2 and each crossed operator
+toggles between the two types. The physical energy is
+
+```text
+E = -<n> / beta + J N_b / 4.
+```
+
+Only bipartite graphs are accepted, because the rotation that makes the
+exchange weight positive needs a bipartition.
+
+```rust
+let mut params = Params::new();
+params.set("beta", 3.0);
+params.set("J", 1.0);
+params.set("slices", 128);
+params.set("topology", "chain");
+params.set("L", 4);
+params.set("pbc", false);
+
+let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
+    .run_one::<SseHeisenberg>(&params);
+```
+
+Observables: `SseHeisenbergEnergy`, `SseHeisenbergOrder`,
+`SseHeisenbergAcceptance`, `SseHeisenbergLoopAcceptance`,
+`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`. Validated
+against exact diagonalization for the two-site dimer and the four-site chain
+(energy and `S_i^z S_j^z`); every loop update is valid, the loop flip rate is
+1/2, and same-seed runs are bitwise reproducible.
 
 ## Canonical Bose–Hubbard path-integral QMC
 
