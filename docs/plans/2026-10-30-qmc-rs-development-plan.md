@@ -35,8 +35,9 @@
 > （`analysis::maximum_entropy_svd`）；新增半满 Hubbard 的 Gutzwiller
 > 投影 VMC（Slater 行列式 × `g^{N_double}`），2/4 格点半满 ED 对照通过；
 > CT-HYB 增加无限 U 约束段（禁止双重占据，大 U ED 对照）；新增 RBM 神经
-> 量子态（SR 训练，4 格点 TFIM 变分能量与 ED 差 ~1e-5）。
-> 全部 QMC 测试（166 单元 + 176 集成 + 架构/特征化/observable 套件）通过。
+> 量子态（SR 训练，4 格点 TFIM 变分能量与 ED 差 ~1e-5）与 t-VMC 实时演化
+> （2 格点淬火与精确时间演化差 <0.05）。
+> 全部 QMC 测试（166 单元 + 177 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -97,7 +98,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | F1 | 晶格 worldline / path-integral | 连续时间 directed loop、连续时间 TFIM worldline、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + CT TFIM worldline + PIMC/Wolff + TFIM/Heisenberg SSE + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；worm、lattice boson worldline 与大体系核待补 |
 | F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB + 无限 U 约束段） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数、ED 验证的 CT-HYB 与无限 U 约束段；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX 已落地；AFQMC 与 determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
-| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR；晶格 Gutzwiller VMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；t-VMC 与激发态待补 |
+| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC；晶格 Gutzwiller VMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
 | F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 未实现 | 新 family `diagrammatic/` |
 | F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态） | 新 family `steady/`；Keldysh CT-QMC 与 post-measurement 待补 |
@@ -652,7 +653,7 @@ P5 最后
 | E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff 与 canonical Bose–Hubbard 精确核路径积分已落地；worldline/worm 待补 |
 | E3 | F3 新 family：行列式能力 + DQMC | DQMC（HS 场、Green 函数比值、符号测量） | 无（但建议在 E1/E2 之后） | `fermion/` 已建立；共享行列式、等时 Green 函数比值更新与 2/4 格点半填充 ED 验证已完成。下一步：掺杂/更大晶格、impurity Green 函数 |
 | E4 | F3 扩展：CT-INT / CT-AUX / CT-HYB | 相互作用展开、辅助场展开、杂化展开、IncHworm | E3 | CT-INT 与 CT-AUX 的 SIAM 版本、晶格 CT-INT 与晶格 CT-AUX 均已落地；CT-HYB 已落地并与单浴/双浴 ED 对齐；IncHworm 待补 |
-| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移、真正的端部 regrowth reptation）；NQS 基态（RBM + SR）已落地；t-VMC 待补 |
+| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移、真正的端部 regrowth reptation）；NQS 基态（RBM + SR）与 t-VMC 实时演化已落地 |
 | E6 | F5/F6 新 family：DiagMC、稳态/实时 QMC | DiagMC、CDet、quantum quasi-MC、steady-state QMC | E3（行列式/图展开基础） | 各自新建顶层模块；只依赖共享叶子 |
 | E7 | 横切能力：sign-problem 机器 | Majorana、fermion bag、phaseless、PT-symmetric 基 | E3/E4 | 规则二满足后抽到 `capabilities/`；否则留在首个消费者 |
 
@@ -677,8 +678,9 @@ P5 最后
    常数能移与 `|M|` 对照，现有 `PimcTfim` 作为交叉验证锚点。
 3. **F5 首个条目**：先评估以现有 CT-INT 图展开为参照的最小 DiagMC/自能估计器
    范围，再决定新建 `diagrammatic/` family。
-4. **NQS t-VMC**：复用 `lattice::nqs` 的 RBM 与 SR 几何矩阵 `S`，做实时
-   变分演化；用 2 格点 TFIM 淬火与 ED 的 `⟨σ_z(t)⟩` 对照。
+4. ~~**NQS t-VMC**~~：已落地 `lattice::nqs::tvmc`（复 RBM、Dirac–Frenkel
+   方程、Euler 步进）；2 格点 TFIM 淬火的 `⟨σz0 σz1⟩(t)` 与精确时间演化
+   差 <0.05。
 
 ### 9.10 教材算法覆盖矩阵
 

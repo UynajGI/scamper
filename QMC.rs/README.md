@@ -394,8 +394,26 @@ The `RbmTfim` adapter trains once at construction and then reports
 the four-site chain (the four-site variational energy is within `1e-4` of
 ED); an untrained RBM is checked to stay above the ground state. The exact
 energy enumeration makes the validation independent of Monte Carlo noise.
-Limitations: real RBM and ferromagnetic TFIM only; t-VMC (real-time
-dynamics) is the planned follow-up.
+Limitations: real RBM and ferromagnetic TFIM only for the ground state.
+
+`qmc_rs::lattice::nqs::tvmc` evolves a complex RBM in real time with the
+Dirac–Frenkel variational principle,
+`i S dtheta/dt = g`, `S_ij = <O_i^* O_j> - <O_i^*><O_j>`,
+`g_i = <O_i^* E_L> - <O_i^*><E_L>`. Start from a trained real RBM, quench
+the field, and call `step` at each time step.
+
+```rust
+let mut tvmc = TvmcTfimSampler::from_real(model_evolved, &sampler, 8, 0.01, &mut rng)?;
+for _ in 0..100 {
+    tvmc.step(&mut rng, 400, 1e-3)?; // dt = 0.01
+}
+let correlation = tvmc.measure_correlation_z(0, 1, 1_000, &mut rng);
+```
+
+Validated on the two-site TFIM quench (`h: 0.5 -> 1.0`): `⟨sigma_z0
+sigma_z1⟩(t)` at `t = 0.1, 0.3, 0.5, 0.8` matches exact time evolution
+within `0.05`. The integrator is first-order Euler; higher-order
+integrators and larger systems are the next steps.
 
 ## Canonical Bose–Hubbard path-integral QMC
 
