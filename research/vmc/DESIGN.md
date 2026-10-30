@@ -5,7 +5,7 @@
 > Grounded in the corrected hosting analysis: walker populations live as
 > solver-internal state inside the Carlo.rs `sweep`/`measure` contract
 > (one sweep = one epoch / one imaginary-time step over the population).
-> Learning corpus: `research/vmc/papers/` (classic papers, MinerU-converted).
+> Learning corpus: `docs/ref/` PDFs plus `docs/ref/md/vmc/` (classic papers, MinerU-converted); PDFs are local-only and not tracked.
 
 ## 1. Design goals
 
@@ -170,5 +170,5 @@ Nightingale–Runge (1993) pure estimators & population control; Umrigar et al
 Umrigar–Nightingale (2001) linear method; Baroni–Petrosyan (2002) /
 Boninsegni et al (2005) reptation; Foulkes et al RMP 73, 33 (2001) review;
 Becca–Sorella (2017) book; Carleo–Troyer (2017) NQS; Carleo et al (2012–14)
-t-VMC. Machine-readable copies under `research/vmc/papers/` (see its
-MANIFEST.md for what is available on arXiv vs paywalled classics).
+t-VMC. Machine-readable copies under `docs/ref/md/vmc/` (see
+`docs/ref/VMC_MANIFEST.md` for what is available on arXiv vs paywalled classics).

@@ -30,6 +30,10 @@ __pycache__/
 *.pyc
 .pyvenv/
 
+# Reference library: local PDFs are not tracked; converted markdown is.
+docs/ref/*.pdf
+docs/ref/.converted.txt
+
 # HDF5 outputs (user data)
 *.h5
 *.hdf5
