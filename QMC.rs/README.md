@@ -659,6 +659,35 @@ Schur/Sherman–Morrison update is the production follow-up. The impurity
 Green's function estimator (Gull 2011, Eq. 104) is not implemented yet;
 CT-INT and CT-AUX provide it.
 
+## Constrained-path AFQMC for the Hubbard model
+
+`qmc_rs::fermion::afqmc` projects a population of Slater determinants in
+imaginary time with the same Hirsch–Hubbard–Stratonovich slice matrices as
+the DQMC solver. Each walker carries the overlap with a non-interacting
+trial determinant; sign-changing moves are rejected (constrained path), and
+systematic resampling keeps the population fixed. The ground energy is the
+mixed estimator `Re <psi_T|H|phi>/<psi_T|phi>`.
+
+```rust
+use qmc_rs::prelude::*;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(4, false)?;
+let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 0.05, 2)?;
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(13);
+let mut sampler = AfqmcSampler::new(model, 200)?;
+let energy = sampler.run(&mut rng, 200, 200);
+```
+
+The model's `beta / slices` only set `delta_tau`; the projection length is
+set by the `run` step counts. Validated on the half-filled two- and
+four-site Hubbard chains against ED (within `0.02` at `delta_tau = 0.025`,
+projection `beta = 10`), and at `U = 0` the projection reproduces the
+non-interacting ground energy to machine precision. Limitations: half
+filling with a non-interacting trial determinant; graph edge weights are
+not used by the Hubbard model (the same convention as DQMC).
+
 ## Hubbard DQMC (determinant / auxiliary field)
 
 `qmc_rs::fermion` provides finite-temperature determinant QMC for the
