@@ -711,11 +711,14 @@ let mut sampler = AfqmcSampler::new(model, 200)?;
 let energy = sampler.run(&mut rng, 200, 200);
 ```
 
-The model's `beta / slices` only set `delta_tau`; the projection length is
-set by the `run` step counts. Validated on the half-filled two- and
-four-site Hubbard chains against ED (within `0.02` at `delta_tau = 0.025`,
-projection `beta = 10`), and at `U = 0` the projection reproduces the
-non-interacting ground energy to machine precision. Limitations: half
+The `AfqmcHubbard` adapter exposes the projection as a Carlo run:
+`delta_tau` and `walkers` are parameters, and the scheduler's thermalization
+and measurement sweeps count projection steps. It reports `AfqmcEnergy` and
+`AfqmcPopulation`. The model's `beta / slices` only set `delta_tau`; the
+projection length is set by the step counts. Validated on the half-filled
+two-, four-, and six-site Hubbard chains against ED (within `0.06` at
+`delta_tau = 0.025`, projection `beta = 10`), and at `U = 0` the projection
+reproduces the non-interacting ground energy to machine precision. Limitations: half
 filling with a non-interacting trial determinant; graph edge weights are
 not used by the Hubbard model (the same convention as DQMC).
 
