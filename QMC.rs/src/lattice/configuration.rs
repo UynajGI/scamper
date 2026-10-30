@@ -3,7 +3,7 @@
 use rand::Rng;
 use rand::RngExt;
 
-use crate::local_space::{BasisState, LocalHilbertSpace, ParticleStatistics};
+use crate::lattice::local_space::{BasisState, LocalHilbertSpace, ParticleStatistics};
 
 use super::error::LatticeQmcError;
 use super::model::PositiveOperatorModel;

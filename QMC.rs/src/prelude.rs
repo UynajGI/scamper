@@ -1,0 +1,33 @@
+//! Common imports for the two official entry paths:
+//! [`Scheduler::run_one`](carlo_rs::Scheduler::run_one) with a built-in
+//! parameter catalog, and [`Run::from_parts`](carlo_rs::Run::from_parts) with
+//! a hand-built model.
+//!
+//! Advanced types (vertex/term catalogs, measurement views, optimizers,
+//! checkpoint tags) stay in their family modules.
+
+pub use carlo_rs::{
+    Context, FromParams, MonteCarlo, Params, RayonBackend, Results, Run, RunConfig, Scheduler,
+};
+
+pub use crate::algorithm::{QmcKernel, UpdateSchedule};
+pub use crate::fermion::{CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel};
+pub use crate::graph::CsrGraph;
+pub use crate::lattice::{
+    BoseHubbardModel, BosonPimc, BuiltinObservable, CustomSpinModel, CustomSpinModelBuilder,
+    EdgeCoupling, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim,
+    PimcTfimModel, SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace,
+};
+
+pub use crate::impurity::{
+    Bath, BathLevel, CauxSiam, CthybSiam, CtiSiam, ImpurityError, ImpurityModel, ImpurityQmc,
+    LongitudinalSpinBosonClusterQmc, OccupationWorldlineQmc, PowerLawBath, SiamModel,
+    SingleModeBath,
+};
+
+pub use crate::steady::{SteadyTwoLevel, TwoLevelModel};
+
+pub use crate::variational::{
+    ContinuumHamiltonian, DmcKernel, GaussianTrap, HarmonicTrap, VariationalError, VmcKernel,
+    WaveFunction,
+};

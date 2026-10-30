@@ -4,11 +4,14 @@
 //! the answer is known analytically or by exact enumeration, without
 //! requiring a dense ED solver.
 
+use qmc_rs::algorithm::QmcKernel;
+use qmc_rs::algorithm::UpdateSchedule;
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::lattice::local_space::SpinSpace;
 use qmc_rs::lattice::ContinuousLatticeEngine;
-use qmc_rs::{
-    CsrGraph, EdgeCoupling, LatticeConfiguration, QmcKernel, SpinModelBuilder, SpinSpace,
-    UpdateSchedule,
-};
+use qmc_rs::lattice::EdgeCoupling;
+use qmc_rs::lattice::LatticeConfiguration;
+use qmc_rs::lattice::SpinModelBuilder;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -118,7 +121,7 @@ fn strong_longitudinal_field_polarizes_all_spins() {
     let space = SpinSpace::uniform(n_sites, 1).expect("space");
     let model = SpinModelBuilder::new(graph, space)
         .uniform_edge(EdgeCoupling::heisenberg(j))
-        .uniform_site(qmc_rs::SiteCoupling::new(0.0, h_z, 0.0))
+        .uniform_site(qmc_rs::lattice::SiteCoupling::new(0.0, h_z, 0.0))
         .build()
         .expect("model");
     let mut configuration =

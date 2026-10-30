@@ -1,10 +1,11 @@
 //! Small stochastic checks against analytically soluble impurity limits.
 
+use qmc_rs::algorithm::QmcKernel;
+use qmc_rs::algorithm::UpdateSchedule;
 use qmc_rs::impurity::{
     integrated_sigma_z, Bath, CouplingNormalization, ImpurityModel, SingleModeBath,
     WormholeConfiguration, WormholeEngine,
 };
-use qmc_rs::{QmcKernel, UpdateSchedule};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

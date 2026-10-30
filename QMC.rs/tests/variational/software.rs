@@ -3,11 +3,20 @@
 //! rejection.
 
 use carlo_rs::{Context, MonteCarlo, Run, RunConfig, RunId, TaskId};
-use qmc_rs::{
-    ContinuumHamiltonian, GaussianTrap, HarmonicJastrow, HarmonicTrap, McMillanJastrow,
-    PairPotential, Positions, SlaterDeterminant, VariationalError, VmcKernel, WaveFunction,
-    WaveFunctionParams, DIM, VMC_CHECKPOINT_FORMAT,
-};
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::HarmonicJastrow;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::McMillanJastrow;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::SlaterDeterminant;
+use qmc_rs::variational::VariationalError;
+use qmc_rs::variational::VmcKernel;
+use qmc_rs::variational::WaveFunction;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
+use qmc_rs::variational::VMC_CHECKPOINT_FORMAT;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;

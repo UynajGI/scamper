@@ -23,11 +23,20 @@
 //!    real Metropolis kernel: the force vanishes for an exact state, and
 //!    SR improves a genuinely two-parameter droplet.
 
-use qmc_rs::{
-    BlockStats, ContinuumHamiltonian, GaussianTrap, HarmonicTrap, LinearMethod, McMillanJastrow,
-    Optimizer, PairPotential, Positions, Product, StochasticReconfiguration, VmcKernel,
-    WaveFunctionParams, DIM,
-};
+use qmc_rs::variational::BlockStats;
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::LinearMethod;
+use qmc_rs::variational::McMillanJastrow;
+use qmc_rs::variational::Optimizer;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::Product;
+use qmc_rs::variational::StochasticReconfiguration;
+use qmc_rs::variational::VmcKernel;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -397,7 +406,9 @@ fn sr_improves_the_two_parameter_droplet() {
 
 // ---- L2-b: correlated-sampling variance minimization (argmin) ---------
 
-use qmc_rs::{ReferenceSample, VarianceMinimization, VarianceObjective};
+use qmc_rs::variational::ReferenceSample;
+use qmc_rs::variational::VarianceMinimization;
+use qmc_rs::variational::VarianceObjective;
 
 /// Uniform-grid reference samples for the one-particle Gaussian toy at
 /// reference parameter `alpha0`: with the correlated reweighting

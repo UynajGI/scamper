@@ -8,7 +8,7 @@
 //! within its own conventions.
 
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
-use qmc_rs::OccupationWorldlineQmc;
+use qmc_rs::impurity::OccupationWorldlineQmc;
 
 // ─── Convention differences (documented, not bugs) ───────────────────────
 //

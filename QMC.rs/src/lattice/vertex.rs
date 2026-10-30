@@ -1,6 +1,6 @@
 //! Sparse positive local operators and sampled continuous-time vertices.
 
-use crate::local_space::BasisState;
+use crate::lattice::local_space::BasisState;
 
 use super::error::LatticeQmcError;
 

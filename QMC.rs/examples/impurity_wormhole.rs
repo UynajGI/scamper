@@ -1,5 +1,5 @@
-use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
-use qmc_rs::ImpurityQmc;
+use carlo_rs::RayonBackend;
+use qmc_rs::prelude::*;
 
 fn main() {
     let mut params = Params::new();

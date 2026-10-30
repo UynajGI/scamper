@@ -14,7 +14,9 @@
 //! thermal marginals `rho_ss(beta)` from exact diagonalization.
 
 use qmc_rs::impurity::spin_boson::occupation::transfer::SymmetricEigensystem;
-use qmc_rs::{CavityMode, OccupationSpinBosonModel, OccupationWorldlineSampler};
+use qmc_rs::impurity::CavityMode;
+use qmc_rs::impurity::OccupationSpinBosonModel;
+use qmc_rs::impurity::OccupationWorldlineSampler;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

@@ -7,11 +7,14 @@
 //! Statistical tolerance is generous (fixed absolute) for these small-system
 //! tests. Rigorous 4σ batch-means validation lives in `lattice_long.rs`.
 
+use qmc_rs::algorithm::QmcKernel;
+use qmc_rs::algorithm::UpdateSchedule;
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::lattice::local_space::SpinSpace;
 use qmc_rs::lattice::ContinuousLatticeEngine;
-use qmc_rs::{
-    CsrGraph, EdgeCoupling, LatticeConfiguration, QmcKernel, SpinModelBuilder, SpinSpace,
-    UpdateSchedule,
-};
+use qmc_rs::lattice::EdgeCoupling;
+use qmc_rs::lattice::LatticeConfiguration;
+use qmc_rs::lattice::SpinModelBuilder;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

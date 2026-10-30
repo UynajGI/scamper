@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use crate::graph::GraphError;
-use crate::local_space::LocalSpaceError;
+use crate::lattice::local_space::LocalSpaceError;
 
 /// Runtime, model-construction, or configuration error.
 #[derive(Debug, Error)]
@@ -22,6 +22,9 @@ pub enum LatticeQmcError {
     /// A sampled configuration violates a representation invariant.
     #[error("invalid continuous-time configuration: {0}")]
     InvalidConfiguration(String),
+    /// Observable selection or custom-observable registration is invalid.
+    #[error("invalid observable plan: {0}")]
+    InvalidObservablePlan(String),
     /// No diagonal matrix element exists for a proposed insertion.
     #[error("term {term} has no diagonal vertex for local states {states:?}")]
     MissingDiagonalVertex {

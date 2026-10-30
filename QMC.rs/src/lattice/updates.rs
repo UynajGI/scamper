@@ -5,7 +5,7 @@ use rand::Rng;
 use rand::RngExt;
 
 use crate::algorithm::{QmcKernel, UpdateSchedule};
-use crate::local_space::{BasisState, LocalHilbertSpace};
+use crate::lattice::local_space::{BasisState, LocalHilbertSpace};
 
 use super::configuration::{LatticeConfiguration, WorldlineIndex};
 use super::error::LatticeQmcError;

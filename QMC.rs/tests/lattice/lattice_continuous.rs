@@ -1,10 +1,14 @@
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
+use qmc_rs::algorithm::QmcKernel;
+use qmc_rs::algorithm::UpdateSchedule;
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::lattice::local_space::SpinSpace;
 use qmc_rs::lattice::ContinuousLatticeEngine;
-use qmc_rs::QmcKernel;
-use qmc_rs::{
-    CsrGraph, EdgeCoupling, LatticeConfiguration, LatticeSpinQmc, SpinLatticeModel,
-    SpinModelBuilder, SpinSpace, UpdateSchedule,
-};
+use qmc_rs::lattice::EdgeCoupling;
+use qmc_rs::lattice::LatticeConfiguration;
+use qmc_rs::lattice::LatticeQmc;
+use qmc_rs::lattice::SpinLatticeModel;
+use qmc_rs::lattice::SpinModelBuilder;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -60,7 +64,7 @@ fn smoke_carlo_adapter_runs_on_square_and_edge_list_graphs() {
             base_seed: 42,
             ..Default::default()
         };
-        let results = Scheduler::new(RayonBackend::new(1), run).run_one::<LatticeSpinQmc>(&params);
+        let results = Scheduler::new(RayonBackend::new(1), run).run_one::<LatticeQmc>(&params);
         assert!(results.get("EnergyPerSite").is_some());
         assert!(results.get("AverageSign").is_some());
     }

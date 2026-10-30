@@ -10,7 +10,7 @@
 
 use crate::zscore_seeds::zscore_seeds;
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
-use qmc_rs::LongitudinalSpinBosonClusterQmc;
+use qmc_rs::impurity::LongitudinalSpinBosonClusterQmc;
 
 fn run_cluster(seed: u64) -> (f64, f64, f64, f64) {
     let mut params = Params::new();

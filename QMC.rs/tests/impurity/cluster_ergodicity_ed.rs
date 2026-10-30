@@ -12,10 +12,11 @@
 //! ED distribution, and a single chain demonstrably visits both spin
 //! sectors, the zero-kink sector, and many distinct multi-kink sectors.
 
-use qmc_rs::{
-    Bath, ContinuousTimeClusterEngine, LongitudinalSpinBosonModel, LongitudinalWorldline,
-    SingleModeBath,
-};
+use qmc_rs::impurity::Bath;
+use qmc_rs::impurity::ContinuousTimeClusterEngine;
+use qmc_rs::impurity::LongitudinalSpinBosonModel;
+use qmc_rs::impurity::LongitudinalWorldline;
+use qmc_rs::impurity::SingleModeBath;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

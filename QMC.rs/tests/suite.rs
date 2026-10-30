@@ -11,14 +11,20 @@ mod zscore_seeds;
 
 // ── Lattice — continuous-time lattice QMC ────────────────────────────────
 
+#[path = "lattice/boson_pimc.rs"]
+mod lattice_boson_pimc;
 #[path = "lattice/lattice_continuous.rs"]
 mod lattice_continuous;
+#[path = "lattice/custom_model.rs"]
+mod lattice_custom_model;
 #[path = "lattice/lattice_ed.rs"]
 mod lattice_ed;
 #[path = "lattice/lattice_ergodicity.rs"]
 mod lattice_ergodicity;
 #[path = "lattice/lattice_limits.rs"]
 mod lattice_limits;
+#[path = "lattice/pimc.rs"]
+mod lattice_pimc;
 #[path = "lattice/lattice_scattering_generic_s.rs"]
 mod lattice_scattering_generic_s;
 #[path = "lattice/lattice_spin1.rs"]
@@ -40,6 +46,12 @@ mod cross_solver;
 mod cross_solver_cluster;
 #[path = "impurity/cross_solver_numerical.rs"]
 mod cross_solver_numerical;
+#[path = "impurity/ctaux.rs"]
+mod impurity_ctaux;
+#[path = "impurity/cthyb.rs"]
+mod impurity_cthyb;
+#[path = "impurity/ctint.rs"]
+mod impurity_ctint;
 #[path = "impurity/ergodicity.rs"]
 mod impurity_ergodicity;
 #[path = "impurity/occupation.rs"]
@@ -61,14 +73,32 @@ mod wormhole;
 #[path = "impurity/wormhole_interacting_ed.rs"]
 mod wormhole_interacting_ed;
 
+// ── Fermion — determinant / auxiliary-field QMC ──────────────────────────
+
+#[path = "fermion/ctaux.rs"]
+mod fermion_ctaux;
+#[path = "fermion/ctint.rs"]
+mod fermion_ctint;
+#[path = "fermion/dqmc.rs"]
+mod fermion_dqmc;
+
+// ── Steady — non-equilibrium quantum-jump Monte Carlo (F6) ───────────────
+
+#[path = "steady/two_level.rs"]
+mod steady_two_level;
+
 // ── Variational — continuum VMC (L0) ─────────────────────────────────────
 
 #[path = "variational/dmc.rs"]
 mod variational_dmc;
+#[path = "variational/fixed_node.rs"]
+mod variational_fixed_node;
 #[path = "variational/machine_precision.rs"]
 mod variational_machine_precision;
 #[path = "variational/optimizer.rs"]
 mod variational_optimizer;
+#[path = "variational/pigs.rs"]
+mod variational_pigs;
 #[path = "variational/software.rs"]
 mod variational_software;
 #[path = "variational/statistical.rs"]
