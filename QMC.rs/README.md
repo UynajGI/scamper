@@ -805,9 +805,10 @@ What exists (layer L4, path-integral ground state):
 
 - `PigsKernel<W>`: a path of `M+1` beads with `Ψ_T` at both ends, a
   trapezoid potential rule, single-bead uniform-displacement Metropolis, a
-  collective half-path translation (reptation-style slithering move), and
-  fixed-node rejection of end-bead sign changes. `measure_energy()`
-  returns the center-bead local energy.
+  collective half-path slithering move, a true end-regrowth reptation move
+  (drop one end; regrow at the other from the kinetic Gaussian), and
+  fixed-node rejection of end-bead sign changes. `measure_energy()` returns
+  the center-bead local energy.
 - Validated on the 3-D harmonic trap `ω = 1.2`: the exact Gaussian trial
   gives `E_L = 3ω/2` to machine precision for every configuration; a
   deliberately wrong trial (`α = 0.3` instead of `0.6`) still projects the

@@ -645,7 +645,7 @@ P5 最后
 | E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff 与 canonical Bose–Hubbard 精确核路径积分已落地；worldline/worm 待补 |
 | E3 | F3 新 family：行列式能力 + DQMC | DQMC（HS 场、Green 函数比值、符号测量） | 无（但建议在 E1/E2 之后） | `fermion/` 已建立；共享行列式、等时 Green 函数比值更新与 2/4 格点半填充 ED 验证已完成。下一步：掺杂/更大晶格、impurity Green 函数 |
 | E4 | F3 扩展：CT-INT / CT-AUX / CT-HYB | 相互作用展开、辅助场展开、杂化展开、IncHworm | E3 | CT-INT 与 CT-AUX 的 SIAM 版本、晶格 CT-INT 与晶格 CT-AUX 均已落地；CT-HYB 已落地并与单浴/双浴 ED 对齐；IncHworm 待补 |
-| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移）；真正的端部 regrowth reptation 与 NQS/t-VMC 待补 |
+| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移、真正的端部 regrowth reptation）；NQS/t-VMC 待补 |
 | E6 | F5/F6 新 family：DiagMC、稳态/实时 QMC | DiagMC、CDet、quantum quasi-MC、steady-state QMC | E3（行列式/图展开基础） | 各自新建顶层模块；只依赖共享叶子 |
 | E7 | 横切能力：sign-problem 机器 | Majorana、fermion bag、phaseless、PT-symmetric 基 | E3/E4 | 规则二满足后抽到 `capabilities/`；否则留在首个消费者 |
 
