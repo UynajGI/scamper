@@ -733,6 +733,27 @@ impl WaveFunction for SlaterDeterminant {
         cache.log_det[0] + cache.log_det[1]
     }
 
+    fn sign(&self, cfg: &Self::Config) -> f64 {
+        let coords = cfg.as_ref();
+        if coords.len() != DIM * self.expected_particles() {
+            return 0.0;
+        }
+        let backflow = self.active_backflow();
+        let mut sign = 1.0;
+        for block in 0..2 {
+            let (_, n_blk) = self.block_bounds(block);
+            if n_blk == 0 {
+                continue;
+            }
+            let determinant = self.block_matrix(coords, block, backflow).determinant();
+            if !determinant.is_finite() || determinant == 0.0 {
+                return 0.0;
+            }
+            sign *= determinant.signum();
+        }
+        sign
+    }
+
     fn log_grad(&self, cfg: &Self::Config, out: &mut GradBuffer) {
         let coords = cfg.as_ref();
         if coords.len() != DIM * self.expected_particles() {

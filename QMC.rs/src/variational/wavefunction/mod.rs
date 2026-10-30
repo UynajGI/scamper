@@ -284,6 +284,14 @@ pub trait WaveFunction {
     /// `ln|ψ_T(cfg)|`.
     fn log_psi(&self, cfg: &Self::Config) -> f64;
 
+    /// Sign of `ψ_T(cfg)`; nodeless ansätze return `+1`.
+    ///
+    /// Fixed-node kernels reject moves that would flip this sign, keeping
+    /// each walker inside its initial nodal pocket.
+    fn sign(&self, _cfg: &Self::Config) -> f64 {
+        1.0
+    }
+
     /// Per-particle gradient `∇_i ln|ψ_T|` **added** into `out`
     /// (flattened as `DIM * i + k`).
     ///
@@ -392,6 +400,11 @@ where
     #[inline]
     fn log_psi(&self, cfg: &Self::Config) -> f64 {
         self.left.log_psi(cfg) + self.right.log_psi(cfg)
+    }
+
+    #[inline]
+    fn sign(&self, cfg: &Self::Config) -> f64 {
+        self.left.sign(cfg) * self.right.sign(cfg)
     }
 
     #[inline]

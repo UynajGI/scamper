@@ -131,6 +131,8 @@ pub struct DmcKernel<W: WaveFunctionParams<Config = Positions>> {
     grad_scratch: GradBuffer,
     /// Fresh proposal position scratch (`3N`).
     proposal_scratch: Vec<f64>,
+    /// Moves rejected because they crossed a trial-wavefunction node.
+    node_rejections: u64,
 }
 
 impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
@@ -207,6 +209,7 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
             stats: DmcStats::default(),
             grad_scratch: GradBuffer::new(n_particles),
             proposal_scratch: vec![0.0; n_particles * DIM],
+            node_rejections: 0,
         })
     }
 
@@ -241,6 +244,13 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
     #[inline]
     pub fn population(&self) -> usize {
         self.walkers.len()
+    }
+
+    /// Moves rejected because the drift-diffusion proposal crossed a trial
+    /// node. Zero for nodeless ansätze.
+    #[inline]
+    pub fn node_rejections(&self) -> u64 {
+        self.node_rejections
     }
 
     /// The live walker configurations (driver diagnostics and correlated
@@ -284,6 +294,7 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
                 .with_phase(carlo_rs::RngPhase::Measurement)
                 .seeded();
             let n_flat = walker.cfg.as_slice().len();
+            let mut current_sign = self.wave_function.sign(&walker.cfg);
             for coordinate in 0..n_flat {
                 // Box-Muller on the walker's dedicated stream (crate
                 // practice; see `determinant::random_unit_vector`).
@@ -299,6 +310,11 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
                 Positions::from_flat(self.proposal_scratch.clone()).expect("finite proposal");
             // Green-function-ratio Metropolis (module docs formula).
             let proposal_log_psi = self.wave_function.log_psi(&proposal);
+            let proposal_sign = self.wave_function.sign(&proposal);
+            let node_crossing = current_sign * proposal_sign < 0.0;
+            if node_crossing {
+                self.node_rejections += 1;
+            }
             let mut proposal_drift = vec![0.0; n_flat];
             self.grad_scratch.clear();
             self.wave_function
@@ -328,10 +344,14 @@ impl<W: WaveFunctionParams<Config = Positions>> DmcKernel<W> {
                 ln_accept += (forward * forward - backward * backward) / (2.0 * tau);
             }
             self.stats.attempted_moves += 1;
-            if stream.random::<f64>().ln() < ln_accept && proposal_log_psi.is_finite() {
+            if !node_crossing
+                && stream.random::<f64>().ln() < ln_accept
+                && proposal_log_psi.is_finite()
+            {
                 walker.cfg = proposal;
                 walker.log_psi = proposal_log_psi;
                 walker.drift = proposal_drift;
+                current_sign = proposal_sign;
                 self.stats.accepted_moves += 1;
             }
 
