@@ -317,19 +317,24 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
 ```
 
 Observables: `SseHeisenbergEnergy`, `SseHeisenbergOrder`,
-`SseHeisenbergAcceptance`, `SseHeisenbergLoopAcceptance`,
-`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`,
-`SseHeisenbergStructureFactorZ`. The wave vector of the static structure
-factor `S(q) = (1/N) <|sum_j e^{iqj} S_j^z|^2>` is set by the optional
-`structure_factor_q` parameter (default `pi`); `z_correlation(a, b)` returns
-the equal-time `S_a^z S_b^z`. The deterministic-loop connectivity also gives
+`SseHeisenbergOrderSquared`, `SseHeisenbergAcceptance`,
+`SseHeisenbergLoopAcceptance`, `SseHeisenbergNearestNeighborZ`,
+`SseHeisenbergAbsMagnetizationZ`, `SseHeisenbergSusceptibilityZ`,
+`SseHeisenbergStructureFactorZ`. The specific heat follows from the order
+fluctuations, `C_v = (<n^2> - <n>^2 - <n>) / N`; the uniform
+susceptibility is `beta <M_z^2> / N`. The wave vector of the static
+structure factor `S(q) = (1/N) <|sum_j e^{iqj} S_j^z|^2>` is set by the
+optional `structure_factor_q` parameter (default `pi`); `z_correlation(a, b)`
+returns the equal-time `S_a^z S_b^z`; `magnetization_squared_z()` returns
+`<M_z^2>`. The deterministic-loop connectivity also gives
 the loop-improved estimator `loop_off_diagonal_average`, the slice-averaged
 transverse bond correlation `(1/2) P(i, j same loop)` in the rotated basis;
 a nearest-neighbor bipartite bond carries an extra minus sign. Validated
 against exact diagonalization for the two-site dimer and the four-site chain
-(energy, `S_i^z S_j^z`, the structure factor at `pi` and `pi/2`, and the loop
-off-diagonal bond correlation); every loop update is valid, the loop flip
-rate is 1/2, and same-seed runs are bitwise reproducible.
+(energy, `S_i^z S_j^z`, the structure factor at `pi` and `pi/2`, the specific
+heat, the uniform susceptibility, and the loop off-diagonal bond
+correlation); every loop update is valid, the loop flip rate is 1/2, and
+same-seed runs are bitwise reproducible.
 
 ## Diagrammatic self-energy (single-site Holstein)
 

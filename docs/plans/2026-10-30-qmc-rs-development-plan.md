@@ -40,7 +40,7 @@
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
 > 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
 > 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。
-> 全部 QMC 测试（166 单元 + 200 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（166 单元 + 201 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -708,7 +708,7 @@ MaxEnt/Bryan）见
 | F1 SSE（TFIM/Heisenberg） | `src/lattice/sse/`、`sse_heisenberg/` | `tests/lattice/sse.rs`、`sse_heisenberg.rs`（2/4 格点 ED） | done |
 | F1 loop / worm | directed loop 为闭合 loop；Heisenberg loop-improved off-diagonal 估计器已落地；无独立 worm | 覆盖矩阵 §5.2.6；2/4 格点 ED | partial（worm 缺） |
 | F1 晶格玻色子 / PIMC | `src/lattice/boson/` canonical 精确核；`pimc/` | `tests/lattice/boson_pimc.rs`、`pimc.rs` | partial（worldline/worm 缺；连续时间尝试已撤回） |
-| F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/{sampler,post_measurement}.rs` | Gutzwiller 2/4 格点 ED；Heisenberg `S^z` 关联/结构因子 4 格点 ED；post-measurement 4 格点 ED | done（对角测量） |
+| F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/{sampler,post_measurement}.rs` | Gutzwiller 2/4 格点 ED；Heisenberg `S^z` 关联/结构因子/比热/磁化率 4 格点 ED；post-measurement 4 格点 ED | done（对角测量） |
 | F2 自旋-玻色三 solver | `src/impurity/spin_boson/` | `tests/impurity/` 簇/占据/wormhole | done |
 | F2 CT-INT / CT-AUX | `src/impurity/fermionic/{ctint,ctaux}.rs` | ED 密度/双占据/Green | done |
 | F2 CT-HYB | `src/impurity/fermionic/cthyb.rs` | 单/双浴 ED、无限 U、同种子 | done（密度/双占据；Green 缺，阻塞见 §9.9） |
