@@ -281,3 +281,189 @@ fn nearest_neighbor_canonical_path_sampler_matches_its_kernel() {
     );
     assert!(acceptance > 0.0);
 }
+
+// ── Continuous-time worldline worm ───────────────────────────────────────
+
+use qmc_rs::lattice::boson::{BoseWormModel, BoseWormSampler};
+
+/// Worm averages with batch-means standard errors and acceptance diagnostics.
+fn worm_sample(
+    model: BoseWormModel,
+    seed: u64,
+    burn: usize,
+    samples: usize,
+    batches: usize,
+    worm: bool,
+) -> WormResult {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = BoseWormSampler::new(model, &mut rng).expect("sampler");
+    sampler.set_worm_enabled(worm, &mut rng);
+    for _ in 0..burn {
+        sampler.sweep(&mut rng);
+        if !sampler.is_closed() {
+            sampler.close_worm(&mut rng);
+        }
+    }
+    let batch = (samples / batches).max(1);
+    let mut means = Vec::with_capacity(batches);
+    for _ in 0..batches {
+        let mut density = 0.0;
+        let mut pair = 0.0;
+        let mut double = 0.0;
+        let mut energy = 0.0;
+        for _ in 0..batch {
+            sampler.sweep(&mut rng);
+            if !sampler.is_closed() {
+                sampler.close_worm(&mut rng);
+            }
+            density += sampler.density(0);
+            pair += sampler.pair(0, 1);
+            double += sampler.mean_double_occupancy();
+            energy += sampler.energy();
+        }
+        means.push([
+            density / batch as f64,
+            pair / batch as f64,
+            double / batch as f64,
+            energy / batch as f64,
+        ]);
+    }
+    let mut result = WormResult::default();
+    let count = means.len() as f64;
+    for column in 0..4 {
+        let mean = means.iter().map(|row| row[column]).sum::<f64>() / count;
+        let variance = means
+            .iter()
+            .map(|row| (row[column] - mean).powi(2))
+            .sum::<f64>()
+            / (count - 1.0).max(1.0);
+        result.means[column] = mean;
+        result.errors[column] = (variance / count).sqrt();
+    }
+    let stats = sampler.stats();
+    result.head_acceptance = stats.worm_acceptance();
+    result.base_acceptance = stats.base_acceptance();
+    result.closed_fraction = stats.close_fraction();
+    result.kinks = sampler.kink_count();
+    result.average_sign = sampler.average_sign();
+    result
+}
+
+#[derive(Default, Debug)]
+struct WormResult {
+    means: [f64; 4],
+    errors: [f64; 4],
+    head_acceptance: f64,
+    base_acceptance: f64,
+    closed_fraction: f64,
+    kinks: usize,
+    average_sign: f64,
+}
+
+/// The continuous-time worldline sector (base shifts, hopping-event birth and
+/// death, hopping-event time relocation) samples the interaction-picture
+/// expansion measure: it reproduces the exact diagonalization density, the
+/// nearest-neighbour pair occupation and the total energy of the two-site
+/// grand-canonical Bose-Hubbard model.
+#[test]
+fn worm_worldline_path_two_site_grand_canonical_matches_ed() {
+    let graph = CsrGraph::chain(2, false).expect("chain");
+    let reference = BoseHubbardModel::grand_canonical(graph.clone(), 1.0, 3.0, 0.5, 2, 2.0, 32)
+        .expect("reference");
+    let (expected_density, expected_pair, expected_energy) = exact(&reference);
+    let model = BoseWormModel::new(graph, 1.0, 3.0, 0.5, 2, 2.0).expect("worm model");
+    let result = worm_sample(model, 4_001, 2_000, 40_000, 20, false);
+    println!("two-site worldline path: {result:?}");
+    println!("ED: density {expected_density} pair {expected_pair} energy {expected_energy}");
+    assert!(
+        (result.means[0] - expected_density).abs() < 0.01,
+        "density {} +- {} vs ED {expected_density}",
+        result.means[0],
+        result.errors[0]
+    );
+    assert!(
+        (result.means[1] - expected_pair).abs() < 0.012,
+        "pair {} +- {} vs ED {expected_pair}",
+        result.means[1],
+        result.errors[1]
+    );
+    assert!(
+        (result.means[3] - expected_energy).abs() < 0.03,
+        "energy {} +- {} vs ED {expected_energy}",
+        result.means[3],
+        result.errors[3]
+    );
+    assert_eq!(result.average_sign, 1.0);
+    assert!(result.kinks > 0);
+}
+
+/// The same two-site reference with the head/tail worm phase enabled. The phase
+/// splits a kink into an `a^dag`/`a` defect pair and recombines it; with the
+/// closure-consistent extended weight of `worm.rs` it is accepted at finite rate
+/// and must leave the closed-sector distribution untouched.
+#[test]
+fn worm_head_tail_phase_two_site_grand_canonical_matches_ed() {
+    let graph = CsrGraph::chain(2, false).expect("chain");
+    let reference = BoseHubbardModel::grand_canonical(graph.clone(), 1.0, 3.0, 0.5, 2, 2.0, 32)
+        .expect("reference");
+    let (expected_density, expected_pair, expected_energy) = exact(&reference);
+    let model = BoseWormModel::new(graph, 1.0, 3.0, 0.5, 2, 2.0).expect("worm model");
+    let result = worm_sample(model, 4_001, 2_000, 40_000, 20, true);
+    println!("two-site worm phase: {result:?}");
+    println!("ED: density {expected_density} pair {expected_pair} energy {expected_energy}");
+    assert!(
+        (result.means[0] - expected_density).abs() < 0.01,
+        "density {} +- {} vs ED {expected_density}",
+        result.means[0],
+        result.errors[0]
+    );
+    assert!(
+        (result.means[1] - expected_pair).abs() < 0.012,
+        "pair {} +- {} vs ED {expected_pair}",
+        result.means[1],
+        result.errors[1]
+    );
+    assert!(
+        (result.means[3] - expected_energy).abs() < 0.03,
+        "energy {} +- {} vs ED {expected_energy}",
+        result.means[3],
+        result.errors[3]
+    );
+    assert!(result.head_acceptance > 0.0);
+    assert!(result.closed_fraction > 0.0);
+}
+
+/// Four-site chain, grand-canonical ensemble, with the worm phase enabled. This
+/// exercises multi-bond worldlines (birth/death pairs coexist on several bonds,
+/// so the `1/m_e` and `1/m_rev` death multiplicities of `try_remove_pair`
+/// differ from the two-site case in principle) against the exact diagonalization
+/// of the same truncated model.
+#[test]
+fn worm_four_site_chain_grand_canonical_matches_ed() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let reference = BoseHubbardModel::grand_canonical(graph.clone(), 1.0, 3.0, 0.5, 2, 2.0, 32)
+        .expect("reference");
+    let (expected_density, expected_pair, expected_energy) = exact(&reference);
+    let model = BoseWormModel::new(graph, 1.0, 3.0, 0.5, 2, 2.0).expect("worm model");
+    let result = worm_sample(model, 20_117, 4_000, 80_000, 20, true);
+    println!("four-site worm phase: {result:?}");
+    println!("ED: density {expected_density} pair {expected_pair} energy {expected_energy}");
+    assert!(
+        (result.means[0] - expected_density).abs() < 0.012,
+        "density {} +- {} vs ED {expected_density}",
+        result.means[0],
+        result.errors[0]
+    );
+    assert!(
+        (result.means[1] - expected_pair).abs() < 0.015,
+        "pair {} +- {} vs ED {expected_pair}",
+        result.means[1],
+        result.errors[1]
+    );
+    assert!(
+        (result.means[3] - expected_energy).abs() < 0.08,
+        "energy {} +- {} vs ED {expected_energy}",
+        result.means[3],
+        result.errors[3]
+    );
+}

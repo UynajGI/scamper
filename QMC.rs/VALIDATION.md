@@ -6,9 +6,9 @@
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 424 passed | ~70s |
+| Default (`cargo test --all-features`) | 431 passed | ~70s |
 | Ignored (`--ignored`) | 7 | ~3 min |
-| **Total** | **431** | |
+| **Total** | **438** | |
 
 ## Incremental validation (2026-10-31)
 
@@ -16,6 +16,7 @@
 |------|----------|--------|
 | Grand-canonical Bose–Hubbard, 2- and 4-site ED | `tests/lattice/boson_pimc.rs::grand_canonical_*` (density, pair, energy, kernel-path identity, adapter reproducibility) | passed |
 | Grand-canonical ergodicity | global worldline particle-number move in `BosonPimcSampler`; the number-conserving heat bath alone is not ergodic across sectors | passed |
+| Continuous-time worldline Bose–Hubbard | `tests/lattice/boson_pimc.rs::{worm_worldline_path_two_site_grand_canonical_matches_ed,worm_head_tail_phase_two_site_grand_canonical_matches_ed,worm_four_site_chain_grand_canonical_matches_ed}` | passed: `t=1, U=3, mu=0.5, N_max=2, beta=2`; 2-site density `0.8770(22)` vs `0.8748`, pair `0.6260(30)` vs `0.6234`, energy `-1.7794(62)` vs `-1.7826`; 4-site density `0.86678(18)` vs `0.86680`, energy `-4.6551(11)` vs `-4.6474`. Limitations: opposite-pair-only birth/death means non-zero circulation on cycles is unreachable (chains/trees unaffected); the head/tail phase is a reversible scaffold, not yet a decorrelating worm; no winding estimator |
 | CT-HYB impurity Green | `tests/impurity/cthyb.rs::{green_function_matches_ed,green_function_matches_ed_for_an_asymmetric_bath,exact_green_reproduces_the_documented_anchor}` | passed: full estimator (operator insertion + connected Gull Eq. 104 restricted to the disjoint pair set) vs ED, `beta=4, epsilon_d=-1, U=2, V=0.5`, eight midpoint bins; max `\|G-G_ED\| = 0.012` against a tolerance of `0.02`, 8-seed per-bin stderr `1.0e-3 … 1.7e-3` |
 | CT-HYB antisegment sector | `tests/impurity/cthyb.rs::{antisegment_sector_and_full_line_are_sampled,multi_seed_density_agrees}` | passed: antisegment insert/remove, segment insert/remove, endpoint shift and full/empty line flip are all accepted; both flavors visit the segment and the full-line zero-order states; expansion-order variance `> 0.1`; 4-seed density scatter `< 0.02`, double-occupancy scatter `< 0.01` |
 | CT-HYB density/double occupancy | `tests/impurity/cthyb.rs::{density_and_double_occupancy_match_ed,two_level_bath_matches_ed,asymmetric_single_level_bath_matches_ed,atomic_limit_matches_the_trace,infinite_u_*}` | passed |

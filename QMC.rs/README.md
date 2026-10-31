@@ -685,9 +685,37 @@ a worm. Observables: `BosonGrandEnergy`, `BosonGrandDensity`,
 `BosonGrandSlices`, `BosonGrandDeltaTau`. Validated against ED for the
 two-site and four-site grand-canonical models.
 
-Limitations: the dense kernel caps the dimension at 512, so a scalable
-worldline/worm kernel with winding estimators remains the production
-follow-up for larger lattices.
+Limitations: the dense kernel caps the dimension at 512.
+
+### Continuous-time worldline Bose–Hubbard (`BosonWorm`)
+
+`BoseWormSampler` and the `BosonWorm` adapter implement an
+interaction-picture worldline expansion on a `CsrGraph`: hopping kinks live
+at continuous imaginary times, so the cost scales with the number of kinks
+rather than the dense Hilbert-space dimension. Moves are pair birth/death,
+kink-time relocation, a grand-canonical base shift, and a head/tail
+extended ensemble. Parameters: `beta`, `t`, `U`, `mu`, `max_occupation`,
+`topology`/`L`/`pbc`. Observables: `BosonWormEnergy`, `BosonWormDensity`,
+`BosonWormParticles`, `BosonWormDoubleOccupancy`, `BosonWormAverageSign`,
+`BosonWormKinks`, and the move-acceptance columns.
+
+Validated against `BoseHubbardModel::grand_canonical` ED for
+`t=1, U=3, mu=0.5, N_max=2, beta=2`:
+
+- two-site chain: density `0.8770(22)` vs `0.8748`, pair `0.6260(30)` vs
+  `0.6234`, energy `-1.7794(62)` vs `-1.7826`;
+- four-site chain: density `0.86678(18)` vs `0.86680`, energy
+  `-4.6551(11)` vs `-4.6474`.
+
+Limitations are real and documented: the pair move creates/destroys an
+opposite pair on one bond, so configurations with non-zero circulation on a
+lattice with cycles are unreachable (chains/trees are unaffected because
+balance forces equal bond flows). The head/tail phase is a reversible
+extended-ensemble scaffold; it does not yet provide non-local
+decorrelation. Winding-number estimators and a true worm update on cyclic
+graphs remain follow-ups. Use it for closed-sector observables on
+chains/trees, not yet as a production worm for frustrated or cyclic
+lattices.
 
 ## Continuous-time impurity wormhole QMC
 
