@@ -10,6 +10,7 @@
 //! `G0(z) = 1/(z - epsilon)`. Validated against phonon-Fock ED at small `g`.
 
 use nalgebra::Complex;
+use rand::{Rng, RngExt};
 
 use super::DiagrammaticError;
 
@@ -79,6 +80,78 @@ impl HolsteinModel {
     /// Polaron tadpole `-g^2 / Omega`.
     pub fn tadpole_self_energy(&self) -> f64 {
         -self.coupling * self.coupling / self.omega
+    }
+
+    /// Rainbow DiagMC self-energy in Matsubara space. Sums the nested
+    /// rainbow diagrams to `orders` phonon lines and samples the internal
+    /// bosonic frequencies for orders above two. The crossed
+    /// (vertex-correction) diagrams are not sampled.
+    pub fn rainbow_diagmc_self_energy(
+        &self,
+        frequencies: usize,
+        orders: usize,
+        bosonic_cutoff: i64,
+        samples: usize,
+        rng: &mut impl Rng,
+    ) -> Vec<Complex<f64>> {
+        let beta = self.beta;
+        let volume = (2 * bosonic_cutoff + 1) as f64;
+        let tadpole = self.tadpole_self_energy();
+        let bosonic: Vec<(Complex<f64>, f64)> = (-bosonic_cutoff..=bosonic_cutoff)
+            .map(|m| {
+                let nu = 2.0 * m as f64 * std::f64::consts::PI / beta;
+                (
+                    Complex::new(2.0 * self.omega, 0.0)
+                        / Complex::new(-(nu * nu) - self.omega * self.omega, 0.0),
+                    nu,
+                )
+            })
+            .collect();
+        let green = |omega: Complex<f64>| Complex::new(1.0, 0.0) / (omega - self.epsilon);
+        (0..frequencies)
+            .map(|index| {
+                let omega = Complex::new(0.0, (2 * index + 1) as f64 * std::f64::consts::PI / beta);
+                let mut total = Complex::new(tadpole, 0.0);
+                for order in 1..=orders {
+                    let power = (-self.coupling * self.coupling).powi(order as i32);
+                    let sum = if order == 1 {
+                        let mut value = Complex::new(0.0, 0.0);
+                        for &(phonon, nu) in &bosonic {
+                            value += phonon * green(omega - Complex::new(0.0, nu));
+                        }
+                        value
+                    } else if order == 2 {
+                        let mut value = Complex::new(0.0, 0.0);
+                        for &(first, nu1) in &bosonic {
+                            let after_first = omega - Complex::new(0.0, nu1);
+                            for &(second, nu2) in &bosonic {
+                                value += first
+                                    * green(after_first)
+                                    * second
+                                    * green(after_first - Complex::new(0.0, nu2));
+                            }
+                        }
+                        value
+                    } else {
+                        let mut value = Complex::new(0.0, 0.0);
+                        for _ in 0..samples {
+                            let mut argument = omega;
+                            let mut weight = Complex::new(1.0, 0.0);
+                            for _ in 0..order {
+                                let position = rng.random_range(0..bosonic.len());
+                                let (phonon, nu) = bosonic[position];
+                                argument -= Complex::new(0.0, nu);
+                                weight *= phonon * green(argument);
+                            }
+                            value += weight;
+                        }
+                        value * volume.powi(order as i32) / samples as f64
+                    };
+                    total += power * sum / beta.powi(order as i32);
+                }
+                total
+            })
+            .collect()
     }
 
     /// Self-consistent Born (rainbow) self-energy on a positive fermionic

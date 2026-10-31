@@ -3,6 +3,7 @@
 
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use qmc_rs::diagrammatic::{second_order_self_energy, HolsteinModel};
+use rand::SeedableRng;
 
 type C = Complex<f64>;
 
@@ -127,4 +128,26 @@ fn self_consistent_rainbow_matches_ed_at_weak_coupling() {
     }
     // At g = 0.3 the crossed (vertex-correction) diagrams become important:
     // the SCBA real part still tracks ED, but the imaginary part changes sign.
+}
+
+#[test]
+fn rainbow_diagmc_matches_ed_at_weak_coupling() {
+    let beta = 4.0;
+    let omega = 1.0;
+    let epsilon = 0.0;
+    let coupling = 0.1;
+    let frequencies = 3;
+    let model = HolsteinModel::new(epsilon, omega, coupling, beta).expect("model");
+    let exact = exact_self_energy(epsilon, omega, coupling, beta, 20, frequencies);
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(73);
+    let diagmc = model.rainbow_diagmc_self_energy(frequencies, 3, 100, 200_000, &mut rng);
+    for index in 0..frequencies {
+        let difference = (exact[index] - diagmc[index]).norm();
+        assert!(
+            difference < 0.02,
+            "g={coupling} n={index}: ED {:?} vs rainbow DiagMC {:?} (|diff| {difference})",
+            exact[index],
+            diagmc[index]
+        );
+    }
 }
