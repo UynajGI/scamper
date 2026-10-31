@@ -95,6 +95,45 @@ impl BosonPimcSampler {
             self.path[slice] = chosen;
             self.accepted += 1;
         }
+        // The exact kernel conserves the particle number, so the local
+        // heat-bath updates alone cannot leave the initial sector. A global
+        // worldline shift is the minimal grand-canonical ergodicity move.
+        if self.model.particles().is_none() {
+            self.global_particle_move(rng);
+        }
+    }
+
+    fn path_weight(&self, path: &[usize]) -> f64 {
+        let slices = path.len();
+        let mut weight = 1.0;
+        for slice in 0..slices {
+            weight *= self.model.kernel(path[slice], path[(slice + 1) % slices]);
+        }
+        weight
+    }
+
+    fn global_particle_move(&mut self, rng: &mut impl Rng) {
+        let sites = self.model.graph().site_count();
+        let delta = if rng.random::<bool>() { 1 } else { -1 };
+        let site = rng.random_range(0..sites);
+        let mut candidate = Vec::with_capacity(self.path.len());
+        for &state in &self.path {
+            match self.model.shift_particle(state, site, delta) {
+                Some(shifted) => candidate.push(shifted),
+                None => return,
+            }
+        }
+        let current_weight = self.path_weight(&self.path);
+        if current_weight <= 0.0 {
+            return;
+        }
+        let candidate_weight = self.path_weight(&candidate);
+        self.attempted += 1;
+        let ratio = candidate_weight / current_weight;
+        if ratio >= 1.0 || rng.random::<f64>() < ratio {
+            self.path = candidate;
+            self.accepted += 1;
+        }
     }
 
     /// Time-slice-averaged occupation of one site.

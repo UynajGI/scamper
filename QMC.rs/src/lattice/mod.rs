@@ -27,7 +27,7 @@ pub mod tfim_ct;
 pub mod updates;
 pub mod vertex;
 
-pub use boson::{BoseHubbardModel, BosonPimc, BosonPimcSampler};
+pub use boson::{BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
 pub use error::LatticeQmcError;
 pub use gutzwiller::{GutzwillerHubbard, GutzwillerHubbardModel, GutzwillerHubbardSampler};
