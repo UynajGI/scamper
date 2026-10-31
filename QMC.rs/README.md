@@ -454,11 +454,24 @@ let correlation = post
     .expect("matching samples");
 ```
 
-Validated against exact diagonalization for the four-site Heisenberg chain
-(outcome probability and conditional correlation). Limitation: only
-measurements diagonal in the `S^z` basis; non-diagonal measurements require
-the generalized post-measurement SSE (Baweja, Luitz & Garratt 2025) and a
-measurement-modified operator string.
+The same diagonal ensemble can be sampled directly with
+`FrozenPostMeasurementHeisenberg`. The measured trace spins are frozen and
+the deterministic-loop update rejects flips that would change them
+(Baweja, Luitz & Garratt 2025, Fig. 15), avoiding the post-selection loss
+of the reweighting estimator:
+
+```rust
+let mut frozen =
+    FrozenPostMeasurementHeisenberg::new(model, vec![(0, 1), (1, -1)], &mut rng)?;
+let correlation = frozen.conditioned_correlation(2, 3, 2_000, 40_000, &mut rng)?;
+```
+
+Both estimators are validated against exact diagonalization for the
+four-site Heisenberg chain; the frozen sampler also agrees with the
+reweighting estimator and keeps the measured trace spins fixed. Limitation:
+only measurements diagonal in the `S^z` basis; non-diagonal measurements
+require the generalized post-measurement SSE (Baweja, Luitz & Garratt 2025)
+and its sign treatment.
 
 ## Gutzwiller VMC for the half-filled Hubbard model
 

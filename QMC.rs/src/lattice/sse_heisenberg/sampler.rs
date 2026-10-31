@@ -38,6 +38,8 @@ pub struct SseHeisenbergSampler {
     /// Spin at each time slice (`slices` rows); slice 0 is the trace state.
     spins: Vec<Vec<i8>>,
     initial: Vec<i8>,
+    /// Sites whose trace state is fixed by a diagonal measurement.
+    frozen: Vec<(usize, i8)>,
     diagonal_proposed: u64,
     diagonal_accepted: u64,
     loop_proposed: u64,
@@ -60,6 +62,7 @@ impl SseHeisenbergSampler {
             model,
             spins,
             initial,
+            frozen: Vec::new(),
             diagonal_proposed: 0,
             diagonal_accepted: 0,
             loop_proposed: 0,
@@ -76,9 +79,68 @@ impl SseHeisenbergSampler {
         Ok(sampler)
     }
 
+    /// Initialize with a fixed trace state on the measured sites.
+    ///
+    /// This is the diagonal-projector post-measurement ensemble
+    /// `P_m e^{-beta H} P_m`: the frozen sites are the measured sites at the
+    /// `tau = 0` trace slice, while all other sites keep their thermal
+    /// fluctuations. The deterministic-loop update rejects any loop flip
+    /// that would change a frozen trace spin (the freezing construction of
+    /// Baweja, Luitz & Garratt 2025, Fig. 15).
+    pub fn with_frozen(
+        model: SseHeisenbergModel,
+        frozen: Vec<(usize, i8)>,
+        rng: &mut impl Rng,
+    ) -> Result<Self, LatticeQmcError> {
+        let sites = model.sites();
+        let mut seen = vec![false; sites];
+        for &(site, outcome) in &frozen {
+            if site >= sites {
+                return Err(LatticeQmcError::parameter(
+                    "frozen",
+                    "site is outside the lattice",
+                ));
+            }
+            if seen[site] {
+                return Err(LatticeQmcError::parameter(
+                    "frozen",
+                    "a site is frozen more than once",
+                ));
+            }
+            if outcome != 1 && outcome != -1 {
+                return Err(LatticeQmcError::parameter(
+                    "frozen",
+                    "outcome must be +1 or -1",
+                ));
+            }
+            seen[site] = true;
+        }
+        let mut sampler = Self::new(model, rng)?;
+        for &(site, outcome) in &frozen {
+            sampler.initial[site] = outcome;
+        }
+        let initial = sampler.initial.clone();
+        for spins in &mut sampler.spins {
+            spins.copy_from_slice(&initial);
+        }
+        sampler.frozen = frozen;
+        if !sampler.recompute_spins() {
+            return Err(LatticeQmcError::parameter(
+                "frozen",
+                "the frozen trace state is inconsistent",
+            ));
+        }
+        Ok(sampler)
+    }
+
     /// Model parameters.
     pub const fn model(&self) -> &SseHeisenbergModel {
         &self.model
+    }
+
+    /// Frozen trace-state sites and outcomes.
+    pub fn frozen(&self) -> &[(usize, i8)] {
+        &self.frozen
     }
 
     /// Expansion order `n` (non-null operators).
@@ -319,6 +381,14 @@ impl SseHeisenbergSampler {
                     new_spins[slot][site] = -new_spins[slot][site];
                 }
             }
+        }
+        if self
+            .frozen
+            .iter()
+            .any(|&(site, outcome)| new_spins[0][site] != outcome)
+        {
+            self.loop_proposed += 1;
+            return;
         }
         let mut new_operators = self.operators.clone();
         for slot in 0..slices {

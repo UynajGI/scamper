@@ -14,5 +14,5 @@ pub mod sampler;
 
 pub use mc::SseHeisenberg;
 pub use model::SseHeisenbergModel;
-pub use post_measurement::PostMeasurementHeisenberg;
+pub use post_measurement::{FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg};
 pub use sampler::SseHeisenbergSampler;

@@ -152,3 +152,114 @@ impl PostMeasurementHeisenberg {
             .all(|&(site, outcome)| self.sampler.spin_at(self.slice, site) == outcome)
     }
 }
+
+/// Directly sampled diagonal post-measurement ensemble.
+///
+/// Instead of filtering thermal configurations, the measured trace spins are
+/// frozen and the deterministic-loop update rejects flips that would change
+/// them (Baweja, Luitz & Garratt 2025, Fig. 15). The measurement slice is the
+/// `tau = 0` trace slice; imaginary-time translation invariance makes this
+/// equivalent to measuring at any other slice.
+#[derive(Debug, Clone)]
+pub struct FrozenPostMeasurementHeisenberg {
+    sampler: SseHeisenbergSampler,
+    measured: Vec<(usize, i8)>,
+}
+
+impl FrozenPostMeasurementHeisenberg {
+    /// Freeze the measured `S^z` outcomes at the trace slice.
+    pub fn new(
+        model: SseHeisenbergModel,
+        measured: Vec<(usize, i8)>,
+        rng: &mut impl Rng,
+    ) -> Result<Self, LatticeQmcError> {
+        if measured.is_empty() {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                "at least one site must be measured",
+            ));
+        }
+        let sampler = SseHeisenbergSampler::with_frozen(model, measured.clone(), rng)?;
+        Ok(Self { sampler, measured })
+    }
+
+    /// Underlying frozen-loop sampler.
+    pub const fn sampler(&self) -> &SseHeisenbergSampler {
+        &self.sampler
+    }
+
+    /// Measured sites and frozen outcomes.
+    pub fn measured(&self) -> &[(usize, i8)] {
+        &self.measured
+    }
+
+    /// Conditional `S_a^z S_b^z` at the measurement slice.
+    pub fn conditioned_correlation(
+        &mut self,
+        site_a: usize,
+        site_b: usize,
+        burn_in: usize,
+        samples: usize,
+        rng: &mut impl Rng,
+    ) -> Result<f64, LatticeQmcError> {
+        let sites = self.sampler.model().sites();
+        if site_a >= sites || site_b >= sites {
+            return Err(LatticeQmcError::parameter(
+                "sites",
+                "correlation sites are outside the lattice",
+            ));
+        }
+        if self
+            .measured
+            .iter()
+            .any(|&(site, _)| site == site_a || site == site_b)
+        {
+            return Err(LatticeQmcError::parameter(
+                "sites",
+                "correlation sites must not be measured",
+            ));
+        }
+        for _ in 0..burn_in {
+            self.sampler.sweep(rng);
+        }
+        let mut sum = 0.0;
+        for _ in 0..samples {
+            self.sampler.sweep(rng);
+            sum +=
+                f64::from(self.sampler.spin_at(0, site_a) * self.sampler.spin_at(0, site_b)) / 4.0;
+        }
+        Ok(sum / samples as f64)
+    }
+
+    /// Conditional `S_a^z` at the measurement slice.
+    pub fn conditioned_magnetization(
+        &mut self,
+        site: usize,
+        burn_in: usize,
+        samples: usize,
+        rng: &mut impl Rng,
+    ) -> Result<f64, LatticeQmcError> {
+        let sites = self.sampler.model().sites();
+        if site >= sites {
+            return Err(LatticeQmcError::parameter(
+                "site",
+                "site is outside the lattice",
+            ));
+        }
+        if self.measured.iter().any(|&(measured, _)| measured == site) {
+            return Err(LatticeQmcError::parameter(
+                "site",
+                "the magnetization site must not be measured",
+            ));
+        }
+        for _ in 0..burn_in {
+            self.sampler.sweep(rng);
+        }
+        let mut sum = 0.0;
+        for _ in 0..samples {
+            self.sampler.sweep(rng);
+            sum += f64::from(self.sampler.spin_at(0, site)) / 2.0;
+        }
+        Ok(sum / samples as f64)
+    }
+}

@@ -20,10 +20,10 @@ pub use crate::fermion::{
 pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
     BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BuiltinObservable, CtTfim,
-    CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GutzwillerHubbard, LatticeObservable,
-    LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim, PimcTfimModel,
-    PostMeasurementHeisenberg, RbmTfim, RbmTfimModel, RbmTfimSampler, SiteCoupling,
-    SpinLatticeModel, SpinModelBuilder, SpinSpace, SseHeisenberg, SseTfim, TvmcTfim,
+    CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, FrozenPostMeasurementHeisenberg,
+    GutzwillerHubbard, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError,
+    PimcTfim, PimcTfimModel, PostMeasurementHeisenberg, RbmTfim, RbmTfimModel, RbmTfimSampler,
+    SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace, SseHeisenberg, SseTfim, TvmcTfim,
     TvmcTfimSampler,
 };
 

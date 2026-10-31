@@ -4,7 +4,8 @@ use carlo_rs::{Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::graph::{CsrGraph, EdgeSpec};
 use qmc_rs::lattice::{
-    PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel, SseHeisenbergSampler,
+    FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel,
+    SseHeisenbergSampler,
 };
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -420,6 +421,62 @@ fn post_measurement_conditioning_matches_ed() {
         (correlation - expected_correlation).abs() < 0.03,
         "conditional correlation {correlation} vs ED {expected_correlation}"
     );
+}
+
+#[test]
+fn frozen_post_measurement_matches_ed_and_rejection() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+    let measured = [(0, 1), (1, -1)];
+    let (expected_correlation, _) = exact_post_measurement(&model, &measured, 2, 3);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(53);
+    let mut frozen =
+        FrozenPostMeasurementHeisenberg::new(model.clone(), measured.to_vec(), &mut rng)
+            .expect("frozen post-measurement");
+    let correlation = frozen
+        .conditioned_correlation(2, 3, 2_000, 40_000, &mut rng)
+        .expect("correlation");
+    assert!(
+        (correlation - expected_correlation).abs() < 0.03,
+        "frozen correlation {correlation} vs ED {expected_correlation}"
+    );
+    for &(site, outcome) in &measured {
+        assert_eq!(
+            frozen.sampler().spin_at(0, site),
+            outcome,
+            "frozen trace spin at site {site} moved"
+        );
+    }
+    let mut rejection = PostMeasurementHeisenberg::new(model, 42, measured.to_vec(), &mut rng)
+        .expect("rejection post-measurement");
+    let rejection_correlation = rejection
+        .conditioned_correlation(2, 3, 100, 40_000, &mut rng)
+        .expect("rejection correlation")
+        .expect("matching samples");
+    assert!(
+        (correlation - rejection_correlation).abs() < 0.04,
+        "frozen {correlation} vs rejection {rejection_correlation}"
+    );
+}
+
+#[test]
+fn frozen_post_measurement_rejects_invalid_input() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 16).expect("model");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(59);
+    assert!(FrozenPostMeasurementHeisenberg::new(model.clone(), vec![], &mut rng).is_err());
+    assert!(FrozenPostMeasurementHeisenberg::new(model.clone(), vec![(9, 1)], &mut rng).is_err());
+    assert!(
+        FrozenPostMeasurementHeisenberg::new(model.clone(), vec![(0, 1), (0, -1)], &mut rng)
+            .is_err()
+    );
+    assert!(FrozenPostMeasurementHeisenberg::new(model.clone(), vec![(0, 0)], &mut rng).is_err());
+    let mut frozen = FrozenPostMeasurementHeisenberg::new(model, vec![(0, 1)], &mut rng)
+        .expect("frozen post-measurement");
+    assert!(frozen
+        .conditioned_correlation(0, 1, 0, 1, &mut rng)
+        .is_err());
+    assert!(frozen.conditioned_magnetization(0, 0, 1, &mut rng).is_err());
 }
 
 #[test]

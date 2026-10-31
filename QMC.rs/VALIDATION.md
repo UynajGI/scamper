@@ -6,9 +6,9 @@
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 409 passed | ~70s |
+| Default (`cargo test --all-features`) | 411 passed | ~70s |
 | Ignored (`--ignored`) | 8 | ~3 min |
-| **Total** | **417** | |
+| **Total** | **419** | |
 
 ## Incremental validation (2026-10-31)
 
@@ -19,6 +19,7 @@
 | CT-HYB impurity Green | `tests/impurity/cthyb.rs::cthyb_green_is_negative_and_tracks_ed_within_the_documented_gap` | **partial**: segment-only estimator (Gull Eq. 104 + empty-interval Schur complement) has the correct sign and ~0.11 absolute gap vs ED; ALPS antisegment representation pending, test ignored |
 | CT-HYB density/double occupancy | `tests/impurity/cthyb.rs::{density_and_double_occupancy_match_ed,two_level_bath_matches_ed,atomic_limit_matches_the_trace,infinite_u_*}` | passed |
 | Holstein `g^4` rainbow + crossed self-energy | `tests/diagrammatic/second_order.rs::fourth_order_rainbow_and_crossed_improve_the_real_part` (phonon-Fock ED, `g = 0.3, 0.4`, norm error `< 0.05`; real part improves over the second-order truncation) | passed |
+| Frozen post-measurement SSE | `tests/lattice/sse_heisenberg.rs::{frozen_post_measurement_matches_ed_and_rejection,frozen_post_measurement_rejects_invalid_input}` (conditional `S_a^z S_b^z` matches ED and the reweighting estimator; measured trace spins stay fixed) | passed |
 
 ## Completed tasks (pre-2026-10-31)
 

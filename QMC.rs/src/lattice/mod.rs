@@ -48,7 +48,8 @@ pub use pimc::{PimcObservables, PimcTfim, PimcTfimModel};
 pub use scattering::{ScatteringChoice, ScatteringDiagnostics, ScatteringPolicy, ScatteringTable};
 pub use sse::{SseTfim, SseTfimModel, SseTfimSampler};
 pub use sse_heisenberg::{
-    PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel, SseHeisenbergSampler,
+    FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel,
+    SseHeisenbergSampler,
 };
 pub use tfim_ct::{CtTfim, CtTfimSampler};
 pub use updates::{ContinuousLatticeEngine, LatticeUpdateStats};
