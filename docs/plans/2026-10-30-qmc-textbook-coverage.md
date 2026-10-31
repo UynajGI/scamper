@@ -79,7 +79,7 @@
 | 10.3 | Stochastic reconfiguration | F4 | `variational/optimizer/sr.rs` | done | 变分极小 | — |
 | 10.4 | GFMC/DMC/重要性采样 | F4 | DMC 含分支/forward walking | partial | 谐振子/ED | P1 |
 | 10.5 | 测量/forward walking | F4 | DMC pure estimator | done | 解析 | — |
-| 10.6 | 激发态 | F4 | — | missing | 谐振子 | P2 |
+| 10.6 | 激发态 | F4 | `OddHarmonicTrap` + fixed-node DMC | partial（对称投影） | 谐振子 5ω/2 | — |
 | 11.1 | 符号问题 | F3/F4 | 测量/固定节点 | partial | ED | P1 |
 | 11.2 | Fixed-node | F4 | DMC fixed-node | done | 两费米子谐振阱 | — |
 | 11.3 | Constrained-path | F3/F4 | — | missing | 小 Hubbard ED | P1 |

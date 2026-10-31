@@ -1085,9 +1085,15 @@ What exists (layer L3, diffusion Monte Carlo):
   mismatched snapshots and invalid constructor inputs. Fixed-node DMC
   reproduces the exact two-spinless-fermion harmonic-trap energy
   `1s + 2p = 4ω` from the signed determinant, with node crossings rejected.
-- Validated domain: nodeless (bosonic) trial states and the fixed-node
-  two-fermion trap anchor. The systematic fixed-node error for approximate
-  multi-fermion nodal surfaces is not characterized yet.
+- Symmetry-projected excited states: `OddHarmonicTrap`
+  (`psi = x exp(-alpha |r|^2)`, `alpha = omega/2`) is the exact first
+  excited state along `x` of the 3D harmonic trap. Fixed-node DMC in its
+  nodal pocket reproduces `5 omega / 2` with zero variance and rejects
+  node-crossing moves.
+- Validated domain: nodeless (bosonic) trial states, the fixed-node
+  two-fermion trap anchor, and the symmetry-projected first excited trap
+  state. The systematic fixed-node error for approximate multi-fermion
+  nodal surfaces is not characterized yet.
 
 What exists (layer L4, path-integral ground state):
 

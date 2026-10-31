@@ -40,7 +40,7 @@
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
 > 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
 > 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。
-> 全部 QMC 测试（166 单元 + 193 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（166 单元 + 195 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -101,7 +101,7 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 | F1 | 晶格 worldline / path-integral | 连续时间 directed loop、连续时间 TFIM worldline、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + CT TFIM worldline + PIMC/Wolff + TFIM/Heisenberg SSE + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；worm、lattice boson worldline 与大体系核待补 |
 | F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB + 无限 U 约束段） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数、ED 验证的 CT-HYB 与无限 U 约束段；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX + 约束路径 AFQMC（Carlo adapter、2/4/6 格点半满 ED）已落地；determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
-| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC（Carlo adapter）；晶格 Gutzwiller VMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
+| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC（Carlo adapter）；晶格 Gutzwiller VMC；对称投影第一激发态 DMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
 | F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 部分实现（tadpole + sunset、SCBA rainbow、频率空间 rainbow DiagMC；quantum quasi-MC Halton 路径积分） | `diagrammatic/` family 已建立；crossed 图/CDet 待补 |
 | F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态；Heisenberg SSE 对角测量的 post-measurement 条件化） | 新 family `steady/`；Keldysh CT-QMC 与非对角 post-measurement 待补 |
@@ -720,7 +720,7 @@ MaxEnt/Bryan）见
 | F4 VMC/DMC/fixed-node/GFMC/PIGS/reptation | `src/variational/` | `tests/variational/`（解析/ED/方差） | done/partial（GFMC 为核心，完整 GFMC 待补） |
 | F4 NQS / t-VMC | `src/lattice/nqs/`（RBM、SR、复 RBM、adapter） | 2/4 格点 ED；2 格点淬火；轨迹平均 | done（更大体系/更高阶积分待补） |
 | F4 Gutzwiller / correlated sampling | `lattice/gutzwiller/`、`variational/estimators/correlated.rs` | 2/4 格点半满 ED；谐振子方差比 | done |
-| F4 激发态 | — | — | missing |
+| F4 激发态 | `variational/wavefunction/odd.rs`（`OddHarmonicTrap`） | 固定节点 DMC，谐振子 `5ω/2` | partial（对称投影第一激发态） |
 | F5 图展开种子 | `src/diagrammatic/holstein.rs`（tadpole+sunset、SCBA） | 声子 Fock ED（固定阶/弱耦合 SCBA） | partial |
 | F5 quantum quasi-MC | `src/diagrammatic/quasi_mc.rs` | 解析 Gaussian、2-bead 稠密网格、伪随机对照 | done |
 | F5 全阶 DiagMC / CDet | `diagrammatic/holstein.rs::rainbow_diagmc_self_energy` | 声子 Fock ED，g=0.1，误差 <0.02 | partial（rainbow 频率空间；g=0.3 的 g⁴ 余项为实部主导，简单 nested/crossed 候选均为纯虚，完整 crossed 图集待推导；CDet 缺） |
