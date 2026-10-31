@@ -3,6 +3,7 @@
 use carlo_rs::{Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::graph::{CsrGraph, EdgeSpec};
+use qmc_rs::lattice::sse_heisenberg::{BondOutcome, NonDiagonalPostMeasurementHeisenberg};
 use qmc_rs::lattice::{
     FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel,
     SseHeisenbergSampler,
@@ -542,4 +543,302 @@ fn loop_off_diagonal_chain_matches_ed() {
         (measured - expected).abs() < 0.06,
         "loop off-diagonal {measured} vs ED {expected} (energy {energy}, z {z_correlation})"
     );
+}
+
+// ── Non-diagonal post-measurement SSE (Baweja, Luitz & Garratt 2025) ─────
+
+/// Dense `S_a . S_b` for a spin-1/2 chain of `sites` sites.
+fn spin_dot(sites: usize, site_a: usize, site_b: usize) -> DMatrix<f64> {
+    let dimension = 1 << sites;
+    let mut operator = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        let first = spin_of(basis, site_a) as f64 * 0.5;
+        let second = spin_of(basis, site_b) as f64 * 0.5;
+        operator[(basis, basis)] += first * second;
+        if first != second {
+            let flipped = basis ^ (1 << site_a) ^ (1 << site_b);
+            operator[(flipped, basis)] += 0.5;
+        }
+    }
+    operator
+}
+
+/// Dense `S_a^z S_b^z`.
+fn spin_z_product(sites: usize, site_a: usize, site_b: usize) -> DMatrix<f64> {
+    let dimension = 1 << sites;
+    let mut operator = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        operator[(basis, basis)] =
+            spin_of(basis, site_a) as f64 * spin_of(basis, site_b) as f64 / 4.0;
+    }
+    operator
+}
+
+/// Exact post-measurement densities for singlets on `bonds`:
+/// `rho^0 ∝ P^0 e^{-beta H} P^0` with `P^0 = prod_bonds (1/4 - S_j . S_k)`
+/// (Baweja Eqs. (7), (9), (18)).
+///
+/// Returns `(<S_a . S_b>^0, <S_a^z S_b^z>^0, Tr P^0 e^{-beta H} P^0)`.
+fn exact_projected(
+    model: &SseHeisenbergModel,
+    bonds: &[(usize, usize)],
+    site_a: usize,
+    site_b: usize,
+) -> (f64, f64, f64) {
+    let sites = model.sites();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in model.graph().edges() {
+            let source = spin_of(basis, edge.source) as f64 * 0.5;
+            let target = spin_of(basis, edge.target) as f64 * 0.5;
+            hamiltonian[(basis, basis)] += model.coupling() * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += model.coupling() * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let mut projector = DMatrix::<f64>::identity(dimension, dimension);
+    for &(source, target) in bonds {
+        let mut singlet = DMatrix::<f64>::identity(dimension, dimension) * 0.25;
+        singlet -= spin_dot(sites, source, target);
+        projector *= singlet;
+    }
+    // `P e^{-beta H} P = L L^T` with `L = P V exp(-beta E / 2)`.
+    let mut root = projector * eigen.eigenvectors.clone();
+    for column in 0..dimension {
+        let factor = (-model.beta() * eigen.eigenvalues[column] / 2.0).exp();
+        for row in 0..dimension {
+            root[(row, column)] *= factor;
+        }
+    }
+    let density = &root * root.transpose();
+    let weight = density.trace();
+    let dot = (&density * spin_dot(sites, site_a, site_b)).trace() / weight;
+    let z_product = (&density * spin_z_product(sites, site_a, site_b)).trace() / weight;
+    (dot, z_product, weight)
+}
+
+fn run_non_diagonal(
+    model: SseHeisenbergModel,
+    bonds: Vec<((usize, usize), BondOutcome)>,
+    seed: u64,
+    burn_in: usize,
+    samples: usize,
+    probe: (usize, usize),
+) -> (f64, f64, f64, f64, f64) {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler =
+        NonDiagonalPostMeasurementHeisenberg::new(model, bonds, &mut rng).expect("sampler");
+    let correlation = sampler
+        .conditioned_correlation(probe.0, probe.1, burn_in, samples, &mut rng)
+        .expect("correlation");
+    let dot = 3.0 * correlation;
+    (
+        correlation,
+        dot,
+        sampler.average_sign(),
+        sampler.loop_acceptance(),
+        sampler.loop_flip_rate(),
+    )
+}
+
+#[test]
+fn non_diagonal_post_measurement_singlet_matches_ed() {
+    // Baweja Sec. III C: a singlet outcome on a nearest-neighbour bond is
+    // sign free; the operator string is P_c H P_b with P^0 = (O_1^0 + O_2^0)/2
+    // in the sublattice-rotated basis.
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+    let bonds = [((0, 1), BondOutcome::Singlet)];
+    let (expected_dot, expected_z, weight) = exact_projected(&model, &[(0, 1)], 2, 3);
+    // The exact post-measurement state keeps the weak SU(2) symmetry, so the
+    // ED values themselves must satisfy <S.S> = 3 <S^z S^z>.
+    assert!(
+        (expected_dot - 3.0 * expected_z).abs() < 1e-10,
+        "ED violates SU(2): {expected_dot} vs 3 * {expected_z}"
+    );
+    let (z_product, dot, sign, loop_acceptance, flip_rate) =
+        run_non_diagonal(model.clone(), bonds.to_vec(), 71, 2_000, 40_000, (2, 3));
+    // Independent chain for the single-site magnetization, which vanishes by
+    // the SU(2) symmetry of the post-measurement state and therefore probes
+    // ergodicity over the global spin orientation.
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(97);
+    let mut sampler = NonDiagonalPostMeasurementHeisenberg::new(model, bonds.to_vec(), &mut rng)
+        .expect("sampler");
+    let magnetization = sampler
+        .conditioned_magnetization(2, 2_000, 40_000, &mut rng)
+        .expect("magnetization");
+    println!(
+        "4-site singlet: <Sz2 Sz3> = {z_product:.5} (ED {expected_z:.5}), \
+         <S2.S3> = {dot:.5} (ED {expected_dot:.5}), <Sz2> = {magnetization:.5}, \
+         weight {weight:.5}, sign {sign}, loop acceptance {loop_acceptance}, \
+         flip rate {flip_rate}"
+    );
+    assert!(
+        magnetization.abs() < 0.01,
+        "conditional <Sz2> {magnetization} must vanish"
+    );
+    assert!(
+        (z_product - expected_z).abs() < 0.01,
+        "conditional <Sz2 Sz3> {z_product} vs ED {expected_z}"
+    );
+    assert!(
+        (dot - expected_dot).abs() < 0.03,
+        "conditional <S2.S3> {dot} vs ED {expected_dot}"
+    );
+    assert_eq!(
+        sign, 1.0,
+        "the nearest-neighbour singlet class is sign free"
+    );
+    assert!(
+        loop_acceptance > 0.99,
+        "loop updates must be valid, got {loop_acceptance}"
+    );
+    assert!(
+        (0.3..0.7).contains(&flip_rate),
+        "loop flip rate should be near 1/2, got {flip_rate}"
+    );
+}
+
+#[test]
+fn non_diagonal_post_measurement_creates_a_nonlocal_singlet() {
+    // Fig. 5/6 of Baweja: singlets on every other bond of a chain leave two
+    // spins that must form a nonlocal singlet, <S_a . S_b>^0 -> -3/4.
+    let graph = CsrGraph::chain(6, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 8.0, 256).expect("model");
+    let bonds = [
+        ((0, 1), BondOutcome::Singlet),
+        ((2, 3), BondOutcome::Singlet),
+    ];
+    let (expected_dot, expected_z, _) = exact_projected(&model, &[(0, 1), (2, 3)], 4, 5);
+    let (z_product, dot, sign, loop_acceptance, _) =
+        run_non_diagonal(model, bonds.to_vec(), 73, 4_000, 40_000, (4, 5));
+    println!(
+        "6-site singlets: <Sz4 Sz5> = {z_product:.5} (ED {expected_z:.5}), \
+         <S4.S5> = {dot:.5} (ED {expected_dot:.5}), sign {sign}, \
+         loop acceptance {loop_acceptance}"
+    );
+    assert!(
+        (z_product - expected_z).abs() < 0.01,
+        "conditional <Sz4 Sz5> {z_product} vs ED {expected_z}"
+    );
+    assert!(
+        (dot - expected_dot).abs() < 0.04,
+        "conditional <S4.S5> {dot} vs ED {expected_dot}"
+    );
+    assert!(
+        dot < -0.6,
+        "the unmeasured pair must approach a nonlocal singlet, got {dot}"
+    );
+    assert_eq!(
+        sign, 1.0,
+        "the nearest-neighbour singlet class is sign free"
+    );
+    assert!(
+        loop_acceptance > 0.99,
+        "loop updates must be valid, got {loop_acceptance}"
+    );
+}
+
+#[test]
+fn non_diagonal_post_measurement_keeps_singlet_pairs_antiparallel() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
+    let bonds = [((0, 1), BondOutcome::Singlet)];
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(79);
+    let mut sampler = NonDiagonalPostMeasurementHeisenberg::new(model, bonds.to_vec(), &mut rng)
+        .expect("sampler");
+    for _ in 0..500 {
+        sampler.sweep(&mut rng);
+        assert_ne!(
+            sampler.measurement_slice_spin(0),
+            sampler.measurement_slice_spin(1),
+            "the singlet projector annihilates the parallel measured pair"
+        );
+    }
+    assert_eq!(
+        sampler.measured_bonds(),
+        bonds.map(|(bond, _)| (bond, BondOutcome::Singlet))
+    );
+}
+
+#[test]
+fn non_diagonal_post_measurement_is_reproducible() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 96).expect("model");
+    let bonds = vec![((0, 1), BondOutcome::Singlet)];
+    let (first, ..) = run_non_diagonal(model.clone(), bonds.clone(), 83, 500, 5_000, (2, 3));
+    let (second, ..) = run_non_diagonal(model, bonds, 83, 500, 5_000, (2, 3));
+    assert_eq!(
+        first.to_bits(),
+        second.to_bits(),
+        "same seed must reproduce the post-measurement correlation"
+    );
+}
+
+#[test]
+fn non_diagonal_post_measurement_rejects_invalid_input() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 32).expect("model");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(89);
+    let build = |bonds: Vec<((usize, usize), BondOutcome)>, rng: &mut Xoshiro256PlusPlus| {
+        NonDiagonalPostMeasurementHeisenberg::new(model.clone(), bonds, rng)
+    };
+    assert!(build(vec![], &mut rng).is_err());
+    assert!(build(vec![((0, 9), BondOutcome::Singlet)], &mut rng).is_err());
+    assert!(build(vec![((1, 1), BondOutcome::Singlet)], &mut rng).is_err());
+    // (0, 2) is not a nearest-neighbour bond of the chain.
+    assert!(build(vec![((0, 2), BondOutcome::Singlet)], &mut rng).is_err());
+    // Overlapping measured bonds.
+    assert!(build(
+        vec![
+            ((0, 1), BondOutcome::Singlet),
+            ((1, 2), BondOutcome::Singlet)
+        ],
+        &mut rng
+    )
+    .is_err());
+    // Triplet outcomes are not implemented.
+    assert!(build(vec![((1, 3), BondOutcome::Triplet)], &mut rng).is_err());
+
+    let mut sampler = build(vec![((0, 1), BondOutcome::Singlet)], &mut rng).expect("sampler");
+    assert!(sampler
+        .conditioned_correlation(0, 1, 1, 1, &mut rng)
+        .is_err());
+    assert!(sampler
+        .conditioned_correlation(2, 9, 1, 1, &mut rng)
+        .is_err());
+    assert!(sampler
+        .conditioned_correlation(2, 2, 1, 1, &mut rng)
+        .is_err());
+    assert!(sampler
+        .conditioned_magnetization(0, 1, 1, &mut rng)
+        .is_err());
+}
+
+#[test]
+fn non_diagonal_post_measurement_is_consistent_across_seeds() {
+    // Independent seeds must agree with ED inside the statistical error
+    // (measured scatter over five 40_000-sample runs: stderr 5e-4 on
+    // <S^z S^z>, i.e. 1.5e-3 on <S . S>, so 0.02 is a >10 sigma window).
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+    let bonds = vec![((0, 1), BondOutcome::Singlet)];
+    let (expected_dot, expected_z, _) = exact_projected(&model, &[(0, 1)], 2, 3);
+    for seed in [101u64, 103, 107] {
+        let (z_product, dot, sign, ..) =
+            run_non_diagonal(model.clone(), bonds.clone(), seed, 2_000, 20_000, (2, 3));
+        assert!(
+            (z_product - expected_z).abs() < 0.005,
+            "seed {seed}: <Sz Sz> {z_product} vs ED {expected_z}"
+        );
+        assert!(
+            (dot - expected_dot).abs() < 0.02,
+            "seed {seed}: <S.S> {dot} vs ED {expected_dot}"
+        );
+        assert_eq!(sign, 1.0, "seed {seed}: sign must be +1");
+    }
 }
