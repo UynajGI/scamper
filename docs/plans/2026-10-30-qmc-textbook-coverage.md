@@ -53,7 +53,7 @@
 | 6.6 | 玻色系统 | F1 | canonical boson | partial | ED | P1 |
 | 7.1 | HS 变换/行列式/G0 | F3 | DQMC/Hubbard | done | ED | — |
 | 7.2 | 有限温行列式算法 | F3 | DQMC | done | ED | — |
-| 7.2.4 | 测量 | F3 | 密度/双占据/Green | partial | ED | P1 |
+| 7.2.4 | 测量 | F3 | 密度/双占据/Hirsch 能量/等时 Green 探针 | done | ED | — |
 | 7.3 | Hirsch–Fye | F3 | DQMC 离散 HS | done | ED | — |
 | 7.4 | 矩阵乘积稳定化 | F3 | QR 重正交的最终乘积（interval Q/R 缓存待补） | done | 大 β ED | — |
 | — | AFQMC（约束路径，现代扩展） | F3 | `fermion::afqmc` 半满 Hubbard；mixed density/double（double 有 trial bias） | done | 2/4/6 格点 ED | — |

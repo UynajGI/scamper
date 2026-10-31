@@ -316,17 +316,20 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
     .run_one::<SseHeisenberg>(&params);
 ```
 
-The deterministic-loop connectivity also gives the loop-improved
 Observables: `SseHeisenbergEnergy`, `SseHeisenbergOrder`,
 `SseHeisenbergAcceptance`, `SseHeisenbergLoopAcceptance`,
-`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`. The
-loop-improved estimator `loop_off_diagonal_average` gives the slice-averaged
+`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`,
+`SseHeisenbergStructureFactorZ`. The wave vector of the static structure
+factor `S(q) = (1/N) <|sum_j e^{iqj} S_j^z|^2>` is set by the optional
+`structure_factor_q` parameter (default `pi`); `z_correlation(a, b)` returns
+the equal-time `S_a^z S_b^z`. The deterministic-loop connectivity also gives
+the loop-improved estimator `loop_off_diagonal_average`, the slice-averaged
 transverse bond correlation `(1/2) P(i, j same loop)` in the rotated basis;
 a nearest-neighbor bipartite bond carries an extra minus sign. Validated
 against exact diagonalization for the two-site dimer and the four-site chain
-(energy, `S_i^z S_j^z`, and the loop off-diagonal bond correlation); every
-loop update is valid, the loop flip rate is 1/2, and same-seed runs are
-bitwise reproducible.
+(energy, `S_i^z S_j^z`, the structure factor at `pi` and `pi/2`, and the loop
+off-diagonal bond correlation); every loop update is valid, the loop flip
+rate is 1/2, and same-seed runs are bitwise reproducible.
 
 ## Diagrammatic self-energy (single-site Holstein)
 
@@ -818,11 +821,17 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
 ```
 
 Observables: `DqmcAverageSign`, `DqmcDensitySigned`,
-`DqmcDoubleOccupancySigned`, `DqmcAcceptance`. The physical estimators are
-the signed columns divided by `DqmcAverageSign`.
+`DqmcDoubleOccupancySigned`, `DqmcEnergySigned`, `DqmcAcceptance`. The
+physical estimators are the signed columns divided by `DqmcAverageSign`. The
+energy is the Hirsch estimator `Tr K - Tr(K G_up) - Tr(K G_down)` plus the
+HS-decoupled interaction `U (n n - (n_up + n_down)/2 + 1/4)` per site.
+Setting `green_a`, `green_b`, and optionally `green_spin` (+1 up, -1 down)
+adds `DqmcGreenCorrelationSigned`, the equal-time
+`Re <c^dag_a c_b> = delta_ab - G_ba` for that spin.
 
 Validated against exact diagonalization of two- and four-site Hubbard chains
-at half filling, both non-interacting and `U = 1`. Local flips use the
+at half filling, both non-interacting and `U = 1`; the energy also matches
+the analytic non-interacting dimer value. Local flips use the
 equal-time Green's-function ratio: prefix/suffix propagators supply the
 rank-one vectors, `InverseMatrix::rank_one_update` applies the
 Sherman-Morrison update, and the inverse is rebuilt periodically to control
