@@ -345,8 +345,11 @@ Validated against exact diagonalization of the phonon Fock space at
 `g = 0.1, 0.3` (norm error `< 0.02`). The self-consistent rainbow
 (Migdal/SCBA) resummation `Sigma = tadpole + g^2 G D` is also available via
 `self_consistent_self_energy`; it matches ED at `g = 0.1` but the crossed
-diagrams change the imaginary part at `g = 0.3`, which is why the full
-DiagMC sampler is the next step.
+diagrams change the imaginary part at `g = 0.3`. The frequency-space
+rainbow DiagMC (`rainbow_diagmc_self_energy`) sums the nested rainbow
+diagrams to a chosen order and samples the internal bosonic frequencies;
+it matches ED at `g = 0.1`. The crossed vertex-correction diagrams and
+CDet are the remaining pieces.
 
 ## Quantum quasi-Monte Carlo path integral
 
