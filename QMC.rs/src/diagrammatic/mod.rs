@@ -3,9 +3,18 @@
 //! The first entry is the single-site Holstein model. Its self-energy is
 //! expanded in the electron-phonon coupling; the tadpole, sunset, and the
 //! two `g^4` diagrams (rainbow and crossed) are implemented and validated
-//! against exact diagonalization of the phonon Fock space. The all-order
-//! DiagMC/CDet sampler is the next step.
+//! against exact diagonalization of the phonon Fock space.
+//!
+//! [`diagmc`] adds the minimal full-topology diagrammatic Monte Carlo
+//! sampler: it samples every matching of the `2 n` interaction vertices of
+//! the self-energy (nested, crossed and sequential topologies) with
+//! Metropolis updates, an explicit symmetry factor and phase tracking. It
+//! reproduces the `g^2` diagram exactly and is validated against exact
+//! enumeration of its own configuration space; the external-point and
+//! equal-time insertions that would be needed for a converged
+//! arbitrary-order result are documented as not implemented.
 
+pub mod diagmc;
 pub mod holstein;
 pub mod quasi_mc;
 
