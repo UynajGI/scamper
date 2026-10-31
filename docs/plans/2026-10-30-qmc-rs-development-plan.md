@@ -723,7 +723,7 @@ MaxEnt/Bryan）见
 | F4 激发态 | — | — | missing |
 | F5 图展开种子 | `src/diagrammatic/holstein.rs`（tadpole+sunset、SCBA） | 声子 Fock ED（固定阶/弱耦合 SCBA） | partial |
 | F5 quantum quasi-MC | `src/diagrammatic/quasi_mc.rs` | 解析 Gaussian、2-bead 稠密网格、伪随机对照 | done |
-| F5 全阶 DiagMC / CDet | — | — | missing |
+| F5 全阶 DiagMC / CDet | — | 时间域 rainbow 采样尝试因 Matsubara 卷积/边界项不对齐而撤回 | missing |
 | F6 稳态 QMC | `src/steady/`（两能级量子轨迹） | Lindblad/Bloch 稳态 | done（两能级） |
 | F6 post-measurement | `sse_heisenberg/post_measurement.rs` | 4 格点 Heisenberg ED（对角测量） | partial（非对角缺） |
 | F6 Keldysh | — | — | missing |
