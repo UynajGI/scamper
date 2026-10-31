@@ -407,8 +407,19 @@ self-consistent rainbow (Migdal/SCBA) resummation
 rainbow DiagMC (`rainbow_diagmc_self_energy`) sums the nested rainbow
 diagrams to a chosen order and samples the internal bosonic frequencies;
 it matches ED at `g = 0.1`. At this order the `g^4` diagrams are purely real;
-the imaginary part is dominated by the sunset. The all-order DiagMC/CDet
-sampler remains the next step.
+the imaginary part is dominated by the sunset.
+
+`qmc_rs::diagrammatic::diagmc` adds a minimal full-topology sampler: a
+configuration is a word of `2n` phonon ends; insert/delete/reconnect moves
+sample nested, crossed and sequential pairings with the exact `1/(2^n n!)`
+symmetry factor and phase tracking. It reproduces the `g^2` diagram to
+`1e-12`, reproduces the exact configuration-space sum, visits all topologies
+in a short run, and matches phonon-Fock ED at weak coupling (`g = 0.1, 0.3`).
+Limitations: the external-point and equal-time insertions needed for a
+converged arbitrary-order result are not implemented; the reported
+`average_sign` is the complex phase average of the word-space
+representation (`0.5` at `g = 0.1`, `0.27` at `g = 0.3`), not an
+exponential sign problem of the physical model. CDet remains missing.
 
 ## Quantum quasi-Monte Carlo path integral
 
@@ -697,7 +708,10 @@ kink-time relocation, a grand-canonical base shift, and a head/tail
 extended ensemble. Parameters: `beta`, `t`, `U`, `mu`, `max_occupation`,
 `topology`/`L`/`pbc`. Observables: `BosonWormEnergy`, `BosonWormDensity`,
 `BosonWormParticles`, `BosonWormDoubleOccupancy`, `BosonWormAverageSign`,
-`BosonWormKinks`, and the move-acceptance columns.
+`BosonWormKinks`, the winding/superfluid columns
+(`BosonWormWindingX`, `BosonWormWindingY`, `BosonWormWindingSquared`,
+`BosonWormSuperfluidDensity`), and the move-acceptance columns including
+`BosonWormCirculationAcceptance`.
 
 Validated against `BoseHubbardModel::grand_canonical` ED for
 `t=1, U=3, mu=0.5, N_max=2, beta=2`:
@@ -705,17 +719,23 @@ Validated against `BoseHubbardModel::grand_canonical` ED for
 - two-site chain: density `0.8770(22)` vs `0.8748`, pair `0.6260(30)` vs
   `0.6234`, energy `-1.7794(62)` vs `-1.7826`;
 - four-site chain: density `0.86678(18)` vs `0.86680`, energy
-  `-4.6551(11)` vs `-4.6474`.
+  `-4.6551(11)` vs `-4.6474`;
+- `2x2` torus: density/pair/energy vs ED (dimension 81); the length-2
+  periodic axes carry no integer winding, so the winding columns are NaN;
+- `4x2` and `2x4` tori: `<W_x^2>` / `<W_y^2>` agree with an exact
+  twisted-boundary diagonalization; circulation acceptance is non-zero;
+- `4x4` torus: `<W_x> = <W_y> = 0` within error, `<W^2> > 0`, the
+  helicity density is positive and equals the winding combination.
 
-Limitations are real and documented: the pair move creates/destroys an
-opposite pair on one bond, so configurations with non-zero circulation on a
-lattice with cycles are unreachable (chains/trees are unaffected because
-balance forces equal bond flows). The head/tail phase is a reversible
-extended-ensemble scaffold; it does not yet provide non-local
-decorrelation. Winding-number estimators and a true worm update on cyclic
-graphs remain follow-ups. Use it for closed-sector observables on
-chains/trees, not yet as a production worm for frustrated or cyclic
-lattices.
+Winding needs periodic axes of length `>= 3`; length-2 directions are
+flagged degenerate and contribute no integer winding. A plaquette
+circulation move reconnects two kinks across a four-cycle, so the winding
+sector is reachable; its ergodicity over the full winding sector is
+empirical, not proved. The head/tail phase remains a reversible
+extended-ensemble scaffold rather than a decorrelating worm. The
+representation is spinless/single-flavour. Use it for closed-sector and
+winding observables on chains and these small periodic lattices, not yet
+as a production worm for frustrated graphs.
 
 ## Continuous-time impurity wormhole QMC
 
