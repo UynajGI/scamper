@@ -162,21 +162,7 @@ impl FromParams for LatticeQmc<SpinLatticeModel> {
                 })
             }
         };
-        let scattering_policy = match params
-            .get::<String>("scattering")
-            .unwrap_or_else(|| "low_bounce".into())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "low_bounce" | "low-bounce" => ScatteringPolicy::LowBounce,
-            "metropolis" => ScatteringPolicy::Metropolis,
-            other => {
-                return Err(CarloError::InvalidConfig {
-                    field: "scattering".into(),
-                    reason: format!("unsupported scattering policy `{other}`"),
-                })
-            }
-        };
+        let scattering_policy = scattering_policy_from_params(params)?;
         let mut builder = SpinModelBuilder::new(graph, space)
             .name(model_name)
             .uniform_edge(edge)
@@ -187,11 +173,7 @@ impl FromParams for LatticeQmc<SpinLatticeModel> {
             builder = builder.shift_margin(margin);
         }
         let model = builder.build().map_err(to_carlo_error)?;
-        let schedule = UpdateSchedule::new(
-            params.get::<usize>("diagonal_proposals").unwrap_or(1),
-            params.get::<usize>("directed_loops").unwrap_or(1),
-            params.get::<usize>("max_loop_steps_factor").unwrap_or(32),
-        );
+        let schedule = schedule_from_params(params);
         let beta = required::<f64>(params, "beta")?;
         let observables = observable_plan_from_params(params)?;
         let mut simulation = Self::new(model, beta, schedule, rng).map_err(to_carlo_error)?;
@@ -255,6 +237,32 @@ fn observable_plan_from_params(
             })
         }
     }
+}
+
+pub(crate) fn scattering_policy_from_params(
+    params: &Params,
+) -> Result<ScatteringPolicy, CarloError> {
+    match params
+        .get::<String>("scattering")
+        .unwrap_or_else(|| "low_bounce".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "low_bounce" | "low-bounce" => Ok(ScatteringPolicy::LowBounce),
+        "metropolis" => Ok(ScatteringPolicy::Metropolis),
+        other => Err(CarloError::InvalidConfig {
+            field: "scattering".into(),
+            reason: format!("unsupported scattering policy `{other}`"),
+        }),
+    }
+}
+
+pub(crate) fn schedule_from_params(params: &Params) -> UpdateSchedule {
+    UpdateSchedule::new(
+        params.get::<usize>("diagonal_proposals").unwrap_or(1),
+        params.get::<usize>("directed_loops").unwrap_or(1),
+        params.get::<usize>("max_loop_steps_factor").unwrap_or(32),
+    )
 }
 
 pub(crate) fn graph_from_params(params: &Params) -> Result<CsrGraph, LatticeQmcError> {

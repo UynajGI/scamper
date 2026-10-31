@@ -557,6 +557,103 @@ impl CustomSpinModel {
     }
 }
 
+pub(crate) struct CompiledTerms {
+    pub(crate) terms: Vec<OperatorTerm>,
+    pub(crate) proposal_cdf: Vec<f64>,
+    pub(crate) proposal_probabilities: Vec<f64>,
+    pub(crate) constant_shift: f64,
+}
+
+/// Validate a term catalog against a graph/local space and build the
+/// proposal distribution and constant shift shared by all custom models.
+pub(crate) fn compile_terms(
+    graph: &CsrGraph,
+    space: &impl LocalHilbertSpace,
+    terms: Vec<OperatorTerm>,
+) -> Result<CompiledTerms, LatticeQmcError> {
+    if terms.is_empty() {
+        return Err(LatticeQmcError::InvalidModel(
+            "custom model requires at least one operator term".into(),
+        ));
+    }
+    for term in &terms {
+        match term.location() {
+            TermLocation::Site(site) => {
+                if site >= graph.site_count() {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` targets site {site} outside the graph",
+                        term.label()
+                    )));
+                }
+                if term.sites() != [site] {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` is a site term but lists sites {:?}",
+                        term.label(),
+                        term.sites()
+                    )));
+                }
+            }
+            TermLocation::Edge(edge_id) => {
+                if edge_id >= graph.edge_count() {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` targets edge {edge_id} outside the graph",
+                        term.label()
+                    )));
+                }
+                let edge = graph.edge(edge_id);
+                if term.sites() != [edge.source, edge.target] {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` lists sites {:?} but edge {edge_id} connects {} and {}",
+                        term.label(),
+                        term.sites(),
+                        edge.source,
+                        edge.target
+                    )));
+                }
+            }
+        }
+        for kind in term.kinds() {
+            for (local_site, &site) in term.sites().iter().enumerate() {
+                let dimension = space.dimension(site);
+                for leg in [kind.legs()[2 * local_site], kind.legs()[2 * local_site + 1]] {
+                    if usize::from(leg) >= dimension {
+                        return Err(LatticeQmcError::InvalidModel(format!(
+                            "term `{}` kind `{}` uses state {leg} outside dimension {dimension} at site {site}",
+                            term.label(),
+                            kind.name()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let total_weight: f64 = terms.iter().map(OperatorTerm::proposal_weight).sum();
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        return Err(LatticeQmcError::InvalidModel(
+            "custom model term proposal weights must be finite and positive".into(),
+        ));
+    }
+    let mut proposal_probabilities = Vec::with_capacity(terms.len());
+    let mut proposal_cdf = Vec::with_capacity(terms.len());
+    let mut cumulative = 0.0;
+    for term in &terms {
+        let probability = term.proposal_weight() / total_weight;
+        proposal_probabilities.push(probability);
+        cumulative += probability;
+        proposal_cdf.push(cumulative);
+    }
+    if let Some(last) = proposal_cdf.last_mut() {
+        *last = 1.0;
+    }
+    let constant_shift = terms.iter().map(OperatorTerm::shift).sum();
+    Ok(CompiledTerms {
+        terms,
+        proposal_cdf,
+        proposal_probabilities,
+        constant_shift,
+    })
+}
+
 /// Builder for [`CustomSpinModel`].
 #[derive(Debug, Clone)]
 pub struct CustomSpinModelBuilder {
@@ -588,89 +685,15 @@ impl CustomSpinModelBuilder {
     /// Validate and compile the model.
     pub fn build(self) -> Result<CustomSpinModel, LatticeQmcError> {
         self.space.require_site_count(self.graph.site_count())?;
-        if self.terms.is_empty() {
-            return Err(LatticeQmcError::InvalidModel(
-                "custom model requires at least one operator term".into(),
-            ));
-        }
-        for term in &self.terms {
-            match term.location() {
-                TermLocation::Site(site) => {
-                    if site >= self.graph.site_count() {
-                        return Err(LatticeQmcError::InvalidModel(format!(
-                            "term `{}` targets site {site} outside the graph",
-                            term.label()
-                        )));
-                    }
-                    if term.sites() != [site] {
-                        return Err(LatticeQmcError::InvalidModel(format!(
-                            "term `{}` is a site term but lists sites {:?}",
-                            term.label(),
-                            term.sites()
-                        )));
-                    }
-                }
-                TermLocation::Edge(edge_id) => {
-                    if edge_id >= self.graph.edge_count() {
-                        return Err(LatticeQmcError::InvalidModel(format!(
-                            "term `{}` targets edge {edge_id} outside the graph",
-                            term.label()
-                        )));
-                    }
-                    let edge = self.graph.edge(edge_id);
-                    if term.sites() != [edge.source, edge.target] {
-                        return Err(LatticeQmcError::InvalidModel(format!(
-                            "term `{}` lists sites {:?} but edge {edge_id} connects {} and {}",
-                            term.label(),
-                            term.sites(),
-                            edge.source,
-                            edge.target
-                        )));
-                    }
-                }
-            }
-            for kind in term.kinds() {
-                for (local_site, &site) in term.sites().iter().enumerate() {
-                    let dimension = self.space.dimension(site);
-                    for leg in [kind.legs()[2 * local_site], kind.legs()[2 * local_site + 1]] {
-                        if usize::from(leg) >= dimension {
-                            return Err(LatticeQmcError::InvalidModel(format!(
-                                "term `{}` kind `{}` uses state {leg} outside dimension {dimension} at site {site}",
-                                term.label(),
-                                kind.name()
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        let total_weight: f64 = self.terms.iter().map(OperatorTerm::proposal_weight).sum();
-        if !total_weight.is_finite() || total_weight <= 0.0 {
-            return Err(LatticeQmcError::InvalidModel(
-                "custom model term proposal weights must be finite and positive".into(),
-            ));
-        }
-        let mut proposal_probabilities = Vec::with_capacity(self.terms.len());
-        let mut proposal_cdf = Vec::with_capacity(self.terms.len());
-        let mut cumulative = 0.0;
-        for term in &self.terms {
-            let probability = term.proposal_weight() / total_weight;
-            proposal_probabilities.push(probability);
-            cumulative += probability;
-            proposal_cdf.push(cumulative);
-        }
-        if let Some(last) = proposal_cdf.last_mut() {
-            *last = 1.0;
-        }
-        let constant_shift = self.terms.iter().map(OperatorTerm::shift).sum();
+        let compiled = compile_terms(&self.graph, &self.space, self.terms)?;
         Ok(CustomSpinModel {
             name: self.name,
             graph: self.graph,
             space: self.space,
-            terms: self.terms,
-            proposal_cdf,
-            proposal_probabilities,
-            constant_shift,
+            terms: compiled.terms,
+            proposal_cdf: compiled.proposal_cdf,
+            proposal_probabilities: compiled.proposal_probabilities,
+            constant_shift: compiled.constant_shift,
         })
     }
 }
