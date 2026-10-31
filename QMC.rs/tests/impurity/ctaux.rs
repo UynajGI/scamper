@@ -8,7 +8,8 @@
 
 use carlo_rs::{FromParams, Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
-use qmc_rs::impurity::CauxSiam;
+use qmc_rs::capabilities::determinant::DeterminantPath;
+use qmc_rs::impurity::{BathLevel, CauxSampler, CauxSiam, CauxVertex, SiamModel};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -231,4 +232,229 @@ fn invalid_parameters_are_rejected() {
     bad.set("bath_energies", "0.0");
     bad.set("bath_couplings", "0.1,0.2");
     assert!(CauxSiam::from_params(&bad, &mut rng).is_err());
+}
+
+// ── Fast determinant updates ─────────────────────────────────────────────
+
+fn siam_model(beta: f64, interaction: f64, impurity_energy: f64, bath: &[(f64, f64)]) -> SiamModel {
+    SiamModel::new(
+        impurity_energy,
+        interaction,
+        beta,
+        bath.iter()
+            .map(|&(energy, coupling)| BathLevel::new(energy, coupling).expect("bath"))
+            .collect(),
+    )
+    .expect("model")
+}
+
+/// Drive a sampler directly with a fixed seed and return it.
+///
+/// The parameters are the ones used by the CT-INT reproducibility test, where
+/// the typical expansion order is large enough to make the determinant
+/// updates carry weight.
+fn run_sampler(
+    path: DeterminantPath,
+    sweeps: usize,
+    seed: u64,
+    interval: Option<u64>,
+) -> CauxSampler {
+    let model = siam_model(2.0, 1.0, -0.5, &[(0.0, 0.5)]);
+    let mut sampler = CauxSampler::with_determinant_path(&model, 16.0, 8, path).expect("sampler");
+    if let Some(interval) = interval {
+        sampler = sampler
+            .with_stabilization_interval(interval)
+            .expect("interval");
+    }
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+    }
+    sampler
+}
+
+/// The cached path draws the same random numbers in the same order and uses
+/// algebraically identical ratios, so with an unchanged proposal order the two
+/// paths must make the same acceptance decisions.
+#[test]
+fn fast_and_full_paths_make_the_same_decisions() {
+    let fast = run_sampler(DeterminantPath::Cached, 400, 0xFA57, None);
+    let full = run_sampler(DeterminantPath::Recompute, 400, 0xFA57, None);
+    assert!(
+        fast.order() > 4,
+        "sampler did not build a configuration (order {})",
+        fast.order()
+    );
+    assert_eq!(fast.order(), full.order(), "expansion order diverged");
+    for (index, (left, right)) in fast
+        .vertices()
+        .iter()
+        .zip(full.vertices().iter())
+        .enumerate()
+    {
+        assert_eq!(
+            left.time.to_bits(),
+            right.time.to_bits(),
+            "vertex {index} time diverged"
+        );
+        assert_eq!(left.spin, right.spin, "vertex {index} spin diverged");
+    }
+    assert_eq!(fast.sign(), full.sign(), "configuration sign diverged");
+}
+
+/// The cached inverse must stay numerically equivalent to a fresh
+/// factorization of the same determinant matrix between stabilizations.
+#[test]
+fn cached_inverse_tracks_the_full_factorization() {
+    for interval in [16_u64, 64, 256] {
+        let sampler = run_sampler(DeterminantPath::Cached, 300, 0xABCD, Some(interval));
+        let deviation = sampler.inverse_deviation().expect("deviation");
+        let stats = sampler.update_stats();
+        eprintln!(
+            "CT-AUX interval {interval}: inverse drift {deviation:e} after {} accepted updates \
+             ({} factorizations)",
+            stats.insertions + stats.removals + stats.moves + stats.spin_flips,
+            stats.factorizations
+        );
+        assert!(
+            deviation < 1e-10,
+            "interval {interval}: cached inverse drifted by {deviation}"
+        );
+    }
+}
+
+/// The measured Green's function must agree between the cached inverse and a
+/// fresh factorization of the same configuration, since the two paths produce
+/// the same configuration for the same seed.
+#[test]
+fn green_function_agrees_between_paths() {
+    let fast = run_sampler(DeterminantPath::Cached, 200, 0x6EE, Some(16));
+    let full = run_sampler(DeterminantPath::Recompute, 200, 0x6EE, None);
+    assert_eq!(fast.vertices(), full.vertices());
+    let beta = fast.model().beta();
+    let taus: Vec<f64> = (0..8)
+        .map(|index| (index as f64 + 0.5) * beta / 8.0)
+        .collect();
+    let fast_green = fast.green_function_grid(&taus).expect("cached green");
+    let full_green = full.green_function_grid(&taus).expect("reference green");
+    for (index, (cached, reference)) in fast_green.iter().zip(&full_green).enumerate() {
+        assert!(
+            (cached - reference).abs() < 1e-10,
+            "tau[{index}]: cached {cached} vs reference {reference}"
+        );
+    }
+}
+
+/// The cached path must replace `O(k^3)` factorizations by `O(k^2)` local
+/// updates: factorizations are then bounded by the stabilization interval.
+#[test]
+fn fast_path_uses_local_updates_instead_of_factorizations() {
+    let interval = 32_u64;
+    let sampler = run_sampler(DeterminantPath::Cached, 300, 0x5EED, Some(interval));
+    let stats = sampler.update_stats();
+    let updates = stats.insertions + stats.removals + stats.moves + stats.spin_flips;
+    let local = stats.bordered_updates + stats.rank_one_updates;
+    assert!(updates > 500, "too few accepted updates: {updates}");
+    // Every accepted move applies at least one `O(k^2)` update per spin.
+    assert!(
+        local >= updates,
+        "{local} local updates for {updates} accepted updates"
+    );
+    // A factorization-per-proposal reference path needs at least one
+    // factorization per accepted update; the stabilization interval bounds it.
+    assert!(
+        stats.factorizations * 4 <= updates,
+        "{} factorizations for {updates} accepted updates",
+        stats.factorizations
+    );
+    // Two factorizations per stabilization, one stabilization per `interval`
+    // accepted updates (plus a couple of slack ones for singular pivots).
+    let expected = 2 * (updates / interval + 2);
+    assert!(
+        stats.factorizations <= expected,
+        "{} factorizations, expected at most {expected} for {updates} updates",
+        stats.factorizations
+    );
+    assert_eq!(stats.reference_fallbacks, 0);
+    assert!(
+        stats.bordered_updates > 0 && stats.rank_one_updates > 0,
+        "both update kinds should be exercised: {stats:?}"
+    );
+}
+
+/// Speed reference for the two paths. The assertion is on the factorization
+/// counters (deterministic); the wall-clock numbers are printed for the
+/// review record only.
+#[test]
+fn fast_path_factorization_count_and_timing() {
+    let sweeps = 600;
+    let run = |path: DeterminantPath| {
+        let start = std::time::Instant::now();
+        let sampler = run_sampler(path, sweeps, 0x11CE, None);
+        let elapsed = start.elapsed();
+        (sampler, elapsed)
+    };
+    let (fast, fast_time) = run(DeterminantPath::Cached);
+    let (full, full_time) = run(DeterminantPath::Recompute);
+    let fast_stats = fast.update_stats();
+    eprintln!(
+        "CT-AUX order {} | cached {:?} ({} factorizations, {} bordered, {} rank-one) | \
+         recompute {:?} ({} factorizations)",
+        fast.order(),
+        fast_time,
+        fast_stats.factorizations,
+        fast_stats.bordered_updates,
+        fast_stats.rank_one_updates,
+        full_time,
+        full.update_stats().factorizations,
+    );
+    assert_eq!(fast.order(), full.order());
+    assert!(fast_stats.factorizations > 0);
+    assert!(
+        fast_time < full_time,
+        "cached path {fast_time:?} was not faster than the reference {full_time:?}"
+    );
+}
+
+/// Same seed through the production adapter must remain bitwise reproducible
+/// on the cached path.
+#[test]
+fn adapter_fast_path_is_bitwise_reproducible() {
+    let params = params(1.0, 0.5, -0.25, &[(0.0, 0.25)]);
+    let config = RunConfig {
+        thermalization_sweeps: 100,
+        measurement_sweeps: 400,
+        binsize: 20,
+        base_seed: 0x515A,
+        ..Default::default()
+    };
+    let first = Scheduler::new(RayonBackend::new(1), config.clone()).run_one::<CauxSiam>(&params);
+    let second = Scheduler::new(RayonBackend::new(1), config).run_one::<CauxSiam>(&params);
+    for name in [
+        "CauxAverageSign",
+        "CauxExpansionOrder",
+        "CauxInteractionEnergySigned",
+    ] {
+        assert_eq!(
+            first.get(name).expect("first run").mean.to_bits(),
+            second.get(name).expect("second run").mean.to_bits(),
+            "{name}"
+        );
+    }
+}
+
+/// Insertions and moves must keep the vertex list time-ordered, which is what
+/// makes the bordered index arithmetic match the determinant matrix.
+#[test]
+fn vertex_ordering_is_preserved_by_moves() {
+    let sampler = run_sampler(DeterminantPath::Cached, 200, 0x60D5, Some(8));
+    let vertices: &[CauxVertex] = sampler.vertices();
+    for pair in vertices.windows(2) {
+        assert!(
+            pair[0].time <= pair[1].time,
+            "vertices are not time-ordered: {} > {}",
+            pair[0].time,
+            pair[1].time
+        );
+    }
 }

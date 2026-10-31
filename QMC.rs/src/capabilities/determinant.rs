@@ -1,19 +1,74 @@
 //! Dense linear algebra for determinant QMC.
 //!
-//! This is the shared capability behind CT-INT, DQMC, and future
+//! This is the shared capability behind CT-INT, CT-AUX, DQMC, and future
 //! determinantal families. It provides:
 //!
 //! - row-major dense matrices;
 //! - LU with partial pivoting (`determinant`, `sign`, `log|det|`, `solve`);
-//! - a cached inverse with a Sherman-Morrison rank-one update.
+//! - a cached inverse with a Sherman-Morrison rank-one update;
+//! - bordered (Schur-complement) inverse updates that append, delete, or
+//!   replace one row and column in `O(n^2)`.
 //!
-//! The rank-one update is the building block for local HS-field flips and
-//! vertex updates. The current CT-INT solver still recomputes determinants
-//! per proposal; it uses this module as the reference implementation.
+//! # Determinant ratios
+//!
+//! A Cayley-Sherman-Morrison rank-one change `D -> D + u v^T` gives
+//!
+//! ```text
+//! det(D + u v^T) / det(D) = 1 + v^T D^-1 u .
+//! ```
+//!
+//! Appending one row and one column
+//!
+//! ```text
+//! D' = [ D   b ]        b (k x 1), c^T (1 x k), s (1 x 1)
+//!      [ c^T s ]
+//! ```
+//!
+//! is a bordered inverse problem. With the Schur complement
+//! `sigma = s - c^T D^-1 b`,
+//!
+//! ```text
+//! det(D') / det(D) = sigma,
+//! D'^-1 = [ D^-1 + (D^-1 b)(c^T D^-1)/sigma   -(D^-1 b)/sigma ]
+//!         [ -(c^T D^-1)/sigma                 1/sigma           ]
+//! ```
+//!
+//! and deleting the last row and column of `D` is the inverse operation with
+//! `det(D_without)/det(D) = (D^-1)_{last,last}`. These are Eqs. (173)-(177) of
+//! Gull, Millis, Lichtenstein, Troyer, and Werner, *Continuous-time Monte
+//! Carlo methods for quantum impurity models*, Rev. Mod. Phys. 83, 349 (2011),
+//! Sec. X A, applied to the CT-AUX matrix `N^-1` of their Eq. (74) and to the
+//! CT-INT matrix `D^sigma` of their Eq. (50).
+//!
+//! Because deleting an interior row/column of `D` is the same as moving it to
+//! the last position and then deleting it (`det` is invariant under a
+//! simultaneous row/column permutation), all four operations are implemented
+//! for an arbitrary index.
 
 use thiserror::Error;
 
 const PIVOT_TOLERANCE: f64 = 1e-14;
+
+/// How a solver evaluates determinant ratios.
+///
+/// The cached path maintains the inverse and `ln|det|` incrementally and is
+/// algebraically identical to the reference path, which factorizes the
+/// determinant matrix from scratch for every proposal. The reference path is
+/// kept so the fast path can be checked term by term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeterminantPath {
+    /// Maintain the inverse with rank-one / bordered updates.
+    Cached,
+    /// Rebuild and factorize the determinant matrix for every proposal.
+    Recompute,
+}
+
+impl DeterminantPath {
+    /// Whether the cached-inverse path is selected.
+    pub const fn is_cached(self) -> bool {
+        matches!(self, Self::Cached)
+    }
+}
 
 /// Linear-algebra error.
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -233,6 +288,55 @@ impl DenseMatrix {
         }
     }
 
+    /// Insert an all-zero row and column before `index`, growing the matrix.
+    ///
+    /// Entries are moved in place with overlapping range copies, so the
+    /// `O(n^2)` shuffle does not allocate once `data` has spare capacity.
+    fn insert_zero_row_column(&mut self, index: usize) {
+        let size = self.rows;
+        debug_assert_eq!(self.rows, self.columns);
+        debug_assert!(index <= size);
+        let width = size + 1;
+        self.data.resize(width * width, 0.0);
+        for row in (0..size).rev() {
+            let target_row = if row < index { row } else { row + 1 };
+            let source = row * size;
+            let target = target_row * width;
+            // The target row starts at or after the source row (`width >
+            // size`), so walking upwards never clobbers an unread row.
+            self.data.copy_within(source..source + size, target);
+            self.data
+                .copy_within(target + index..target + size, target + index + 1);
+            self.data[target + index] = 0.0;
+        }
+        self.rows = width;
+        self.columns = width;
+    }
+
+    /// Remove the `index`-th row and column, shrinking the matrix.
+    fn remove_row_column(&mut self, index: usize) {
+        let size = self.rows;
+        debug_assert_eq!(self.rows, self.columns);
+        debug_assert!(index < size);
+        let width = size - 1;
+        for row in 0..size {
+            if row == index {
+                continue;
+            }
+            let target_row = if row < index { row } else { row - 1 };
+            let source = row * size;
+            let target = target_row * width;
+            // Drop column `index` inside the source row first; the copy that
+            // follows always moves data downwards, so unread rows survive.
+            self.data
+                .copy_within(source + index + 1..source + size, source + index);
+            self.data.copy_within(source..source + width, target);
+        }
+        self.data.truncate(width * width);
+        self.rows = width;
+        self.columns = width;
+    }
+
     fn lu(&self) -> Result<LuFactors, MatrixError> {
         if self.rows != self.columns {
             return Err(MatrixError::NonSquare {
@@ -329,12 +433,28 @@ impl LuFactors {
     }
 }
 
-/// Cached inverse with a Sherman-Morrison rank-one update.
+/// Cached inverse with Sherman-Morrison and bordered updates.
+///
+/// The cache stores `D^-1` together with `sign(det D)` and `ln|det D|`. Every
+/// update keeps all three consistent, so a ratio computed from the cache is
+/// algebraically the same as the ratio of two freshly factorized
+/// determinants. Only floating-point rounding accumulates, which is why
+/// production solvers re-factorize periodically.
 #[derive(Debug, Clone)]
 pub struct InverseMatrix {
     inverse: DenseMatrix,
     log_abs_det: f64,
     sign: f64,
+    /// Scratch space for `D^-1 b`, reused across updates.
+    column_scratch: Vec<f64>,
+    /// Scratch space for `c^T D^-1`, reused across updates.
+    row_scratch: Vec<f64>,
+}
+
+impl Default for InverseMatrix {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl InverseMatrix {
@@ -345,7 +465,25 @@ impl InverseMatrix {
             inverse: matrix.inverse()?,
             log_abs_det,
             sign,
+            column_scratch: Vec::new(),
+            row_scratch: Vec::new(),
         })
+    }
+
+    /// Empty (zero-order) cache: `D^-1 = []`, `det = 1`.
+    pub fn empty() -> Self {
+        Self {
+            inverse: DenseMatrix::zeros(0, 0),
+            log_abs_det: 0.0,
+            sign: 1.0,
+            column_scratch: Vec::new(),
+            row_scratch: Vec::new(),
+        }
+    }
+
+    /// Matrix order of the cached inverse.
+    pub fn size(&self) -> usize {
+        self.inverse.rows
     }
 
     /// Cached inverse.
@@ -393,28 +531,267 @@ impl InverseMatrix {
                 actual: u.len().min(v.len()),
             });
         }
-        let z = self.apply(u)?;
-        let denominator = 1.0 + dot(v, &z);
+        self.matvec_into(u)?;
+        let denominator = 1.0 + dot(v, &self.column_scratch);
         if denominator.abs() < PIVOT_TOLERANCE {
             return Err(MatrixError::SingularUpdate { denominator });
         }
-        // w = v^T A^-1
-        let mut w = vec![0.0; size];
-        for (column, w_value) in w.iter_mut().enumerate() {
-            let mut sum = 0.0;
-            for (row, &v_value) in v.iter().enumerate() {
-                sum += v_value * self.inverse[(row, column)];
-            }
-            *w_value = sum;
-        }
-        for (row, &z_value) in z.iter().enumerate() {
-            for (column, &w_value) in w.iter().enumerate() {
-                self.inverse[(row, column)] -= z_value * w_value / denominator;
+        self.transpose_matvec_into(v)?;
+        let size = self.inverse.rows;
+        for row in 0..size {
+            let z_value = self.column_scratch[row];
+            for column in 0..size {
+                self.inverse[(row, column)] -= z_value * self.row_scratch[column] / denominator;
             }
         }
         self.log_abs_det += denominator.abs().ln();
         self.sign *= denominator.signum();
         Ok(denominator)
+    }
+
+    /// Determinant ratio `det(A + u v^T) / det(A) = 1 + v^T A^-1 u` without
+    /// modifying the cache. Takes `&mut self` only so the internal scratch
+    /// vector can be reused.
+    pub fn rank_one_ratio(&mut self, u: &[f64], v: &[f64]) -> Result<f64, MatrixError> {
+        let size = self.inverse.rows;
+        if u.len() != size || v.len() != size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: u.len().min(v.len()),
+            });
+        }
+        self.matvec_into(u)?;
+        let denominator = 1.0 + dot(v, &self.column_scratch);
+        if denominator.abs() < PIVOT_TOLERANCE {
+            return Err(MatrixError::SingularUpdate { denominator });
+        }
+        Ok(denominator)
+    }
+
+    /// Determinant ratio `det(D') / det(D)` for appending one row and one
+    /// column at `index`, without modifying the cache.
+    ///
+    /// `column` and `row` hold the new entries in the current row/column
+    /// order (length `size`); `corner` is the new diagonal element. The ratio
+    /// is the Schur complement `corner - row @ D^-1 @ column`
+    /// (Gull et al. 2011, Eq. 177).
+    pub fn bordered_append_ratio(
+        &mut self,
+        index: usize,
+        column: &[f64],
+        row: &[f64],
+        corner: f64,
+    ) -> Result<f64, MatrixError> {
+        self.bordered_append_schur(index, column, row, corner)
+    }
+
+    /// Append one row and column at `index`, updating the cached inverse.
+    ///
+    /// Returns the determinant ratio `det(D') / det(D)`.
+    pub fn bordered_append(
+        &mut self,
+        index: usize,
+        column: &[f64],
+        row: &[f64],
+        corner: f64,
+    ) -> Result<f64, MatrixError> {
+        let size = self.inverse.rows;
+        let sigma = self.bordered_append_schur(index, column, row, corner)?;
+        // w = row @ D^-1, evaluated on the pre-growth matrix. `column_scratch`
+        // still holds z = D^-1 column.
+        self.transpose_matvec_into(row)?;
+        self.inverse.insert_zero_row_column(index);
+        for old in 0..size {
+            let mapped = if old < index { old } else { old + 1 };
+            let z_value = self.column_scratch[old];
+            for old_column in 0..size {
+                let mapped_column = if old_column < index {
+                    old_column
+                } else {
+                    old_column + 1
+                };
+                self.inverse[(mapped, mapped_column)] +=
+                    z_value * self.row_scratch[old_column] / sigma;
+            }
+            self.inverse[(mapped, index)] = -z_value / sigma;
+            self.inverse[(index, mapped)] = -self.row_scratch[old] / sigma;
+        }
+        self.inverse[(index, index)] = 1.0 / sigma;
+        self.log_abs_det += sigma.abs().ln();
+        self.sign *= sigma.signum();
+        Ok(sigma)
+    }
+
+    /// Delete row and column `index`, updating the cached inverse.
+    ///
+    /// Returns the determinant ratio `det(D_without) / det(D)`, which equals
+    /// the deleted diagonal element of the cached inverse
+    /// (Gull et al. 2011, Sec. X A).
+    pub fn bordered_remove(&mut self, index: usize) -> Result<f64, MatrixError> {
+        let size = self.inverse.rows;
+        if index >= size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: index,
+            });
+        }
+        let pivot = self.inverse[(index, index)];
+        if !pivot.is_finite() || pivot.abs() < PIVOT_TOLERANCE {
+            return Err(MatrixError::SingularUpdate { denominator: pivot });
+        }
+        for row in 0..size {
+            if row == index {
+                continue;
+            }
+            let factor = self.inverse[(row, index)] / pivot;
+            for column in 0..size {
+                if column == index {
+                    continue;
+                }
+                self.inverse[(row, column)] -= factor * self.inverse[(index, column)];
+            }
+        }
+        self.inverse.remove_row_column(index);
+        self.log_abs_det += pivot.abs().ln();
+        self.sign *= pivot.signum();
+        Ok(pivot)
+    }
+
+    /// Determinant ratio for replacing row and column `index` in place
+    /// (matrix order unchanged), without modifying the cache.
+    ///
+    /// `column`/`row` hold the new off-diagonal entries for the remaining
+    /// rows/columns in their original order (length `size - 1`); `corner`
+    /// replaces `D[index][index]`. Deleting row/column `index`, changing it,
+    /// and re-inserting it is equivalent, so the ratio is
+    /// `(D^-1)_{ii} * (corner - row @ A^-1 @ column)` with `A` the matrix
+    /// without row/column `index`.
+    pub fn bordered_replace_ratio(
+        &mut self,
+        index: usize,
+        column: &[f64],
+        row: &[f64],
+        corner: f64,
+    ) -> Result<f64, MatrixError> {
+        let size = self.inverse.rows;
+        if index >= size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: index,
+            });
+        }
+        if column.len() != size - 1 || row.len() != size - 1 {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size - 1,
+                actual: column.len().min(row.len()),
+            });
+        }
+        let pivot = self.inverse[(index, index)];
+        if !pivot.is_finite() || pivot.abs() < PIVOT_TOLERANCE {
+            return Err(MatrixError::SingularUpdate { denominator: pivot });
+        }
+        // y = D^-1 b, with b the new column embedded at slot `index` as 0.
+        self.column_scratch.clear();
+        self.column_scratch.resize(size, 0.0);
+        for (compressed, &value) in column.iter().enumerate() {
+            self.column_scratch[compressed_index(compressed, index)] = value;
+        }
+        self.row_scratch.clear();
+        self.row_scratch.resize(size, 0.0);
+        for row_index in 0..size {
+            let mut sum = 0.0;
+            for (column_index, &entry) in self.column_scratch.iter().enumerate() {
+                sum += self.inverse[(row_index, column_index)] * entry;
+            }
+            self.row_scratch[row_index] = sum;
+        }
+        // z = A^-1 b = y - (D^-1 e_i) (e_i^T D^-1 b) / (D^-1)_{ii}.
+        let scaled = self.row_scratch[index] / pivot;
+        let mut sigma = corner;
+        for (compressed, &row_value) in row.iter().enumerate() {
+            let row_index = compressed_index(compressed, index);
+            let z_value = self.row_scratch[row_index] - self.inverse[(row_index, index)] * scaled;
+            sigma -= row_value * z_value;
+        }
+        let ratio = pivot * sigma;
+        if !ratio.is_finite() || ratio.abs() < PIVOT_TOLERANCE {
+            return Err(MatrixError::SingularUpdate { denominator: ratio });
+        }
+        Ok(ratio)
+    }
+
+    /// Schur complement of the bordered matrix, `corner - row @ D^-1 @ column`.
+    fn bordered_append_schur(
+        &mut self,
+        index: usize,
+        column: &[f64],
+        row: &[f64],
+        corner: f64,
+    ) -> Result<f64, MatrixError> {
+        let size = self.inverse.rows;
+        if index > size || column.len() != size || row.len() != size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: column.len().min(row.len()),
+            });
+        }
+        self.matvec_into(column)?;
+        let sigma = corner - dot(row, &self.column_scratch);
+        if !sigma.is_finite() || sigma.abs() < PIVOT_TOLERANCE {
+            return Err(MatrixError::SingularUpdate { denominator: sigma });
+        }
+        Ok(sigma)
+    }
+
+    /// `column_scratch <- D^-1 vector`.
+    fn matvec_into(&mut self, vector: &[f64]) -> Result<(), MatrixError> {
+        let size = self.inverse.rows;
+        if vector.len() != size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: vector.len(),
+            });
+        }
+        self.column_scratch.clear();
+        self.column_scratch.resize(size, 0.0);
+        for (row, value) in self.column_scratch.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (column, &entry) in vector.iter().enumerate() {
+                sum += self.inverse[(row, column)] * entry;
+            }
+            *value = sum;
+        }
+        Ok(())
+    }
+
+    /// `row_scratch <- vector @ D^-1`.
+    fn transpose_matvec_into(&mut self, vector: &[f64]) -> Result<(), MatrixError> {
+        let size = self.inverse.rows;
+        if vector.len() != size {
+            return Err(MatrixError::DimensionMismatch {
+                expected: size,
+                actual: vector.len(),
+            });
+        }
+        self.row_scratch.clear();
+        self.row_scratch.resize(size, 0.0);
+        for (column, value) in self.row_scratch.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (row, &entry) in vector.iter().enumerate() {
+                sum += entry * self.inverse[(row, column)];
+            }
+            *value = sum;
+        }
+        Ok(())
+    }
+}
+
+/// Map a compressed index (with `skipped` removed) back to the full index.
+fn compressed_index(compressed: usize, skipped: usize) -> usize {
+    if compressed < skipped {
+        compressed
+    } else {
+        compressed + 1
     }
 }
 
@@ -493,5 +870,217 @@ mod tests {
     fn singular_matrix_is_rejected() {
         let matrix = DenseMatrix::from_row_major(2, 2, vec![1.0, 2.0, 2.0, 4.0]).expect("matrix");
         assert!(matches!(matrix.determinant(), Err(MatrixError::Singular)));
+    }
+
+    /// A 5x5 reference matrix that is far from singular.
+    fn reference_entries() -> Vec<f64> {
+        let mut data = Vec::with_capacity(25);
+        for row in 0..5 {
+            for column in 0..5 {
+                let value = ((row * 5 + column) as f64 * 0.37).sin()
+                    + if row == column { 3.0 } else { 0.0 };
+                data.push(value);
+            }
+        }
+        data
+    }
+
+    fn insert_row_column(
+        matrix: &DenseMatrix,
+        index: usize,
+        column: &[f64],
+        row: &[f64],
+        corner: f64,
+    ) -> DenseMatrix {
+        let size = matrix.rows();
+        let mut enlarged = DenseMatrix::zeros(size + 1, size + 1);
+        for old_row in 0..size {
+            let mapped_row = compressed_index(old_row, index);
+            enlarged[(mapped_row, index)] = column[old_row];
+            enlarged[(index, mapped_row)] = row[old_row];
+            for old_column in 0..size {
+                let mapped_column = compressed_index(old_column, index);
+                enlarged[(mapped_row, mapped_column)] = matrix[(old_row, old_column)];
+            }
+        }
+        enlarged[(index, index)] = corner;
+        enlarged
+    }
+
+    /// Index of an old row/column inside the matrix with row/column `skipped`
+    /// deleted.
+    fn reduced_index(old: usize, skipped: usize) -> usize {
+        if old < skipped {
+            old
+        } else {
+            old - 1
+        }
+    }
+
+    #[test]
+    fn bordered_append_matches_recompute() {
+        let matrix = DenseMatrix::from_row_major(5, 5, reference_entries()).expect("matrix");
+        let size = matrix.rows();
+        for index in 0..=size {
+            let column: Vec<f64> = (0..size).map(|row| 0.1 * row as f64 - 0.3).collect();
+            let row: Vec<f64> = (0..size).map(|column| 0.2 - 0.05 * column as f64).collect();
+            let corner = 1.7;
+            let enlarged = insert_row_column(&matrix, index, &column, &row, corner);
+            let expected_ratio =
+                enlarged.determinant().expect("det") / matrix.determinant().expect("det");
+            let mut cached = InverseMatrix::new(&matrix).expect("inverse");
+            let ratio = cached
+                .bordered_append_ratio(index, &column, &row, corner)
+                .expect("ratio");
+            assert!(
+                (ratio - expected_ratio).abs() < 1e-10,
+                "ratio at {index}: {ratio} vs {expected_ratio}"
+            );
+            let applied = cached
+                .bordered_append(index, &column, &row, corner)
+                .expect("append");
+            assert!((applied - ratio).abs() < 1e-12);
+            let reference = InverseMatrix::new(&enlarged).expect("enlarged inverse");
+            for row_index in 0..=size {
+                for column_index in 0..=size {
+                    let value = cached.inverse()[(row_index, column_index)];
+                    let expected = reference.inverse()[(row_index, column_index)];
+                    assert!(
+                        (value - expected).abs() < 1e-10,
+                        "inverse at {index}: ({row_index},{column_index}) {value} vs {expected}"
+                    );
+                }
+            }
+            assert!((cached.log_abs_det() - reference.log_abs_det()).abs() < 1e-10);
+            assert_eq!(cached.sign(), reference.sign());
+        }
+    }
+
+    #[test]
+    fn bordered_remove_matches_recompute() {
+        let matrix = DenseMatrix::from_row_major(5, 5, reference_entries()).expect("matrix");
+        let size = matrix.rows();
+        for index in 0..size {
+            let mut reduced = DenseMatrix::zeros(size - 1, size - 1);
+            for old_row in 0..size {
+                if old_row == index {
+                    continue;
+                }
+                for old_column in 0..size {
+                    if old_column == index {
+                        continue;
+                    }
+                    reduced[(
+                        reduced_index(old_row, index),
+                        reduced_index(old_column, index),
+                    )] = matrix[(old_row, old_column)];
+                }
+            }
+            let expected_ratio =
+                reduced.determinant().expect("det") / matrix.determinant().expect("det");
+            let mut cached = InverseMatrix::new(&matrix).expect("inverse");
+            let removed = cached.bordered_remove(index).expect("remove");
+            assert!((removed - expected_ratio).abs() < 1e-10);
+            let reference = InverseMatrix::new(&reduced).expect("reduced inverse");
+            for row_index in 0..size - 1 {
+                for column_index in 0..size - 1 {
+                    let value = cached.inverse()[(row_index, column_index)];
+                    let expected = reference.inverse()[(row_index, column_index)];
+                    assert!((value - expected).abs() < 1e-10);
+                }
+            }
+            assert_eq!(cached.size(), size - 1);
+        }
+    }
+
+    #[test]
+    fn bordered_append_then_remove_restores_the_inverse() {
+        let matrix = DenseMatrix::from_row_major(5, 5, reference_entries()).expect("matrix");
+        let mut cached = InverseMatrix::new(&matrix).expect("inverse");
+        let size = matrix.rows();
+        let column: Vec<f64> = (0..size).map(|row| 0.3 + 0.11 * row as f64).collect();
+        let row: Vec<f64> = (0..size)
+            .map(|column| -0.2 + 0.07 * column as f64)
+            .collect();
+        cached
+            .bordered_append(2, &column, &row, 2.5)
+            .expect("append");
+        cached.bordered_remove(2).expect("remove");
+        for row_index in 0..size {
+            for column_index in 0..size {
+                assert!(
+                    (cached.inverse()[(row_index, column_index)]
+                        - matrix.inverse().expect("inverse")[(row_index, column_index)])
+                        .abs()
+                        < 1e-10
+                );
+            }
+        }
+        assert!(
+            (cached.log_abs_det() - matrix.determinant().expect("det").abs().ln()).abs() < 1e-10
+        );
+    }
+
+    #[test]
+    fn bordered_replace_matches_recompute() {
+        let matrix = DenseMatrix::from_row_major(5, 5, reference_entries()).expect("matrix");
+        let size = matrix.rows();
+        for index in 0..size {
+            let column: Vec<f64> = (0..size - 1).map(|row| 0.25 * row as f64 - 0.4).collect();
+            let row: Vec<f64> = (0..size - 1)
+                .map(|column| 0.6 - 0.15 * column as f64)
+                .collect();
+            let corner = 2.2;
+            let mut updated = matrix.clone();
+            for compressed in 0..size - 1 {
+                let original = compressed_index(compressed, index);
+                updated[(original, index)] = column[compressed];
+                updated[(index, original)] = row[compressed];
+            }
+            updated[(index, index)] = corner;
+            let expected = updated.determinant().expect("det") / matrix.determinant().expect("det");
+            let mut cached = InverseMatrix::new(&matrix).expect("inverse");
+            let ratio = cached
+                .bordered_replace_ratio(index, &column, &row, corner)
+                .expect("ratio");
+            assert!(
+                (ratio - expected).abs() < 1e-10,
+                "{index}: {ratio} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn rank_one_ratio_leaves_the_cache_untouched() {
+        let matrix = sample_matrix();
+        let mut cached = InverseMatrix::new(&matrix).expect("inverse");
+        let u = [0.0, 1.0, 0.5];
+        let v = [1.0, 0.0, -1.0];
+        let ratio = cached.rank_one_ratio(&u, &v).expect("ratio");
+        let mut reference = InverseMatrix::new(&matrix).expect("inverse");
+        let applied = reference.rank_one_update(&u, &v).expect("update");
+        assert!((ratio - applied).abs() < 1e-12);
+        for row in 0..3 {
+            for column in 0..3 {
+                assert_eq!(
+                    cached.inverse()[(row, column)].to_bits(),
+                    matrix.inverse().expect("inverse")[(row, column)].to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_cache_behaves_like_the_unit_determinant() {
+        let mut cached = InverseMatrix::empty();
+        assert_eq!(cached.size(), 0);
+        assert_eq!(cached.sign(), 1.0);
+        assert_eq!(cached.log_abs_det(), 0.0);
+        let ratio = cached.bordered_append(0, &[], &[], -2.5).expect("append");
+        assert_eq!(ratio, -2.5);
+        assert_eq!(cached.inverse()[(0, 0)], -0.4);
+        assert_eq!(cached.sign(), -1.0);
+        assert_eq!(cached.bordered_remove(0).expect("remove"), -0.4);
+        assert_eq!(cached.size(), 0);
     }
 }
