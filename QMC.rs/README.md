@@ -211,6 +211,40 @@ and exact diagonalization of the two-site TFIM at fine Trotter step.
 Limitations: ferromagnetic `J >= 0`, `h >= 0`; Trotter error is controlled by
 `slices`; there is no transverse-energy estimator yet.
 
+## TFIM worm (bond-expansion worldline)
+
+`qmc_rs::lattice::worm` implements the worm algorithm in the high-temperature
+bond expansion of the same `slices x sites` Ising model. Each bond carries
+`v = tanh K`; the worm holds two odd vertices (a fixed tail and a moving
+head) and toggles incident bonds at the head. The closed sector is the
+`G = 1` reference, so `G(tail, head) = <sigma_tail sigma_head>` is exactly the
+ratio of open to closed visits — no external normalization is needed.
+
+```rust
+use qmc_rs::prelude::*;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(2, false)?;
+let model = PimcTfimModel::new(graph, 1.0, 1.0, 2.0, 8)?;
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(19);
+let mut worm = WormTfimSampler::new(model, 0, 0)?;
+for _ in 0..200 {
+    worm.sweep(&mut rng);
+}
+worm.reset_measurements();
+for _ in 0..5_000 {
+    worm.sweep(&mut rng);
+}
+let g = worm.green(0, 1);
+```
+
+Validated against exhaustive enumeration of the `8 x 2` and `4 x 4`
+space-time Ising models at every lattice separation, including the
+degree-ratio acceptance on an open chain. The `WormTfim` adapter reports
+`WormTfimAverageGreen`, `WormTfimClosedFraction`, `WormTfimBondDensity`, and
+`WormTfimAcceptance`.
+
 ## Continuous-time TFIM worldline QMC
 
 `qmc_rs::lattice::tfim_ct` is the continuous-time sibling of the PIMC and
@@ -348,21 +382,33 @@ D(i nu) = 2 Omega / ((i nu)^2 - Omega^2),  G0(z) = 1/(z - epsilon).
 ```
 
 ```rust
-use qmc_rs::diagrammatic::{second_order_self_energy, HolsteinModel};
+use qmc_rs::diagrammatic::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};
 
 let model = HolsteinModel::new(0.0, 1.0, 0.3, 4.0)?;
-let sigma = second_order_self_energy(&model, 3, 200);
+let sigma2 = second_order_self_energy(&model, 3, 200);
+let sigma4 = fourth_order_self_energy(&model, 3, 200);
+```
+
+`fourth_order_self_energy` adds the two `g^4` diagrams: the nested rainbow
+and the crossed vertex correction,
+
+```text
+Sigma_rainbow^(2) =  g^4 (1/beta^2) sum D1 G0(w-nu1) D2 G0(w-nu1-nu2),
+Sigma_crossed^(2) =  g^4 (1/beta^2) sum D1 G0(w-nu1) D2 G0(w-nu2).
 ```
 
 Validated against exact diagonalization of the phonon Fock space at
-`g = 0.1, 0.3` (norm error `< 0.02`). The self-consistent rainbow
-(Migdal/SCBA) resummation `Sigma = tadpole + g^2 G D` is also available via
-`self_consistent_self_energy`; it matches ED at `g = 0.1` but the crossed
-diagrams change the imaginary part at `g = 0.3`. The frequency-space
+`g = 0.1, 0.3` for the second-order truncation (norm error `< 0.02`) and at
+`g = 0.3, 0.4` for the fourth-order truncation (norm error `< 0.05`); the
+crossed diagram improves the real part over the second-order result. The
+self-consistent rainbow (Migdal/SCBA) resummation
+`Sigma = tadpole + g^2 G D` is also available via
+`self_consistent_self_energy`; it matches ED at `g = 0.1`. The frequency-space
 rainbow DiagMC (`rainbow_diagmc_self_energy`) sums the nested rainbow
 diagrams to a chosen order and samples the internal bosonic frequencies;
-it matches ED at `g = 0.1`. The crossed vertex-correction diagrams and
-CDet are the remaining pieces.
+it matches ED at `g = 0.1`. At this order the `g^4` diagrams are purely real;
+the imaginary part is dominated by the sunset. The all-order DiagMC/CDet
+sampler remains the next step.
 
 ## Quantum quasi-Monte Carlo path integral
 
@@ -512,17 +558,20 @@ within `0.05`, and the adapter's trajectory average matches the exact time
 average. The integrator is first-order Euler; higher-order integrators and
 larger systems are the next steps.
 
-## Canonical Bose–Hubbard path-integral QMC
+## Bose–Hubbard path-integral QMC (canonical and grand-canonical)
 
 `qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR
 graph,
 
 ```text
-H = -t sum_<ij> (b_i^dag b_j + h.c.) + U/2 sum_i n_i (n_i - 1) - mu sum_i n_i,
+H = -t sum_<ij> (b_i^dag b_j + h.c.) + U/2 sum_i n_i (n_i - 1)
+    - mu sum_i n_i + V sum_<ij> w_ij n_i n_j,
 ```
 
-restricted to a fixed particle number and a per-site occupation cutoff. For
-small canonical sectors the exact kernel `K = exp(-tau H)` is built densely
+in either the canonical or the grand-canonical ensemble, with a per-site
+occupation cutoff; the nearest-neighbour density coupling `V` is supported
+through `BoseHubbardModel::with_nearest_neighbor` and the `V` parameter. For
+small truncated spaces the exact kernel `K = exp(-tau H)` is built densely
 (dimension up to 512) and sampled as `Tr K^M` by a heat-bath sweep over the
 periodic time slices. A single-slice Metropolis update freezes at fine
 `tau` because the off-diagonal kernel entries are tiny, so the conditional
@@ -550,11 +599,23 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
 Observables: `BosonEnergy`, `BosonDensity`, `BosonDoubleOccupancy`,
 `BosonAcceptance`, `BosonParticles`, `BosonSlices`, `BosonDeltaTau`.
 
-Validated against exact diagonalization for the two-site canonical model and
-the four-site hard-core chain (density, nearest-neighbor density correlation,
-and energy). Limitations: canonical ensemble only (no worm/grand-canonical
-updates); the dense kernel caps the dimension at 512, so a worldline/worm
-kernel is the production follow-up for larger lattices.
+Validated against exact diagonalization for the two-site canonical model,
+the four-site hard-core chain, and the 2x2 square lattice (density,
+nearest-neighbor density correlation, and energy).
+
+The canonical ensemble is selected by `particles`. The grand-canonical
+ensemble uses `BoseHubbardModel::grand_canonical` and the `BosonGrandPimc`
+adapter (no `particles` parameter). Because the exact kernel conserves the
+particle number, the sampler adds a global worldline shift so the path can
+change sectors; this is the minimal grand-canonical ergodicity move, not yet
+a worm. Observables: `BosonGrandEnergy`, `BosonGrandDensity`,
+`BosonGrandParticles`, `BosonGrandDoubleOccupancy`, `BosonGrandAcceptance`,
+`BosonGrandSlices`, `BosonGrandDeltaTau`. Validated against ED for the
+two-site and four-site grand-canonical models.
+
+Limitations: the dense kernel caps the dimension at 512, so a scalable
+worldline/worm kernel with winding estimators remains the production
+follow-up for larger lattices.
 
 ## Continuous-time impurity wormhole QMC
 
@@ -753,8 +814,12 @@ antiperiodic negative-time sign in the hybridization matrix is load-bearing:
 without it the multi-segment determinant is trivial and the finite-bath
 sector is biased. The determinant is recomputed per proposal; a
 Schur/Sherman–Morrison update is the production follow-up. The impurity
-Green's function estimator (Gull 2011, Eq. 104) is not implemented yet;
-CT-INT and CT-AUX provide it.
+Green's function estimator combines Gull (2011) Eq. (104) with the
+empty-interval Schur complement. It is **partial**: the standard ALPS
+segment construction also folds antisegments into the determinant matrix,
+so the current estimator has the correct sign and roughly the right
+magnitude but a documented gap versus ED (tracked by an ignored test).
+CT-INT and CT-AUX provide the fully validated impurity Green's function.
 
 ## Constrained-path AFQMC for the Hubbard model
 
@@ -1104,6 +1169,11 @@ What exists (layer L3, diffusion Monte Carlo):
   mismatched snapshots and invalid constructor inputs. Fixed-node DMC
   reproduces the exact two-spinless-fermion harmonic-trap energy
   `1s + 2p = 4ω` from the signed determinant, with node crossings rejected.
+- Scheduler integration: `GfmcKernel::from_dmc` exposes the same branching
+  propagator as a first-class Carlo.rs task (`GfmcMixedEnergy`,
+  `GfmcPureEnergy`, population, acceptance, birth/death and node-rejection
+  columns). The exact-state test drives it through `Run::from_parts` and
+  recovers `E0` at `1e-10` with unit branching growth.
 - Symmetry-projected excited states: `OddHarmonicTrap`
   (`psi = x exp(-alpha |r|^2)`, `alpha = omega/2`) is the exact first
   excited state along `x` of the 3D harmonic trap. Fixed-node DMC in its
@@ -1291,9 +1361,10 @@ production status of the existing solvers.
 
 ### Configuration-space projection family
 
-- **DMC** (fixed-node; its branching/population-control kernel is the GFMC
-  core), **PIGS**, **reptation QMC**, **AFQMC** (phaseless — straddles
-  auxiliary-field sampling and a variational trial-state constraint).
+- **DMC/GFMC** (fixed-node; the `GfmcKernel` scheduler wrapper exposes the
+  same branching/population-control kernel under the GFMC name), **PIGS**,
+  **reptation QMC**, **AFQMC** (phaseless — straddles auxiliary-field
+  sampling and a variational trial-state constraint).
   Complementary to the worldline solvers: ground-state focus, continuum and
   lattice, fermions via fixed-node rather than the sign problem.
 

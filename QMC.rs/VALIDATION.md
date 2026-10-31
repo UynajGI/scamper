@@ -1,16 +1,26 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-08-19. Branch: `dev`.
+> Updated 2026-10-31. Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test`) | 195 | ~15s |
-| Long stochastic (`--ignored`) | 7 | ~2 min |
-| **Total** | **202** | |
+| Default (`cargo test --all-features`) | 409 passed | ~70s |
+| Ignored (`--ignored`) | 8 | ~3 min |
+| **Total** | **417** | |
 
-## Tasks — all completed
+## Incremental validation (2026-10-31)
+
+| Item | Evidence | Result |
+|------|----------|--------|
+| Grand-canonical Bose–Hubbard, 2- and 4-site ED | `tests/lattice/boson_pimc.rs::grand_canonical_*` (density, pair, energy, kernel-path identity, adapter reproducibility) | passed |
+| Grand-canonical ergodicity | global worldline particle-number move in `BosonPimcSampler`; the number-conserving heat bath alone is not ergodic across sectors | passed |
+| CT-HYB impurity Green | `tests/impurity/cthyb.rs::cthyb_green_is_negative_and_tracks_ed_within_the_documented_gap` | **partial**: segment-only estimator (Gull Eq. 104 + empty-interval Schur complement) has the correct sign and ~0.11 absolute gap vs ED; ALPS antisegment representation pending, test ignored |
+| CT-HYB density/double occupancy | `tests/impurity/cthyb.rs::{density_and_double_occupancy_match_ed,two_level_bath_matches_ed,atomic_limit_matches_the_trace,infinite_u_*}` | passed |
+| Holstein `g^4` rainbow + crossed self-energy | `tests/diagrammatic/second_order.rs::fourth_order_rainbow_and_crossed_improve_the_real_part` (phonon-Fock ED, `g = 0.3, 0.4`, norm error `< 0.05`; real part improves over the second-order truncation) | passed |
+
+## Completed tasks (pre-2026-10-31)
 
 ### [x] QMC-P0.1 — Wormhole interacting validation
 3 tests: physical results, 3-seed z-score (|z|<4), cross-solver energy. ED uses correct wormhole basis convention.

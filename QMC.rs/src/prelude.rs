@@ -11,14 +11,16 @@ pub use carlo_rs::{
 };
 
 pub use crate::algorithm::{QmcKernel, UpdateSchedule};
-pub use crate::diagrammatic::{second_order_self_energy, HolsteinModel, PathIntegralModel};
+pub use crate::diagrammatic::{
+    fourth_order_self_energy, second_order_self_energy, HolsteinModel, PathIntegralModel,
+};
 pub use crate::fermion::{
     AfqmcHubbard, AfqmcSampler, CtauxHubbard, CtintHubbard, DqmcHubbard, HubbardModel,
 };
 pub use crate::graph::CsrGraph;
 pub use crate::lattice::{
-    BoseHubbardModel, BosonPimc, BuiltinObservable, CtTfim, CustomSpinModel,
-    CustomSpinModelBuilder, EdgeCoupling, GutzwillerHubbard, LatticeObservable,
+    BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BuiltinObservable, CtTfim,
+    CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GutzwillerHubbard, LatticeObservable,
     LatticeObservablePlan, LatticeQmc, LatticeQmcError, PimcTfim, PimcTfimModel,
     PostMeasurementHeisenberg, RbmTfim, RbmTfimModel, RbmTfimSampler, SiteCoupling,
     SpinLatticeModel, SpinModelBuilder, SpinSpace, SseHeisenberg, SseTfim, TvmcTfim,
