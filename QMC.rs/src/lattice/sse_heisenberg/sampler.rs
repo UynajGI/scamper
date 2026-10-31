@@ -133,6 +133,32 @@ impl SseHeisenbergSampler {
         self.spins[slice][site]
     }
 
+    /// Slice-averaged equal-time `S_a^z S_b^z` (units of `1/4`).
+    pub fn z_correlation(&self, site_a: usize, site_b: usize) -> f64 {
+        let mut sum = 0.0;
+        for spins in &self.spins {
+            sum += (spins[site_a] * spins[site_b]) as f64;
+        }
+        sum / (4.0 * self.spins.len() as f64)
+    }
+
+    /// Static structure factor `S(q) = (1/N) <|sum_j e^{iqj} S_j^z|^2>`.
+    pub fn static_structure_factor_z(&self, wave_vector: f64) -> f64 {
+        let sites = self.model.sites();
+        let mut sum = 0.0;
+        for spins in &self.spins {
+            let mut real = 0.0;
+            let mut imaginary = 0.0;
+            for (site, &spin) in spins.iter().enumerate() {
+                let phase = wave_vector * site as f64;
+                real += 0.5 * f64::from(spin) * phase.cos();
+                imaginary += 0.5 * f64::from(spin) * phase.sin();
+            }
+            sum += real * real + imaginary * imaginary;
+        }
+        sum / (self.spins.len() as f64 * sites as f64)
+    }
+
     /// Slice-averaged nearest-neighbor `S_i^z S_j^z`.
     pub fn nearest_neighbor_z(&self) -> f64 {
         let mut sum = 0.0;

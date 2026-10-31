@@ -12,6 +12,7 @@ use super::sampler::SseHeisenbergSampler;
 /// Runnable Heisenberg SSE solver.
 pub struct SseHeisenberg {
     sampler: SseHeisenbergSampler,
+    structure_factor_q: f64,
 }
 
 impl SseHeisenberg {
@@ -22,6 +23,7 @@ impl SseHeisenberg {
     ) -> Result<Self, LatticeQmcError> {
         Ok(Self {
             sampler: SseHeisenbergSampler::new(model, rng)?,
+            structure_factor_q: std::f64::consts::PI,
         })
     }
 
@@ -54,6 +56,11 @@ impl MonteCarlo for SseHeisenberg {
             "SseHeisenbergAbsMagnetizationZ",
             self.sampler.abs_magnetization_z(),
         );
+        ctx.measure(
+            "SseHeisenbergStructureFactorZ",
+            self.sampler
+                .static_structure_factor_z(self.structure_factor_q),
+        );
     }
 
     fn name(&self) -> &'static str {
@@ -64,7 +71,17 @@ impl MonteCarlo for SseHeisenberg {
 impl FromParams for SseHeisenberg {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         let model = model_from_params(params)?;
-        Self::new(model, rng).map_err(to_carlo_error)
+        let mut solver = Self::new(model, rng).map_err(to_carlo_error)?;
+        if let Some(q) = params.get::<f64>("structure_factor_q") {
+            if !q.is_finite() {
+                return Err(CarloError::InvalidConfig {
+                    field: "structure_factor_q".into(),
+                    reason: "must be finite".into(),
+                });
+            }
+            solver.structure_factor_q = q;
+        }
+        Ok(solver)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
