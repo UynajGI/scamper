@@ -301,3 +301,51 @@ fn post_measurement_rejects_invalid_input() {
     assert!(post.conditioned_correlation(0, 1, 1, 1, &mut rng).is_err());
     assert!(post.conditioned_correlation(1, 9, 1, 1, &mut rng).is_err());
 }
+
+#[test]
+fn loop_off_diagonal_dimer_matches_ed() {
+    let graph = CsrGraph::chain(2, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 4.0, 64).expect("model");
+    let (energy, z_correlation) = exact(&model);
+    let expected = energy / (model.coupling() * model.bonds() as f64) - z_correlation;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(41);
+    let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..2_000 {
+        sampler.sweep(&mut rng);
+    }
+    let samples = 20_000;
+    let mut loop_correlation = 0.0;
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        loop_correlation -= sampler.loop_off_diagonal_average();
+    }
+    let measured = loop_correlation / samples as f64;
+    assert!(
+        (measured - expected).abs() < 0.05,
+        "loop off-diagonal {measured} vs ED {expected} (energy {energy}, z {z_correlation})"
+    );
+}
+
+#[test]
+fn loop_off_diagonal_chain_matches_ed() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
+    let (energy, z_correlation) = exact(&model);
+    let expected = energy / (model.coupling() * model.bonds() as f64) - z_correlation;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(43);
+    let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..5_000 {
+        sampler.sweep(&mut rng);
+    }
+    let samples = 30_000;
+    let mut loop_correlation = 0.0;
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        loop_correlation -= sampler.loop_off_diagonal_average();
+    }
+    let measured = loop_correlation / samples as f64;
+    assert!(
+        (measured - expected).abs() < 0.06,
+        "loop off-diagonal {measured} vs ED {expected} (energy {energy}, z {z_correlation})"
+    );
+}

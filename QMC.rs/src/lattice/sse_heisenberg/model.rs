@@ -23,6 +23,7 @@ pub struct SseHeisenbergModel {
     coupling: f64,
     beta: f64,
     slices: usize,
+    colors: Vec<bool>,
 }
 
 impl SseHeisenbergModel {
@@ -51,17 +52,18 @@ impl SseHeisenbergModel {
                 "the Heisenberg model needs at least one bond",
             ));
         }
-        if !is_bipartite(&graph) {
+        let Some(colors) = bipartite_colors(&graph) else {
             return Err(LatticeQmcError::parameter(
                 "topology",
                 "the positive-weight Heisenberg decomposition needs a bipartite graph",
             ));
-        }
+        };
         Ok(Self {
             graph,
             coupling,
             beta,
             slices,
+            colors,
         })
     }
 
@@ -90,6 +92,11 @@ impl SseHeisenbergModel {
         self.graph.site_count()
     }
 
+    /// Bipartite color of a site (`false`/`true` on the two sublattices).
+    pub fn color(&self, site: usize) -> bool {
+        self.colors[site]
+    }
+
     /// Number of bonds.
     pub fn bonds(&self) -> usize {
         self.graph.edge_count()
@@ -106,7 +113,7 @@ impl SseHeisenbergModel {
     }
 }
 
-fn is_bipartite(graph: &CsrGraph) -> bool {
+fn bipartite_colors(graph: &CsrGraph) -> Option<Vec<bool>> {
     let mut color = vec![None::<bool>; graph.site_count()];
     for start in 0..graph.site_count() {
         if color[start].is_some() {
@@ -122,11 +129,16 @@ fn is_bipartite(graph: &CsrGraph) -> bool {
                         color[neighbor.site] = Some(next_color);
                         queue.push_back(neighbor.site);
                     }
-                    Some(existing) if existing != next_color => return false,
+                    Some(existing) if existing != next_color => return None,
                     Some(_) => {}
                 }
             }
         }
     }
-    true
+    Some(
+        color
+            .into_iter()
+            .map(|value| value.expect("colored"))
+            .collect(),
+    )
 }

@@ -191,7 +191,9 @@ impl SseHeisenbergSampler {
         }
     }
 
-    fn loop_update(&mut self, rng: &mut impl Rng) {
+    /// Root label of every space-time node in the current deterministic-loop
+    /// decomposition (identical labels mean "same loop").
+    fn loop_root(&self) -> Vec<usize> {
         let slices = self.model.slices();
         let sites = self.model.sites();
         let nodes = slices * sites;
@@ -228,6 +230,34 @@ impl SseHeisenbergSampler {
         for (node, root_slot) in root.iter_mut().enumerate() {
             *root_slot = find(&mut parent, node);
         }
+        root
+    }
+
+    /// Slice- and bond-averaged transverse correlation `(1/2) P(same loop)`
+    /// in the rotated basis. For a nearest-neighbor bond on a bipartite
+    /// lattice the physical `S_i^x S_j^x + S_i^y S_j^y` carries an extra
+    /// minus sign.
+    pub fn loop_off_diagonal_average(&self) -> f64 {
+        let root = self.loop_root();
+        let slices = self.model.slices();
+        let sites = self.model.sites();
+        let bonds = self.model.graph().edge_count();
+        let mut sum = 0.0;
+        for slice in 0..slices {
+            for edge in self.model.graph().edges() {
+                if root[slice * sites + edge.source] == root[slice * sites + edge.target] {
+                    sum += 0.5;
+                }
+            }
+        }
+        sum / (slices * bonds) as f64
+    }
+
+    fn loop_update(&mut self, rng: &mut impl Rng) {
+        let slices = self.model.slices();
+        let sites = self.model.sites();
+        let nodes = slices * sites;
+        let root = self.loop_root();
         let mut flip = vec![false; nodes];
         let mut decided = vec![false; nodes];
         for &root_node in &root {
