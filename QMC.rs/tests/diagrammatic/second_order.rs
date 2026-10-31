@@ -2,7 +2,7 @@
 //! diagram. The diagram is the building block of the planned DiagMC sampler.
 
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
-use qmc_rs::diagrammatic::{second_order_self_energy, HolsteinModel};
+use qmc_rs::diagrammatic::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};
 use rand::SeedableRng;
 
 type C = Complex<f64>;
@@ -128,6 +128,34 @@ fn self_consistent_rainbow_matches_ed_at_weak_coupling() {
     }
     // At g = 0.3 the crossed (vertex-correction) diagrams become important:
     // the SCBA real part still tracks ED, but the imaginary part changes sign.
+}
+
+#[test]
+fn fourth_order_rainbow_and_crossed_improve_the_real_part() {
+    let beta = 4.0;
+    let omega = 1.0;
+    let epsilon = 0.0;
+    let frequencies = 3;
+    for coupling in [0.3_f64, 0.4] {
+        let model = HolsteinModel::new(epsilon, omega, coupling, beta).expect("model");
+        let exact = exact_self_energy(epsilon, omega, coupling, beta, 20, frequencies);
+        let second = second_order_self_energy(&model, frequencies, 200);
+        let fourth = fourth_order_self_energy(&model, frequencies, 200);
+        for index in 0..frequencies {
+            let error = (exact[index] - fourth[index]).norm();
+            assert!(
+                error < 0.05,
+                "g={coupling} n={index}: ED {:?} vs fourth-order {:?} (|diff| {error})",
+                exact[index],
+                fourth[index]
+            );
+            assert!(
+                (fourth[index].re - exact[index].re).abs()
+                    <= (second[index].re - exact[index].re).abs() + 1e-12,
+                "g={coupling} n={index}: the g^4 diagrams must not worsen the real part"
+            );
+        }
+    }
 }
 
 #[test]

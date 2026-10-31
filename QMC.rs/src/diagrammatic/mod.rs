@@ -1,15 +1,15 @@
 //! Diagrammatic expansions for quantum impurity models.
 //!
 //! The first entry is the single-site Holstein model. Its self-energy is
-//! expanded in the electron-phonon coupling; the tadpole and sunset
-//! diagrams are implemented and validated against exact diagonalization of
-//! the phonon Fock space. The all-order DiagMC sampler that sums the
-//! remaining rainbow and crossed diagrams is the next step.
+//! expanded in the electron-phonon coupling; the tadpole, sunset, and the
+//! two `g^4` diagrams (rainbow and crossed) are implemented and validated
+//! against exact diagonalization of the phonon Fock space. The all-order
+//! DiagMC/CDet sampler is the next step.
 
 pub mod holstein;
 pub mod quasi_mc;
 
-pub use holstein::{second_order_self_energy, HolsteinModel};
+pub use holstein::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};
 pub use quasi_mc::PathIntegralModel;
 
 use std::fmt;

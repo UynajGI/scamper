@@ -216,6 +216,56 @@ impl HolsteinModel {
         sigma.into_iter().take(frequencies).collect()
     }
 
+    /// `g^4` crossed (vertex-correction) self-energy at fermionic index `n`.
+    ///
+    /// The two phonon lines connect the same pair of electron vertices:
+    /// `g^4 (1/beta^2) sum_{m1,m2} D(nu1) G0(w-nu1) D(nu2) G0(w-nu2)`.
+    /// This is the diagram that the rainbow/SCBA resummation omits and that
+    /// changes the imaginary part at strong coupling.
+    pub fn crossed_self_energy(&self, index: usize, bosonic_cutoff: i64) -> Complex<f64> {
+        let matsubara = (2 * index + 1) as f64 * std::f64::consts::PI / self.beta;
+        let mut sum = Complex::new(0.0, 0.0);
+        for first in -bosonic_cutoff..=bosonic_cutoff {
+            let nu1 = 2.0 * first as f64 * std::f64::consts::PI / self.beta;
+            let phonon1 = Complex::new(2.0 * self.omega, 0.0)
+                / Complex::new(-(nu1 * nu1) - self.omega * self.omega, 0.0);
+            let green1 =
+                Complex::new(1.0, 0.0) / (Complex::new(0.0, matsubara - nu1) - self.epsilon);
+            for second in -bosonic_cutoff..=bosonic_cutoff {
+                let nu2 = 2.0 * second as f64 * std::f64::consts::PI / self.beta;
+                let phonon2 = Complex::new(2.0 * self.omega, 0.0)
+                    / Complex::new(-(nu2 * nu2) - self.omega * self.omega, 0.0);
+                let green2 =
+                    Complex::new(1.0, 0.0) / (Complex::new(0.0, matsubara - nu2) - self.epsilon);
+                sum += phonon1 * green1 * phonon2 * green2;
+            }
+        }
+        Complex::new(self.coupling.powi(4), 0.0) * sum / (self.beta * self.beta)
+    }
+
+    /// Deterministic `g^4` rainbow (nested) self-energy at fermionic index
+    /// `n`: `g^4 (1/beta^2) sum D(nu1) G0(w-nu1) D(nu2) G0(w-nu1-nu2)`.
+    pub fn rainbow_fourth_order(&self, index: usize, bosonic_cutoff: i64) -> Complex<f64> {
+        let matsubara = (2 * index + 1) as f64 * std::f64::consts::PI / self.beta;
+        let mut sum = Complex::new(0.0, 0.0);
+        for first in -bosonic_cutoff..=bosonic_cutoff {
+            let nu1 = 2.0 * first as f64 * std::f64::consts::PI / self.beta;
+            let phonon1 = Complex::new(2.0 * self.omega, 0.0)
+                / Complex::new(-(nu1 * nu1) - self.omega * self.omega, 0.0);
+            let intermediate = Complex::new(0.0, matsubara - nu1);
+            let green1 = Complex::new(1.0, 0.0) / (intermediate - self.epsilon);
+            for second in -bosonic_cutoff..=bosonic_cutoff {
+                let nu2 = 2.0 * second as f64 * std::f64::consts::PI / self.beta;
+                let phonon2 = Complex::new(2.0 * self.omega, 0.0)
+                    / Complex::new(-(nu2 * nu2) - self.omega * self.omega, 0.0);
+                let green2 =
+                    Complex::new(1.0, 0.0) / (intermediate - Complex::new(0.0, nu2) - self.epsilon);
+                sum += phonon1 * green1 * phonon2 * green2;
+            }
+        }
+        Complex::new(self.coupling.powi(4), 0.0) * sum / (self.beta * self.beta)
+    }
+
     /// `g^2` sunset self-energy at fermionic Matsubara index `n`.
     pub fn sunset_self_energy(&self, index: usize, bosonic_cutoff: i64) -> Complex<f64> {
         let matsubara = (2 * index + 1) as f64 * std::f64::consts::PI / self.beta;
@@ -241,5 +291,22 @@ pub fn second_order_self_energy(
     let tadpole = model.tadpole_self_energy();
     (0..frequencies)
         .map(|index| Complex::new(tadpole, 0.0) + model.sunset_self_energy(index, bosonic_cutoff))
+        .collect()
+}
+
+/// Tadpole + sunset + the two `g^4` diagrams (rainbow and crossed).
+pub fn fourth_order_self_energy(
+    model: &HolsteinModel,
+    frequencies: usize,
+    bosonic_cutoff: i64,
+) -> Vec<Complex<f64>> {
+    let tadpole = model.tadpole_self_energy();
+    (0..frequencies)
+        .map(|index| {
+            Complex::new(tadpole, 0.0)
+                + model.sunset_self_energy(index, bosonic_cutoff)
+                + model.rainbow_fourth_order(index, bosonic_cutoff)
+                + model.crossed_self_energy(index, bosonic_cutoff)
+        })
         .collect()
 }
