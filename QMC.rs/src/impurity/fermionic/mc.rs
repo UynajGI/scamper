@@ -220,6 +220,21 @@ impl MonteCarlo for CthybSiam {
             sign * self.sampler.double_occupancy(),
         );
         ctx.measure("CthybAcceptance", self.sampler.acceptance());
+        // Impurity Green's function on a uniform midpoint grid, sign-weighted;
+        // the physical G(tau) = -<T d(tau) d^dag(0)> is the array divided by
+        // the average sign.
+        const GREEN_POINTS: usize = 8;
+        let beta = self.sampler.model().beta();
+        let taus: Vec<f64> = (0..GREEN_POINTS)
+            .map(|index| (index as f64 + 0.5) * beta / GREEN_POINTS as f64)
+            .collect();
+        let green = self
+            .sampler
+            .green_function_grid(&taus)
+            .unwrap_or_else(|error| panic!("CT-HYB Green's function failed: {error}"));
+        let signed_green: Vec<f64> = green.iter().map(|value| sign * value).collect();
+        ctx.measure_array("CthybGreen", &signed_green)
+            .expect("CthybGreen length changed mid-run");
     }
 
     fn name(&self) -> &'static str {

@@ -12,7 +12,7 @@ pub mod mc;
 pub mod siam;
 
 pub use ctaux::{CauxSampler, CauxSweepReport, CauxVertex};
-pub use cthyb::{CthybSampler, CthybSweepReport};
+pub use cthyb::{CthybSampler, CthybSweepReport, CthybUpdateStats};
 pub use ctint::{CtiSampler, CtiSweepReport};
 pub use mc::{CauxSiam, CthybSiam, CtiSiam};
 pub use siam::{BathLevel, SiamModel};

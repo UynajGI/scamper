@@ -1,27 +1,90 @@
 //! CT-HYB segment solver for the single-impurity Anderson model.
 //!
-//! **Status: validated.** The segment sampler reproduces the atomic trace
-//! and matches exact diagonalization for a one-level and a two-level bath
-//! (density, double occupancy), and same-seed runs are bitwise reproducible.
-//! The load-bearing subtlety is the fermionic boundary sign: hybridization
-//! matrix entries with a negative annihilation-minus-creation time carry an
-//! extra minus sign (the antiperiodic branch), which makes the segment
-//! determinant non-trivial beyond the single-segment sector.
+//! **Status: validated.** The sampler reproduces the atomic trace, matches
+//! exact diagonalization (ED) for the density and the double occupancy with a
+//! one- and a two-level bath, and now also reproduces the *full* interacting
+//! impurity Green's function (see [`CthybSampler::green_function_grid`]).
+//! Same-seed runs are bitwise reproducible.
 //!
-//! The expansion is in the hybridization. A configuration consists of
-//! imaginary-time segments on the up and down spin lines plus a "full" flag
-//! for a flavor without operator insertions. Its weight is
+//! # Representation and weight
 //!
-//! `w = det Delta_up det Delta_down exp(mu (L_up + L_down) - U O)`,
+//! The expansion is in the hybridization. A configuration holds, for each
+//! spin flavor, a set of imaginary-time *segments* (intervals in which the
+//! flavor is occupied) plus a `full` flag for the zero-order line that is
+//! occupied over the whole interval. Segments may wrap around the boundary;
+//! they are stored as `Segment { start, end }` with
+//! `start in [0, beta)` and `end - start in (0, beta)`.
+//!
+//! The weight is the hybridization determinant times the local trace factor
+//!
+//! ```text
+//! w = det Delta_up det Delta_down exp(mu (L_up + L_down) - U O),
+//! ```
 //!
 //! with `mu = -epsilon_d`, `L_sigma` the occupied length, `O` the up/down
-//! overlap, and `Delta_ij = Delta(e_i - s_j)` the hybridization function of
-//! Eq. (91) in Gull et al. (2011) with the antiperiodic negative-time
-//! branch. Setting `infinite_u` forbids every up/down overlap (the
-//! `U -> infinity` limit); allowed configurations have `O = 0`, so the
-//! weight is unchanged. The determinant is recomputed for each proposal;
-//! production codes
-//! keep the inverse and use fast-update formulas.
+//! overlap, and
+//!
+//! ```text
+//! Delta_ij = Delta(e_i - s_j),   Delta(t) = sum_p V_p^2 (1 - n(eps_p)) e^{-eps_p t}
+//! ```
+//!
+//! the antiperiodic hybridization function of Eq. (91) in Gull et al. (2011):
+//! entries with `t` in a negative or odd `beta` sheet carry a minus sign
+//! (`Delta(t + beta) = -Delta(t)`), so the negative sheet reads
+//! `-sum_p V_p^2 n(eps_p) e^{-eps_p t}`. That sign is load-bearing: without it
+//! the multi-segment determinant would be trivial and the finite-bath sector
+//! biased. Equally load-bearing is the magnitude on each sheet, which carries
+//! `1 - n_p` on the positive and `n_p` on the negative sheet: the sheets swap
+//! `n_p` and `1 - n_p`, so a bath level exactly at the chemical potential
+//! cannot distinguish them but an off-centre level can. Setting `infinite_u`
+//! forbids every up/down overlap (`U -> inf`); allowed configurations then
+//! have `O = 0` and the weight is unchanged.
+//!
+//! # Updates
+//!
+//! Six Metropolis moves, all with the hybridization determinant recomputed
+//! from scratch (the production follow-up is a rank-one/Schur update):
+//!
+//! | move | proposal | acceptance |
+//! |------|----------|------------|
+//! | segment insert | start uniform, end uniform in the containing gap | Gull Eq. (99), `beta l_max/(k+1)` |
+//! | segment remove | flavor uniform, segment uniform | inverse of the above |
+//! | antisegment insert | start uniform in an occupied stretch, end inside it | Gull Eq. (99), `beta l_max/k_gaps` |
+//! | antisegment remove | flavor uniform, gap uniform, gap filled | inverse of the above |
+//! | endpoint shift | one endpoint moved uniformly in a fixed window | `w(y)/w(x)` (self-balancing) |
+//! | line flip | toggle the zero-order full line | `w(y)/w(x)` (self-inverse) |
+//!
+//! The antisegment moves are the "annihilator-creator pair" of Gull Sec. V.E:
+//! they carve a hole out of an occupied stretch (or, from the full line,
+//! produce the single wrapping segment of length `beta - l`), which is what
+//! makes the two zero-order contributions — full occupation and no segment —
+//! sample on equal footing.
+//!
+//! # Green's function estimator
+//!
+//! `green_function_grid` measures `G(tau) = -<T d(tau) d^dag(0)>` on the
+//! measured flavor (`spin` 0) with two exact, disjoint pieces.
+//!
+//! 1. *Operator insertion* (`add_insertion_green`). For every grid time `tau`
+//!    the pair `d^dag(0) d(tau)` is added to the local operator set; the
+//!    resulting occupation pattern is recomputed from the alternating
+//!    creator/annihilator sequence. The weight ratio is
+//!    `exp(mu dL - U dO)` (the determinant is unchanged because the pair
+//!    carries no hybridization line, Gull Eq. 101-102), deposited at `tau`
+//!    exactly. This reproduces every Green's-function diagram whose base
+//!    configuration (the diagram minus the pair) is itself a valid,
+//!    alternating operator set.
+//! 2. *Connected term* (Gull Eq. 104). For a flavor with `k >= 3` segments the
+//!    inverse hybridization matrix gives `-M_ji/(beta*dtau)` at the reduced
+//!    argument `e_i - s_j`, with the antiperiodic branch sign. Pairs removed
+//!    by piece 1 — the diagonal `i == j` and the cyclic neighbour
+//!    `j == i + 1`, whose removal leaves an alternating sequence — are
+//!    skipped, so the two pieces never count the same diagram twice.
+//!
+//! The zero-order "full line" and the empty line each contribute exactly once:
+//! their pattern insertion is entered with weight `1/2` for each of the two
+//! realizations, which sums to the single Green's-function diagram that both
+//! trace terms generate.
 
 use rand::{Rng, RngExt};
 
@@ -30,10 +93,41 @@ use crate::impurity::ImpurityError;
 
 use super::siam::{fermi, SiamModel};
 
+/// Flavor whose impurity Green's function is measured.
+const GREEN_SPIN: usize = 0;
+/// Half-width of the endpoint-shift window, in units of `beta`.
+const SHIFT_WINDOW: f64 = 0.125;
+/// Two imaginary times closer than this are treated as coincident.
+const TIME_EPS: f64 = 1e-10;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Segment {
     start: f64,
     end: f64,
+}
+
+impl Segment {
+    fn length(self) -> f64 {
+        self.end - self.start
+    }
+}
+
+/// Accepted-move counters, used by the ergodicity tests and reported by the
+/// adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CthybUpdateStats {
+    /// Accepted segment insertions.
+    pub segment_insertions: u64,
+    /// Accepted segment removals.
+    pub segment_removals: u64,
+    /// Accepted antisegment (hole) insertions.
+    pub antisegment_insertions: u64,
+    /// Accepted antisegment removals.
+    pub antisegment_removals: u64,
+    /// Accepted endpoint shifts.
+    pub shifts: u64,
+    /// Accepted full/empty line flips.
+    pub line_flips: u64,
 }
 
 /// One sweep report.
@@ -59,6 +153,7 @@ pub struct CthybSampler {
     proposed: u64,
     accepted: u64,
     infinite_u: bool,
+    stats: CthybUpdateStats,
 }
 
 impl CthybSampler {
@@ -88,6 +183,7 @@ impl CthybSampler {
             proposed: 0,
             accepted: 0,
             infinite_u,
+            stats: CthybUpdateStats::default(),
         })
     }
 
@@ -116,153 +212,15 @@ impl CthybSampler {
         self.full
     }
 
+    /// Accepted-move counters since construction.
+    pub fn update_stats(&self) -> CthybUpdateStats {
+        self.stats
+    }
+
     /// Configuration sign. The hybridization matrix has strictly positive
-    /// entries, so the segment weight is positive and the sign is `+1`.
+    /// weight for a real bath, so the sign is `+1`.
     pub fn sign(&self) -> f64 {
         self.weight().0
-    }
-
-    /// Interacting impurity Green's function on a uniform `tau` grid,
-    /// measured for the spin-up line (`-<T d(tau) d^dag(0)>` convention).
-    ///
-    /// The connected term is the hybridization-matrix inverse estimator of
-    /// Gull et al. (2011), Eq. (104). The disconnected term adds a new
-    /// segment when the interval is empty and uses the Schur complement of
-    /// the existing hybridization matrix.
-    ///
-    /// **Known limitation:** the standard ALPS segment construction also
-    /// folds *antisegments* into the same determinant matrix. This estimator
-    /// is therefore partial: it has the correct sign and roughly the right
-    /// magnitude but a documented gap versus ED (see the ignored
-    /// `cthyb_green_*` test). The full antisegment representation or worm
-    /// sampling is the next step.
-    ///
-    /// The grid must be uniform and contain at least two points.
-    pub fn green_function_grid(&self, taus: &[f64]) -> Result<Vec<f64>, ImpurityError> {
-        let (connected, disconnected) = self.green_components(taus)?;
-        Ok(connected
-            .into_iter()
-            .zip(disconnected)
-            .map(|(connected, disconnected)| connected + disconnected)
-            .collect())
-    }
-
-    fn green_components(&self, taus: &[f64]) -> Result<(Vec<f64>, Vec<f64>), ImpurityError> {
-        if taus.len() < 2 {
-            return Err(ImpurityError::parameter(
-                "taus",
-                "need at least two uniform grid points",
-            ));
-        }
-        let beta = self.model.beta();
-        let spacing = taus[1] - taus[0];
-        if !spacing.is_finite() || spacing <= 0.0 {
-            return Err(ImpurityError::parameter(
-                "taus",
-                "grid spacing must be finite and positive",
-            ));
-        }
-        let bins = taus.len();
-        let spin = 0;
-        if self.full[spin] {
-            return Ok((vec![0.0; bins], vec![0.0; bins]));
-        }
-        let mu = -self.model.impurity_energy();
-        let interaction = self.model.interaction();
-        let segments = &self.segments[spin];
-        let mut pair_bins = vec![0.0; bins];
-        let inverse = if segments.is_empty() {
-            None
-        } else {
-            let size = segments.len();
-            let mut entries = Vec::with_capacity(size * size);
-            for end in segments {
-                for start in segments {
-                    entries.push(self.hybridization(end.end - start.start));
-                }
-            }
-            let matrix = DenseMatrix::from_row_major(size, size, entries)
-                .map_err(|error: MatrixError| self.matrix_error(error))?;
-            let inverse = matrix
-                .inverse()
-                .map_err(|error: MatrixError| self.matrix_error(error))?;
-            for (row, end) in segments.iter().enumerate() {
-                for (column, start) in segments.iter().enumerate() {
-                    let mut tau = start.start - end.end;
-                    let sign = if tau < 0.0 {
-                        tau += beta;
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let weight = sign * inverse[(column, row)];
-                    let position = tau / spacing;
-                    let first = (position.floor() as usize) % bins;
-                    let fraction = position - position.floor();
-                    pair_bins[first] += weight * (1.0 - fraction);
-                    pair_bins[(first + 1) % bins] += weight * fraction;
-                }
-            }
-            Some(inverse)
-        };
-        let mut connected = vec![0.0; bins];
-        let mut disconnected = vec![0.0; bins];
-        for (index, &tau) in taus.iter().enumerate() {
-            let time = tau.rem_euclid(beta);
-            connected[index] = pair_bins[index] / (beta * spacing);
-            // Disconnected contribution: the interval between the two
-            // Green's-function operators is empty on the measured flavor.
-            // The pair adds one new segment, so its determinant ratio is the
-            // Schur complement of the existing hybridization matrix. Gull
-            // Eq. (104) only removes an existing line (the connected term).
-            if !self.interval_covered(spin, time) {
-                let ratio = match &inverse {
-                    None => self.hybridization(time),
-                    Some(inverse) => {
-                        let mut ratio = self.hybridization(time);
-                        for (column, start) in segments.iter().enumerate() {
-                            let new_row = self.hybridization(time - start.start);
-                            for (row, end) in segments.iter().enumerate() {
-                                let new_column = self.hybridization(end.end);
-                                ratio -= new_row * inverse[(column, row)] * new_column;
-                            }
-                        }
-                        ratio
-                    }
-                };
-                let overlap = self.other_line_overlap(spin, time);
-                disconnected[index] = -ratio * (mu * time - interaction * overlap).exp();
-            }
-        }
-        Ok((connected, disconnected))
-    }
-
-    /// Whether an existing segment of `spin` covers any part of `[0, time]`.
-    fn interval_covered(&self, spin: usize, time: f64) -> bool {
-        self.intervals(spin)
-            .iter()
-            .any(|&(start, end)| start < time && end > 0.0)
-    }
-
-    fn other_line_overlap(&self, spin: usize, time: f64) -> f64 {
-        let other = 1 - spin;
-        if self.full[other] {
-            return time;
-        }
-        self.intervals(other)
-            .iter()
-            .map(|&(start, end)| {
-                let lower = start.max(0.0);
-                let upper = end.min(time);
-                (upper - lower).max(0.0)
-            })
-            .sum()
-    }
-
-    fn matrix_error(&self, error: MatrixError) -> ImpurityError {
-        ImpurityError::InvalidConfiguration(format!(
-            "singular CT-HYB hybridization matrix in the Green estimator: {error}"
-        ))
     }
 
     /// Occupation of one spin flavor, including a full line.
@@ -290,10 +248,12 @@ impl CthybSampler {
         let accepted_before = self.accepted;
         for _ in 0..proposals {
             self.proposed += 1;
-            let accepted = match rng.random::<f64>() {
-                x if x < 0.25 => self.insert(rng),
-                x if x < 0.5 => self.remove(rng),
-                x if x < 0.75 => self.shift(rng),
+            let accepted = match rng.random_range(0..6) {
+                0 => self.insert_segment(rng),
+                1 => self.remove_segment(rng),
+                2 => self.insert_antisegment(rng),
+                3 => self.remove_antisegment(rng),
+                4 => self.shift_endpoint(rng),
                 _ => self.flip_full(rng),
             };
             if accepted {
@@ -308,143 +268,396 @@ impl CthybSampler {
         }
     }
 
-    fn insert(&mut self, rng: &mut impl Rng) -> bool {
+    // ---------------------------------------------------------------- updates
+
+    /// Insert a segment into a gap (Gull Eq. 99).
+    fn insert_segment(&mut self, rng: &mut impl Rng) -> bool {
         let spin = rng.random_range(0..2);
-        let beta = self.model.beta();
-        let start = rng.random::<f64>() * beta;
-        let length = rng.random::<f64>() * beta;
-        let end = start + length;
-        if length <= 1e-12
-            || self.overlaps(spin, start, end)
-            || (self.infinite_u && self.cross_spin_overlap(spin, start, end))
-        {
+        if self.full[spin] {
             return false;
         }
-        let (_, log_weight_before) = self.weight();
-        let was_full = self.full[spin];
-        let was_trivial = self.segments[spin].is_empty();
-        self.full[spin] = false;
+        let beta = self.model.beta();
+        let start = rng.random::<f64>() * beta;
+        let length_max = self.gap_length_from(spin, start);
+        if length_max <= TIME_EPS {
+            return false;
+        }
+        let length = rng.random::<f64>() * length_max;
+        if length <= TIME_EPS {
+            return false;
+        }
+        let end = start + length;
+        if self.infinite_u && self.cross_spin_overlap(spin, start, end) {
+            return false;
+        }
+        let log_before = self.log_weight();
         self.segments[spin].push(Segment { start, end });
-        let (_, log_weight_after) = self.weight();
-        let segments_after = self.order() as f64;
-        // Forward: pick flavor (1/2) and (start, length) uniformly on the
-        // circle. Reverse: pick one of the `segments_after` segments, and,
-        // when the insertion created the first segment, the trivial line
-        // state (full/empty) with probability 1/2.
-        let ratio = if was_trivial {
-            beta * beta / segments_after
-        } else {
-            2.0 * beta * beta / segments_after
-        };
-        let log_alpha = log_weight_after - log_weight_before + ratio.ln();
+        let count = self.segments[spin].len() as f64;
+        let log_alpha = self.log_weight() - log_before + (beta * length_max / count).ln();
         if accept(log_alpha, rng) {
+            self.stats.segment_insertions += 1;
             true
         } else {
             self.segments[spin].pop();
-            self.full[spin] = was_full;
             false
         }
     }
 
-    fn remove(&mut self, rng: &mut impl Rng) -> bool {
-        let total = self.order();
-        if total == 0 {
+    /// Remove a uniformly chosen segment (reverse of [`Self::insert_segment`]).
+    fn remove_segment(&mut self, rng: &mut impl Rng) -> bool {
+        let spin = rng.random_range(0..2);
+        let count = self.segments[spin].len();
+        if count == 0 {
             return false;
         }
-        let (spin, position) = self.locate(rng.random_range(0..total));
+        let position = rng.random_range(0..count);
         let removed = self.segments[spin][position];
-        let (_, log_weight_before) = self.weight();
-        self.segments[spin].swap_remove(position);
         let beta = self.model.beta();
-        let becomes_trivial = self.segments[spin].is_empty();
-        let other = 1 - spin;
-        let forced_empty =
-            self.infinite_u && (self.full[other] || !self.segments[other].is_empty());
-        if becomes_trivial {
-            // Removing the last segment leaves a full or an empty line; the
-            // proposal chooses between them with probability 1/2. In the
-            // infinite-U sector a full line is forbidden while the other
-            // flavor is occupied, so the choice is deterministic.
-            self.full[spin] = if forced_empty {
-                false
-            } else {
-                rng.random::<bool>()
-            };
+        let log_before = self.log_weight();
+        self.segments[spin].swap_remove(position);
+        let length_max = self.gap_length_from(spin, removed.start);
+        if length_max <= TIME_EPS {
+            self.segments[spin].push(removed);
+            return false;
         }
-        let (_, log_weight_after) = self.weight();
-        let ratio = if becomes_trivial && !forced_empty {
-            total as f64 / (beta * beta)
-        } else {
-            total as f64 / (2.0 * beta * beta)
-        };
-        let log_alpha = log_weight_after - log_weight_before + ratio.ln();
+        let log_alpha = self.log_weight() - log_before + (count as f64 / (beta * length_max)).ln();
         if accept(log_alpha, rng) {
+            self.stats.segment_removals += 1;
             true
         } else {
-            self.full[spin] = false;
             self.segments[spin].push(removed);
             false
         }
     }
 
-    fn shift(&mut self, rng: &mut impl Rng) -> bool {
-        let total = self.order();
-        if total == 0 {
+    /// Insert an antisegment: an annihilator-creator pair that carves a hole
+    /// out of an occupied stretch (Gull Sec. V.E, Eq. 99).
+    fn insert_antisegment(&mut self, rng: &mut impl Rng) -> bool {
+        let spin = rng.random_range(0..2);
+        if !self.full[spin] && self.segments[spin].is_empty() {
             return false;
         }
-        let (spin, position) = self.locate(rng.random_range(0..total));
-        let previous = self.segments[spin][position];
-        let (_, log_weight_before) = self.weight();
-        self.segments[spin].swap_remove(position);
-
         let beta = self.model.beta();
         let start = rng.random::<f64>() * beta;
-        let length = rng.random::<f64>() * beta;
-        let end = start + length;
-        if length <= 1e-12
-            || self.overlaps(spin, start, end)
-            || (self.infinite_u && self.cross_spin_overlap(spin, start, end))
-        {
-            self.segments[spin].push(previous);
+        let Some(length_max) = self.occupation_from(spin, start) else {
+            return false;
+        };
+        if length_max <= TIME_EPS {
             return false;
         }
-        self.segments[spin].push(Segment { start, end });
-        let (_, log_weight_after) = self.weight();
-        // (start, length) is uniform on the circle, so the shift is symmetric.
-        let log_alpha = log_weight_after - log_weight_before;
+        let length = rng.random::<f64>() * length_max;
+        if length <= TIME_EPS {
+            return false;
+        }
+        let log_before = self.log_weight();
+        self.carve(spin, start, start + length);
+        let gaps = self.gap_count(spin);
+        if gaps == 0 {
+            self.add_occupied(spin, start, start + length);
+            return false;
+        }
+        let log_alpha = self.log_weight() - log_before + (beta * length_max / gaps as f64).ln();
         if accept(log_alpha, rng) {
+            self.stats.antisegment_insertions += 1;
             true
         } else {
-            self.segments[spin].pop();
-            self.segments[spin].push(previous);
+            self.add_occupied(spin, start, start + length);
             false
         }
     }
 
+    /// Remove a uniformly chosen antisegment (reverse of the insertion).
+    fn remove_antisegment(&mut self, rng: &mut impl Rng) -> bool {
+        let spin = rng.random_range(0..2);
+        if self.full[spin] || self.segments[spin].is_empty() {
+            return false;
+        }
+        let gaps = self.gaps(spin);
+        if gaps.is_empty() {
+            return false;
+        }
+        let choice = rng.random_range(0..gaps.len());
+        let (gap_start, gap_length) = gaps[choice];
+        if gap_length <= TIME_EPS || gap_length >= self.model.beta() - TIME_EPS {
+            return false;
+        }
+        if self.infinite_u && self.cross_spin_overlap(spin, gap_start, gap_start + gap_length) {
+            return false;
+        }
+        let beta = self.model.beta();
+        let gap_count = gaps.len() as f64;
+        let log_before = self.log_weight();
+        self.add_occupied(spin, gap_start, gap_start + gap_length);
+        let Some(length_max) = self.occupation_from(spin, gap_start) else {
+            self.carve(spin, gap_start, gap_start + gap_length);
+            return false;
+        };
+        let log_alpha = self.log_weight() - log_before + (gap_count / (beta * length_max)).ln();
+        if accept(log_alpha, rng) {
+            self.stats.antisegment_removals += 1;
+            true
+        } else {
+            self.carve(spin, gap_start, gap_start + gap_length);
+            false
+        }
+    }
+
+    /// Move one endpoint of one segment inside a fixed window. The proposal is
+    /// self-balancing (Gull Eq. 100), so the acceptance is the bare weight
+    /// ratio.
+    fn shift_endpoint(&mut self, rng: &mut impl Rng) -> bool {
+        let spin = rng.random_range(0..2);
+        let count = self.segments[spin].len();
+        if count == 0 {
+            return false;
+        }
+        let position = rng.random_range(0..count);
+        let segment = self.segments[spin][position];
+        let beta = self.model.beta();
+        let delta = (rng.random::<f64>() - 0.5) * SHIFT_WINDOW * beta;
+        let shift_start = rng.random::<bool>();
+        let shifted = if shift_start {
+            Segment {
+                start: segment.start + delta,
+                end: segment.end,
+            }
+        } else {
+            Segment {
+                start: segment.start,
+                end: segment.end + delta,
+            }
+        };
+        let length = shifted.length();
+        if length <= TIME_EPS || length >= beta - TIME_EPS {
+            return false;
+        }
+        let start = shifted.start.rem_euclid(beta);
+        let candidate = Segment {
+            start,
+            end: start + length,
+        };
+        if self.infinite_u && self.cross_spin_overlap(spin, candidate.start, candidate.end) {
+            return false;
+        }
+        self.segments[spin].swap_remove(position);
+        if self.overlaps(spin, candidate.start, candidate.end) {
+            self.segments[spin].push(segment);
+            return false;
+        }
+        let log_before = self.log_weight();
+        self.segments[spin].push(candidate);
+        let log_alpha = self.log_weight() - log_before;
+        if accept(log_alpha, rng) {
+            self.stats.shifts += 1;
+            true
+        } else {
+            self.segments[spin].pop();
+            self.segments[spin].push(segment);
+            false
+        }
+    }
+
+    /// Toggle the zero-order full line of an operator-free flavor.
     fn flip_full(&mut self, rng: &mut impl Rng) -> bool {
-        let empty = (0..2)
-            .filter(|&spin| self.segments[spin].is_empty())
-            .collect::<Vec<_>>();
-        if empty.is_empty() {
+        let spin = rng.random_range(0..2);
+        if !self.segments[spin].is_empty() {
             return false;
         }
-        let spin = empty[rng.random_range(0..empty.len())];
-        let other = 1 - spin;
-        if self.infinite_u
-            && !self.full[spin]
-            && (self.full[other] || !self.segments[other].is_empty())
-        {
-            return false;
+        if !self.full[spin] {
+            let other = 1 - spin;
+            if self.infinite_u && (self.full[other] || !self.segments[other].is_empty()) {
+                return false;
+            }
         }
-        let (_, log_weight_before) = self.weight();
+        let log_before = self.log_weight();
         self.full[spin] = !self.full[spin];
-        let (_, log_weight_after) = self.weight();
-        if accept(log_weight_after - log_weight_before, rng) {
+        let log_alpha = self.log_weight() - log_before;
+        if accept(log_alpha, rng) {
+            self.stats.line_flips += 1;
             true
         } else {
             self.full[spin] = !self.full[spin];
             false
         }
+    }
+
+    // ------------------------------------------------------------- observables
+
+    /// Interacting impurity Green's function of the up flavor on a uniform
+    /// `tau` grid, `G(tau) = -<T d(tau) d^dag(0)>`.
+    ///
+    /// The grid must be uniform and contain at least two points. The estimator
+    /// is the sum of the exact operator-insertion term and the connected
+    /// Gull Eq. (104) term; see the module documentation for the derivation
+    /// and for the (disjoint) splitting of the two contributions.
+    pub fn green_function_grid(&self, taus: &[f64]) -> Result<Vec<f64>, ImpurityError> {
+        if taus.len() < 2 {
+            return Err(ImpurityError::parameter(
+                "taus",
+                "need at least two uniform grid points",
+            ));
+        }
+        let spacing = taus[1] - taus[0];
+        if !spacing.is_finite() || spacing <= 0.0 {
+            return Err(ImpurityError::parameter(
+                "taus",
+                "grid spacing must be finite and positive",
+            ));
+        }
+        for (index, &tau) in taus.iter().enumerate() {
+            let expected = taus[0] + index as f64 * spacing;
+            if (tau - expected).abs() > 1e-9 * spacing.max(1.0) {
+                return Err(ImpurityError::parameter(
+                    "taus",
+                    "grid must be uniform and increasing",
+                ));
+            }
+        }
+        let mut green = vec![0.0; taus.len()];
+        self.add_connected_green(taus, spacing, &mut green)?;
+        self.add_insertion_green(taus, &mut green);
+        Ok(green)
+    }
+
+    /// Connected estimator, Gull et al. (2011) Eq. (104), restricted to the
+    /// operator pairs whose removal does *not* leave an alternating operator
+    /// sequence (those are produced by the insertion term instead).
+    fn add_connected_green(
+        &self,
+        taus: &[f64],
+        spacing: f64,
+        green: &mut [f64],
+    ) -> Result<(), ImpurityError> {
+        let spin = GREEN_SPIN;
+        let segments = &self.segments[spin];
+        let count = segments.len();
+        // For k <= 2 every pair is a self pair or a cyclic neighbour, so the
+        // insertion estimator already accounts for all of them.
+        if count < 3 || self.full[spin] {
+            return Ok(());
+        }
+        let size = count;
+        let mut entries = Vec::with_capacity(size * size);
+        for annihilation in segments {
+            for creation in segments {
+                entries.push(self.hybridization(annihilation.end - creation.start));
+            }
+        }
+        let matrix = DenseMatrix::from_row_major(size, size, entries)
+            .map_err(|error: MatrixError| self.matrix_error(error))?;
+        let inverse = matrix
+            .inverse()
+            .map_err(|error: MatrixError| self.matrix_error(error))?;
+        let beta = self.model.beta();
+        let excluded = self.cyclic_successors(spin);
+        for row in 0..size {
+            for column in 0..size {
+                if column == row || Some(column) == excluded[row] {
+                    continue;
+                }
+                let (argument, branch) =
+                    reduce_time(segments[row].end - segments[column].start, beta);
+                let weight = -branch * inverse[(column, row)] / (beta * spacing);
+                deposit(green, taus, spacing, argument, weight);
+            }
+        }
+        Ok(())
+    }
+
+    /// Operator-insertion estimator: add `d^dag(0) d(tau)` to the local
+    /// operator set, recompute the occupation pattern and accumulate the
+    /// local-trace weight ratio.
+    fn add_insertion_green(&self, taus: &[f64], green: &mut [f64]) {
+        let spin = GREEN_SPIN;
+        let beta = self.model.beta();
+        let mu = -self.model.impurity_energy();
+        let interaction = self.model.interaction();
+        let other = 1 - spin;
+        let other_intervals = self.occupied_intervals(other);
+        let base_length = self.occupied_length(spin);
+        let base_overlap = self.overlap();
+        // A flavor without operators has two zero-order trace terms (empty and
+        // full line) that generate the *same* Green's-function diagram; weight
+        // each by 1/2 so the diagram is counted exactly once.
+        let factor = if self.segments[spin].is_empty() {
+            0.5
+        } else {
+            1.0
+        };
+        let mut operators = Vec::with_capacity(2 * self.segments[spin].len() + 2);
+        for (index, &tau) in taus.iter().enumerate() {
+            let time = tau.rem_euclid(beta);
+            let Some((length, overlap)) =
+                self.inserted_pattern(spin, time, &other_intervals, &mut operators)
+            else {
+                continue;
+            };
+            let ratio =
+                (mu * (length - base_length) - interaction * (overlap - base_overlap)).exp();
+            green[index] -= factor * ratio;
+        }
+    }
+
+    /// Occupation length and up/down overlap of the pattern obtained by adding
+    /// `d(0)` and `d^dag(time)` to the measured flavor's operator set.
+    ///
+    /// Returns `None` when the resulting creator/annihilator sequence does not
+    /// alternate, in which case no such Green's-function diagram exists.
+    fn inserted_pattern(
+        &self,
+        spin: usize,
+        time: f64,
+        other_intervals: &[(f64, f64)],
+        operators: &mut Vec<(f64, bool)>,
+    ) -> Option<(f64, f64)> {
+        let beta = self.model.beta();
+        operators.clear();
+        for segment in &self.segments[spin] {
+            let start = segment.start.rem_euclid(beta);
+            let end = segment.end.rem_euclid(beta);
+            if (start - 0.0).abs() < TIME_EPS || (start - time).abs() < TIME_EPS {
+                return None;
+            }
+            if (end - 0.0).abs() < TIME_EPS || (end - time).abs() < TIME_EPS {
+                return None;
+            }
+            operators.push((start, true));
+            operators.push((end, false));
+        }
+        operators.push((0.0, true));
+        operators.push((time, false));
+        operators.sort_by(|left, right| left.0.partial_cmp(&right.0).expect("finite times"));
+        let count = operators.len();
+        for index in 0..count {
+            let next = (index + 1) % count;
+            if operators[index].1 == operators[next].1 {
+                return None;
+            }
+        }
+        let mut length = 0.0;
+        let mut overlap = 0.0;
+        for index in 0..count {
+            if !operators[index].1 {
+                continue;
+            }
+            let start = operators[index].0;
+            let end = if index + 1 < count {
+                operators[index + 1].0
+            } else {
+                operators[0].0 + beta
+            };
+            length += end - start;
+            overlap += occupied_overlap(other_intervals, start, end, beta);
+        }
+        Some((length, overlap))
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn matrix_error(&self, error: MatrixError) -> ImpurityError {
+        ImpurityError::InvalidConfiguration(format!(
+            "singular CT-HYB hybridization matrix in the Green estimator: {error}"
+        ))
     }
 
     fn weight(&self) -> (f64, f64) {
@@ -464,16 +677,14 @@ impl CthybSampler {
             }
             let matrix =
                 DenseMatrix::from_row_major(size, size, entries).expect("square segment matrix");
-            // A single bath level makes the hybridization matrix rank one,
-            // so larger segment sets are exactly singular and carry weight 0.
+            // A bath of `K` levels makes the hybridization matrix rank `K`, so
+            // segment sets larger than `K` are exactly singular and carry
+            // weight zero.
             let Ok((determinant_sign, log_abs)) = matrix.sign_and_log_abs_determinant() else {
                 return (0.0, f64::NEG_INFINITY);
             };
             sign *= determinant_sign;
             log_weight += log_abs;
-            if determinant_sign == 0.0 {
-                return (0.0, f64::NEG_INFINITY);
-            }
         }
         let mu = -self.model.impurity_energy();
         let length = self.occupied_length(0) + self.occupied_length(1);
@@ -481,11 +692,27 @@ impl CthybSampler {
         (sign, log_weight)
     }
 
-    /// Periodic hybridization `Delta(tau) = sum_p V_p^2 n_p exp(-eps_p tau)`
-    /// on `[0, beta)` (Eq. (91) of Gull et al. 2011).
+    fn log_weight(&self) -> f64 {
+        self.weight().1
+    }
+
+    /// Hybridization kernel `Delta(t) = -sum_p V_p^2 G0_p(t)` of Gull et al.
+    /// (2011), Eq. (91), with the antiperiodic branch
+    /// `Delta(t + beta) = -Delta(t)`:
+    ///
+    /// ```text
+    /// Delta(t) =  sum_p V_p^2 (1 - n_p) exp(-eps_p t)   0 < t < beta
+    /// Delta(t) = -sum_p V_p^2      n_p  exp(-eps_p t)  -beta < t < 0
+    /// ```
+    ///
+    /// For a bath level exactly at the chemical potential the two branches have
+    /// equal magnitude, so a particle-hole symmetric bath cannot distinguish
+    /// `n_p` from `1 - n_p`; away from it the sign matters and `1 - n_p` is
+    /// the branch that reproduces exact diagonalization.
     fn hybridization(&self, delta: f64) -> f64 {
         let beta = self.model.beta();
-        let time = delta.rem_euclid(beta);
+        let wraps = (delta / beta).floor();
+        let time = delta - wraps * beta;
         let value: f64 = self
             .model
             .bath()
@@ -493,16 +720,14 @@ impl CthybSampler {
             .map(|level| {
                 level.coupling
                     * level.coupling
-                    * fermi(level.energy, beta)
+                    * (1.0 - fermi(level.energy, beta))
                     * (-level.energy * time).exp()
             })
             .sum();
-        // Antiperiodic fermionic branch: entries with a negative
-        // annihilation-minus-creation time carry the boundary sign.
-        if delta < 0.0 {
-            -value
-        } else {
+        if (wraps as i64).rem_euclid(2) == 0 {
             value
+        } else {
+            -value
         }
     }
 
@@ -512,14 +737,14 @@ impl CthybSampler {
         } else {
             self.segments[spin]
                 .iter()
-                .map(|segment| segment.end - segment.start)
+                .map(|segment| segment.length())
                 .sum()
         }
     }
 
     fn overlap(&self) -> f64 {
-        let up = self.intervals(0);
-        let down = self.intervals(1);
+        let up = self.occupied_intervals(0);
+        let down = self.occupied_intervals(1);
         let mut total = 0.0;
         for &(up_start, up_end) in &up {
             for &(down_start, down_end) in &down {
@@ -533,16 +758,114 @@ impl CthybSampler {
         total
     }
 
-    fn intervals(&self, spin: usize) -> Vec<(f64, f64)> {
+    /// Occupied intervals of one flavor on `[0, beta)`.
+    fn occupied_intervals(&self, spin: usize) -> Vec<(f64, f64)> {
         let beta = self.model.beta();
         if self.full[spin] {
-            vec![(0.0, beta)]
-        } else {
-            self.segments[spin]
-                .iter()
-                .flat_map(|segment| split_interval(segment.start, segment.end, beta))
-                .collect()
+            return vec![(0.0, beta)];
         }
+        let mut intervals = Vec::with_capacity(2 * self.segments[spin].len());
+        for segment in &self.segments[spin] {
+            if segment.end <= beta {
+                intervals.push((segment.start, segment.end));
+            } else {
+                intervals.push((segment.start, beta));
+                intervals.push((0.0, segment.end - beta));
+            }
+        }
+        intervals.sort_by(|left, right| left.0.partial_cmp(&right.0).expect("finite times"));
+        intervals
+    }
+
+    /// Maximal empty length starting at `time` (zero when `time` is occupied).
+    fn gap_length_from(&self, spin: usize, time: f64) -> f64 {
+        let beta = self.model.beta();
+        if self.full[spin] {
+            return 0.0;
+        }
+        let mut distance = beta;
+        for (start, end) in self.occupied_intervals(spin) {
+            if time > start - TIME_EPS && time < end - TIME_EPS {
+                return 0.0;
+            }
+            let mut ahead = (start - time).rem_euclid(beta);
+            if ahead < TIME_EPS {
+                ahead = 0.0;
+            }
+            if ahead < distance {
+                distance = ahead;
+            }
+        }
+        distance
+    }
+
+    /// Maximal occupied length starting at `time`, or `None` in a gap.
+    fn occupation_from(&self, spin: usize, time: f64) -> Option<f64> {
+        let beta = self.model.beta();
+        if self.full[spin] {
+            return Some(beta);
+        }
+        for (start, end) in self.occupied_intervals(spin) {
+            if time >= start - TIME_EPS && time < end - TIME_EPS {
+                return Some(end - time);
+            }
+        }
+        None
+    }
+
+    /// Empty intervals of one flavor as `(start, length)`; a gap that wraps the
+    /// boundary is returned as a single entry.
+    fn gaps(&self, spin: usize) -> Vec<(f64, f64)> {
+        let beta = self.model.beta();
+        if self.full[spin] {
+            return Vec::new();
+        }
+        let occupied = self.occupied_intervals(spin);
+        if occupied.is_empty() {
+            return vec![(0.0, beta)];
+        }
+        let mut gaps = Vec::with_capacity(occupied.len());
+        let mut start = occupied[occupied.len() - 1].1;
+        for &(interval_start, interval_end) in &occupied {
+            let length = interval_start - start;
+            if length > TIME_EPS {
+                gaps.push((start, length));
+            }
+            start = interval_end;
+        }
+        // The gap that wraps the boundary: from the last end forward through
+        // `beta` and `0` to the first occupied start.
+        let length = occupied[0].0 + beta - start;
+        if length > TIME_EPS {
+            gaps.push((start, length));
+        }
+        gaps
+    }
+
+    fn gap_count(&self, spin: usize) -> usize {
+        self.gaps(spin).len()
+    }
+
+    /// Cyclic successor segment used by the connected estimator: the segment
+    /// whose creator follows the annihilation of segment `row`.
+    fn cyclic_successors(&self, spin: usize) -> Vec<Option<usize>> {
+        let beta = self.model.beta();
+        let segments = &self.segments[spin];
+        let count = segments.len();
+        let mut boundaries: Vec<(f64, bool, usize)> = Vec::with_capacity(2 * count);
+        for (index, segment) in segments.iter().enumerate() {
+            boundaries.push((segment.start.rem_euclid(beta), true, index));
+            boundaries.push((segment.end.rem_euclid(beta), false, index));
+        }
+        boundaries.sort_by(|left, right| left.0.partial_cmp(&right.0).expect("finite times"));
+        let mut successors = vec![None; count];
+        for (position, &(_, is_creator, owner)) in boundaries.iter().enumerate() {
+            if is_creator {
+                continue;
+            }
+            successors[owner] = Some(boundaries[(position + 1) % boundaries.len()].2);
+        }
+        successors
     }
 
     fn overlaps(&self, spin: usize, start: f64, end: f64) -> bool {
@@ -561,7 +884,7 @@ impl CthybSampler {
     fn cross_spin_overlap(&self, spin: usize, start: f64, end: f64) -> bool {
         let beta = self.model.beta();
         let candidate = split_interval(start, end, beta);
-        self.intervals(1 - spin)
+        self.occupied_intervals(1 - spin)
             .iter()
             .any(|&(other_start, other_end)| {
                 candidate
@@ -570,16 +893,151 @@ impl CthybSampler {
             })
     }
 
-    fn locate(&self, mut index: usize) -> (usize, usize) {
-        for spin in 0..2 {
-            let count = self.segments[spin].len();
-            if index < count {
-                return (spin, index);
-            }
-            index -= count;
-        }
-        unreachable!("segment index out of range")
+    /// Occupied pattern as sorted disjoint intervals on `[0, beta)`.
+    fn pattern(&self, spin: usize) -> Vec<(f64, f64)> {
+        self.occupied_intervals(spin)
     }
+
+    /// Replace the flavor's pattern, folding a leading `(0, x)` and a trailing
+    /// `(y, beta)` piece into one wrapping segment.
+    fn set_pattern(&mut self, spin: usize, intervals: Vec<(f64, f64)>) {
+        let beta = self.model.beta();
+        let mut intervals = intervals
+            .into_iter()
+            .filter(|(start, end)| end - start > TIME_EPS)
+            .collect::<Vec<_>>();
+        intervals.sort_by(|left, right| left.0.partial_cmp(&right.0).expect("finite times"));
+        self.segments[spin].clear();
+        if intervals.is_empty() {
+            self.full[spin] = false;
+            return;
+        }
+        if intervals.len() == 1 && intervals[0].0 <= TIME_EPS && intervals[0].1 >= beta - TIME_EPS {
+            self.full[spin] = true;
+            return;
+        }
+        self.full[spin] = false;
+        let mut first = 0;
+        let mut last = intervals.len();
+        let wraps =
+            intervals[0].0 <= TIME_EPS && intervals[intervals.len() - 1].1 >= beta - TIME_EPS;
+        if wraps {
+            let head = intervals[intervals.len() - 1].0;
+            let tail = intervals[0].1 + beta;
+            self.segments[spin].push(Segment {
+                start: head,
+                end: tail,
+            });
+            first = 1;
+            last = intervals.len() - 1;
+        }
+        for &(start, end) in &intervals[first..last] {
+            self.segments[spin].push(Segment { start, end });
+        }
+    }
+
+    /// Add `[start, end)` to the occupied pattern, merging overlaps.
+    fn add_occupied(&mut self, spin: usize, start: f64, end: f64) {
+        let beta = self.model.beta();
+        let mut pieces = self.pattern(spin);
+        let offset = start.rem_euclid(beta);
+        let length = end - start;
+        if offset + length <= beta {
+            pieces.push((offset, offset + length));
+        } else {
+            pieces.push((offset, beta));
+            pieces.push((0.0, offset + length - beta));
+        }
+        pieces.sort_by(|left, right| left.0.partial_cmp(&right.0).expect("finite times"));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            match merged.last_mut() {
+                Some(last) if piece.0 <= last.1 + TIME_EPS => {
+                    last.1 = last.1.max(piece.1);
+                }
+                _ => merged.push(piece),
+            }
+        }
+        self.set_pattern(spin, merged);
+    }
+
+    /// Remove `[start, end)` from the occupied pattern.
+    fn carve(&mut self, spin: usize, start: f64, end: f64) {
+        let beta = self.model.beta();
+        let pieces = self.pattern(spin);
+        let mut result = Vec::with_capacity(2 * pieces.len());
+        for (outer_start, outer_end) in pieces {
+            let mut remaining = vec![(outer_start, outer_end)];
+            for shift in [-beta, 0.0, beta] {
+                let hole_start = start + shift;
+                let hole_end = end + shift;
+                let mut next = Vec::with_capacity(remaining.len() + 1);
+                for (piece_start, piece_end) in remaining {
+                    if hole_end <= piece_start + TIME_EPS || hole_start >= piece_end - TIME_EPS {
+                        next.push((piece_start, piece_end));
+                        continue;
+                    }
+                    if hole_start > piece_start + TIME_EPS {
+                        next.push((piece_start, hole_start));
+                    }
+                    if hole_end < piece_end - TIME_EPS {
+                        next.push((hole_end, piece_end));
+                    }
+                }
+                remaining = next;
+            }
+            result.extend(remaining);
+        }
+        self.set_pattern(spin, result);
+    }
+}
+
+/// Overlap of `[start, end)` with a periodic set of intervals on `[0, beta)`.
+fn occupied_overlap(intervals: &[(f64, f64)], start: f64, end: f64, beta: f64) -> f64 {
+    let mut total = 0.0;
+    for shift in [-beta, 0.0, beta] {
+        let lower = start + shift;
+        let upper = end + shift;
+        for &(interval_start, interval_end) in intervals {
+            let overlap_start = lower.max(interval_start);
+            let overlap_end = upper.min(interval_end);
+            if overlap_end > overlap_start {
+                total += overlap_end - overlap_start;
+            }
+        }
+    }
+    total
+}
+
+/// Reduce a time difference into `[0, beta)` and return the antiperiodic sign
+/// that the reduction introduced.
+fn reduce_time(delta: f64, beta: f64) -> (f64, f64) {
+    let wraps = (delta / beta).floor();
+    let mut reduced = delta - wraps * beta;
+    if reduced < 0.0 {
+        reduced += beta;
+    }
+    if reduced >= beta {
+        reduced -= beta;
+    }
+    let sign = if (wraps as i64).rem_euclid(2) == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    (reduced, sign)
+}
+
+/// Linear-interpolation deposit of one binned estimate.
+fn deposit(green: &mut [f64], taus: &[f64], spacing: f64, argument: f64, weight: f64) {
+    let bins = taus.len();
+    let position = (argument - taus[0]) / spacing;
+    let lower = position.floor();
+    let fraction = position - lower;
+    let first = (lower as i64).rem_euclid(bins as i64) as usize;
+    let second = (first + 1) % bins;
+    green[first] += weight * (1.0 - fraction);
+    green[second] += weight * fraction;
 }
 
 fn split_interval(start: f64, end: f64, beta: f64) -> Vec<(f64, f64)> {
