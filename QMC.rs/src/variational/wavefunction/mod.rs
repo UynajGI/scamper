@@ -41,6 +41,7 @@ pub mod backflow;
 pub mod determinant;
 pub mod gaussian;
 pub mod jastrow;
+pub mod odd;
 
 use super::error::VariationalError;
 pub use backflow::Backflow;
@@ -50,6 +51,7 @@ pub use determinant::{
 };
 pub use gaussian::GaussianTrap;
 pub use jastrow::{HarmonicJastrow, McMillanJastrow};
+pub use odd::OddHarmonicTrap;
 
 /// Spatial dimension of L0 continuum configurations.
 ///

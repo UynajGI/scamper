@@ -115,6 +115,8 @@ mod steady_two_level;
 mod variational_correlated;
 #[path = "variational/dmc.rs"]
 mod variational_dmc;
+#[path = "variational/excited.rs"]
+mod variational_excited;
 #[path = "variational/fixed_node.rs"]
 mod variational_fixed_node;
 #[path = "variational/machine_precision.rs"]

@@ -34,6 +34,6 @@ pub use crate::impurity::{
 pub use crate::steady::{SteadyTwoLevel, TwoLevelModel};
 
 pub use crate::variational::{
-    ContinuumHamiltonian, DmcKernel, GaussianTrap, HarmonicTrap, VariationalError, VmcKernel,
-    WaveFunction,
+    ContinuumHamiltonian, DmcKernel, GaussianTrap, HarmonicTrap, OddHarmonicTrap, VariationalError,
+    VmcKernel, WaveFunction,
 };

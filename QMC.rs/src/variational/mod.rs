@@ -41,6 +41,6 @@ pub use optimizer::{
 pub use wavefunction::{
     harmonic_closed_shell_electrons, harmonic_closed_shell_energy, harmonic_trap_orbitals,
     Backflow, DeltaLog, GaussianTrap, GradBuffer, GtoOrbital, HarmonicJastrow, McMillanJastrow,
-    ParamGradBuffer, Point, Positions, Product, SlaterDeterminant, WaveFunction,
+    OddHarmonicTrap, ParamGradBuffer, Point, Positions, Product, SlaterDeterminant, WaveFunction,
     WaveFunctionParams, DIM,
 };
