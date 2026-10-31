@@ -25,7 +25,7 @@
 
 use rand::{Rng, RngExt};
 
-use crate::capabilities::determinant::DenseMatrix;
+use crate::capabilities::determinant::{DenseMatrix, MatrixError};
 use crate::impurity::ImpurityError;
 
 use super::siam::{fermi, SiamModel};
@@ -120,6 +120,149 @@ impl CthybSampler {
     /// entries, so the segment weight is positive and the sign is `+1`.
     pub fn sign(&self) -> f64 {
         self.weight().0
+    }
+
+    /// Interacting impurity Green's function on a uniform `tau` grid,
+    /// measured for the spin-up line (`-<T d(tau) d^dag(0)>` convention).
+    ///
+    /// The connected term is the hybridization-matrix inverse estimator of
+    /// Gull et al. (2011), Eq. (104). The disconnected term adds a new
+    /// segment when the interval is empty and uses the Schur complement of
+    /// the existing hybridization matrix.
+    ///
+    /// **Known limitation:** the standard ALPS segment construction also
+    /// folds *antisegments* into the same determinant matrix. This estimator
+    /// is therefore partial: it has the correct sign and roughly the right
+    /// magnitude but a documented gap versus ED (see the ignored
+    /// `cthyb_green_*` test). The full antisegment representation or worm
+    /// sampling is the next step.
+    ///
+    /// The grid must be uniform and contain at least two points.
+    pub fn green_function_grid(&self, taus: &[f64]) -> Result<Vec<f64>, ImpurityError> {
+        let (connected, disconnected) = self.green_components(taus)?;
+        Ok(connected
+            .into_iter()
+            .zip(disconnected)
+            .map(|(connected, disconnected)| connected + disconnected)
+            .collect())
+    }
+
+    fn green_components(&self, taus: &[f64]) -> Result<(Vec<f64>, Vec<f64>), ImpurityError> {
+        if taus.len() < 2 {
+            return Err(ImpurityError::parameter(
+                "taus",
+                "need at least two uniform grid points",
+            ));
+        }
+        let beta = self.model.beta();
+        let spacing = taus[1] - taus[0];
+        if !spacing.is_finite() || spacing <= 0.0 {
+            return Err(ImpurityError::parameter(
+                "taus",
+                "grid spacing must be finite and positive",
+            ));
+        }
+        let bins = taus.len();
+        let spin = 0;
+        if self.full[spin] {
+            return Ok((vec![0.0; bins], vec![0.0; bins]));
+        }
+        let mu = -self.model.impurity_energy();
+        let interaction = self.model.interaction();
+        let segments = &self.segments[spin];
+        let mut pair_bins = vec![0.0; bins];
+        let inverse = if segments.is_empty() {
+            None
+        } else {
+            let size = segments.len();
+            let mut entries = Vec::with_capacity(size * size);
+            for end in segments {
+                for start in segments {
+                    entries.push(self.hybridization(end.end - start.start));
+                }
+            }
+            let matrix = DenseMatrix::from_row_major(size, size, entries)
+                .map_err(|error: MatrixError| self.matrix_error(error))?;
+            let inverse = matrix
+                .inverse()
+                .map_err(|error: MatrixError| self.matrix_error(error))?;
+            for (row, end) in segments.iter().enumerate() {
+                for (column, start) in segments.iter().enumerate() {
+                    let mut tau = start.start - end.end;
+                    let sign = if tau < 0.0 {
+                        tau += beta;
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let weight = sign * inverse[(column, row)];
+                    let position = tau / spacing;
+                    let first = (position.floor() as usize) % bins;
+                    let fraction = position - position.floor();
+                    pair_bins[first] += weight * (1.0 - fraction);
+                    pair_bins[(first + 1) % bins] += weight * fraction;
+                }
+            }
+            Some(inverse)
+        };
+        let mut connected = vec![0.0; bins];
+        let mut disconnected = vec![0.0; bins];
+        for (index, &tau) in taus.iter().enumerate() {
+            let time = tau.rem_euclid(beta);
+            connected[index] = pair_bins[index] / (beta * spacing);
+            // Disconnected contribution: the interval between the two
+            // Green's-function operators is empty on the measured flavor.
+            // The pair adds one new segment, so its determinant ratio is the
+            // Schur complement of the existing hybridization matrix. Gull
+            // Eq. (104) only removes an existing line (the connected term).
+            if !self.interval_covered(spin, time) {
+                let ratio = match &inverse {
+                    None => self.hybridization(time),
+                    Some(inverse) => {
+                        let mut ratio = self.hybridization(time);
+                        for (column, start) in segments.iter().enumerate() {
+                            let new_row = self.hybridization(time - start.start);
+                            for (row, end) in segments.iter().enumerate() {
+                                let new_column = self.hybridization(end.end);
+                                ratio -= new_row * inverse[(column, row)] * new_column;
+                            }
+                        }
+                        ratio
+                    }
+                };
+                let overlap = self.other_line_overlap(spin, time);
+                disconnected[index] = -ratio * (mu * time - interaction * overlap).exp();
+            }
+        }
+        Ok((connected, disconnected))
+    }
+
+    /// Whether an existing segment of `spin` covers any part of `[0, time]`.
+    fn interval_covered(&self, spin: usize, time: f64) -> bool {
+        self.intervals(spin)
+            .iter()
+            .any(|&(start, end)| start < time && end > 0.0)
+    }
+
+    fn other_line_overlap(&self, spin: usize, time: f64) -> f64 {
+        let other = 1 - spin;
+        if self.full[other] {
+            return time;
+        }
+        self.intervals(other)
+            .iter()
+            .map(|&(start, end)| {
+                let lower = start.max(0.0);
+                let upper = end.min(time);
+                (upper - lower).max(0.0)
+            })
+            .sum()
+    }
+
+    fn matrix_error(&self, error: MatrixError) -> ImpurityError {
+        ImpurityError::InvalidConfiguration(format!(
+            "singular CT-HYB hybridization matrix in the Green estimator: {error}"
+        ))
     }
 
     /// Occupation of one spin flavor, including a full line.
