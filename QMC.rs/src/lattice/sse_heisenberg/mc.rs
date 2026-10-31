@@ -61,6 +61,13 @@ impl MonteCarlo for SseHeisenberg {
             self.sampler
                 .static_structure_factor_z(self.structure_factor_q),
         );
+        let order = self.sampler.order() as f64;
+        ctx.measure("SseHeisenbergOrderSquared", order * order);
+        let model = self.sampler.model();
+        ctx.measure(
+            "SseHeisenbergSusceptibilityZ",
+            model.beta() * self.sampler.magnetization_squared_z() / model.sites() as f64,
+        );
     }
 
     fn name(&self) -> &'static str {

@@ -9,9 +9,9 @@ use qmc_rs::lattice::{
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-/// Exact thermal `(<H>, <S_i^z S_j^z>_NN, <S_a^z S_b^z>)` for
+/// Exact thermal `(<H>, <S_i^z S_j^z>_NN, <S_a^z S_b^z>, C_v, chi)` for
 /// `H = J sum_b S_i . S_j`.
-fn exact(model: &SseHeisenbergModel) -> (f64, f64, DMatrix<f64>) {
+fn exact(model: &SseHeisenbergModel) -> (f64, f64, DMatrix<f64>, f64, f64) {
     let sites = model.sites();
     let dimension = 1 << sites;
     let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
@@ -38,14 +38,21 @@ fn exact(model: &SseHeisenbergModel) -> (f64, f64, DMatrix<f64>) {
     let beta = model.beta();
     let mut partition = 0.0;
     let mut energy = 0.0;
+    let mut energy_squared = 0.0;
+    let mut magnetization_squared = 0.0;
     let mut correlation = 0.0;
     let mut correlations = DMatrix::<f64>::zeros(sites, sites);
     for level in 0..dimension {
         let weight = (-beta * eigen.eigenvalues[level]).exp();
         partition += weight;
         energy += weight * eigen.eigenvalues[level];
+        energy_squared += weight * eigen.eigenvalues[level].powi(2);
         for basis in 0..dimension {
             let probability = eigen.eigenvectors[(basis, level)].powi(2);
+            let total_z: f64 = (0..sites)
+                .map(|site| if (basis >> site) & 1 == 1 { 0.5 } else { -0.5 })
+                .sum();
+            magnetization_squared += weight * probability * total_z * total_z;
             for edge in model.graph().edges() {
                 let source = if (basis >> edge.source) & 1 == 1 {
                     0.5
@@ -81,10 +88,16 @@ fn exact(model: &SseHeisenbergModel) -> (f64, f64, DMatrix<f64>) {
             correlations[(site_a, site_b)] /= partition;
         }
     }
+    let mean_energy = energy / partition;
+    let specific_heat =
+        beta * beta / sites as f64 * (energy_squared / partition - mean_energy * mean_energy);
+    let susceptibility = beta / sites as f64 * magnetization_squared / partition;
     (
-        energy / partition,
+        mean_energy,
         correlation / (partition * model.bonds() as f64),
         correlations,
+        specific_heat,
+        susceptibility,
     )
 }
 
@@ -125,7 +138,7 @@ fn run_sampler(
 fn two_site_dimer_matches_ed() {
     let graph = CsrGraph::chain(2, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 4.0, 64).expect("model");
-    let (expected_energy, expected_correlation, _) = exact(&model);
+    let (expected_energy, expected_correlation, ..) = exact(&model);
     let (energy, correlation, diagonal, loop_update, flip_rate) =
         run_sampler(model, 17, 2_000, 20_000);
     assert!(
@@ -150,7 +163,7 @@ fn two_site_dimer_matches_ed() {
 fn four_site_chain_matches_ed() {
     let graph = CsrGraph::chain(4, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
-    let (expected_energy, expected_correlation, _) = exact(&model);
+    let (expected_energy, expected_correlation, ..) = exact(&model);
     let (energy, correlation, diagonal, loop_update, flip_rate) =
         run_sampler(model, 23, 5_000, 30_000);
     assert!(
@@ -203,7 +216,7 @@ fn measure_correlations(
 fn z_correlations_and_structure_factor_match_ed() {
     let graph = CsrGraph::chain(4, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
-    let (_, _, correlations) = exact(&model);
+    let (_, _, correlations, ..) = exact(&model);
     let sites = model.sites();
     let exact_structure = |wave_vector: f64| -> f64 {
         let mut sum = 0.0;
@@ -233,6 +246,42 @@ fn z_correlations_and_structure_factor_match_ed() {
         (s_half_pi - exact_structure(half_pi)).abs() < 0.08,
         "S(pi/2) {s_half_pi} vs ED {}",
         exact_structure(half_pi)
+    );
+}
+
+#[test]
+fn specific_heat_and_susceptibility_match_ed() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
+    let (.., exact_specific_heat, exact_susceptibility) = exact(&model);
+    let (beta, sites) = (model.beta(), model.sites());
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(47);
+    let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..5_000 {
+        sampler.sweep(&mut rng);
+    }
+    let samples = 40_000;
+    let mut order = 0.0;
+    let mut order_squared = 0.0;
+    let mut magnetization_squared = 0.0;
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        let n = sampler.order() as f64;
+        order += n;
+        order_squared += n * n;
+        magnetization_squared += sampler.magnetization_squared_z();
+    }
+    let mean_order = order / samples as f64;
+    let specific_heat =
+        (order_squared / samples as f64 - mean_order * mean_order - mean_order) / sites as f64;
+    let susceptibility = beta * (magnetization_squared / samples as f64) / sites as f64;
+    assert!(
+        (specific_heat - exact_specific_heat).abs() < 0.08,
+        "C_v {specific_heat} vs ED {exact_specific_heat}"
+    );
+    assert!(
+        (susceptibility - exact_susceptibility).abs() < 0.04,
+        "chi {susceptibility} vs ED {exact_susceptibility}"
     );
 }
 
@@ -394,7 +443,7 @@ fn post_measurement_rejects_invalid_input() {
 fn loop_off_diagonal_dimer_matches_ed() {
     let graph = CsrGraph::chain(2, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 4.0, 64).expect("model");
-    let (energy, z_correlation, _) = exact(&model);
+    let (energy, z_correlation, ..) = exact(&model);
     let expected = energy / (model.coupling() * model.bonds() as f64) - z_correlation;
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(41);
     let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");
@@ -418,7 +467,7 @@ fn loop_off_diagonal_dimer_matches_ed() {
 fn loop_off_diagonal_chain_matches_ed() {
     let graph = CsrGraph::chain(4, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
-    let (energy, z_correlation, _) = exact(&model);
+    let (energy, z_correlation, ..) = exact(&model);
     let expected = energy / (model.coupling() * model.bonds() as f64) - z_correlation;
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(43);
     let mut sampler = SseHeisenbergSampler::new(model, &mut rng).expect("sampler");

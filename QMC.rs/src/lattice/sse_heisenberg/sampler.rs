@@ -181,6 +181,19 @@ impl SseHeisenbergSampler {
         sum / self.spins.len() as f64
     }
 
+    /// Slice-averaged square of the total magnetization `(sum_i S_i^z)^2`.
+    ///
+    /// The uniform susceptibility is `beta * <M_z^2> / N` (the thermal mean
+    /// of `M_z` vanishes without a field).
+    pub fn magnetization_squared_z(&self) -> f64 {
+        let mut sum = 0.0;
+        for spins in &self.spins {
+            let total: i32 = spins.iter().map(|&spin| spin as i32).sum();
+            sum += (total * total) as f64 / 4.0;
+        }
+        sum / self.spins.len() as f64
+    }
+
     fn diagonal_update(&mut self, rng: &mut impl Rng) {
         let slices = self.model.slices();
         let bonds = self.model.bonds();
