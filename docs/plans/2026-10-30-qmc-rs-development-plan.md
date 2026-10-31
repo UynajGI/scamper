@@ -728,7 +728,7 @@ MaxEnt/Bryan）见
 | F6 post-measurement | `sse_heisenberg/post_measurement.rs` | 4 格点 Heisenberg ED（对角测量） | partial（非对角缺） |
 | F6 Keldysh | — | — | missing |
 
-**验证证据（本审计时点）**：166 单元 + 192 集成（7 ignored）+ 4 架构 +
+**验证证据（本审计时点）**：166 单元 + 193 集成（7 ignored）+ 4 架构 +
 6 特征化 + 8 输入校验 + 5 lattice observable + 5 impurity cluster +
 1 doctest 全绿；`cargo fmt --check`、`cargo clippy --all-targets` 干净；
 分支 `feat/qmc-federated-families`，未 push。
