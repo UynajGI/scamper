@@ -6,9 +6,9 @@
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 411 passed | ~70s |
-| Ignored (`--ignored`) | 8 | ~3 min |
-| **Total** | **419** | |
+| Default (`cargo test --all-features`) | 424 passed | ~70s |
+| Ignored (`--ignored`) | 7 | ~3 min |
+| **Total** | **431** | |
 
 ## Incremental validation (2026-10-31)
 
@@ -16,10 +16,18 @@
 |------|----------|--------|
 | Grand-canonical Bose–Hubbard, 2- and 4-site ED | `tests/lattice/boson_pimc.rs::grand_canonical_*` (density, pair, energy, kernel-path identity, adapter reproducibility) | passed |
 | Grand-canonical ergodicity | global worldline particle-number move in `BosonPimcSampler`; the number-conserving heat bath alone is not ergodic across sectors | passed |
-| CT-HYB impurity Green | `tests/impurity/cthyb.rs::cthyb_green_is_negative_and_tracks_ed_within_the_documented_gap` | **partial**: segment-only estimator (Gull Eq. 104 + empty-interval Schur complement) has the correct sign and ~0.11 absolute gap vs ED; ALPS antisegment representation pending, test ignored |
-| CT-HYB density/double occupancy | `tests/impurity/cthyb.rs::{density_and_double_occupancy_match_ed,two_level_bath_matches_ed,atomic_limit_matches_the_trace,infinite_u_*}` | passed |
+| CT-HYB impurity Green | `tests/impurity/cthyb.rs::{green_function_matches_ed,green_function_matches_ed_for_an_asymmetric_bath,exact_green_reproduces_the_documented_anchor}` | passed: full estimator (operator insertion + connected Gull Eq. 104 restricted to the disjoint pair set) vs ED, `beta=4, epsilon_d=-1, U=2, V=0.5`, eight midpoint bins; max `\|G-G_ED\| = 0.012` against a tolerance of `0.02`, 8-seed per-bin stderr `1.0e-3 … 1.7e-3` |
+| CT-HYB antisegment sector | `tests/impurity/cthyb.rs::{antisegment_sector_and_full_line_are_sampled,multi_seed_density_agrees}` | passed: antisegment insert/remove, segment insert/remove, endpoint shift and full/empty line flip are all accepted; both flavors visit the segment and the full-line zero-order states; expansion-order variance `> 0.1`; 4-seed density scatter `< 0.02`, double-occupancy scatter `< 0.01` |
+| CT-HYB density/double occupancy | `tests/impurity/cthyb.rs::{density_and_double_occupancy_match_ed,two_level_bath_matches_ed,asymmetric_single_level_bath_matches_ed,atomic_limit_matches_the_trace,infinite_u_*}` | passed |
+| CT-HYB hybridisation kernel branch | `tests/impurity/cthyb.rs::asymmetric_single_level_bath_matches_ed` | passed after the fix: the positive-time sheet is `V^2 (1 - n_p)`; the previous `V^2 n_p` is invisible for a particle–hole symmetric bath (`n_p = 1/2`) but shifted density and double occupancy by 3–40% for `epsilon_p != 0` (`beta=4, U=2, epsilon_d=-1, epsilon_p=0.5, V=0.5`: double occupancy `0.019` before vs `0.077` after, ED `0.085`) |
+| CT-HYB same-seed reproducibility | `tests/impurity/cthyb.rs::{same_seed_is_bitwise_reproducible,green_function_is_bitwise_reproducible_for_the_same_seed}` | passed (scalars and the `CthybGreen` array are bitwise identical) |
+| CT-HYB residual limitations | single-orbital SIAM only; finite bath (the expansion is bounded by the bath rank); multi-orbital/general interactions and IncHworm are not implemented. The Green estimator keeps a systematic tilt of at most `0.012` on the eight-point grid (density `+0.5%`, double occupancy within `2%`), consistent with the residual weight normalisation; strongly asymmetric, strongly correlated regimes (`beta V^2 >~ 1` with `epsilon_p` far from the chemical potential) converge more slowly (density `~3%` low at `beta=6, V=0.5, epsilon_p=0.5`) | known |
 | Holstein `g^4` rainbow + crossed self-energy | `tests/diagrammatic/second_order.rs::fourth_order_rainbow_and_crossed_improve_the_real_part` (phonon-Fock ED, `g = 0.3, 0.4`, norm error `< 0.05`; real part improves over the second-order truncation) | passed |
 | Frozen post-measurement SSE | `tests/lattice/sse_heisenberg.rs::{frozen_post_measurement_matches_ed_and_rejection,frozen_post_measurement_rejects_invalid_input}` (conditional `S_a^z S_b^z` matches ED and the reweighting estimator; measured trace spins stay fixed) | passed |
+| Non-diagonal post-measurement SSE, NN singlets | `tests/lattice/sse_heisenberg.rs::non_diagonal_post_measurement_*` (`P^0 = 1/4 - S_j.S_k`, operator string `alpha -> P_c -> H -> P_b -> alpha`; ED: 4-site chain `beta=2`, `slices=128`, seed 71, `<S_2^z S_3^z>^0 = -0.1400` vs `-0.1427`, `<S_2.S_3>^0 = -0.4199` vs `-0.4281`; 6-site chain `beta=8` with singlets on (0,1),(2,3): `<S_4.S_5>^0 = -0.7346` vs `-0.7365`, nonlocal singlet limit `-3/4`; 5-seed mean bias `3e-4` on `<S^z S^z>`, scatter stderr `5e-4`) | passed |
+| Non-diagonal measurement sign treatment | NN-singlet class of Baweja Sec. III C (a): the parity of type-2 operators in `P_b H P_c` is even, so all weights of `C_a^H C_b^s C_c^s` are positive; `NonDiagonalPostMeasurementHeisenberg::average_sign()` records `(-1)^(L_2^H + L_2^b + L_2^c)` and is exactly `+1.0` in both benchmarks | passed (sign-free class only) |
+| NNN triplet outcomes | rejected at construction. The triplet string needs type-0 operators, `0 <-> 1` diagonal moves in the measurement string and a loop rule for the parallel-spin `O_1^1` vertex (Baweja Sec. III C (b), Fig. 4), so this second sign-free class is not sampled | missing |
+| Generic measurement outcomes | sign-problematic in any site-local basis (Baweja Sec. VII); not claimed | out of scope |
 
 ## Completed tasks (pre-2026-10-31)
 
