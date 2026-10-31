@@ -316,12 +316,17 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
     .run_one::<SseHeisenberg>(&params);
 ```
 
+The deterministic-loop connectivity also gives the loop-improved
 Observables: `SseHeisenbergEnergy`, `SseHeisenbergOrder`,
 `SseHeisenbergAcceptance`, `SseHeisenbergLoopAcceptance`,
-`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`. Validated
+`SseHeisenbergNearestNeighborZ`, `SseHeisenbergAbsMagnetizationZ`. The
+loop-improved estimator `loop_off_diagonal_average` gives the slice-averaged
+transverse bond correlation `(1/2) P(i, j same loop)` in the rotated basis;
+a nearest-neighbor bipartite bond carries an extra minus sign. Validated
 against exact diagonalization for the two-site dimer and the four-site chain
-(energy and `S_i^z S_j^z`); every loop update is valid, the loop flip rate is
-1/2, and same-seed runs are bitwise reproducible.
+(energy, `S_i^z S_j^z`, and the loop off-diagonal bond correlation); every
+loop update is valid, the loop flip rate is 1/2, and same-seed runs are
+bitwise reproducible.
 
 ## Diagrammatic self-energy (single-site Holstein)
 

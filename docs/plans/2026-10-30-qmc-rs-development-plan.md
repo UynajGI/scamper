@@ -40,7 +40,7 @@
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
 > 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
 > 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。
-> 全部 QMC 测试（166 单元 + 195 集成 + 架构/特征化/observable 套件）通过。
+> 全部 QMC 测试（166 单元 + 197 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -652,7 +652,7 @@ P5 最后
 
 | 阶段 | Family / 能力 | 代表方法 | 依赖 | 复用点 |
 |---|---|---|---|---|
-| E1 | F1 扩展：离散 SSE + loop improved estimators | SSE、loop 改进估计器 | P2 观测计划 | TFIM SSE 与 Heisenberg 确定性 loop 均已落地（有限 M 算子串、2/4 格点 ED 验证）；loop 改进估计器待补 |
+| E1 | F1 扩展：离散 SSE + loop improved estimators | SSE、loop 改进估计器 | P2 观测计划 | TFIM SSE 与 Heisenberg 确定性 loop 均已落地（有限 M 算子串、2/4 格点 ED 验证）；Heisenberg 的 loop-improved off-diagonal 键相关已落地并对照 ED；其他 improved estimators 待补 |
 | E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff 与 canonical Bose–Hubbard 精确核路径积分已落地；worldline/worm 待补 |
 | E3 | F3 新 family：行列式能力 + DQMC + AFQMC | DQMC（HS 场、Green 函数比值、符号测量）、约束路径 AFQMC | 无（但建议在 E1/E2 之后） | `fermion/` 已建立；共享行列式、等时 Green 函数比值更新与 2/4 格点半填充 ED 验证已完成；约束路径 AFQMC 与半满 2/4/6 格点 ED 对齐。下一步：掺杂/更大晶格、impurity Green 函数 |
 | E4 | F3 扩展：CT-INT / CT-AUX / CT-HYB | 相互作用展开、辅助场展开、杂化展开、IncHworm | E3 | CT-INT 与 CT-AUX 的 SIAM 版本、晶格 CT-INT 与晶格 CT-AUX 均已落地；CT-HYB 已落地并与单浴/双浴 ED 对齐；IncHworm 待补 |
@@ -706,7 +706,7 @@ MaxEnt/Bryan）见
 |---|---|---|---|
 | F1 directed loop | `src/lattice/updates.rs` | `tests/lattice/lattice_continuous.rs`、`lattice_ed.rs` | done |
 | F1 SSE（TFIM/Heisenberg） | `src/lattice/sse/`、`sse_heisenberg/` | `tests/lattice/sse.rs`、`sse_heisenberg.rs`（2/4 格点 ED） | done |
-| F1 loop / worm | directed loop 为闭合 loop；无独立 worm | 覆盖矩阵 §5.2.6 | partial（worm 缺） |
+| F1 loop / worm | directed loop 为闭合 loop；Heisenberg loop-improved off-diagonal 估计器已落地；无独立 worm | 覆盖矩阵 §5.2.6；2/4 格点 ED | partial（worm 缺） |
 | F1 晶格玻色子 / PIMC | `src/lattice/boson/` canonical 精确核；`pimc/` | `tests/lattice/boson_pimc.rs`、`pimc.rs` | partial（worldline/worm 缺；连续时间尝试已撤回） |
 | F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/post_measurement.rs` | Gutzwiller 2/4 格点 ED；post-measurement 4 格点 ED | done（对角测量） |
 | F2 自旋-玻色三 solver | `src/impurity/spin_boson/` | `tests/impurity/` 簇/占据/wormhole | done |

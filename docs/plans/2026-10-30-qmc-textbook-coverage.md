@@ -43,7 +43,7 @@
 | 6.2.4 | 关联函数 | F1 | observable plan | done | ED | — |
 | 6.2.5 | 磁场 | F1 | 模型字段 | partial | ED | P2 |
 | 6.2.6 | 大自旋 | F1 | `SpinSpace` S>1/2 | done | lattice ED | — |
-| 6.3.1 | SSE | F1 | TFIM SSE + Heisenberg 确定性 loop | done | 2/4 格点 ED | — |
+| 6.3.1 | SSE | F1 | TFIM SSE + Heisenberg 确定性 loop；loop-improved off-diagonal 键相关 | done | 2/4 格点 ED | — |
 | 6.3.2 | SSE 连续时间极限 | F1 | CT worldline 覆盖 | done | ED | — |
 | 6.4.2 | Directed loop | F1 | directed loop | done | ED | — |
 | 6.4.3 | 细致平衡 | F1 | 测试覆盖 | done | — | — |
