@@ -34,7 +34,7 @@
 | 5.2.4 | 零场 XY | F1 | lattice directed loop | done | lattice ED | — |
 | 5.2.5 | Loop 更新 | F1 | directed loop | done | ED | — |
 | 5.2.6 | Worm | F1 | directed loop（无独立 worm 测量） | partial | ED/Green 函数 | P1 |
-| 5.3.1 | 玻色子 | F1 | canonical Bose–Hubbard 精确核；连续时间 worldline 用 uniform-shift 修好了 N=1 自由情形，但 N=2 多占据仍偏 ~5%，已撤回 | partial | 2/4 格点 ED | P1 |
+| 5.3.1 | 玻色子 | F1 | canonical Bose–Hubbard 精确核；连续时间 pair 更新只覆盖 pair-decomposable 配置，N≥2 需 worm，暂撤回 | partial | 2/4 格点 ED | P1 |
 | 5.3.2 | 费米子 | F3 | CT-INT/AUX、DQMC | done | 2/4 格点 ED | — |
 | 5.4 | 符号问题 | F1/F3 | 平均符号测量 | partial | ED | P1 |
 | 6.1 | Feynman 路径积分 | F1/F4 | PIMC、PIGS | done | ED/解析 | — |
