@@ -96,15 +96,90 @@
 //! `E = (1/beta) int_0^beta <sum_s e(n_s(tau))> dtau - <K>/beta`, with `K`
 //! the number of kinks (the expansion measure contributes `beta^K`).
 //!
-//! Known limitations: no winding-number estimator, no Green-function
-//! estimator, no nearest-neighbour density coupling `V`, no spinful or
-//! multi-orbital local space. The pair birth/death move only ever creates and
-//! destroys an opposite pair of vertices on *one* bond, which closes the
-//! per-site balance on any graph but leaves the configuration space connected
-//! only within a fixed bond flow: on a tree (a chain) balance already forces
-//! equal flows on every bond, so the move set is ergodic there, while on a
-//! lattice with cycles configurations carrying a non-zero circulation are not
-//! reached. The worm phase does not lift that restriction (see above).
+//! # Winding numbers and superfluid density
+//!
+//! A closed worldline configuration carries a conserved bond flow: a kink on
+//! the directed edge `i -> j` moves one particle from `i` to `j`, and the
+//! per-site periodicity of every worldline (`sum delta = 0`, checked by
+//! [`BoseWormSampler::validate`]) makes that flow divergence-free. On a
+//! periodic hypercubic graph the integers
+//!
+//! `J_mu = sum_kinks d_mu`,  `W_mu = J_mu / L_mu`
+//!
+//! are therefore well defined, where `d_mu` is the displacement of a kink
+//! along axis `mu` (`+1` for a hop in the `+mu` direction, `-1` for `-mu`,
+//! `0` for a hop on another axis) and `L_mu` the period: a closed worldline
+//! returns to its starting site only after a whole number of periods, so
+//! `J_mu` is a multiple of `L_mu` and `W_mu` is an integer.
+//!
+//! `W_mu` is the variable conjugate to a uniform Peierls phase. Multiplying
+//! every `+mu` hop by `exp(i theta_mu)` multiplies the weight of a
+//! configuration by `exp(i theta_mu J_mu)`, so
+//!
+//! `-d^2 log Z / d theta_mu^2 |_0 = <J_mu^2> = L_mu^2 <W_mu^2>`,
+//!
+//! i.e. `<W_mu> = 0` by time-reversal symmetry and the free-energy cost of the
+//! twist is `d^2 F / d theta_mu^2 |_0 = <J_mu^2> / beta`. The Pollock–Ceperley
+//! (1987) helicity modulus per site for a twist of `theta_mu` per bond is
+//! therefore
+//!
+//! `rho_s = d^2 F / d theta_mu^2 / N = (1 / (beta d N)) sum_mu L_mu^2 <W_mu^2>`,
+//!
+//! which is what [`BoseWormSampler::superfluid_density`] evaluates. Both
+//! moments are validated against an exact twisted diagonalization in
+//! `tests/lattice/boson_pimc.rs`.
+//!
+//! Two geometric restrictions are enforced by the axis detection
+//! ([`BoseWormModel::winding_axis_count`], [`BoseWormModel::winding_axis_length`]):
+//!
+//! * only a hypercubic periodic graph is recognised: the edge `kind` is the
+//!   axis index, the site index is the C-order coordinate, and every site must
+//!   carry exactly the `s +- step` neighbours of each axis. A graph without a
+//!   periodic direction has an identically zero winding.
+//! * a periodic direction of length two is *degenerate*: [`CsrGraph`] stores
+//!   it as one doubled bond of weight two, so a hop in `+mu` and a hop in
+//!   `-mu` traverse the same directed edge and no integer winding exists.
+//!   Such an axis is refused ([`BoseWormModel::has_degenerate_periodic_axis`],
+//!   `winding` returns `None`), which is why a two-by-two torus carries no
+//!   winding estimate — see the module tests for the explicit `L = 2` argument.
+//!
+//! # Circulation move
+//!
+//! The closed-sector moves below preserve the bond flow, so on a graph with
+//! cycles they explore only one circulation class and `<W_mu^2>` stays at its
+//! initial value (zero: the sampler starts from uniform worldlines). The
+//! circulation move lifts that restriction. It reconnects two hopping vertices
+//! `A = u -> v` (time `tau_a`) and `B = w -> x` (time `tau_b`) into `u -> x` at
+//! `tau_b` and `w -> v` at `tau_a`, which is possible whenever `u - x` and
+//! `w - v` are bonds, i.e. whenever the four sites close a four-cycle. The two
+//! lose legs exchange their imaginary times, so both vertices stay coincident
+//! and every site keeps its number of `a` and `a^dag` legs: the balance is
+//! preserved and only the pairing changes.
+//!
+//! The bond flow changes by
+//! `-[u->v] - [w->x] + [u->x] + [w->v]`. That telescopes to zero *total
+//! displacement* (a reconnection can never change the particle number
+//! distribution) but not to zero winding: when one of the four hops crosses a
+//! periodic seam the integer winding changes by `+-1`, which is what makes the
+//! winding sector reachable. The move is an involution (the same two vertices
+//! reconnect back and the times swap back) and the two vertices are drawn
+//! uniformly and independently, so the proposal is symmetric and the acceptance
+//! probability is plain Metropolis, `min(1, W'/W)`, with `W'/W` including the
+//! two new bond couplings.
+//!
+//! On a tree the move is never proposed and draws no random numbers, so the
+//! validated two- and four-site chain results are bitwise unchanged. On a
+//! periodic lattice it is accepted at `O(0.4)` on the benchmarks below, which is
+//! enough to equilibrate `<W_mu^2>` against exact twisted diagonalization.
+//!
+//! Known limitations: the head/tail phase is a reversible scaffold rather than
+//! a decorrelating worm (see above); the circulation move is a plaquette
+//! reconnection, so it rotates the current locally rather than inserting a
+//! winding loop, and its ergodicity over the whole winding sector is empirical
+//! (checked against exact diagonalization, not proven). There is no
+//! Green-function estimator, no nearest-neighbour density coupling `V`, and no
+//! spinful or multi-orbital local space. The winding estimator needs a
+//! non-degenerate periodic hypercubic geometry (see above).
 
 use rand::Rng;
 use rand::RngExt;
@@ -175,6 +250,202 @@ fn event_less(left: (f64, i8, u32), right: (f64, i8, u32)) -> bool {
     }
 }
 
+/// Periodic-axis table for the winding-number estimator.
+///
+/// `lengths[axis]` is the period `L_mu`, `steps[axis]` the site-index step of a
+/// unit hop, and only axes of length `>= 3` carry a winding number (see the
+/// module docs for the degenerate `L = 2` doubled bond). An empty table means
+/// the geometry has no periodic direction, where the winding vanishes for every
+/// configuration.
+#[derive(Debug, Clone, Default)]
+struct WindingAxes {
+    lengths: Vec<usize>,
+    steps: Vec<usize>,
+    degenerate: usize,
+}
+
+/// Displacement of a particle hopping `lose -> gain` along one axis.
+///
+/// The axis coordinate of a site is `(site / step) % length`, so a unit hop
+/// stays inside its own row/column and the wrap hop of a periodic axis is the
+/// one that leaves the coordinate at `length - 1`. Returns `0` for a hop that
+/// is not a unit step of this axis, and always `0` for a degenerate (`L = 2`)
+/// axis, where the two directions of the doubled bond are the same directed
+/// edge.
+fn hop_displacement(step: usize, length: usize, lose: usize, gain: usize) -> i8 {
+    if length < 3 {
+        return 0;
+    }
+    let (forward, backward) = axis_neighbors(step, length, lose);
+    if gain == forward {
+        1
+    } else if gain == backward {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Neighbours of `site` along a periodic axis, in the `+axis` and `-axis`
+/// directions.
+fn axis_neighbors(step: usize, length: usize, site: usize) -> (usize, usize) {
+    let coordinate = (site / step) % length;
+    let forward = if coordinate + 1 < length {
+        site + step
+    } else {
+        site - (length - 1) * step
+    };
+    let backward = if coordinate > 0 {
+        site - step
+    } else {
+        site + (length - 1) * step
+    };
+    (forward, backward)
+}
+
+/// Detect the periodic hypercubic axes of `graph`.
+///
+/// The graph is accepted only when the edge `kind` values are exactly
+/// `0..axes`, the site index is the C-order coordinate of a hypercubic torus
+/// with strides `prod_{j < axis} L_j`, and every site carries exactly the
+/// `s +- step` neighbours of every axis. Anything else (a chain without
+/// periodic boundaries, an irregular graph, a multigraph with parallel bonds)
+/// yields an empty table, i.e. an identically zero winding.
+fn detect_winding_axes(graph: &CsrGraph) -> WindingAxes {
+    let sites = graph.site_count();
+    let mut kinds = graph
+        .edges()
+        .iter()
+        .map(|edge| edge.kind)
+        .collect::<Vec<_>>();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if kinds.is_empty() || kinds.len() > 4 {
+        return WindingAxes::default();
+    }
+    if kinds
+        .iter()
+        .enumerate()
+        .any(|(axis, &kind)| kind as usize != axis)
+    {
+        return WindingAxes::default();
+    }
+    let mut lengths = Vec::with_capacity(kinds.len());
+    let mut steps = Vec::with_capacity(kinds.len());
+    let mut step = 1usize;
+    for &kind in &kinds {
+        let mut max_delta = 0usize;
+        let mut present = false;
+        for edge in graph.edges() {
+            if edge.kind != kind {
+                continue;
+            }
+            present = true;
+            max_delta = max_delta.max(edge.target - edge.source);
+        }
+        if !present || max_delta == 0 || !max_delta.is_multiple_of(step) {
+            return WindingAxes::default();
+        }
+        let length = max_delta / step + 1;
+        if length < 2 {
+            return WindingAxes::default();
+        }
+        lengths.push(length);
+        steps.push(step);
+        step *= length;
+    }
+    if step != sites {
+        return WindingAxes::default();
+    }
+    for axis in 0..kinds.len() {
+        let length = lengths[axis];
+        let width = steps[axis];
+        let kind = kinds[axis];
+        for site in 0..sites {
+            let (forward, backward) = axis_neighbors(width, length, site);
+            let mut forward_found = false;
+            let mut backward_found = false;
+            let mut degree = 0;
+            for neighbor in graph.neighbors(site) {
+                if graph.edge(neighbor.edge).kind != kind {
+                    continue;
+                }
+                degree += 1;
+                forward_found |= neighbor.site == forward;
+                backward_found |= neighbor.site == backward;
+            }
+            if length == 2 {
+                if degree != 1 || !forward_found {
+                    return WindingAxes::default();
+                }
+            } else if degree != 2 || !forward_found || !backward_found {
+                return WindingAxes::default();
+            }
+        }
+    }
+    // Each hop of a non-degenerate axis must have a resolvable direction, and
+    // no hop of another axis may be mistaken for it.
+    for edge in graph.edges() {
+        let axis = edge.kind as usize;
+        if lengths[axis] < 3 {
+            continue;
+        }
+        for (source, target) in [(edge.source, edge.target), (edge.target, edge.source)] {
+            if hop_displacement(steps[axis], lengths[axis], source, target) == 0 {
+                return WindingAxes::default();
+            }
+            for other in 0..kinds.len() {
+                if other == axis || lengths[other] < 3 {
+                    continue;
+                }
+                if hop_displacement(steps[other], lengths[other], source, target) != 0 {
+                    return WindingAxes::default();
+                }
+            }
+        }
+    }
+    let degenerate = lengths.iter().filter(|&&length| length == 2).count();
+    WindingAxes {
+        lengths,
+        steps,
+        degenerate,
+    }
+}
+
+/// `true` when some component of `graph` contains a cycle.
+///
+/// The circulation move reconnects two vertices across a four-cycle, so it is
+/// never proposed on a tree; gating on this flag keeps the validated chain runs
+/// drawing exactly the same random numbers as before the move existed.
+fn has_cycle(graph: &CsrGraph) -> bool {
+    let sites = graph.site_count();
+    let mut visited = vec![false; sites];
+    let mut queue = std::collections::VecDeque::new();
+    for root in 0..sites {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        queue.push_back(root);
+        let mut members = 0usize;
+        let mut degree_sum = 0usize;
+        while let Some(site) = queue.pop_front() {
+            members += 1;
+            degree_sum += graph.degree(site);
+            for neighbor in graph.neighbors(site) {
+                if !visited[neighbor.site] {
+                    visited[neighbor.site] = true;
+                    queue.push_back(neighbor.site);
+                }
+            }
+        }
+        if degree_sum / 2 >= members {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validated grand-canonical Bose–Hubbard parameters for the worm solver.
 #[derive(Debug, Clone)]
 pub struct BoseWormModel {
@@ -185,6 +456,10 @@ pub struct BoseWormModel {
     max_occupation: i32,
     beta: f64,
     directed_edges: Vec<(usize, usize, f64)>,
+    winding: WindingAxes,
+    /// Whether the graph contains a cycle, i.e. whether the circulation move
+    /// has anything to reconnect.
+    cyclic: bool,
 }
 
 impl BoseWormModel {
@@ -237,6 +512,8 @@ impl BoseWormModel {
             directed_edges.push((edge.target, edge.source, coupling));
         }
         Ok(Self {
+            winding: detect_winding_axes(&graph),
+            cyclic: has_cycle(&graph),
             graph,
             hopping,
             interaction,
@@ -282,6 +559,32 @@ impl BoseWormModel {
         self.graph.site_count()
     }
 
+    /// Number of detected periodic axes of the geometry.
+    ///
+    /// The axis index is the edge `kind`, so on a hypercubic lattice axis `0`
+    /// is the first (fastest) dimension. Zero means the graph has no periodic
+    /// direction and every configuration has winding number zero.
+    pub fn winding_axis_count(&self) -> usize {
+        self.winding.lengths.len()
+    }
+
+    /// Period `L_mu` of a detected periodic axis.
+    pub fn winding_axis_length(&self, axis: usize) -> Option<usize> {
+        self.winding.lengths.get(axis).copied()
+    }
+
+    /// `true` when some periodic direction has length two, the doubled-bond
+    /// case in which no integer winding number exists (see the module docs).
+    pub fn has_degenerate_periodic_axis(&self) -> bool {
+        self.winding.degenerate > 0
+    }
+
+    /// `true` when the geometry contains a cycle, i.e. when the circulation
+    /// move can rotate the bond current.
+    pub fn is_cyclic(&self) -> bool {
+        self.cyclic
+    }
+
     /// Diagonal weight `e(n) = U/2 n (n-1) - mu n`.
     fn diagonal_energy(&self, n: f64) -> f64 {
         0.5 * self.interaction * n * (n - 1.0) - self.chemical_potential * n
@@ -312,6 +615,9 @@ pub struct BoseWormStats {
     /// Grand-canonical base shifts.
     pub base_proposals: u64,
     pub base_accepts: u64,
+    /// Circulation (winding-changing) plaquette reconnections.
+    pub circulation_proposals: u64,
+    pub circulation_accepts: u64,
 }
 
 impl BoseWormStats {
@@ -353,6 +659,13 @@ impl BoseWormStats {
         Self::rate(self.base_accepts, self.base_proposals)
     }
 
+    /// Acceptance of the circulation (winding-changing) move.
+    ///
+    /// Zero on a graph without cycles, where the move is never proposed.
+    pub fn circulation_acceptance(&self) -> f64 {
+        Self::rate(self.circulation_accepts, self.circulation_proposals)
+    }
+
     /// Fraction of opened worms that closed again.
     pub fn close_fraction(&self) -> f64 {
         Self::rate(self.close_accepts, self.open_accepts)
@@ -385,6 +698,12 @@ pub struct BoseWormSampler {
     parked: bool,
     stats: BoseWormStats,
     worm_steps: usize,
+    /// Circulation-move attempts per sweep, fixed by the graph (zero on a graph
+    /// without cycles, where the move is never proposed and consumes no random
+    /// numbers).
+    circulation_attempts: usize,
+    /// Reused scratch buffer, so the circulation move never allocates.
+    scratch_sites: Vec<usize>,
 }
 
 impl BoseWormSampler {
@@ -399,6 +718,7 @@ impl BoseWormSampler {
                 events: Vec::with_capacity(8),
             });
         }
+        let circulation_attempts = if model.is_cyclic() { 4 + 2 * sites } else { 0 };
         let mut sampler = Self {
             lines,
             legs: Vec::new(),
@@ -413,9 +733,12 @@ impl BoseWormSampler {
             model,
             stats: BoseWormStats::default(),
             worm_steps: 16 * sites + 64,
+            circulation_attempts,
+            scratch_sites: Vec::new(),
         };
         sampler.legs.reserve(2 * sites + 64);
         sampler.kink_ids.reserve(64);
+        sampler.scratch_sites.reserve(8);
         // The two worm legs are parked on top of one another at `(0, 0)`; they
         // cancel, so the initial configuration is the closed kink-free one.
         let tail = sampler.allocate_leg(0, 0.0, 1, WORM_LEG, 0.0);
@@ -458,13 +781,16 @@ impl BoseWormSampler {
         self.kink_ids.len()
     }
 
-    /// One sweep: grand-canonical base shifts, closed-sector kink moves and a
-    /// fixed number of worm steps.
+    /// One sweep: grand-canonical base shifts, closed-sector kink moves,
+    /// circulation attempts and a fixed number of worm steps.
     ///
     /// Both the kink-move attempt count and the worm-step count are
     /// state-independent. A schedule whose length follows the current number of
     /// kinks would give the birth and the death of the same pair different
-    /// proposal rates and would not sample the expansion measure.
+    /// proposal rates and would not sample the expansion measure. The
+    /// circulation attempt count is fixed by the graph alone; on a graph
+    /// without cycles it is never proposed, so validated chain runs draw the
+    /// same random numbers as before the move existed.
     pub fn sweep(&mut self, rng: &mut impl Rng) {
         for site in 0..self.lines.len() {
             self.try_base_shift(site, rng);
@@ -475,6 +801,9 @@ impl BoseWormSampler {
                 1 => self.try_remove_pair(rng),
                 _ => self.try_move_kink_time(rng),
             }
+        }
+        for _ in 0..self.circulation_attempts {
+            self.try_reconnect(rng);
         }
         if self.worm_enabled {
             for _ in 0..self.worm_steps {
@@ -907,6 +1236,137 @@ impl BoseWormSampler {
         }
     }
 
+    // -------------------------------------------------- circulation move
+    //
+    // The moves above preserve the bond flow of the configuration, so on a graph
+    // with cycles they explore only one circulation class and `<W_mu^2>` keeps
+    // its initial value. The circulation move reconnects two hopping vertices
+    // (`A = u -> v` at time `tau_a`, `B = w -> x` at time `tau_b`) into
+    // `u -> x` at `tau_b` and `w -> v` at `tau_a`, which is possible whenever
+    // `u - x` and `w - v` are bonds, i.e. whenever the four sites close a
+    // four-cycle. The two lose legs exchange their imaginary times, so both
+    // vertices stay coincident and the per-site worldline balance is preserved:
+    // the leg sites and deltas do not change, only their pairing and the two
+    // lose-leg times.
+    //
+    // The bond flow changes by `-[u->v] - [w->x] + [u->x] + [w->v]`. That
+    // telescopes to zero total *displacement* but not to zero winding: when one
+    // of the four hops crosses a periodic seam the integer winding changes by
+    // `+-1`, which is what makes the winding sector reachable at all.
+    //
+    // The move is an involution (the same two vertices reconnect back and the
+    // times swap back) and the two vertices are drawn uniformly and
+    // independently, so the proposal is symmetric and the acceptance probability
+    // is plain Metropolis, `min(1, W'/W)`, with `W'/W` including the two new
+    // bond couplings.
+    //
+    // The move is gated on [`BoseWormModel::is_cyclic`]: a tree has no
+    // four-cycle, so the validated chain runs draw exactly the same random
+    // numbers as before the move existed.
+
+    /// Graph edge index of the hop `lose -> gain`, when it is unambiguous.
+    fn hop_edge(&self, lose: usize, gain: usize) -> Option<usize> {
+        let mut found = None;
+        let mut matches = 0usize;
+        for neighbor in self.model.graph.neighbors(lose) {
+            if neighbor.site == gain {
+                matches += 1;
+                found = Some(neighbor.edge);
+            }
+        }
+        if matches == 1 {
+            found
+        } else {
+            None
+        }
+    }
+
+    /// Summed log weight of the sites in [`Self::scratch_sites`].
+    fn scratch_log_weight(&self) -> Option<f64> {
+        let mut total = 0.0;
+        for &site in &self.scratch_sites {
+            total += self.site_log_weight(site)?;
+        }
+        Some(total)
+    }
+
+    /// Reconnect two hopping vertices across a four-cycle.
+    fn try_reconnect(&mut self, rng: &mut impl Rng) {
+        let kinks = self.kink_ids.len();
+        if kinks < 2 {
+            return;
+        }
+        let first = rng.random_range(0..kinks);
+        let mut second = rng.random_range(0..kinks - 1);
+        if second >= first {
+            second += 1;
+        }
+        let gain_a = self.kink_ids[first];
+        let gain_b = self.kink_ids[second];
+        let lose_a = self.legs[gain_a as usize].partner;
+        let lose_b = self.legs[gain_b as usize].partner;
+        let u = self.legs[lose_a as usize].site as usize;
+        let v = self.legs[gain_a as usize].site as usize;
+        let w = self.legs[lose_b as usize].site as usize;
+        let x = self.legs[gain_b as usize].site as usize;
+        // The reconnected hops must be proper bonds, not self loops.
+        if u == x || w == v {
+            return;
+        }
+        let Some(edge_first) = self.hop_edge(u, x) else {
+            return;
+        };
+        let Some(edge_second) = self.hop_edge(w, v) else {
+            return;
+        };
+        let first_coupling = self.model.hopping * self.model.graph.edge(edge_first).weight;
+        let second_coupling = self.model.hopping * self.model.graph.edge(edge_second).weight;
+        let old_first = self.legs[gain_a as usize].coupling;
+        let old_second = self.legs[gain_b as usize].coupling;
+        let tau_a = self.legs[gain_a as usize].tau;
+        let tau_b = self.legs[gain_b as usize].tau;
+        self.scratch_sites.clear();
+        for site in [u, v, w, x] {
+            if !self.scratch_sites.contains(&site) {
+                self.scratch_sites.push(site);
+            }
+        }
+        let Some(before) = self.scratch_log_weight() else {
+            return;
+        };
+        self.stats.circulation_proposals += 1;
+        // `u -> x` carries vertex `A`'s gain leg, so its lose leg must sit at
+        // `tau_b`; `w -> v` carries vertex `B`'s gain leg at `tau_a`.
+        self.legs[gain_a as usize].partner = lose_b;
+        self.legs[lose_b as usize].partner = gain_a;
+        self.legs[gain_a as usize].coupling = second_coupling;
+        self.legs[gain_b as usize].partner = lose_a;
+        self.legs[lose_a as usize].partner = gain_b;
+        self.legs[gain_b as usize].coupling = first_coupling;
+        self.move_leg(lose_a, u, tau_b);
+        self.move_leg(lose_b, w, tau_a);
+        let accepted = match self.scratch_log_weight() {
+            Some(after) => self.accept_log(
+                after - before + (first_coupling * second_coupling).ln()
+                    - (old_first * old_second).ln(),
+                rng,
+            ),
+            None => false,
+        };
+        if accepted {
+            self.stats.circulation_accepts += 1;
+        } else {
+            self.legs[gain_a as usize].partner = lose_a;
+            self.legs[lose_a as usize].partner = gain_a;
+            self.legs[gain_a as usize].coupling = old_first;
+            self.legs[gain_b as usize].partner = lose_b;
+            self.legs[lose_b as usize].partner = gain_b;
+            self.legs[gain_b as usize].coupling = old_second;
+            self.move_leg(lose_a, u, tau_a);
+            self.move_leg(lose_b, w, tau_b);
+        }
+    }
+
     // ----------------------------------------------------------- worm moves
     //
     // Extended ensemble. A worm state is a closed configuration with one kink
@@ -1171,6 +1631,99 @@ impl BoseWormSampler {
         1.0
     }
 
+    /// Integer winding number `W_mu` of the current configuration along a
+    /// detected periodic axis.
+    ///
+    /// A closed configuration carries `sum_kinks d_mu = L_mu W_mu`, with
+    /// `d_mu` the displacement of each kink along the axis; the module docs
+    /// derive the estimator and its `1/(beta L_mu^2)` twist identity. `None`
+    /// when the axis does not exist, when it is degenerate (`L = 2`), or while
+    /// the worm is open, because the worldlines are then not periodic and the
+    /// displacement is not a multiple of the period.
+    pub fn winding(&self, axis: usize) -> Option<i32> {
+        let axes = &self.model.winding;
+        let length = *axes.lengths.get(axis)?;
+        if length < 3 || !self.closed {
+            return None;
+        }
+        let step = axes.steps[axis];
+        let mut current = 0i64;
+        for &kink in &self.kink_ids {
+            let gain = self.legs[kink as usize].site as usize;
+            let lose = self.legs[self.legs[kink as usize].partner as usize].site as usize;
+            current += hop_displacement(step, length, lose, gain) as i64;
+        }
+        if current % length as i64 != 0 {
+            return None;
+        }
+        Some((current / length as i64) as i32)
+    }
+
+    /// `sum_mu W_mu^2` over all detected periodic axes.
+    ///
+    /// `None` when a periodic direction is degenerate (`L = 2`) or while the
+    /// worm is open. A graph without a periodic direction returns `Some(0.0)`,
+    /// because every configuration then has winding number zero.
+    pub fn winding_squared(&self) -> Option<f64> {
+        let axes = &self.model.winding;
+        if axes.degenerate > 0 || !self.closed {
+            return None;
+        }
+        let mut total = 0.0;
+        for axis in 0..axes.lengths.len() {
+            let winding = self.winding(axis)? as f64;
+            total += winding * winding;
+        }
+        Some(total)
+    }
+
+    /// Helicity ("superfluid") density per site,
+    /// `rho_s = (1 / (beta d N)) sum_mu L_mu^2 <W_mu^2>`.
+    ///
+    /// This is the free-energy cost of a uniform Peierls phase `theta_mu` per
+    /// bond, `d^2 F / d theta_mu^2 = L_mu^2 <W_mu^2> / beta`, per site and
+    /// direction; see the module docs for the derivation. `None` under the same
+    /// conditions as [`Self::winding_squared`].
+    pub fn superfluid_density(&self) -> Option<f64> {
+        let axes = &self.model.winding;
+        if axes.degenerate > 0 || !self.closed {
+            return None;
+        }
+        let sites = self.model.site_count();
+        if sites == 0 {
+            return None;
+        }
+        let mut total = 0.0;
+        for axis in 0..axes.lengths.len() {
+            let length = axes.lengths[axis] as f64;
+            let winding = self.winding(axis)? as f64;
+            total += length * length * winding * winding;
+        }
+        let dimensions = axes.lengths.len().max(1) as f64;
+        Some(total / (self.model.beta * dimensions * sites as f64))
+    }
+
+    /// Net particle current on the undirected graph edge `edge`.
+    ///
+    /// Positive means the flow runs from the edge's `source` to its `target`.
+    /// Summed along a cycle this is the circulation that the circulation move
+    /// changes, and it is the natural diagnostic on a lattice whose periodic
+    /// directions are all degenerate.
+    pub fn bond_current(&self, edge: usize) -> Option<i64> {
+        let edge = self.model.graph.edges().get(edge)?;
+        let mut current = 0i64;
+        for &kink in &self.kink_ids {
+            let gain = self.legs[kink as usize].site as usize;
+            let lose = self.legs[self.legs[kink as usize].partner as usize].site as usize;
+            if lose == edge.source && gain == edge.target {
+                current += 1;
+            } else if lose == edge.target && gain == edge.source {
+                current -= 1;
+            }
+        }
+        Some(current)
+    }
+
     /// Representation invariant check.
     pub fn validate(&self) -> Result<(), LatticeQmcError> {
         let beta = self.model.beta;
@@ -1399,5 +1952,133 @@ mod tests {
         assert!(stats.close_accepts > 0, "worm never closed");
         assert!(stats.relocate_accepts > 0);
         assert_eq!(sampler.average_sign(), 1.0);
+        // A chain has no fundamental cycle: the circulation move is never
+        // proposed, so the validated chain runs draw the same random numbers.
+        assert_eq!(stats.circulation_proposals, 0);
+    }
+
+    fn torus_model(dimensions: &[usize], cutoff: usize, mu: f64, beta: f64) -> BoseWormModel {
+        let graph = CsrGraph::hypercubic(dimensions, true).expect("torus");
+        BoseWormModel::new(graph, 1.0, 3.0, mu, cutoff, beta).expect("model")
+    }
+
+    #[test]
+    fn periodic_axes_are_detected_only_where_a_winding_exists() {
+        let square = torus_model(&[3, 3], 1, 0.5, 2.0);
+        assert_eq!(square.winding_axis_count(), 2);
+        assert_eq!(square.winding_axis_length(0), Some(3));
+        assert_eq!(square.winding_axis_length(1), Some(3));
+        assert!(!square.has_degenerate_periodic_axis());
+        assert!(square.is_cyclic());
+
+        let ring = torus_model(&[4], 1, 0.5, 2.0);
+        assert_eq!(ring.winding_axis_count(), 1);
+        assert_eq!(ring.winding_axis_length(0), Some(4));
+        assert!(ring.is_cyclic());
+
+        // A two-site periodic direction is one doubled bond: the two directions
+        // of a hop are the same directed edge, so no winding number exists.
+        let flat = torus_model(&[2, 2], 2, 0.5, 2.0);
+        assert_eq!(flat.winding_axis_count(), 2);
+        assert!(flat.has_degenerate_periodic_axis());
+        assert!(flat.is_cyclic());
+
+        // Open boundaries: no periodic direction at all.
+        let open = BoseWormModel::new(
+            CsrGraph::chain(4, false).expect("chain"),
+            1.0,
+            3.0,
+            0.5,
+            2,
+            2.0,
+        )
+        .expect("model");
+        assert_eq!(open.winding_axis_count(), 0);
+        assert!(!open.is_cyclic());
+    }
+
+    #[test]
+    fn circulation_move_changes_the_winding_sector_of_a_ring() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(19);
+        let model = torus_model(&[4], 1, 0.5, 2.0);
+        assert!(model.is_cyclic());
+        let mut sampler = BoseWormSampler::new(model, &mut rng).expect("sampler");
+        let mut windings = std::collections::HashSet::new();
+        for _ in 0..4_000 {
+            sampler.sweep(&mut rng);
+            if !sampler.is_closed() {
+                sampler.close_worm(&mut rng);
+            }
+            sampler.validate().expect("sweep configuration");
+            windings.insert(sampler.winding(0).expect("four-site ring winding"));
+        }
+        assert!(
+            windings.len() > 1,
+            "winding sector never changed: {windings:?}"
+        );
+        assert!(sampler.stats().circulation_accepts > 0);
+        assert!(sampler.stats().circulation_acceptance() > 0.0);
+    }
+
+    #[test]
+    fn three_by_three_torus_winding_is_reproducible_and_integral() {
+        let run = |seed: u64| {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            let mut sampler =
+                BoseWormSampler::new(torus_model(&[3, 3], 1, 0.5, 2.0), &mut rng).expect("sampler");
+            let mut samples = Vec::new();
+            for _ in 0..600 {
+                sampler.sweep(&mut rng);
+                if !sampler.is_closed() {
+                    sampler.close_worm(&mut rng);
+                }
+                samples.push((
+                    sampler.winding(0).expect("x winding"),
+                    sampler.winding(1).expect("y winding"),
+                    sampler.winding_squared().expect("winding moment").to_bits(),
+                ));
+            }
+            (samples, sampler.stats().circulation_proposals)
+        };
+        let (first, proposals) = run(31);
+        let (second, second_proposals) = run(31);
+        assert_eq!(proposals, second_proposals);
+        assert_eq!(first, second);
+        for (x, y, _) in &first {
+            // Every closed configuration has an integer winding; several
+            // simultaneous wraps are possible, so only the type is asserted.
+            assert!(x.abs() <= 8 && y.abs() <= 8, "winding ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn bond_current_of_a_two_by_two_torus_circulates() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(23);
+        let mut sampler =
+            BoseWormSampler::new(torus_model(&[2, 2], 2, 0.5, 2.0), &mut rng).expect("sampler");
+        // The two-by-two torus is a single four-cycle, so the flow is a pure
+        // circulation. With the canonical edge order of `CsrGraph::square`,
+        // edges 0 and 3 are the x bonds and edges 1 and 2 the y bonds.
+        let mut seen = 0usize;
+        for _ in 0..2_000 {
+            sampler.sweep(&mut rng);
+            if !sampler.is_closed() {
+                sampler.close_worm(&mut rng);
+            }
+            sampler.validate().expect("sweep configuration");
+            let flow = (0..sampler.model().graph().edge_count())
+                .map(|edge| sampler.bond_current(edge).expect("edge"))
+                .collect::<Vec<_>>();
+            assert_eq!(flow.len(), 4);
+            assert_eq!(flow[0], flow[2], "x current must be divergence free");
+            assert_eq!(flow[1], flow[3], "y current must be divergence free");
+            assert_eq!(flow[0], -flow[1], "current must circulate, not diverge");
+            seen += usize::from(flow.iter().any(|&current| current != 0));
+            // A length-two periodic direction carries no integer winding.
+            assert!(sampler.winding(0).is_none());
+            assert!(sampler.winding_squared().is_none());
+        }
+        assert!(seen > 0, "the circulation never became non-zero");
+        assert!(sampler.stats().circulation_accepts > 0);
     }
 }

@@ -262,6 +262,30 @@ impl MonteCarlo for BosonWorm {
             "BosonWormMaxOccupation",
             sampler.model().max_occupation() as f64,
         );
+        // Winding numbers and the helicity density of the closed configuration.
+        // A periodic direction of length two carries no integer winding and a
+        // missing axis has none either, so those columns are NaN; a graph
+        // without any periodic direction has identically zero winding.
+        ctx.measure(
+            "BosonWormWindingX",
+            sampler.winding(0).map_or(f64::NAN, f64::from),
+        );
+        ctx.measure(
+            "BosonWormWindingY",
+            sampler.winding(1).map_or(f64::NAN, f64::from),
+        );
+        ctx.measure(
+            "BosonWormWindingSquared",
+            sampler.winding_squared().unwrap_or(f64::NAN),
+        );
+        ctx.measure(
+            "BosonWormSuperfluidDensity",
+            sampler.superfluid_density().unwrap_or(f64::NAN),
+        );
+        ctx.measure(
+            "BosonWormCirculationAcceptance",
+            stats.circulation_acceptance(),
+        );
     }
 
     fn name(&self) -> &'static str {
