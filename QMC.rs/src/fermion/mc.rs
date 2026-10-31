@@ -15,6 +15,7 @@ use super::hubbard::HubbardModel;
 /// Runnable Hubbard DQMC.
 pub struct DqmcHubbard {
     sampler: DqmcSampler,
+    green_probe: Option<(f64, usize, usize)>,
 }
 
 impl DqmcHubbard {
@@ -22,6 +23,7 @@ impl DqmcHubbard {
     pub fn new(model: HubbardModel, rng: &mut Xoshiro256PlusPlus) -> Result<Self, MatrixError> {
         Ok(Self {
             sampler: DqmcSampler::new(model, rng)?,
+            green_probe: None,
         })
     }
 
@@ -47,6 +49,11 @@ impl MonteCarlo for DqmcHubbard {
             "DqmcDoubleOccupancySigned",
             sign * observables.double_occupancy,
         );
+        ctx.measure("DqmcEnergySigned", sign * observables.energy);
+        if let Some((spin, site_a, site_b)) = self.green_probe {
+            let green = self.sampler.green_element(spin, site_a, site_b);
+            ctx.measure("DqmcGreenCorrelationSigned", sign * green);
+        }
         ctx.measure("DqmcAcceptance", self.sampler.acceptance());
     }
 
@@ -59,9 +66,13 @@ impl FromParams for DqmcHubbard {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
         let model = hubbard_from_params(params)?;
+        let green_probe = green_probe(params, &model)?;
         let stabilize = params.get::<bool>("stabilize").unwrap_or(false);
         DqmcSampler::with_stabilization(model, rng, stabilize)
-            .map(|sampler| Self { sampler })
+            .map(|sampler| Self {
+                sampler,
+                green_probe,
+            })
             .map_err(matrix_error)
     }
 
@@ -362,6 +373,41 @@ fn hubbard_from_params(params: &Params) -> Result<HubbardModel, CarloError> {
         slices,
     )
     .map_err(model_error)
+}
+
+fn green_probe(
+    params: &Params,
+    model: &HubbardModel,
+) -> Result<Option<(f64, usize, usize)>, CarloError> {
+    let (Some(site_a), Some(site_b)) = (
+        params.get::<usize>("green_a"),
+        params.get::<usize>("green_b"),
+    ) else {
+        if params.get::<usize>("green_a").is_some() || params.get::<usize>("green_b").is_some() {
+            return Err(CarloError::InvalidConfig {
+                field: "green_a/green_b".into(),
+                reason: "both green_a and green_b are required".into(),
+            });
+        }
+        return Ok(None);
+    };
+    let spin = params.get::<f64>("green_spin").unwrap_or(1.0);
+    if spin != 1.0 && spin != -1.0 {
+        return Err(CarloError::InvalidConfig {
+            field: "green_spin".into(),
+            reason: format!("must be +1 or -1, got {spin}"),
+        });
+    }
+    if site_a >= model.site_count() || site_b >= model.site_count() {
+        return Err(CarloError::InvalidConfig {
+            field: "green_a/green_b".into(),
+            reason: format!(
+                "sites must be below {}, got {site_a} and {site_b}",
+                model.site_count()
+            ),
+        });
+    }
+    Ok(Some((spin, site_a, site_b)))
 }
 
 fn hubbard_validate(params: &Params) -> Result<(), CarloError> {

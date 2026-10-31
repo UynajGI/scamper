@@ -251,31 +251,63 @@ impl HubbardModel {
         Ok((weight, up.sign() * down.sign()))
     }
 
-    /// Density and double occupancy for one field configuration.
+    /// Observables for one field configuration.
     ///
     /// The HS field decouples the spins, so the double occupancy is the
     /// product of the two spin densities at the same site.
     pub fn observables(&self, fields: &[i8]) -> Result<DqmcObservables, MatrixError> {
         let up = self.green_function(1.0, fields)?;
         let down = self.green_function(-1.0, fields)?;
+        Ok(self.observables_from_greens(&up, &down))
+    }
+
+    /// Observables from cached equal-time Green's functions.
+    ///
+    /// The energy is the Hirsch estimator: the kinetic trace
+    /// `Tr K - Tr(K G_sigma)` for each spin plus the decoupled interaction
+    /// `U (n_up n_down - (n_up + n_down)/2 + 1/4)` summed over sites.
+    pub fn observables_from_greens(
+        &self,
+        up: &InverseMatrix,
+        down: &InverseMatrix,
+    ) -> DqmcObservables {
+        let up_green = up.inverse();
+        let down_green = down.inverse();
         let sites = self.site_count();
         let mut density = 0.0;
         let mut double_occupancy = 0.0;
+        let mut interaction = 0.0;
         for site in 0..sites {
-            let up_density = 1.0 - up.inverse()[(site, site)];
-            let down_density = 1.0 - down.inverse()[(site, site)];
+            let up_density = 1.0 - up_green[(site, site)];
+            let down_density = 1.0 - down_green[(site, site)];
             density += up_density + down_density;
             double_occupancy += up_density * down_density;
+            interaction += self.interaction
+                * (up_density * down_density - 0.5 * (up_density + down_density) + 0.25);
         }
-        density /= sites as f64;
-        double_occupancy /= sites as f64;
+        let kinetic = self.kinetic_energy(up_green) + self.kinetic_energy(down_green);
         let weight = (up.log_abs_det() + down.log_abs_det()).exp();
-        Ok(DqmcObservables {
-            density,
-            double_occupancy,
+        DqmcObservables {
+            density: density / sites as f64,
+            double_occupancy: double_occupancy / sites as f64,
+            energy: (kinetic + interaction) / sites as f64,
             sign: up.sign() * down.sign(),
             weight,
-        })
+        }
+    }
+
+    /// `Tr K - Tr(K G)` for one spin, with `K = -t A - mu I`.
+    fn kinetic_energy(&self, green: &DenseMatrix) -> f64 {
+        let sites = self.site_count();
+        let mut energy = -self.chemical_potential * sites as f64;
+        for site in 0..sites {
+            energy += self.chemical_potential * green[(site, site)];
+        }
+        for edge in self.graph.edges() {
+            energy += self.hopping
+                * (green[(edge.target, edge.source)] + green[(edge.source, edge.target)]);
+        }
+        energy
     }
 }
 
@@ -286,6 +318,8 @@ pub struct DqmcObservables {
     pub density: f64,
     /// Double occupancy per site.
     pub double_occupancy: f64,
+    /// Total energy per site (kinetic plus interaction).
+    pub energy: f64,
     /// Determinant sign.
     pub sign: f64,
     /// Absolute determinant weight.

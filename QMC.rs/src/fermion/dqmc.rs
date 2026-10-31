@@ -264,23 +264,19 @@ impl DqmcSampler {
 
     /// Measure the current configuration from the cached Green's functions.
     pub fn measure(&self) -> DqmcObservables {
-        let up = self.up.green.inverse();
-        let down = self.down.green.inverse();
-        let sites = self.model.site_count();
-        let mut density = 0.0;
-        let mut double_occupancy = 0.0;
-        for site in 0..sites {
-            let up_density = 1.0 - up[(site, site)];
-            let down_density = 1.0 - down[(site, site)];
-            density += up_density + down_density;
-            double_occupancy += up_density * down_density;
-        }
-        DqmcObservables {
-            density: density / sites as f64,
-            double_occupancy: double_occupancy / sites as f64,
-            sign: self.up.green.sign() * self.down.green.sign(),
-            weight: self.weight(),
-        }
+        self.model
+            .observables_from_greens(&self.up.green, &self.down.green)
+    }
+
+    /// Equal-time `Re <c^dag_a c_b>` for one spin (`+1` up, `-1` down).
+    pub fn green_element(&self, spin: f64, site_a: usize, site_b: usize) -> f64 {
+        let green = if spin > 0.0 {
+            &self.up.green
+        } else {
+            &self.down.green
+        };
+        let delta = if site_a == site_b { 1.0 } else { 0.0 };
+        delta - green.inverse()[(site_b, site_a)]
     }
 
     fn flip_ratio(&self, index: usize) -> Result<FlipUpdate, MatrixError> {

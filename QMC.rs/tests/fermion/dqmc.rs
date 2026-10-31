@@ -3,7 +3,8 @@
 
 use carlo_rs::{FromParams, Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
-use qmc_rs::fermion::DqmcHubbard;
+use qmc_rs::fermion::{DqmcHubbard, HubbardModel};
+use qmc_rs::graph::CsrGraph;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -40,9 +41,14 @@ fn signed(results: &Results, name: &str) -> f64 {
         / results.get("DqmcAverageSign").expect("average sign").mean
 }
 
-/// Exact total density per site and double occupancy per site for an open
-/// Hubbard chain at half filling.
-fn exact_hubbard(sites: usize, beta: f64, hopping: f64, interaction: f64, mu: f64) -> (f64, f64) {
+/// Exact density, double occupancy, and energy per site for an open Hubbard
+/// chain in the shifted `U (n - 1/2)^2` convention used by the sampler.
+fn exact_spectrum(
+    sites: usize,
+    hopping: f64,
+    interaction: f64,
+    mu: f64,
+) -> (Vec<f64>, DMatrix<f64>) {
     let orbitals = 2 * sites;
     let dimension = 1 << orbitals;
     let occupied = |basis: usize, orbital: usize| -> usize { (basis >> orbital) & 1 };
@@ -76,16 +82,36 @@ fn exact_hubbard(sites: usize, beta: f64, hopping: f64, interaction: f64, mu: f6
         }
     }
     let eigen = SymmetricEigen::new(hamiltonian);
+    (
+        eigen.eigenvalues.iter().copied().collect(),
+        eigen.eigenvectors,
+    )
+}
+
+fn exact_hubbard(
+    sites: usize,
+    beta: f64,
+    hopping: f64,
+    interaction: f64,
+    mu: f64,
+) -> (f64, f64, f64) {
+    let orbitals = 2 * sites;
+    let dimension = 1 << orbitals;
+    let occupied = |basis: usize, orbital: usize| -> usize { (basis >> orbital) & 1 };
+    let (eigenvalues, eigenvectors) = exact_spectrum(sites, hopping, interaction, mu);
     let mut partition = 0.0;
     let mut density = 0.0;
     let mut double = 0.0;
+    let mut energy = 0.0;
     for level in 0..dimension {
-        let weight = (-beta * eigen.eigenvalues[level]).exp();
+        let weight = (-beta * eigenvalues[level]).exp();
         partition += weight;
+        // H_DQMC = H_ED + (U/4) sites.
+        energy += weight * (eigenvalues[level] + 0.25 * interaction * sites as f64);
         let mut state_density = 0.0;
         let mut state_double = 0.0;
         for basis in 0..dimension {
-            let probability = eigen.eigenvectors[(basis, level)].powi(2);
+            let probability = eigenvectors[(basis, level)].powi(2);
             state_density += probability
                 * (0..orbitals)
                     .map(|orbital| occupied(basis, orbital) as f64)
@@ -98,18 +124,92 @@ fn exact_hubbard(sites: usize, beta: f64, hopping: f64, interaction: f64, mu: f6
         density += weight * state_density / sites as f64;
         double += weight * state_double / sites as f64;
     }
-    (density / partition, double / partition)
+    (
+        density / partition,
+        double / partition,
+        energy / partition / sites as f64,
+    )
+}
+
+/// Exact equal-time `Re <c^dag_a c_b>` for one spin (`spin` is 0 or 1).
+#[allow(clippy::too_many_arguments)]
+fn exact_green(
+    sites: usize,
+    beta: f64,
+    hopping: f64,
+    interaction: f64,
+    mu: f64,
+    spin: usize,
+    site_a: usize,
+    site_b: usize,
+) -> f64 {
+    let dimension = 1 << (2 * sites);
+    let (eigenvalues, eigenvectors) = exact_spectrum(sites, hopping, interaction, mu);
+    let orbital_a = 2 * site_a + spin;
+    let orbital_b = 2 * site_b + spin;
+    let parity = |state: usize, orbital: usize| -> f64 {
+        let below = state & ((1usize << orbital) - 1);
+        if below.count_ones().is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let mut partition = 0.0;
+    let mut value = 0.0;
+    for level in 0..dimension {
+        let weight = (-beta * eigenvalues[level]).exp();
+        partition += weight;
+        let mut element = 0.0;
+        for basis in 0..dimension {
+            if (basis >> orbital_b) & 1 == 0 || (basis >> orbital_a) & 1 == 1 {
+                continue;
+            }
+            let after_b = basis & !(1usize << orbital_b);
+            let flipped = after_b | (1usize << orbital_a);
+            let sign = parity(basis, orbital_b) * parity(after_b, orbital_a);
+            element += sign * eigenvectors[(flipped, level)] * eigenvectors[(basis, level)];
+        }
+        value += weight * element;
+    }
+    value / partition
+}
+
+#[test]
+fn noninteracting_energy_matches_analytic() {
+    let beta = 2.0;
+    let model = HubbardModel::new(
+        CsrGraph::chain(2, false).expect("graph"),
+        1.0,
+        0.0,
+        0.0,
+        beta,
+        8,
+    )
+    .expect("model");
+    let fields = vec![1i8; model.field_count()];
+    let observables = model.observables(&fields).expect("observables");
+    // Dimer eigenvalues -/+1: per-spin kinetic is -tanh(beta/2), both spins
+    // over two sites give -tanh(beta/2) per site.
+    let expected = -(0.5 * beta).tanh();
+    assert!(
+        (observables.energy - expected).abs() < 1e-10,
+        "energy {} vs analytic {expected}",
+        observables.energy
+    );
+    assert!((observables.density - 1.0).abs() < 1e-10);
 }
 
 #[test]
 fn low_temperature_dimer_matches_ed() {
     let (beta, interaction) = (8.0, 1.0);
-    let (exact_density, exact_double) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
+    let (exact_density, exact_double, exact_energy) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
     let mut run_params = params(beta, interaction, 32);
     run_params.set("stabilize", true);
     let results = run(&run_params, 0xBEE, 6_000);
     let density = signed(&results, "DqmcDensitySigned");
     let double = signed(&results, "DqmcDoubleOccupancySigned");
+    let energy = signed(&results, "DqmcEnergySigned");
     assert!(
         (density - exact_density).abs() < 0.04,
         "density {density} vs exact {exact_density}"
@@ -118,6 +218,10 @@ fn low_temperature_dimer_matches_ed() {
         (double - exact_double).abs() < 0.04,
         "double {double} vs exact {exact_double}"
     );
+    assert!(
+        (energy - exact_energy).abs() < 0.05,
+        "energy {energy} vs exact {exact_energy}"
+    );
     let sign = results.get("DqmcAverageSign").expect("sign").mean;
     assert!(sign.abs() > 0.4, "average sign {sign}");
 }
@@ -125,10 +229,11 @@ fn low_temperature_dimer_matches_ed() {
 #[test]
 fn noninteracting_limit_matches_ed() {
     let (beta, interaction) = (2.0, 0.0);
-    let (exact_density, exact_double) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
+    let (exact_density, exact_double, exact_energy) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
     let results = run(&params(beta, interaction, 8), 2026, 2_000);
     let density = signed(&results, "DqmcDensitySigned");
     let double = signed(&results, "DqmcDoubleOccupancySigned");
+    let energy = signed(&results, "DqmcEnergySigned");
     assert!(
         (density - exact_density).abs() < 0.02,
         "density {density} vs exact {exact_density}"
@@ -137,15 +242,20 @@ fn noninteracting_limit_matches_ed() {
         (double - exact_double).abs() < 0.02,
         "double {double} vs exact {exact_double}"
     );
+    assert!(
+        (energy - exact_energy).abs() < 0.02,
+        "energy {energy} vs exact {exact_energy}"
+    );
 }
 
 #[test]
 fn interacting_half_filled_dimer_matches_ed() {
     let (beta, interaction) = (2.0, 1.0);
-    let (exact_density, exact_double) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
+    let (exact_density, exact_double, exact_energy) = exact_hubbard(2, beta, 1.0, interaction, 0.0);
     let results = run(&params(beta, interaction, 16), 0xD0C, 4_000);
     let density = signed(&results, "DqmcDensitySigned");
     let double = signed(&results, "DqmcDoubleOccupancySigned");
+    let energy = signed(&results, "DqmcEnergySigned");
     assert!(
         (density - exact_density).abs() < 0.03,
         "density {density} vs exact {exact_density}"
@@ -154,18 +264,40 @@ fn interacting_half_filled_dimer_matches_ed() {
         (double - exact_double).abs() < 0.03,
         "double {double} vs exact {exact_double}"
     );
+    assert!(
+        (energy - exact_energy).abs() < 0.03,
+        "energy {energy} vs exact {exact_energy}"
+    );
     let sign = results.get("DqmcAverageSign").expect("sign").mean;
     assert!(sign.abs() > 0.5, "average sign {sign}");
+}
+
+#[test]
+fn equal_time_green_matches_ed() {
+    let (beta, interaction) = (2.0, 1.0);
+    let exact = exact_green(2, beta, 1.0, interaction, 0.0, 0, 0, 1);
+    let mut run_params = params(beta, interaction, 16);
+    run_params.set("green_a", 0usize);
+    run_params.set("green_b", 1usize);
+    run_params.set("green_spin", 1.0f64);
+    let results = run(&run_params, 0x6EEE, 3_000);
+    let green = signed(&results, "DqmcGreenCorrelationSigned");
+    assert!(
+        (green - exact).abs() < 0.04,
+        "green {green} vs exact {exact}"
+    );
 }
 
 #[test]
 fn four_site_half_filled_chain_matches_ed() {
     let sites = 4;
     let (beta, interaction) = (2.0, 1.0);
-    let (exact_density, exact_double) = exact_hubbard(sites, beta, 1.0, interaction, 0.0);
+    let (exact_density, exact_double, exact_energy) =
+        exact_hubbard(sites, beta, 1.0, interaction, 0.0);
     let results = run(&params_for_sites(sites, beta, interaction, 16), 0x4517, 800);
     let density = signed(&results, "DqmcDensitySigned");
     let double = signed(&results, "DqmcDoubleOccupancySigned");
+    let energy = signed(&results, "DqmcEnergySigned");
     assert!(
         (density - exact_density).abs() < 0.05,
         "density {density} vs exact {exact_density}"
@@ -173,6 +305,10 @@ fn four_site_half_filled_chain_matches_ed() {
     assert!(
         (double - exact_double).abs() < 0.05,
         "double {double} vs exact {exact_double}"
+    );
+    assert!(
+        (energy - exact_energy).abs() < 0.08,
+        "energy {energy} vs exact {exact_energy}"
     );
     let sign = results.get("DqmcAverageSign").expect("sign").mean;
     assert!(sign.abs() > 0.5, "average sign {sign}");
@@ -195,6 +331,7 @@ fn same_seed_is_bitwise_reproducible() {
         "DqmcAverageSign",
         "DqmcDensitySigned",
         "DqmcDoubleOccupancySigned",
+        "DqmcEnergySigned",
     ] {
         let left = first.get(name).expect("first");
         let right = second.get(name).expect("second");
