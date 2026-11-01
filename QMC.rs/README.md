@@ -497,11 +497,12 @@ expanded in the local operators `O_1 = 1/2 - 2 S_j^z S_k^z` and
 `O_2 = S_j^+ S_k^- + S_j^- S_k^+` (Eqs. (20)-(22)), and the two copies of the
 measurement string sandwich the Hamiltonian string at the `tau = 0` slice:
 `|alpha> -> P_c -> H string -> P_b -> |alpha>`. Diagonal observables are
-measured in the trace state `|alpha>` (Eq. (26)). The sampled class is the
-sign-free one of Sec. III C: singlet outcomes on non-overlapping
-nearest-neighbour bonds, where the parity of type-2 operators in
-`P_b H P_c` is even and every weight is positive; `average_sign()` records
-that parity and equals `1`.
+measured in the trace state `|alpha>` (Eq. (26)). The sampled classes are the
+two sign-free ones of Sec. III C: singlet outcomes on non-overlapping
+nearest-neighbour bonds, and triplet outcomes on non-overlapping
+same-sublattice (next-nearest-neighbour) pairs. In both cases the parity of
+type-2 operators in `P_b H P_c` is even and every weight is positive;
+`average_sign()` records that parity and equals `1`.
 
 ```rust
 use qmc_rs::lattice::sse_heisenberg::{
@@ -533,15 +534,21 @@ unmeasured pair reaches `<S_4 . S_5>^0 = -0.7345` vs ED `-0.7365`
 sign is exactly `+1`, loop acceptance `1.0`, and the same seed reproduces
 bitwise.
 
-Limitations: only singlet outcomes on nearest-neighbour bonds are
-implemented. Triplet outcomes on next-nearest-neighbour bonds are the second
-sign-free class of Sec. III C but are rejected at construction, because their
-measurement string needs type-0 (identity) operators, the associated 0 <-> 1
-diagonal moves, and a loop decomposition that treats the parallel-spin `O_1^1`
-vertex of Fig. 4 separately from the antiparallel Hamiltonian vertex.
-Generic outcomes, and next-nearest-neighbour singlets, are sign-problematic
-in any site-local basis and remain out of scope. Only the two sign-free
-classes can be claimed; the implementation does not fake the sign problem.
+The triplet class is validated on a four-site periodic ring (`beta = 2, 4`,
+`slices = 128`) with the triplet on `(1,3)` and the probe pair `(0,2)`:
+at `beta = 2`, `<S_0^z S_2^z> = 0.07105` vs ED `0.07090`,
+`<S_0.S_2> = 0.21315` vs `0.21271`, `<H> = -1.63105` vs `-1.62461`,
+and the measured parallel fraction `0.66753` vs the exact `2/3`; the
+average sign is `1`, loop acceptance `1`, and the flip rate `1/2`.
+
+Limitations: only the two sign-free classes are sampled (NN singlets and
+same-sublattice/NNN triplets); the triplet check uses sublattice color, so
+"triplet" is slightly broader than graph distance two. Mixed
+singlet+triplet measurement sets are accepted but have no dedicated
+benchmark. Generic outcomes, NN triplets and NNN singlets are
+sign-problematic in any site-local basis and remain out of scope. There is
+no Carlo adapter for this post-measurement solver; it is a library API used
+through tests. The implementation does not fake the sign problem.
 
 ## Gutzwiller VMC for the half-filled Hubbard model
 
@@ -1057,9 +1064,22 @@ the analytic non-interacting dimer value. Local flips use the
 equal-time Green's-function ratio: prefix/suffix propagators supply the
 rank-one vectors, `InverseMatrix::rank_one_update` applies the
 Sherman-Morrison update, and the inverse is rebuilt periodically to control
-drift. Known limitations: repulsive `U`, the half-filled/bipartite sign is
-monitored but not eliminated, and the impurity/optical Green's functions are
-not measured yet.
+drift.
+
+`DqmcSampler::with_update_path(ProductStore::Cached, anchor_interval)`
+enables the interval Q/R cache: slice matrices, suffix checkpoints every
+`anchor_interval` slices, a rolling prefix, and delayed block flips shared
+by all site flips of a block. With `stabilize=false` this path is bitwise
+identical to the reference path; the cached 4-site chain ED anchor,
+checkpoint-spacing invariance and Green-drift diagnostics live in
+`tests/fermion/dqmc.rs`. Release measurements: `55.6x` (2x2, beta=4, L=24)
+and `149.5x` (4x4, beta=4, L=24). The cached path is opt-in; `DqmcHubbard`
+still runs the reference path until the adapter reads the cache parameters.
+Known limitations: repulsive `U`, the half-filled/bipartite sign is
+monitored but not eliminated, the impurity/optical Green's functions are
+not measured yet, the cached `stabilize=true` arithmetic is not bitwise
+identical to the reference, and a 4x4 `beta=4` run needs a smaller rebuild
+interval (the measured drift is pre-existing and identical on both paths).
 
 ### Lattice CT-INT
 
