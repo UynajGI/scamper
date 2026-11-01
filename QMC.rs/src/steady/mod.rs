@@ -11,9 +11,21 @@
 //! deliberately a separate family: the state is a pure trajectory, not an
 //! imaginary-time configuration, and it shares no kernel with the
 //! imaginary-time families.
+//!
+//! The second entry is a deterministic steady-state inchworm (IQMC) prototype
+//! for the single-orbital Anderson model on the Keldysh contour, formulated
+//! directly in the steady state (time-difference representation). It provides
+//! the exact one-loop hybridisation self-energy resummed by the time-difference
+//! Keldysh Dyson equation (benchmark-exact for `U = 0`: the paper's resonant
+//! level model), a static Hartree interaction vertex, and the fixed-point
+//! skeleton of the inchworm self-consistency condition with tracked residuals.
+//! The restricted-propagator (NCA/OCA) layer and the Kondo regime are *not*
+//! implemented. See [`inchworm`] for the equations, what is exact versus
+//! truncated, and the exact equation that blocks the remaining diagrams.
 
 use std::fmt;
 
+pub mod inchworm;
 pub mod mc;
 pub mod two_level;
 
