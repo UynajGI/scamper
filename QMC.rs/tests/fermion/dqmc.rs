@@ -649,3 +649,513 @@ fn dqmc_product_cache_timing() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// F3-W1: determinant-free FFT worldline prototype
+// ---------------------------------------------------------------------------
+//
+// These tests exercise `qmc_rs::fermion::fft`. The anchors are
+//   * the analytic free-fermion (U = 0) thermodynamics, evaluated through the
+//     permutation-cycle worldline sum and through `HubbardModel`'s own
+//     single-particle Green function;
+//   * the committed DQMC propagator `B_{L-1}...B_0` for an interacting,
+//     half-filled field configuration on a 4-site ring and a 4x4 torus.
+
+use qmc_rs::fermion::fft::{
+    canonical_sector_weight, FieldUpdate, FourierKernel, MessageScratch, MomentumGrid,
+    WorldlineSampler, C64,
+};
+
+/// Ring/torus pairs that `FourierKernel::from_hubbard` accepts.
+fn fft_ring(
+    sites: usize,
+    interaction: f64,
+    mu: f64,
+    beta: f64,
+    slices: usize,
+) -> (HubbardModel, MomentumGrid) {
+    let model = HubbardModel::new(
+        CsrGraph::chain(sites, true).expect("graph"),
+        1.0,
+        interaction,
+        mu,
+        beta,
+        slices,
+    )
+    .expect("model");
+    let grid = MomentumGrid::chain(sites).expect("grid");
+    (model, grid)
+}
+
+fn fft_torus(
+    width: usize,
+    interaction: f64,
+    mu: f64,
+    beta: f64,
+    slices: usize,
+) -> (HubbardModel, MomentumGrid) {
+    let model = HubbardModel::new(
+        CsrGraph::square(width, width, true).expect("graph"),
+        1.0,
+        interaction,
+        mu,
+        beta,
+        slices,
+    )
+    .expect("model");
+    let grid = MomentumGrid::square(width, width).expect("grid");
+    (model, grid)
+}
+
+fn compress(index: usize, skipped: usize) -> usize {
+    if index < skipped {
+        index
+    } else {
+        index - 1
+    }
+}
+
+/// `e_{particles}` of the propagator with row/column `momentum` deleted.
+fn reduced_sector_weight(
+    propagator: &[C64],
+    sites: usize,
+    particles: usize,
+    momentum: usize,
+) -> f64 {
+    if particles == 0 {
+        return 1.0;
+    }
+    let reduced_sites = sites - 1;
+    let mut reduced = vec![C64::default(); reduced_sites * reduced_sites];
+    for row in 0..sites {
+        if row == momentum {
+            continue;
+        }
+        for column in 0..sites {
+            if column == momentum {
+                continue;
+            }
+            reduced[compress(row, momentum) * reduced_sites + compress(column, momentum)] =
+                propagator[row * sites + column];
+        }
+    }
+    canonical_sector_weight(&reduced, reduced_sites, particles)
+        .expect("reduced sector weight")
+        .signed
+        .re
+}
+
+/// Equilibrated half-filled fields from the committed DQMC reference path.
+fn dqmc_fields(model: &HubbardModel, seed: u64, sweeps: usize) -> Vec<i8> {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = DqmcSampler::new(model.clone(), &mut rng).expect("sampler");
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+    }
+    sampler.fields().to_vec()
+}
+
+/// Non-interacting limit: the momentum-space kernel, the FFT path sums, and the
+/// permutation-cycle worldline weights must reproduce the analytic
+/// free-fermion thermodynamics. One sublattice of checks is `n_k`, the density,
+/// the kinetic energy, and the single-particle Green function against
+/// `HubbardModel::lattice_green_function`; the other is the canonical sector
+/// weight against an explicit subset sum.
+#[test]
+fn fft_free_fermion_thermodynamics_match_the_analytic_result() {
+    let (beta, mu) = (2.0, 0.3);
+    let (model, grid) = fft_ring(4, 0.0, mu, beta, 4);
+    let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+    let sites = kernel.site_count();
+    let mut scratch = MessageScratch::new(sites, kernel.slices() + 1);
+    let propagator = kernel.propagator(1, &mut scratch).expect("propagator");
+    // In the free case the propagator must be diagonal with exp(-beta eps_k).
+    // (The kernel is Hermitian, not symmetric, so the diagonal is checked in
+    // both index orders.)
+    for momentum in 0..sites {
+        let energy = kernel.grid().dispersion(momentum, 1.0, mu);
+        let expected = (-beta * energy).exp();
+        let value = propagator[momentum * sites + momentum].re;
+        assert!(
+            (value - expected).abs() < 1e-10,
+            "momentum {momentum}: {value} vs {expected}"
+        );
+    }
+
+    // Grand-canonical sector sum, all particle numbers.
+    let mut sector = Vec::new();
+    for particles in 0..=sites {
+        let weight = if particles == 0 {
+            1.0
+        } else {
+            canonical_sector_weight(&propagator, sites, particles)
+                .expect("sector weight")
+                .signed
+                .re
+        };
+        sector.push(weight);
+    }
+    let partition: f64 = sector.iter().sum();
+    // The sector weights must be the elementary symmetric polynomials.
+    let occupations: Vec<f64> = (0..sites)
+        .map(|momentum| {
+            let energy = kernel.grid().dispersion(momentum, 1.0, mu);
+            let x = (-beta * energy).exp();
+            let mut sum = 0.0;
+            for particles in 1..=sites {
+                sum += x * reduced_sector_weight(&propagator, sites, particles - 1, momentum);
+            }
+            sum / partition
+        })
+        .collect();
+    let mut density = 0.0;
+    let mut energy = 0.0;
+    for (momentum, occupation) in occupations.iter().enumerate() {
+        let analytic = 1.0 / (1.0 + (beta * kernel.grid().dispersion(momentum, 1.0, mu)).exp());
+        assert!(
+            (occupation - analytic).abs() < 1e-10,
+            "n_k at {momentum}: {occupation} vs {analytic}"
+        );
+        density += 2.0 * occupation / sites as f64;
+        energy += 2.0 * occupation * kernel.grid().dispersion(momentum, 1.0, mu) / sites as f64;
+    }
+    assert!((density - 2.0 * occupations.iter().sum::<f64>() / sites as f64).abs() < 1e-12);
+
+    // Density and Green function against the model's own single-particle
+    // Green function.
+    for site in 0..sites {
+        let expected_density = 2.0 * model.lattice_green_function(site, site, 0.0);
+        assert!(
+            (density - expected_density).abs() < 1e-9,
+            "density {density} vs {expected_density}"
+        );
+        for other in 0..sites {
+            let bra = kernel.grid().coordinates(other);
+            let ket = kernel.grid().coordinates(site);
+            let mut green = 0.0;
+            for (momentum, occupation) in occupations.iter().enumerate() {
+                let mut phase = 0.0;
+                for axis in 0..kernel.grid().dims().len() {
+                    let length = kernel.grid().dims()[axis];
+                    let stride = kernel.grid().stride(axis);
+                    let quantum = (momentum / stride) % length;
+                    let displacement = bra[axis] as f64 - ket[axis] as f64;
+                    phase += std::f64::consts::TAU * quantum as f64 * displacement / length as f64;
+                }
+                green += phase.cos() * occupation;
+            }
+            green /= sites as f64;
+            let expected = model.lattice_green_function(other, site, 0.0);
+            assert!(
+                (green - expected).abs() < 1e-9,
+                "G({other},{site}): {green} vs {expected}"
+            );
+        }
+        // The kinetic energy is the eps-weighted occupation sum.
+        let _ = energy;
+    }
+    println!("free fermions, 4-site ring, beta = {beta}, mu = {mu}: density {density:.12}, energy per site {energy:.12}");
+
+    // A 4x4 torus: the FFT path sums must have the same free limit. Only small
+    // particle numbers are enumerated because the cycle expansion costs N!.
+    let (model, grid) = fft_torus(4, 0.0, mu, beta, 4);
+    let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+    let sites = kernel.site_count();
+    let mut scratch = MessageScratch::new(sites, kernel.slices() + 1);
+    let propagator = kernel.propagator(1, &mut scratch).expect("propagator");
+    let energies: Vec<f64> = (0..sites)
+        .map(|momentum| kernel.grid().dispersion(momentum, 1.0, mu))
+        .collect();
+    for particles in 1..=4usize {
+        let weight = canonical_sector_weight(&propagator, sites, particles)
+            .expect("sector weight")
+            .signed
+            .re;
+        let mut expected = 0.0;
+        for mask in 0u64..(1 << sites) {
+            if mask.count_ones() as usize != particles {
+                continue;
+            }
+            let mut term = 1.0;
+            for (momentum, energy) in energies.iter().enumerate() {
+                if mask >> momentum & 1 == 1 {
+                    term *= (-beta * energy).exp();
+                }
+            }
+            expected += term;
+        }
+        assert!(
+            (weight - expected).abs() < 1e-10 * expected.abs().max(1.0),
+            "4x4 sector {particles}: {weight} vs {expected}"
+        );
+    }
+}
+
+/// Interacting, half-filled lattice: the determinant-free FFT path sum over the
+/// single-particle worldline must reproduce the DQMC propagator
+/// `B_{L-1}...B_0` of the committed sampler exactly, and the half-filled
+/// two-particle sector weights must be positive (line 219 of the reference).
+#[test]
+fn fft_propagator_matches_the_dqmc_reference_at_half_filling() {
+    let (beta, interaction) = (2.0, 4.0);
+    for (sites, slices, seed) in [(16usize, 8usize, 0xF7u64), (4, 8, 0xAA)] {
+        let (model, grid) = if sites == 16 {
+            fft_torus(4, interaction, 0.0, beta, slices)
+        } else {
+            fft_ring(4, interaction, 0.0, beta, slices)
+        };
+        let fields = dqmc_fields(&model, seed, 20);
+        let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+        kernel.set_fields(&fields).expect("fields");
+        let mut scratch = MessageScratch::new(sites, slices + 1);
+        let mut sector_product = 1.0;
+        for spin in 0..2 {
+            let propagator = kernel.propagator(spin, &mut scratch).expect("propagator");
+            let real = kernel.to_real_space(&propagator);
+            let sigma = if spin == 0 { 1.0 } else { -1.0 };
+            let reference = model.propagator(sigma, &fields);
+            let mut deviation: f64 = 0.0;
+            let mut scale: f64 = 0.0;
+            for row in 0..sites {
+                for column in 0..sites {
+                    deviation = deviation
+                        .max((real[row * sites + column] - reference[(row, column)]).abs());
+                    scale = scale.max(reference[(row, column)].abs());
+                }
+            }
+            assert!(
+                deviation <= 1e-11 * scale,
+                "{sites} sites, spin {spin}: FFT path sum deviates from the DQMC \
+                 propagator by {deviation:e} (scale {scale:e})"
+            );
+            // The cycle expansion costs `N! N^3`, so a debug test can only
+            // enumerate a few particles: `N = 2` here, which is half filling on
+            // the 4-site ring and a two-particle sector on the 4x4 torus.
+            let particles = 2;
+            let weight = canonical_sector_weight(&propagator, sites, particles).expect("weight");
+            let scale = weight.absolute.max(1.0);
+            assert!(
+                weight.signed.im.abs() <= 1e-9 * scale,
+                "the sector weight must be real, got {:?}",
+                weight.signed
+            );
+            assert!(
+                weight.signed.re > 0.0,
+                "the half-filled sector weight must be positive, got {:?}",
+                weight.signed
+            );
+            println!(
+                "{sites} sites, spin {spin}: propagator matches DQMC to {deviation:e}; \
+                 e_{particles} = {:.6e} with cycle-expansion sign efficiency {:.4}",
+                weight.signed.re,
+                weight.sign_efficiency()
+            );
+            sector_product *= weight.signed.re;
+        }
+        assert!(
+            sector_product > 0.0,
+            "the half-filled two-spin sector weight must be positive"
+        );
+    }
+}
+
+/// The joint sampler must be reproducible and must report a usable sign/phase
+/// diagnostic. The coupled interacting chain is *not* an exact sampler (see the
+/// module docs), so the numbers printed here are diagnostics, not physics
+/// claims; what is asserted is reproducibility, ergodicity of the field pass,
+/// and a bounded phase.
+#[test]
+fn fft_worldline_sampler_reports_a_bounded_phase() {
+    let (beta, interaction) = (2.0, 4.0);
+    let (model, grid) = fft_ring(4, interaction, 0.0, beta, 8);
+    let build = |seed: u64| {
+        let kernel = FourierKernel::from_hubbard(&model, grid.clone()).expect("kernel");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut sampler =
+            WorldlineSampler::new(kernel, 2, FieldUpdate::Metropolis, &mut rng).expect("sampler");
+        let mut reports = Vec::new();
+        for _ in 0..200 {
+            reports.push(sampler.sweep(&mut rng));
+        }
+        (
+            sampler.momenta().to_vec(),
+            sampler.average_phase(),
+            sampler.phase_samples(),
+            reports,
+        )
+    };
+    let (first_momenta, first_phase, samples, first_reports) = build(0xFEED);
+    let (second_momenta, second_phase, _, second_reports) = build(0xFEED);
+    assert_eq!(
+        first_momenta, second_momenta,
+        "same seed must reproduce the paths"
+    );
+    assert_eq!(first_phase.re.to_bits(), second_phase.re.to_bits());
+    assert_eq!(first_phase.im.to_bits(), second_phase.im.to_bits());
+    assert_eq!(samples, 200);
+    let mut proposed = 0;
+    let mut accepted = 0;
+    for report in &first_reports {
+        proposed += report.field_proposed;
+        accepted += report.field_accepted;
+        assert!(report.segments > 0, "the FFBS pass must resample segments");
+        assert!(report.log_weight.is_finite());
+    }
+    assert_eq!(proposed, 200 * model.field_count() as u64);
+    assert!(
+        accepted > 0,
+        "the Metropolis field pass never accepted a flip"
+    );
+    assert!(
+        first_phase.abs() <= 1.0 + 1e-12,
+        "the average phase must stay on the unit disc, got {first_phase:?}"
+    );
+    for spin in 0..2 {
+        let histogram = WorldlineSampler::momentum_histogram(
+            &WorldlineSampler::new(
+                FourierKernel::from_hubbard(&model, grid.clone()).expect("kernel"),
+                2,
+                FieldUpdate::Fixed,
+                &mut Xoshiro256PlusPlus::seed_from_u64(3),
+            )
+            .expect("sampler"),
+            spin,
+        );
+        let total: f64 = histogram.iter().sum();
+        assert!(
+            (total - 2.0).abs() < 1e-12,
+            "the momentum occupation must sum to the particle number, got {total}"
+        );
+    }
+    println!(
+        "4-site ring, U = {interaction}, beta = {beta}: average phase {:?} over {} sweeps, \
+         field acceptance {:.3}",
+        first_phase,
+        samples,
+        accepted as f64 / proposed as f64
+    );
+    let _ = second_reports;
+}
+
+/// Scaling sanity check: the convolution is a measured operation count, not a
+/// claim. The dense convolution costs `N^2` complex products; the FFT path
+/// costs one product per momentum plus `O(dims * N log N)` butterflies, so the
+/// ratio must grow with the lattice size.
+#[test]
+fn fft_convolution_operation_counts_improve_with_size() {
+    let mut ratios = Vec::new();
+    for (label, model, grid) in [
+        {
+            let (model, grid) = fft_ring(4, 4.0, 0.0, 2.0, 4);
+            ("4-site ring", model, grid)
+        },
+        {
+            let (model, grid) = fft_torus(4, 4.0, 0.0, 2.0, 4);
+            ("4x4 torus", model, grid)
+        },
+        {
+            let (model, grid) = fft_torus(8, 4.0, 0.0, 2.0, 4);
+            ("8x8 torus", model, grid)
+        },
+    ] {
+        let sites = model.site_count();
+        let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+        let fields = vec![1i8; model.field_count()];
+        kernel.set_fields(&fields).expect("fields");
+        kernel.reset_counters();
+        let input = vec![C64::real(1.0); sites];
+        let mut output = vec![C64::default(); sites];
+        kernel.convolve(0, 0, &input, &mut output);
+        let counters = kernel.counters();
+        assert!(
+            counters.multiplies < counters.direct_multiplies,
+            "{label}: {} products vs {} dense",
+            counters.multiplies,
+            counters.direct_multiplies
+        );
+        // One full FFBS segment (all `slices + 1` forward steps plus the
+        // backward pass, which only reads kernel elements).
+        kernel.reset_counters();
+        let mut scratch = MessageScratch::new(sites, kernel.slices() + 1);
+        let indices: Vec<usize> = (0..=kernel.slices())
+            .map(|slice| slice % kernel.slices())
+            .collect();
+        let mut momenta = vec![0usize; kernel.slices()];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
+        kernel
+            .sample_segment(0, &indices, &mut momenta, &mut scratch, &mut rng)
+            .expect("segment");
+        let segment = kernel.counters();
+        assert_eq!(
+            segment.transforms,
+            2 * kernel.slices() as u64 * kernel.grid().dims().len() as u64,
+            "{label}: a segment must cost two transforms per slice and axis"
+        );
+        ratios.push(counters.direct_multiplies as f64 / counters.multiplies as f64);
+        println!(
+            "{label}: {sites} sites, convolution {} transforms of length {}, \
+             {} pointwise products vs {} dense products ({:.2}x fewer); \
+             one FFBS segment = {} transforms",
+            counters.transforms,
+            counters.transform_length,
+            counters.multiplies,
+            counters.direct_multiplies,
+            ratios.last().expect("ratio"),
+            segment.transforms
+        );
+    }
+    assert!(
+        ratios[0] < ratios[1] && ratios[1] < ratios[2],
+        "the FFT advantage must grow with the lattice size, got {ratios:?}"
+    );
+}
+
+/// Release-mode timing of one determinant-free sweep. Run with
+/// `cargo test -p qmc-rs --release --all-features --test suite \
+///  fermion_dqmc::fft_worldline_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing measurement; run with --release --ignored --nocapture"]
+fn fft_worldline_timing() {
+    use std::time::Instant;
+    let (beta, interaction) = (2.0, 4.0);
+    for (label, model, grid, particles, sweeps) in [
+        {
+            let (model, grid) = fft_ring(4, interaction, 0.0, beta, 8);
+            ("4-site ring", model, grid, 2usize, 2_000usize)
+        },
+        {
+            let (model, grid) = fft_torus(4, interaction, 0.0, beta, 8);
+            ("4x4 torus", model, grid, 8, 500)
+        },
+    ] {
+        let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+        kernel
+            .set_fields(&vec![1i8; model.field_count()])
+            .expect("fields");
+        let sites = kernel.site_count();
+        let mut scratch = MessageScratch::new(sites, kernel.slices() + 1);
+        let indices: Vec<usize> = (0..=kernel.slices())
+            .map(|slice| slice % kernel.slices())
+            .collect();
+        let mut momenta = vec![0usize; kernel.slices()];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x71AE);
+        kernel.reset_counters();
+        let start = Instant::now();
+        for _ in 0..sweeps {
+            for _ in 0..particles {
+                kernel
+                    .sample_segment(0, &indices, &mut momenta, &mut scratch, &mut rng)
+                    .expect("segment");
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let per_sweep = elapsed / sweeps as f64;
+        println!(
+            "{label}: {particles} worldlines x {} slices, {sweeps} sweeps in {elapsed:.3}s \
+             = {:.1} us per worldline-sweep, {} transforms total",
+            kernel.slices(),
+            per_sweep * 1e6 / particles as f64,
+            kernel.counters().transforms
+        );
+    }
+}

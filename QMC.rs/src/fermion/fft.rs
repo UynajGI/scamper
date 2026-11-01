@@ -1,0 +1,2428 @@
+//! Determinant-free FFT worldline prototype for the fermionic Hubbard model.
+//!
+//! # What this module is
+//!
+//! The existing [`fermion::dqmc`](crate::fermion::dqmc) solver integrates the
+//! fermions out analytically and pays an `O(N^3)` determinant per update. This
+//! module prototypes the complementary route of Kong et al. (2025): sample the
+//! *joint* distribution of single-particle worldlines and Hirsch auxiliary
+//! fields, never forming a determinant. The ingredient that makes that route
+//! competitive is the convolution structure of the single-particle transfer
+//! kernel in momentum space, which lets the forward pass of a block update run
+//! on FFTs.
+//!
+//! Reference: *FFT-accelerated auxiliary variable MCMC for fermionic lattice
+//! models: a determinant-free approach with `O(N log N)` complexity*
+//! (`docs/ref/md/monte-carlo/Kong 等 - 2025 - ... .md`). Equation numbers below
+//! are that file's.
+//!
+//! * Eq. (4) / Eq. (17): discrete Hirsch transformation
+//!   `exp(-dt U (n_up-1/2)(n_down-1/2)) = 1/2 sum_{s=+-1} exp(lambda s (n_up-n_down))`
+//!   with `cosh(lambda) = exp(dt U/2)`. This is the decomposition already used
+//!   by [`HubbardModel`]; the appendix version, Eq. (29), has the sign of the
+//!   exponent flipped and is not used.
+//! * Eq. (5) / Eq. (37): symmetric (Strang) Trotter splitting
+//!   `exp(-dt(K+V)) = exp(-dt K/2) exp(-dt V) exp(-dt K/2) + O(dt^3)`.
+//! * Eq. (8)-(12): the single-slice transfer kernel. With `|r>` the position
+//!   basis, `|k>` plane waves, `D(k) = exp(-dt eps_k/2)` and `W_{l,sigma}(r)`
+//!   the potential weight at slice `l`,
+//!
+//!   ```text
+//!   T_{l,sigma}(k', k) = D(k) D(k') What_{l,sigma}(k - k') / V
+//!   What_{l,sigma}(q)  = sum_r W_{l,sigma}(r) e^{+i q r}
+//!   eps_k              = -2 t sum_axis cos(k_axis) - mu
+//!   ```
+//!
+//!   The kernel depends on `k - k'` only; that is the convolution structure.
+//! * Eq. (15): forward messages
+//!   `alpha_{l+1}(k) = D(k) sum_{k'} What_l(k-k') D(k') alpha_l(k') / V`.
+//! * Eq. (16): exact backward sampling
+//!   `P(k_l | k_{l+1}) prop alpha_l(k_l) D(k_{l+1}) What_l(k_{l+1}-k_l) D(k_l) / V`.
+//! * Eq. (18): exact Gibbs conditional for the auxiliary field,
+//!   `P(s_{r l} = +1) = (1 + tanh(lambda m_{r l}))/2` with the local imbalance
+//!   `m_{r l} = n_up - n_down`. It is exact because the Hirsch prior over
+//!   `s = +-1` is flat and, in the *position-resolved* path integral, the
+//!   fermion likelihood factorizes over spacetime points.
+//! * Eq. (21) and Sec. A.2: modulus/phase reweighting when the configuration
+//!   weight is not positive.
+//! * Sec. 3.6 (lines 259-263): the `O(V log N)` per-sweep cost claim; line 219
+//!   states that the weights are real and sign-free at half filling on
+//!   bipartite lattices.
+//!
+//! # What is implemented and validated here
+//!
+//! 1. [`MomentumGrid`]: 1D chain and 2D square momentum grids (separable DFT
+//!    per axis, radix-2 with a direct `O(L^2)` fallback), the dispersion
+//!    `eps_k`, index differences, and the phase factors used by local field
+//!    updates.
+//! 2. [`FourierKernel`]: `What_{l,sigma}`, `D(k)`, kernel elements and
+//!    matrices, the FFT convolution `gamma(k) = sum_{k'} What(k-k') a(k')`
+//!    (two transforms instead of `N^2` complex products), the exact complex
+//!    forward messages of Eq. (15), and the FFT-only block propagator
+//!    `T_{l1-1} ... T_{l0}`. [`FourierKernel::from_hubbard`] rebuilds a kernel
+//!    from a validated [`HubbardModel`] and *checks* that the grid reproduces
+//!    the model's `e^{-dt K/2}`, so a convention mismatch is a hard error
+//!    instead of silent nonsense.
+//! 3. FFBS: [`FourierKernel::sample_segment`] resamples the interior of a
+//!    worldline segment with both endpoints fixed, using the FFT forward pass.
+//!    For a kernel with non-negative entries it is an exact sampler of
+//!    `prod_l T_l(k_{l+1}, k_l)`; see the caveat below.
+//! 4. Auxiliary fields: [`gibbs_probability_plus`] and [`gibbs_field_sweep`]
+//!    implement Eq. (18) as an exact Gibbs step for the position-resolved
+//!    representation, and [`FieldUpdate::Metropolis`] is a clearly labelled
+//!    fallback for the momentum-only state this module actually keeps.
+//! 5. Sign/phase accounting: [`canonical_sector_weight`] evaluates the
+//!    canonical (fixed particle number) worldline weight by summing
+//!    permutation cycles, `e_N = (1/N!) sum_perm prod_cycles (-1)^{c-1} tr(T^c)`.
+//!    That is the determinant-free worldline sum *including* the fermionic
+//!    parity, and it also returns the sum of absolute cycle terms, so the sign
+//!    efficiency `|signed| / absolute` is available: that is exactly what the
+//!    reweighting has to pay for. [`WorldlineSampler`] tracks the phase of the
+//!    configuration weight along its trajectory.
+//!
+//! # Honest status: what is *not* claimed
+//!
+//! No production `32x32` run and no `O(N log N)` total-cost claim. Only the
+//! kernel, the forward pass, and the field refresh are `O(N log N)`; see
+//! [`ConvolutionCounters`] and the operation counts measured in
+//! `tests/fermion/dqmc.rs`.
+//!
+//! The coupled interacting sampler is **not** validated. Two independent
+//! obstacles showed up while building this, and both are properties of the
+//! representation rather than of the implementation:
+//!
+//! 1. In the plane-wave basis the kernel is Hermitian but not real, so the
+//!    weight `prod_l T_l(k_{l+1}, k_l)` of one worldline carries a phase; only
+//!    its sum over worldlines and permutation cycles is the positive Fock-space
+//!    weight. Eq. (12) is real only when `What` is real, i.e. when the
+//!    potential weights are inversion symmetric. The Gibbs conditional of
+//!    Eq. (18) additionally needs the worldline *positions*, which the
+//!    momentum-only marginal has already summed over; the position-resolved
+//!    (data-augmented) representation restores the factorized conditional, but
+//!    then the phase `e^{i(k-k') r}` sits in the sampled weight.
+//! 2. [`FourierKernel::sample_segment`] samples the *modulus* conditional. That
+//!    is exact for a non-negative kernel (the free `U = 0` kernel and the
+//!    synthetic kernels used by the unit tests) and is the standard modulus
+//!    proposal otherwise (Eq. (21)), but the composite chain over fields plus
+//!    paths is then not an exact sampler of a signed target.
+//!
+//! What *is* validated on the interacting half-filled lattice is the
+//! deterministic part: the determinant-free kernel, the FFT path sums, and the
+//! permutation-cycle sector weights, all against exact references (matrix
+//! exponentials, the committed DQMC propagator, and determinants).
+//!
+//! Remaining pieces for a fully coupled, validated sampler:
+//!
+//! 1. a strictly positive worldline representation (real plane-wave or
+//!    real-space basis) together with the matching position-resolved Gibbs step;
+//! 2. permutation cycle split/merge moves with the `1/N!` bookkeeping (only
+//!    the cycle *weights* are implemented here, not the moves);
+//! 3. a phase-reweighted estimator for observables that need real-space
+//!    occupations (double occupancy, interaction energy).
+//!
+//! A second structural finding is worth recording. The antisymmetrization that a
+//! determinant performs in `O(N^3)` is, in this representation, the
+//! permutation-cycle sum of [`canonical_sector_weight`], which costs `O(N! N^3)`
+//! *and* cancels catastrophically. At half filling the measured cycle-expansion
+//! sign efficiency `|sum c| / sum |c|` is `7e-3` (4-site ring, one spin) and
+//! `5e-2` (4x4 torus), so the fermionic parity — not the FFT — is the real
+//! obstacle to a determinant-free sampler.
+//!
+//! At `U = 0` the potential weights are all one, `What(q) = V delta_{q,0}`, and
+//! the kernel is diagonal: worldline momenta are frozen. The free-fermion
+//! benchmark therefore uses the exact cycle-expansion weight rather than the
+//! Monte Carlo chain, which is not ergodic in that limit.
+//!
+//! # Measured evidence
+//!
+//! Every number below is asserted by a test in this module or in
+//! `tests/fermion/dqmc.rs`.
+//!
+//! | check | anchor | result |
+//! |---|---|---|
+//! | momentum kernel vs real space | `HubbardModel::slice_matrix`: rings of 4 and 8 sites and a 4x4 torus, `U = 0, 2, 4`, `mu = 0, 0.3, -0.2`, random half-filled fields | `< 1e-11` absolute |
+//! | FFT path sum vs dense product | `HubbardModel::propagator` (the committed DQMC `B_{L-1}...B_0`) | `4.4e-11` / `1.1e-11` (4-site ring), `4.5e-10` / `5.4e-10` (4x4 torus), i.e. `1e-11` relative |
+//! | free-fermion `n_k` | `1/(1+e^{beta eps_k})`, 4-site ring, `beta = 2`, `mu = 0.3` | `< 1e-10`; `n_k = 0.9901, 0.6461, 0.6461, 0.0320` |
+//! | free-fermion density / energy | Fermi sums and `HubbardModel::lattice_green_function` | density `1.156828137642`, energy per site `-1.304801174728`, `< 1e-9` |
+//! | FFBS block distribution | brute-force enumeration, non-negative injected kernel, 20 000 draws, three endpoint pairs | `abs(observed - exact) < 0.02` |
+//! | Gibbs conditional | `e^{2 lambda m}/(1+e^{2 lambda m})` plus a 4 000-draw Bernoulli test | `1e-12` (closed form), `0.02` (frequency) |
+//! | convolution cost | one convolution on 4 / 16 / 64 sites | 4 / 16 / 64 pointwise products against 16 / 256 / 4096 dense ones (4x, 16x, 64x) |
+//! | FFBS cost | one segment | `2 * slices * dims` transforms, independent of `N` (each `O(N log N)`) |
+//! | half-filling sign | cycle-expansion efficiency at `U = 4`, `beta = 2` | `7.1e-3` / `1.9e-3` (4-site ring, up/down), `5.2e-2` / `4.7e-2` (4x4 torus) |
+//! | coupled sampler phase | 200 sweeps, 4-site ring, half filling, Metropolis fields | `lang w/abs(w) rangle = 0.0824 - 0.0088 i`, field acceptance `0.43` |
+//! | release timing | one worldline sweep of 8 slices (release build) | `5.8 us` on the 4-site ring, `14.1 us` on the 4x4 torus |
+//!
+//! The timing test is `#[ignore]`d; run it with
+//! `cargo test -p qmc-rs --release --all-features --test suite //! fermion_dqmc::fft_worldline_timing -- --ignored --nocapture`.
+
+use rand::{Rng, RngExt};
+use thiserror::Error;
+
+use crate::fermion::hubbard::HubbardModel;
+
+/// Spin label of the up spins (`sigma = +1`).
+pub const SPIN_UP: usize = 0;
+/// Spin label of the down spins (`sigma = -1`).
+pub const SPIN_DOWN: usize = 1;
+/// Number of spin species.
+pub const SPINS: usize = 2;
+
+const TAU: f64 = std::f64::consts::TAU;
+/// Tolerance of the grid-versus-model check in [`FourierKernel::from_hubbard`].
+const GRID_CHECK_TOLERANCE: f64 = 1e-10;
+/// Magnitudes below this are treated as zero.
+const WEIGHT_FLOOR: f64 = 1e-300;
+
+/// Error raised by the momentum-space worldline prototype.
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum FftError {
+    /// The grid must have at least one axis and no empty axis.
+    #[error("momentum grid dimensions must be non-empty and positive, got {dims:?}")]
+    InvalidGrid {
+        /// Offending dimensions.
+        dims: Vec<usize>,
+    },
+    /// A buffer length did not match the grid or the field configuration.
+    #[error("buffer length {actual} does not match the required length {expected}")]
+    DimensionMismatch {
+        /// Required length.
+        expected: usize,
+        /// Supplied length.
+        actual: usize,
+    },
+    /// The model and the grid do not describe the same lattice.
+    #[error(
+        "the {dims:?} momentum grid does not reproduce the model's e^(-dt K/2) \
+         (max deviation {deviation:e}); the graph is not the matching periodic torus"
+    )]
+    GridModelMismatch {
+        /// Requested grid dimensions.
+        dims: Vec<usize>,
+        /// Largest entrywise deviation from the model half-hop matrix.
+        deviation: f64,
+    },
+    /// A model parameter or particle count was rejected.
+    #[error("invalid parameter: {reason}")]
+    InvalidParameter {
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// A worldline state was inconsistent with the grid.
+    #[error("invalid worldline state: {reason}")]
+    InvalidState {
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Minimal complex arithmetic
+// ---------------------------------------------------------------------------
+
+/// Minimal `f64` complex number.
+///
+/// A local type keeps the module dependency-free and lets the hot convolution
+/// loops work directly on two `f64` fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct C64 {
+    /// Real part.
+    pub re: f64,
+    /// Imaginary part.
+    pub im: f64,
+}
+
+impl C64 {
+    /// Construct from parts.
+    pub const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+
+    /// Real number.
+    pub const fn real(re: f64) -> Self {
+        Self { re, im: 0.0 }
+    }
+
+    /// Complex conjugate.
+    pub fn conj(self) -> Self {
+        Self::new(self.re, -self.im)
+    }
+
+    /// Squared modulus.
+    pub fn norm_sqr(self) -> f64 {
+        self.re * self.re + self.im * self.im
+    }
+
+    /// Modulus.
+    pub fn abs(self) -> f64 {
+        self.norm_sqr().sqrt()
+    }
+
+    /// Multiply by a real scalar.
+    pub fn scale(self, factor: f64) -> Self {
+        Self::new(self.re * factor, self.im * factor)
+    }
+
+    /// Unit-modulus phase, or `1` for a vanishing value.
+    pub fn unit_phase(self) -> Self {
+        let magnitude = self.abs();
+        if magnitude < WEIGHT_FLOOR {
+            Self::real(1.0)
+        } else {
+            self.scale(1.0 / magnitude)
+        }
+    }
+
+    /// `e^{i angle}`.
+    pub fn exp_i(angle: f64) -> Self {
+        Self::new(angle.cos(), angle.sin())
+    }
+}
+
+impl std::ops::Add for C64 {
+    type Output = C64;
+
+    fn add(self, other: C64) -> C64 {
+        C64::new(self.re + other.re, self.im + other.im)
+    }
+}
+
+impl std::ops::AddAssign for C64 {
+    fn add_assign(&mut self, other: C64) {
+        self.re += other.re;
+        self.im += other.im;
+    }
+}
+
+impl std::ops::Sub for C64 {
+    type Output = C64;
+
+    fn sub(self, other: C64) -> C64 {
+        C64::new(self.re - other.re, self.im - other.im)
+    }
+}
+
+impl std::ops::Mul for C64 {
+    type Output = C64;
+
+    fn mul(self, other: C64) -> C64 {
+        C64::new(
+            self.re * other.re - self.im * other.im,
+            self.re * other.im + self.im * other.re,
+        )
+    }
+}
+
+impl std::ops::Div for C64 {
+    type Output = C64;
+
+    /// Division, returning `0` for a vanishing denominator.
+    fn div(self, other: C64) -> C64 {
+        let denominator = other.norm_sqr();
+        if denominator < WEIGHT_FLOOR {
+            C64::default()
+        } else {
+            (self * other.conj()).scale(1.0 / denominator)
+        }
+    }
+}
+
+impl std::iter::Sum for C64 {
+    fn sum<I: Iterator<Item = C64>>(iter: I) -> C64 {
+        iter.fold(C64::default(), |accumulator, value| accumulator + value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Momentum grid and FFT
+// ---------------------------------------------------------------------------
+
+/// Separable momentum grid on a periodic hypercubic torus.
+///
+/// Site indices follow the [`CsrGraph`](crate::graph::CsrGraph) convention:
+/// axis `0` is the fastest varying axis and
+/// `index = sum_axis coordinate[axis] * stride[axis]`. The momentum on axis `a`
+/// is `k_a = 2 pi n_a / L_a`, so the plane wave is
+/// `lang r | k rangle = e^{+i k r} / sqrt(V)`, which is the convention of
+/// Eq. (8)-(9) and the reason `What(q) = sum_r W(r) e^{+i q r}` in Eq. (11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MomentumGrid {
+    dims: Vec<usize>,
+    strides: Vec<usize>,
+    sites: usize,
+}
+
+impl MomentumGrid {
+    /// Build a grid with the given axis lengths.
+    pub fn new(dims: &[usize]) -> Result<Self, FftError> {
+        if dims.is_empty() || dims.contains(&0) {
+            return Err(FftError::InvalidGrid {
+                dims: dims.to_vec(),
+            });
+        }
+        let mut strides = vec![1usize; dims.len()];
+        for axis in 1..dims.len() {
+            strides[axis] = strides[axis - 1] * dims[axis - 1];
+        }
+        let sites = dims.iter().product();
+        Ok(Self {
+            dims: dims.to_vec(),
+            strides,
+            sites,
+        })
+    }
+
+    /// One-dimensional periodic chain.
+    pub fn chain(sites: usize) -> Result<Self, FftError> {
+        Self::new(&[sites])
+    }
+
+    /// Two-dimensional square torus.
+    pub fn square(width: usize, height: usize) -> Result<Self, FftError> {
+        Self::new(&[width, height])
+    }
+
+    /// Number of spatial sites.
+    pub const fn site_count(&self) -> usize {
+        self.sites
+    }
+
+    /// Axis lengths.
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+
+    /// Stride of one axis.
+    pub fn stride(&self, axis: usize) -> usize {
+        self.strides[axis]
+    }
+
+    /// Longest axis, i.e. the scratch length every transform needs.
+    pub fn scratch_width(&self) -> usize {
+        self.dims.iter().copied().max().unwrap_or(1)
+    }
+
+    /// Site index of a set of coordinates (axis `0` fastest).
+    pub fn index(&self, coordinates: &[usize]) -> usize {
+        coordinates
+            .iter()
+            .zip(&self.strides)
+            .map(|(&coordinate, &stride)| coordinate * stride)
+            .sum()
+    }
+
+    /// Coordinates of a site.
+    pub fn coordinates(&self, site: usize) -> Vec<usize> {
+        self.dims
+            .iter()
+            .zip(&self.strides)
+            .map(|(&length, &stride)| (site / stride) % length)
+            .collect()
+    }
+
+    /// Wave number `2 pi n_a / L_a` on one axis at one momentum index.
+    pub fn wave_number(&self, momentum: usize, axis: usize) -> f64 {
+        let length = self.dims[axis];
+        let quantum = (momentum / self.strides[axis]) % length;
+        TAU * quantum as f64 / length as f64
+    }
+
+    /// Single-particle dispersion `eps_k = -2 t sum_axis cos(k_axis) - mu`.
+    ///
+    /// This is the eigenvalue of `K = -t A - mu I` on the periodic torus, i.e.
+    /// the exponent in Eq. (8)-(9).
+    pub fn dispersion(&self, momentum: usize, hopping: f64, chemical_potential: f64) -> f64 {
+        let mut sum = 0.0;
+        for axis in 0..self.dims.len() {
+            sum += self.wave_number(momentum, axis).cos();
+        }
+        -2.0 * hopping * sum - chemical_potential
+    }
+
+    /// Momentum index of `n_left - n_right`, reduced per axis into `0..L`.
+    pub fn difference(&self, left: usize, right: usize) -> usize {
+        let mut index = 0;
+        for axis in 0..self.dims.len() {
+            let length = self.dims[axis];
+            let stride = self.strides[axis];
+            let a = (left / stride) % length;
+            let b = (right / stride) % length;
+            index += ((a + length - b) % length) * stride;
+        }
+        index
+    }
+
+    /// Phase factor `e^{+i q r}` for a momentum index `q` and a site index `r`.
+    pub fn plane_phase(&self, momentum: usize, site: usize) -> C64 {
+        let mut angle = 0.0;
+        for axis in 0..self.dims.len() {
+            let length = self.dims[axis];
+            let stride = self.strides[axis];
+            let quantum = (momentum / stride) % length;
+            let position = (site / stride) % length;
+            angle += TAU * (quantum * position) as f64 / length as f64;
+        }
+        C64::exp_i(angle)
+    }
+
+    /// Forward transform `y_n = sum_r x_r e^{-i k_n r}` (no normalization).
+    ///
+    /// Allocates scratch; use [`Self::transform_into`] in hot loops.
+    pub fn transform(&self, data: &mut [C64]) {
+        self.transform_with(data, false);
+    }
+
+    /// Inverse transform `x_r = (1/V) sum_n y_n e^{+i k_n r}`.
+    ///
+    /// Allocates scratch; use [`Self::transform_into`] in hot loops.
+    pub fn inverse_transform(&self, data: &mut [C64]) {
+        self.transform_with(data, true);
+    }
+
+    /// Transform in either direction, allocating the scratch lines.
+    pub fn transform_with(&self, data: &mut [C64], inverse: bool) {
+        let width = self.scratch_width();
+        let mut scratch = vec![C64::default(); width];
+        let mut line = vec![C64::default(); width];
+        self.transform_into(data, inverse, &mut scratch, &mut line);
+    }
+
+    /// Transform in either direction reusing caller-owned scratch buffers.
+    ///
+    /// Both buffers must hold at least [`Self::scratch_width`] entries.
+    pub fn transform_into(
+        &self,
+        data: &mut [C64],
+        inverse: bool,
+        scratch: &mut [C64],
+        line: &mut [C64],
+    ) {
+        for axis in 0..self.dims.len() {
+            let length = self.dims[axis];
+            let stride = self.strides[axis];
+            let block = length * stride;
+            let mut base = 0;
+            while base + block <= data.len() {
+                for inner in 0..stride {
+                    for (offset, slot) in scratch[..length].iter_mut().enumerate() {
+                        *slot = data[base + offset * stride + inner];
+                    }
+                    dft(&mut scratch[..length], &mut line[..length], inverse);
+                    for (offset, value) in scratch[..length].iter().enumerate() {
+                        data[base + offset * stride + inner] = *value;
+                    }
+                }
+                base += block;
+            }
+        }
+    }
+}
+
+/// In-place 1D DFT (sign `-1` forward, `+1` inverse with `1/n` normalization).
+fn dft(data: &mut [C64], scratch: &mut [C64], inverse: bool) {
+    let length = data.len();
+    if length <= 1 {
+        return;
+    }
+    if length.is_power_of_two() {
+        dft_radix2(data, inverse);
+    } else {
+        dft_direct(data, scratch, inverse);
+    }
+}
+
+/// Iterative radix-2 Cooley-Tukey transform.
+fn dft_radix2(data: &mut [C64], inverse: bool) {
+    let length = data.len();
+    let mut reversed = 0;
+    for index in 1..length {
+        let mut bit = length >> 1;
+        while reversed & bit != 0 {
+            reversed ^= bit;
+            bit >>= 1;
+        }
+        reversed |= bit;
+        if index < reversed {
+            data.swap(index, reversed);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut span = 2;
+    while span <= length {
+        let twiddle = C64::exp_i(sign * TAU / span as f64);
+        for start in (0..length).step_by(span) {
+            let mut factor = C64::real(1.0);
+            for offset in 0..span / 2 {
+                let even = data[start + offset];
+                let odd = data[start + offset + span / 2] * factor;
+                data[start + offset] = even + odd;
+                data[start + offset + span / 2] = even - odd;
+                factor = factor * twiddle;
+            }
+        }
+        span <<= 1;
+    }
+    if inverse {
+        let scale = 1.0 / length as f64;
+        for value in data.iter_mut() {
+            *value = value.scale(scale);
+        }
+    }
+}
+
+/// Direct `O(n^2)` DFT, used when the axis length is not a power of two.
+///
+/// The angle is reduced modulo `n` before the trigonometric call so that the
+/// phase stays accurate for long axes.
+fn dft_direct(data: &mut [C64], scratch: &mut [C64], inverse: bool) {
+    let length = data.len();
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let scale = if inverse { 1.0 / length as f64 } else { 1.0 };
+    for (quantum, slot) in scratch[..length].iter_mut().enumerate() {
+        let mut sum = C64::default();
+        for (position, value) in data.iter().enumerate() {
+            let angle = sign * TAU * ((quantum * position) % length) as f64 / length as f64;
+            sum += *value * C64::exp_i(angle);
+        }
+        *slot = sum.scale(scale);
+    }
+    data.copy_from_slice(&scratch[..length]);
+}
+
+// ---------------------------------------------------------------------------
+// Transfer kernel
+// ---------------------------------------------------------------------------
+
+/// Counters for the FFT convolution path.
+///
+/// `transforms` counts one-dimensional DFTs actually executed (each axis of a
+/// multi-dimensional transform counts separately), `multiplies` counts the
+/// pointwise complex multiplications, and `direct_multiplies` counts what a
+/// dense `O(N^2)` convolution of the same problem would have cost. The ratio is
+/// the measured evidence behind any `O(N log N)` statement, and it is *only*
+/// about the convolution: nothing here justifies a claim about the total
+/// sampler cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConvolutionCounters {
+    /// One-dimensional transforms executed.
+    pub transforms: u64,
+    /// One-dimensional transform length.
+    pub transform_length: u64,
+    /// Pointwise complex multiplications.
+    pub multiplies: u64,
+    /// Dense convolution multiplies avoided.
+    pub direct_multiplies: u64,
+}
+
+impl ConvolutionCounters {
+    /// Reset all counters.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Single-particle transfer kernel in the plane-wave (momentum) basis.
+///
+/// Holds `D(k) = exp(-dt eps_k/2)`, the potential weights
+/// `W_{l,sigma}(r) = exp(sigma lambda s_{r l})`, their transforms
+/// `What_{l,sigma}(q)`, and reusable FFT scratch.
+#[derive(Clone, Debug)]
+pub struct FourierKernel {
+    grid: MomentumGrid,
+    hopping: f64,
+    chemical_potential: f64,
+    interaction: f64,
+    beta: f64,
+    slices: usize,
+    delta_tau: f64,
+    lambda: f64,
+    half_kinetic: Vec<f64>,
+    weight: Vec<f64>,
+    what: Vec<C64>,
+    scratch: Vec<C64>,
+    line: Vec<C64>,
+    gamma: Vec<C64>,
+    counters: ConvolutionCounters,
+}
+
+impl FourierKernel {
+    /// Build a kernel on a periodic torus.
+    ///
+    /// `interaction` follows the shifted Hirsch convention of
+    /// [`HubbardModel`]: `U sum_r (n_up - 1/2)(n_down - 1/2)`.
+    pub fn new(
+        grid: MomentumGrid,
+        hopping: f64,
+        chemical_potential: f64,
+        interaction: f64,
+        beta: f64,
+        slices: usize,
+    ) -> Result<Self, FftError> {
+        if !hopping.is_finite() {
+            return Err(FftError::InvalidParameter {
+                reason: "hopping must be finite".into(),
+            });
+        }
+        if !chemical_potential.is_finite() {
+            return Err(FftError::InvalidParameter {
+                reason: "chemical potential must be finite".into(),
+            });
+        }
+        if !interaction.is_finite() || interaction < 0.0 {
+            return Err(FftError::InvalidParameter {
+                reason: "interaction must be finite and non-negative".into(),
+            });
+        }
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(FftError::InvalidParameter {
+                reason: "beta must be finite and positive".into(),
+            });
+        }
+        if slices < 2 {
+            return Err(FftError::InvalidParameter {
+                reason: "at least two Trotter slices are required".into(),
+            });
+        }
+        let delta_tau = beta / slices as f64;
+        let lambda = if interaction == 0.0 {
+            0.0
+        } else {
+            (0.5 * delta_tau * interaction).exp().acosh()
+        };
+        let sites = grid.site_count();
+        let half_kinetic = (0..sites)
+            .map(|momentum| {
+                (-0.5 * delta_tau * grid.dispersion(momentum, hopping, chemical_potential)).exp()
+            })
+            .collect();
+        let width = grid.scratch_width();
+        let mut kernel = Self {
+            grid,
+            hopping,
+            chemical_potential,
+            interaction,
+            beta,
+            slices,
+            delta_tau,
+            lambda,
+            half_kinetic,
+            weight: vec![1.0; SPINS * slices * sites],
+            what: vec![C64::default(); SPINS * slices * sites],
+            scratch: vec![C64::default(); width],
+            line: vec![C64::default(); width],
+            gamma: vec![C64::default(); sites],
+            counters: ConvolutionCounters::default(),
+        };
+        // Start from the uniform `s = +1` field configuration so that the
+        // kernel is usable before the first `set_fields`.
+        kernel.set_fields(&vec![1i8; slices * sites])?;
+        Ok(kernel)
+    }
+
+    /// Rebuild a kernel from a validated [`HubbardModel`] and a momentum grid.
+    ///
+    /// The parameters (`t`, `mu`, `U`, `beta`, `slices`) are copied from the
+    /// model, and the grid is *checked* against it: `e^{-dt K/2}` rebuilt from
+    /// the grid's dispersion must reproduce every column of
+    /// [`HubbardModel::half_hop_column`] to `1e-10`. A graph that is not the
+    /// matching periodic torus is rejected with
+    /// [`FftError::GridModelMismatch`] instead of silently computing a
+    /// different model.
+    ///
+    /// Note that [`HubbardModel`] ignores the `Edge::weight` field, so a
+    /// `CsrGraph` axis of length `2` with periodic boundaries collapses to a
+    /// single unit bond rather than a doubly counted one. The matching grid for
+    /// such a graph is the *cycle* of rank order, not the tensor grid: for
+    /// example `CsrGraph::square(2, 2, true)` is a four-site ring and must be
+    /// described by [`MomentumGrid::chain(4)`]. `4x4` and larger periodic
+    /// lattices match their tensor grid directly.
+    pub fn from_hubbard(model: &HubbardModel, grid: MomentumGrid) -> Result<Self, FftError> {
+        let kernel = Self::new(
+            grid,
+            model.hopping(),
+            model.chemical_potential(),
+            model.interaction(),
+            model.beta(),
+            model.slices(),
+        )?;
+        let sites = kernel.grid.site_count();
+        if sites != model.site_count() {
+            return Err(FftError::DimensionMismatch {
+                expected: model.site_count(),
+                actual: sites,
+            });
+        }
+        let deviation = kernel.half_hop_deviation(model);
+        if deviation.is_nan() || deviation > GRID_CHECK_TOLERANCE {
+            return Err(FftError::GridModelMismatch {
+                dims: kernel.grid.dims().to_vec(),
+                deviation,
+            });
+        }
+        Ok(kernel)
+    }
+
+    /// Largest deviation between the grid's `e^{-dt K/2}` and the model's.
+    fn half_hop_deviation(&self, model: &HubbardModel) -> f64 {
+        let sites = self.grid.site_count();
+        let mut column = (0..sites)
+            .map(|momentum| C64::real(self.half_kinetic[momentum]))
+            .collect::<Vec<_>>();
+        self.grid.inverse_transform(&mut column);
+        // `column[r] = (1/V) sum_k D(k) e^{i k r}`, i.e. `lang r | e^{-dt K/2} | 0 rangle`,
+        // which by translation invariance equals `lang r' | e^{-dt K/2} | r'+r rangle`.
+        let mut deviation: f64 = 0.0;
+        for column_site in 0..sites {
+            let model_column = model.half_hop_column(column_site);
+            for (row_site, expected) in model_column.iter().enumerate() {
+                let shift = self.grid.difference(row_site, column_site);
+                deviation = deviation.max((column[shift].re - expected).abs());
+            }
+        }
+        deviation
+    }
+
+    /// Momentum grid.
+    pub fn grid(&self) -> &MomentumGrid {
+        &self.grid
+    }
+
+    /// Spatial site count.
+    pub fn site_count(&self) -> usize {
+        self.grid.site_count()
+    }
+
+    /// Trotter slice count.
+    pub const fn slices(&self) -> usize {
+        self.slices
+    }
+
+    /// Trotter step.
+    pub const fn delta_tau(&self) -> f64 {
+        self.delta_tau
+    }
+
+    /// Inverse temperature.
+    pub const fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    /// Hopping amplitude.
+    pub const fn hopping(&self) -> f64 {
+        self.hopping
+    }
+
+    /// Chemical potential.
+    pub const fn chemical_potential(&self) -> f64 {
+        self.chemical_potential
+    }
+
+    /// Hubbard interaction.
+    pub const fn interaction(&self) -> f64 {
+        self.interaction
+    }
+
+    /// Hirsch coupling with `cosh(lambda) = exp(dt U / 2)`.
+    pub const fn lambda(&self) -> f64 {
+        self.lambda
+    }
+
+    /// `D(k) = exp(-dt eps_k / 2)`.
+    pub fn half_kinetic(&self, momentum: usize) -> f64 {
+        self.half_kinetic[momentum]
+    }
+
+    /// FFT convolution counters.
+    pub fn counters(&self) -> ConvolutionCounters {
+        self.counters
+    }
+
+    /// Reset the FFT convolution counters.
+    pub fn reset_counters(&mut self) {
+        self.counters.reset();
+    }
+
+    fn slot(&self, slice: usize, spin: usize) -> usize {
+        (slice * SPINS + spin) * self.grid.site_count()
+    }
+
+    /// Potential weight `W_{l,sigma}(r) = exp(sigma lambda s_{r l})`.
+    pub fn potential_weight(&self, slice: usize, spin: usize, site: usize) -> f64 {
+        self.weight[self.slot(slice, spin) + site]
+    }
+
+    /// Transform of the potential weight, `What_{l,sigma}(q)`.
+    pub fn potential_transform(&self, slice: usize, spin: usize) -> &[C64] {
+        let start = self.slot(slice, spin);
+        &self.what[start..start + self.grid.site_count()]
+    }
+
+    /// Recompute `W` and `What` for both spins on one slice.
+    ///
+    /// This is the "one FFT per updated slice" cost of Sec. 3.5.4 (line 221).
+    pub fn refresh_slice(&mut self, slice: usize, fields: &[i8]) {
+        let sites = self.grid.site_count();
+        for spin in 0..SPINS {
+            let sigma = if spin == SPIN_UP { 1.0 } else { -1.0 };
+            let start = self.slot(slice, spin);
+            for site in 0..sites {
+                let field = f64::from(fields[slice * sites + site]);
+                self.weight[start + site] = (sigma * self.lambda * field).exp();
+            }
+        }
+        for spin in 0..SPINS {
+            self.refresh_transform(slice, spin);
+        }
+    }
+
+    /// Recompute `What` for one slice and spin from the stored weights.
+    fn refresh_transform(&mut self, slice: usize, spin: usize) {
+        let sites = self.grid.site_count();
+        let start = self.slot(slice, spin);
+        for site in 0..sites {
+            self.gamma[site] = C64::real(self.weight[start + site]);
+        }
+        let (grid, gamma, scratch, line) = (
+            &self.grid,
+            &mut self.gamma,
+            &mut self.scratch,
+            &mut self.line,
+        );
+        grid.transform_into(gamma, false, scratch, line);
+        self.counters.transforms += self.grid.dims().len() as u64;
+        self.counters.transform_length = sites as u64;
+        // `What = conj(forward transform of the real weight)`.
+        for site in 0..sites {
+            self.what[start + site] = self.gamma[site].conj();
+        }
+    }
+
+    /// Overwrite the potential weights of one slice and spin directly.
+    ///
+    /// This is the hook for potentials that are not Hirsch fields (an impurity,
+    /// a trap, a modulated chemical potential) and it is what lets the unit
+    /// tests drive the sampling machinery with an exactly enumerable kernel.
+    /// The remaining slices keep whatever [`Self::set_fields`] or
+    /// [`Self::refresh_slice`] installed.
+    pub fn set_potential_weight(
+        &mut self,
+        slice: usize,
+        spin: usize,
+        weights: &[f64],
+    ) -> Result<(), FftError> {
+        let sites = self.grid.site_count();
+        if weights.len() != sites {
+            return Err(FftError::DimensionMismatch {
+                expected: sites,
+                actual: weights.len(),
+            });
+        }
+        if slice >= self.slices || spin >= SPINS {
+            return Err(FftError::InvalidState {
+                reason: format!("slice {slice} or spin {spin} is out of range"),
+            });
+        }
+        let start = self.slot(slice, spin);
+        self.weight[start..start + sites].copy_from_slice(weights);
+        self.refresh_transform(slice, spin);
+        Ok(())
+    }
+
+    /// Recompute every slice from a field configuration.
+    ///
+    /// `fields` is row-major `slice * sites + site`, matching
+    /// [`HubbardModel::slice_matrix`].
+    pub fn set_fields(&mut self, fields: &[i8]) -> Result<(), FftError> {
+        let expected = self.slices * self.grid.site_count();
+        if fields.len() != expected {
+            return Err(FftError::DimensionMismatch {
+                expected,
+                actual: fields.len(),
+            });
+        }
+        for slice in 0..self.slices {
+            self.refresh_slice(slice, fields);
+        }
+        Ok(())
+    }
+
+    /// One transfer-kernel element `T_{l,sigma}(k', k)` (row `k_prime`,
+    /// column `k`) from Eq. (12):
+    /// `D(k) D(k') What_{l,sigma}(k' - k) / V`.
+    ///
+    /// The argument is `k' - k` (row minus column) so that the element is
+    /// consistent with the forward-message recursion of Eq. (15), where the
+    /// convolution takes the *new* momentum as the output index. With
+    /// `lang r | k rangle = e^{-i k r}/sqrt(V)` and
+    /// `What(q) = sum_r W(r) e^{+i q r}` this is exactly
+    /// `lang k' | e^{-dt K/2} e^{-dt V} e^{-dt K/2} | k rangle`. Because
+    /// `What(-q) = conj(What(q))` the kernel is Hermitian.
+    pub fn element(&self, slice: usize, spin: usize, k_prime: usize, k: usize) -> C64 {
+        let transform = self.potential_transform(slice, spin);
+        let sites = self.grid.site_count();
+        let difference = self.grid.difference(k_prime, k);
+        transform[difference]
+            .scale(self.half_kinetic[k_prime] * self.half_kinetic[k] / sites as f64)
+    }
+
+    /// Full kernel matrix, row-major `matrix[k_prime * sites + k]`.
+    pub fn matrix(&self, slice: usize, spin: usize) -> Vec<C64> {
+        let sites = self.grid.site_count();
+        let mut matrix = vec![C64::default(); sites * sites];
+        for k_prime in 0..sites {
+            for k in 0..sites {
+                matrix[k_prime * sites + k] = self.element(slice, spin, k_prime, k);
+            }
+        }
+        matrix
+    }
+
+    /// Transform a momentum-basis matrix into the real-space basis:
+    ///
+    /// ```text
+    /// M_{r' r} = (1/V) sum_{k k'} e^{-i k' r'} M(k', k) e^{+i k r}
+    /// ```
+    ///
+    /// `O(N^4)`; a cold path used to validate the momentum kernel against
+    /// [`HubbardModel::slice_matrix`] and [`HubbardModel::propagator`].
+    pub fn to_real_space(&self, matrix: &[C64]) -> Vec<f64> {
+        let sites = self.grid.site_count();
+        let normalisation = 1.0 / sites as f64;
+        let mut real = vec![0.0; sites * sites];
+        for r_prime in 0..sites {
+            for r in 0..sites {
+                let mut sum = C64::default();
+                for k_prime in 0..sites {
+                    let bra = self.grid.plane_phase(k_prime, r_prime).conj();
+                    for k in 0..sites {
+                        let ket = self.grid.plane_phase(k, r);
+                        sum += bra * matrix[k_prime * sites + k] * ket;
+                    }
+                }
+                real[r_prime * sites + r] = sum.scale(normalisation).re;
+            }
+        }
+        real
+    }
+
+    /// Real-space slice propagator rebuilt from the momentum kernel.
+    ///
+    /// Must equal `HubbardModel::slice_matrix(spin, slice, fields)`; this is the
+    /// validation anchor for every convention in this module.
+    pub fn real_space_matrix(&self, slice: usize, spin: usize) -> Vec<f64> {
+        self.to_real_space(&self.matrix(slice, spin))
+    }
+
+    /// Convolution `gamma_n = sum_m What_{l,sigma}(n - m) a_m` with `a = input`.
+    ///
+    /// Uses `gamma = inverse_transform(V * W * transform(a))`, which follows
+    /// from `transform(What) = V * W` for real `W`; two transforms replace `N^2`
+    /// complex multiplications.
+    pub fn convolve(&mut self, slice: usize, spin: usize, input: &[C64], output: &mut [C64]) {
+        let sites = self.grid.site_count();
+        let start = self.slot(slice, spin);
+        self.gamma[..sites].copy_from_slice(&input[..sites]);
+        let (grid, gamma, scratch, line) = (
+            &self.grid,
+            &mut self.gamma,
+            &mut self.scratch,
+            &mut self.line,
+        );
+        grid.transform_into(&mut gamma[..sites], false, scratch, line);
+        self.counters.transforms += 2 * self.grid.dims().len() as u64;
+        self.counters.transform_length = sites as u64;
+        for (site, value) in self.gamma[..sites].iter_mut().enumerate() {
+            *value = value.scale(sites as f64 * self.weight[start + site]);
+            self.counters.multiplies += 1;
+        }
+        self.counters.direct_multiplies += (sites * sites) as u64;
+        let (grid, gamma, scratch, line) = (
+            &self.grid,
+            &mut self.gamma,
+            &mut self.scratch,
+            &mut self.line,
+        );
+        grid.transform_into(&mut gamma[..sites], true, scratch, line);
+        output[..sites].copy_from_slice(&self.gamma[..sites]);
+    }
+
+    /// Dense `O(N^2)` convolution with the same result as [`Self::convolve`].
+    ///
+    /// Reference implementation used to validate the FFT path.
+    pub fn convolve_direct(&self, slice: usize, spin: usize, input: &[C64]) -> Vec<C64> {
+        let sites = self.grid.site_count();
+        let transform = self.potential_transform(slice, spin);
+        let mut output = vec![C64::default(); sites];
+        for (n, value) in output.iter_mut().enumerate() {
+            let mut sum = C64::default();
+            for (m, source) in input.iter().enumerate() {
+                sum += transform[self.grid.difference(n, m)] * *source;
+            }
+            *value = sum;
+        }
+        output
+    }
+
+    /// Forward messages of Eq. (15) for the closed segment `indices`.
+    ///
+    /// `indices` lists slices in path order; the kernel step from
+    /// `indices[i]` to `indices[i + 1]` is `T_{indices[i]}` and
+    /// `alpha_0 = e_{start}`. Messages are written to `scratch.messages` as
+    /// `messages[i * sites + k]`. They are complex: the plane-wave kernel is
+    /// Hermitian, not real, so a message is generally complex.
+    pub fn forward_messages(
+        &mut self,
+        spin: usize,
+        indices: &[usize],
+        start: usize,
+        scratch: &mut MessageScratch,
+    ) -> Result<(), FftError> {
+        let sites = self.grid.site_count();
+        if indices.len() * sites > scratch.messages.len() {
+            return Err(FftError::DimensionMismatch {
+                expected: indices.len() * sites,
+                actual: scratch.messages.len(),
+            });
+        }
+        scratch.messages[..sites].fill(C64::default());
+        scratch.messages[start] = C64::real(1.0);
+        for step in 1..indices.len() {
+            let previous = (step - 1) * sites;
+            for momentum in 0..sites {
+                scratch.input[momentum] =
+                    scratch.messages[previous + momentum].scale(self.half_kinetic[momentum]);
+            }
+            let MessageScratch { input, gamma, .. } = scratch;
+            self.convolve(indices[step - 1], spin, input, gamma);
+            for momentum in 0..sites {
+                scratch.messages[step * sites + momentum] =
+                    scratch.gamma[momentum].scale(self.half_kinetic[momentum] / sites as f64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sum over all intermediate momenta of a segment: the product
+    /// `T_{indices[m-2]} ... T_{indices[0]}` in the momentum basis, row-major
+    /// as `[end * sites + start]`.
+    ///
+    /// This is the single-particle propagator evaluated *only* by FFT
+    /// convolutions: no dense matrix product and no determinant.
+    pub fn segment_propagator(
+        &mut self,
+        spin: usize,
+        indices: &[usize],
+        scratch: &mut MessageScratch,
+    ) -> Result<Vec<C64>, FftError> {
+        let sites = self.grid.site_count();
+        let mut propagator = vec![C64::default(); sites * sites];
+        for start in 0..sites {
+            self.forward_messages(spin, indices, start, scratch)?;
+            let last = (indices.len() - 1) * sites;
+            for end in 0..sites {
+                propagator[end * sites + start] = scratch.messages[last + end];
+            }
+        }
+        Ok(propagator)
+    }
+
+    /// Full propagator `T_{L-1} ... T_0` for one spin.
+    pub fn propagator(
+        &mut self,
+        spin: usize,
+        scratch: &mut MessageScratch,
+    ) -> Result<Vec<C64>, FftError> {
+        let indices: Vec<usize> = (0..=self.slices).map(|slice| slice % self.slices).collect();
+        self.segment_propagator(spin, &indices, scratch)
+    }
+
+    /// Resample the interior of a worldline segment with fixed endpoints.
+    ///
+    /// `indices` lists slices in path order; `momenta[indices[0]]` and
+    /// `momenta[indices[m - 1]]` are held fixed and the entries in between are
+    /// drawn from `P(k_l | k_{l+1}) prop |alpha_l(k_l) T_l(k_{l+1}, k_l)|`
+    /// (Eq. (16); the modulus is the identity for a non-negative kernel, which
+    /// is exactly when the update is a Gibbs step for
+    /// `prod_l T_l(k_{l+1}, k_l)`).
+    ///
+    /// Returns the change in the log-modulus of the segment weight.
+    pub fn sample_segment(
+        &mut self,
+        spin: usize,
+        indices: &[usize],
+        momenta: &mut [usize],
+        scratch: &mut MessageScratch,
+        rng: &mut impl Rng,
+    ) -> Result<f64, FftError> {
+        let sites = self.grid.site_count();
+        if indices.len() < 2 {
+            return Err(FftError::InvalidState {
+                reason: "a segment needs at least two slice indices".into(),
+            });
+        }
+        let start = momenta[indices[0]];
+        let end = momenta[indices[indices.len() - 1]];
+        self.forward_messages(spin, indices, start, scratch)?;
+        let mut delta = 0.0;
+        let mut next = end;
+        for step in (0..indices.len() - 1).rev() {
+            let slice = indices[step];
+            let base = step * sites;
+            let mut total = 0.0;
+            for (momentum, weight) in scratch.conditional[..sites].iter_mut().enumerate() {
+                let transition = self.element(slice, spin, next, momentum);
+                *weight = scratch.messages[base + momentum].abs() * transition.abs();
+                total += *weight;
+            }
+            if total <= WEIGHT_FLOOR {
+                return Err(FftError::InvalidState {
+                    reason: "every continuation of the segment has vanishing weight".into(),
+                });
+            }
+            let target = rng.random::<f64>() * total;
+            let mut cumulative = 0.0;
+            let mut chosen = sites - 1;
+            for (momentum, weight) in scratch.conditional[..sites].iter().enumerate() {
+                cumulative += weight;
+                if cumulative > target {
+                    chosen = momentum;
+                    break;
+                }
+            }
+            let old = momenta[slice];
+            delta += self
+                .element(slice, spin, next, chosen)
+                .abs()
+                .max(WEIGHT_FLOOR)
+                .ln()
+                - self
+                    .element(slice, spin, next, old)
+                    .abs()
+                    .max(WEIGHT_FLOOR)
+                    .ln();
+            momenta[slice] = chosen;
+            next = chosen;
+        }
+        Ok(delta)
+    }
+}
+
+/// Reusable buffers for the FFT forward pass and the FFBS backward pass.
+#[derive(Debug, Clone)]
+pub struct MessageScratch {
+    input: Vec<C64>,
+    gamma: Vec<C64>,
+    messages: Vec<C64>,
+    conditional: Vec<f64>,
+}
+
+impl MessageScratch {
+    /// Allocate for `blocks` slices of `sites` momenta.
+    pub fn new(sites: usize, blocks: usize) -> Self {
+        Self {
+            input: vec![C64::default(); sites],
+            gamma: vec![C64::default(); sites],
+            messages: vec![C64::default(); blocks * sites],
+            conditional: vec![0.0; sites],
+        }
+    }
+
+    /// Forward messages of the last [`Self::forward_messages`] call.
+    pub fn messages(&self) -> &[C64] {
+        &self.messages
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sign / phase accounting and canonical sector weights
+// ---------------------------------------------------------------------------
+
+/// Weight of one canonical (fixed particle number) sector.
+///
+/// The worldline representation of a Fock-space trace decomposes by particle
+/// number, `det(I + T) = sum_N e_N(T)`, and the sector weight is the sum over
+/// permutations of the products around each permutation cycle:
+///
+/// ```text
+/// e_N(T) = (1/N!) sum_{perm in S_N} prod_{cycles c} (-1)^{|c|-1} tr(T^{|c|})
+/// ```
+///
+/// Every cycle is one closed worldline of length `|c| * L_tau`, so this *is*
+/// the determinant-free worldline sum including the fermionic parity
+/// `(-1)^{N - #cycles}`. `absolute` is the same sum with every cycle product
+/// replaced by its modulus, so `sign_efficiency = |signed| / absolute` is the
+/// reweighting price a sampler pays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectorWeight {
+    /// Signed sum in the complex plane.
+    pub signed: C64,
+    /// Sum of the absolute values of the individual cycle products.
+    pub absolute: f64,
+    /// Number of permutation terms summed.
+    pub terms: usize,
+}
+
+impl SectorWeight {
+    /// `|signed| / absolute`: the fraction of the weight that survives sign
+    /// (or phase) cancellation, i.e. the average sign of the cycle expansion.
+    pub fn sign_efficiency(&self) -> f64 {
+        if self.absolute <= 0.0 {
+            0.0
+        } else {
+            self.signed.abs() / self.absolute
+        }
+    }
+
+    /// Mean phase of the terms, `signed / absolute`.
+    pub fn mean_phase(&self) -> C64 {
+        if self.absolute <= 0.0 {
+            C64::default()
+        } else {
+            self.signed.scale(1.0 / self.absolute)
+        }
+    }
+}
+
+/// Enumerate the permutations of `0..n` (Heap's algorithm).
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    let mut current: Vec<usize> = (0..n).collect();
+    let mut out = vec![current.clone()];
+    let mut counters = vec![0usize; n];
+    let mut index = 0;
+    while index < n {
+        if counters[index] < index {
+            if index.is_multiple_of(2) {
+                current.swap(0, index);
+            } else {
+                current.swap(counters[index], index);
+            }
+            out.push(current.clone());
+            counters[index] += 1;
+            index = 0;
+        } else {
+            counters[index] = 0;
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Cycles of a permutation, as lists of element indices.
+fn cycles(permutation: &[usize]) -> Vec<Vec<usize>> {
+    let mut seen = vec![false; permutation.len()];
+    let mut out = Vec::new();
+    for start in 0..permutation.len() {
+        if seen[start] {
+            continue;
+        }
+        let mut cycle = Vec::new();
+        let mut current = start;
+        while !seen[current] {
+            seen[current] = true;
+            cycle.push(current);
+            current = permutation[current];
+        }
+        out.push(cycle);
+    }
+    out
+}
+
+/// `tr(T^power)` of a row-major complex matrix.
+fn trace_power(matrix: &[C64], sites: usize, power: usize) -> C64 {
+    if power == 0 {
+        return C64::real(sites as f64);
+    }
+    let mut product = vec![C64::default(); sites * sites];
+    for site in 0..sites {
+        product[site * sites + site] = C64::real(1.0);
+    }
+    let mut next = vec![C64::default(); sites * sites];
+    for _ in 0..power {
+        for row in 0..sites {
+            for column in 0..sites {
+                let mut sum = C64::default();
+                for inner in 0..sites {
+                    sum += product[row * sites + inner] * matrix[inner * sites + column];
+                }
+                next[row * sites + column] = sum;
+            }
+        }
+        std::mem::swap(&mut product, &mut next);
+    }
+    (0..sites).map(|site| product[site * sites + site]).sum()
+}
+
+/// Canonical-sector worldline weight from the permutation-cycle expansion.
+///
+/// `propagator` is the row-major single-particle propagator `T_{L-1}...T_0` for
+/// one spin (see [`FourierKernel::propagator`]). No determinant and no matrix
+/// inverse is computed: the return value is the explicit worldline cycle sum.
+///
+/// # Cost
+///
+/// The sum runs over all `N!` permutations and evaluates one `tr(T^|c|)` per
+/// cycle, i.e. `O(N! N^3)`. That factorial cost is the antisymmetrization
+/// itself, which in DQMC is what the `O(N^3)` determinant buys; the FFT
+/// acceleration applies to the *path sums* ([`FourierKernel::propagator`] is
+/// `O(L N^2 log N)` per spin), not to this sum. Practical particle numbers here
+/// are therefore small (`N <= 4` in the tests); this is a reference and
+/// validation tool, not a production estimator.
+pub fn canonical_sector_weight(
+    propagator: &[C64],
+    sites: usize,
+    particles: usize,
+) -> Result<SectorWeight, FftError> {
+    if particles == 0 || particles > sites {
+        return Err(FftError::InvalidParameter {
+            reason: format!("particle number {particles} must lie in 1..={sites}"),
+        });
+    }
+    if propagator.len() != sites * sites {
+        return Err(FftError::DimensionMismatch {
+            expected: sites * sites,
+            actual: propagator.len(),
+        });
+    }
+    let mut signed = C64::default();
+    let mut absolute = 0.0;
+    let mut terms = 0;
+    for permutation in permutations(particles) {
+        let mut term = C64::real(1.0);
+        let mut magnitude = 1.0;
+        for cycle in cycles(&permutation) {
+            let trace = trace_power(propagator, sites, cycle.len());
+            if (cycle.len() - 1) % 2 == 1 {
+                term = term.scale(-1.0);
+            }
+            term = term * trace;
+            magnitude *= trace.abs();
+        }
+        signed += term;
+        absolute += magnitude;
+        terms += 1;
+    }
+    let factorial = (1..=particles).map(|value| value as f64).product::<f64>();
+    Ok(SectorWeight {
+        signed: signed.scale(1.0 / factorial),
+        absolute: absolute / factorial,
+        terms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Auxiliary-field updates
+// ---------------------------------------------------------------------------
+
+/// Auxiliary-field update strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldUpdate {
+    /// Keep the supplied field configuration fixed.
+    Fixed,
+    /// Metropolis on the modulus of the worldline path weight.
+    ///
+    /// This is *not* the exact Gibbs step of Eq. (18): the momentum-only
+    /// worldline state has already summed over the positions that the closed
+    /// form needs. The proposal flips one `s -> -s`, and the acceptance ratio
+    /// is `prod_{sigma,p} |T'_{l,sigma}(k', k) / T_{l,sigma}(k', k)|` over the
+    /// worldlines whose slice-`l` step crosses the flipped site. It is evaluated
+    /// from `What' = What + (W' - W) e^{+i q r}` in `O(1)` per worldline, so
+    /// only an accepted flip pays for a slice refresh (one transform).
+    Metropolis,
+}
+
+/// Exact Gibbs conditional of Eq. (18): `P(s = +1) = (1 + tanh(lambda m))/2`.
+///
+/// `imbalance` is `m = n_up - n_down` at one spacetime point of the
+/// position-resolved worldline representation. A vanishing `lambda` (the
+/// non-interacting limit) gives `1/2`, as it must.
+pub fn gibbs_probability_plus(lambda: f64, imbalance: i32) -> f64 {
+    0.5 * (1.0 + (lambda * f64::from(imbalance)).tanh())
+}
+
+/// Exact Gibbs sweep of the auxiliary fields, Eq. (18).
+///
+/// `fields` is row-major `slice * sites + site`; `imbalance` holds
+/// `n_up - n_down` for the same spacetime points, i.e. the number of up-spin
+/// worldlines minus down-spin worldlines *at that site and slice*. The closed
+/// form is exact when those occupations come from a position-resolved
+/// worldline configuration, because then the flat Hirsch prior times the
+/// factorized likelihood is a Bernoulli with exactly that probability.
+///
+/// The kernel is refreshed for every touched slice, so a full sweep costs one
+/// transform per touched slice (line 221 of the reference).
+///
+/// Returns the number of fields that changed.
+pub fn gibbs_field_sweep(
+    kernel: &mut FourierKernel,
+    fields: &mut [i8],
+    imbalance: &[i32],
+    rng: &mut impl Rng,
+) -> Result<usize, FftError> {
+    let sites = kernel.site_count();
+    let expected = kernel.slices() * sites;
+    if fields.len() != expected || imbalance.len() != expected {
+        return Err(FftError::DimensionMismatch {
+            expected,
+            actual: fields.len().min(imbalance.len()),
+        });
+    }
+    let lambda = kernel.lambda();
+    let mut changed = 0;
+    for slice in 0..kernel.slices() {
+        let mut touched = false;
+        for site in 0..sites {
+            let index = slice * sites + site;
+            let probability = gibbs_probability_plus(lambda, imbalance[index]);
+            let proposal: i8 = if rng.random::<f64>() < probability {
+                1
+            } else {
+                -1
+            };
+            if fields[index] != proposal {
+                fields[index] = proposal;
+                touched = true;
+                changed += 1;
+            }
+        }
+        if touched {
+            kernel.refresh_slice(slice, fields);
+        }
+    }
+    Ok(changed)
+}
+
+// ---------------------------------------------------------------------------
+// Worldline sampler
+// ---------------------------------------------------------------------------
+
+/// Report of one worldline sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorldlineSweepReport {
+    /// Segment resamples performed.
+    pub segments: u64,
+    /// Auxiliary-field flips accepted.
+    pub field_accepted: u64,
+    /// Auxiliary-field flips proposed.
+    pub field_proposed: u64,
+    /// Log-modulus of the configuration weight after the sweep.
+    pub log_weight: f64,
+}
+
+impl WorldlineSweepReport {
+    /// Field acceptance rate.
+    pub fn field_acceptance(&self) -> f64 {
+        if self.field_proposed == 0 {
+            0.0
+        } else {
+            self.field_accepted as f64 / self.field_proposed as f64
+        }
+    }
+}
+
+/// Joint holder of auxiliary fields and momentum worldlines.
+///
+/// The state is `slices * sites` Ising fields plus `particles` closed momentum
+/// worldlines per spin, `momenta[spin * particles + p][slice]`. Closure uses
+/// the identity permutation (`k_L = k_0`). Permutation cycles, which the
+/// determinant-free formulation needs for the fermionic parity, are *not*
+/// sampled here; [`canonical_sector_weight`] evaluates their weights exactly
+/// but no split/merge move is implemented.
+#[derive(Debug, Clone)]
+pub struct WorldlineSampler {
+    kernel: FourierKernel,
+    fields: Vec<i8>,
+    momenta: Vec<Vec<usize>>,
+    particles: usize,
+    field_update: FieldUpdate,
+    scratch: MessageScratch,
+    indices: Vec<usize>,
+    phase_sum: C64,
+    phase_count: u64,
+    segments: u64,
+}
+
+impl WorldlineSampler {
+    /// Build a sampler with a random field configuration and random momenta.
+    pub fn new(
+        kernel: FourierKernel,
+        particles: usize,
+        field_update: FieldUpdate,
+        rng: &mut impl Rng,
+    ) -> Result<Self, FftError> {
+        let sites = kernel.site_count();
+        if particles == 0 || particles > sites {
+            return Err(FftError::InvalidParameter {
+                reason: format!("particle number {particles} must lie in 1..={sites}"),
+            });
+        }
+        let fields: Vec<i8> = (0..kernel.slices() * sites)
+            .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+            .collect();
+        let momenta: Vec<Vec<usize>> = (0..SPINS * particles)
+            .map(|_| {
+                (0..kernel.slices())
+                    .map(|_| rng.random_range(0..sites))
+                    .collect()
+            })
+            .collect();
+        let mut kernel = kernel;
+        kernel.set_fields(&fields)?;
+        let slices = kernel.slices();
+        Ok(Self {
+            scratch: MessageScratch::new(sites, slices + 1),
+            indices: vec![0usize; slices + 1],
+            kernel,
+            fields,
+            momenta,
+            particles,
+            field_update,
+            phase_sum: C64::default(),
+            phase_count: 0,
+            segments: 0,
+        })
+    }
+
+    /// Kernel.
+    pub fn kernel(&self) -> &FourierKernel {
+        &self.kernel
+    }
+
+    /// Mutable kernel access for diagnostics and field injections.
+    pub fn kernel_mut(&mut self) -> &mut FourierKernel {
+        &mut self.kernel
+    }
+
+    /// Auxiliary fields, row-major `slice * sites + site`.
+    pub fn fields(&self) -> &[i8] {
+        &self.fields
+    }
+
+    /// Momentum worldlines, `momenta[spin * particles + p][slice]`.
+    pub fn momenta(&self) -> &[Vec<usize>] {
+        &self.momenta
+    }
+
+    /// Particles per spin.
+    pub const fn particles(&self) -> usize {
+        self.particles
+    }
+
+    /// Active field update strategy.
+    pub const fn field_update(&self) -> FieldUpdate {
+        self.field_update
+    }
+
+    /// Momentum occupation `n_k` for one spin: the fraction of imaginary time
+    /// each worldline spends in each momentum state, so the entries sum to
+    /// `particles`.
+    pub fn momentum_histogram(&self, spin: usize) -> Vec<f64> {
+        let sites = self.kernel.site_count();
+        let mut histogram = vec![0.0; sites];
+        for particle in 0..self.particles {
+            for &momentum in &self.momenta[spin * self.particles + particle] {
+                histogram[momentum] += 1.0;
+            }
+        }
+        let samples = self.kernel.slices() as f64;
+        for value in &mut histogram {
+            *value /= samples;
+        }
+        histogram
+    }
+
+    /// Weight `prod_l T_l(k_{l+1}, k_l)` of one closed worldline.
+    ///
+    /// Returns `(log |w|, phase)` with a unit-modulus phase.
+    pub fn worldline_weight(&self, spin: usize, particle: usize) -> (f64, C64) {
+        let slices = self.kernel.slices();
+        let path = &self.momenta[spin * self.particles + particle];
+        let mut log_magnitude = 0.0;
+        let mut phase = C64::real(1.0);
+        for slice in 0..slices {
+            let next = (slice + 1) % slices;
+            let element = self.kernel.element(slice, spin, path[next], path[slice]);
+            log_magnitude += element.abs().max(WEIGHT_FLOOR).ln();
+            phase = phase * element.unit_phase();
+        }
+        (log_magnitude, phase)
+    }
+
+    /// Phase of the full configuration weight (identity closure, so no
+    /// permutation parity enters).
+    pub fn configuration_phase(&self) -> C64 {
+        let mut phase = C64::real(1.0);
+        for spin in 0..SPINS {
+            for particle in 0..self.particles {
+                phase = phase * self.worldline_weight(spin, particle).1;
+            }
+        }
+        phase
+    }
+
+    /// Mean sampled phase `lang w / |w| rangle`.
+    pub fn average_phase(&self) -> C64 {
+        if self.phase_count == 0 {
+            C64::default()
+        } else {
+            self.phase_sum.scale(1.0 / self.phase_count as f64)
+        }
+    }
+
+    /// Number of sweeps that contributed to [`Self::average_phase`].
+    pub const fn phase_samples(&self) -> u64 {
+        self.phase_count
+    }
+
+    /// One sweep: optional Metropolis field pass, then an FFBS pass over every
+    /// worldline with a round-robin anchor slice so that every slice can move.
+    pub fn sweep(&mut self, rng: &mut impl Rng) -> WorldlineSweepReport {
+        let slices = self.kernel.slices();
+        let mut report = WorldlineSweepReport::default();
+        if self.field_update == FieldUpdate::Metropolis {
+            let (accepted, proposed) = self.metropolis_field_sweep(rng);
+            report.field_accepted = accepted;
+            report.field_proposed = proposed;
+        }
+        for spin in 0..SPINS {
+            for particle in 0..self.particles {
+                let anchor = (self.segments as usize + particle) % slices;
+                for (offset, index) in self.indices.iter_mut().enumerate() {
+                    *index = (anchor + offset) % slices;
+                }
+                let slot = spin * self.particles + particle;
+                let mut momenta = std::mem::take(&mut self.momenta[slot]);
+                let result = self.kernel.sample_segment(
+                    spin,
+                    &self.indices,
+                    &mut momenta,
+                    &mut self.scratch,
+                    rng,
+                );
+                self.momenta[slot] = momenta;
+                if result.is_ok() {
+                    self.segments += 1;
+                    report.segments += 1;
+                }
+            }
+        }
+        report.log_weight = (0..SPINS)
+            .flat_map(|spin| (0..self.particles).map(move |particle| (spin, particle)))
+            .map(|(spin, particle)| self.worldline_weight(spin, particle).0)
+            .sum();
+        self.phase_sum += self.configuration_phase();
+        self.phase_count += 1;
+        report
+    }
+
+    /// One Metropolis pass over all auxiliary fields.
+    ///
+    /// The target is the modulus of the worldline weight; the phase is tracked
+    /// separately by [`Self::configuration_phase`]. Each flip only touches the
+    /// kernel entries of the worldlines that step across the flipped site, so
+    /// the ratio is `O(#worldlines)` and only an accepted flip pays for a slice
+    /// refresh (one transform).
+    pub fn metropolis_field_sweep(&mut self, rng: &mut impl Rng) -> (u64, u64) {
+        let sites = self.kernel.site_count();
+        let slices = self.kernel.slices();
+        let lambda = self.kernel.lambda();
+        let mut accepted = 0;
+        let mut proposed = 0;
+        for slice in 0..slices {
+            let next = (slice + 1) % slices;
+            for site in 0..sites {
+                proposed += 1;
+                let index = slice * sites + site;
+                let current = f64::from(self.fields[index]);
+                let proposed_value = -current;
+                let mut ratio = C64::real(1.0);
+                for spin in 0..SPINS {
+                    let sigma = if spin == SPIN_UP { 1.0 } else { -1.0 };
+                    let delta =
+                        (sigma * lambda * proposed_value).exp() - (sigma * lambda * current).exp();
+                    if delta == 0.0 {
+                        continue;
+                    }
+                    let transform = self.kernel.potential_transform(slice, spin);
+                    for particle in 0..self.particles {
+                        let path = &self.momenta[spin * self.particles + particle];
+                        let transfer = self.kernel.grid().difference(path[slice], path[next]);
+                        let phase = self.kernel.grid().plane_phase(transfer, site);
+                        let old = transform[transfer];
+                        if old.abs() < WEIGHT_FLOOR {
+                            continue;
+                        }
+                        let new = old + phase.scale(delta);
+                        ratio = ratio * (new / old);
+                    }
+                }
+                if rng.random::<f64>() >= ratio.abs().min(1.0) {
+                    continue;
+                }
+                self.fields[index] = if proposed_value > 0.0 { 1 } else { -1 };
+                self.kernel.refresh_slice(slice, &self.fields);
+                accepted += 1;
+            }
+        }
+        (accepted, proposed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::CsrGraph;
+    use rand::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    fn sigma(spin: usize) -> f64 {
+        if spin == SPIN_UP {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+
+    fn chain_model(
+        sites: usize,
+        interaction: f64,
+        mu: f64,
+        beta: f64,
+        slices: usize,
+    ) -> HubbardModel {
+        HubbardModel::new(
+            CsrGraph::chain(sites, true).expect("graph"),
+            1.0,
+            interaction,
+            mu,
+            beta,
+            slices,
+        )
+        .expect("model")
+    }
+
+    fn square_model(
+        width: usize,
+        interaction: f64,
+        mu: f64,
+        beta: f64,
+        slices: usize,
+    ) -> HubbardModel {
+        HubbardModel::new(
+            CsrGraph::square(width, width, true).expect("graph"),
+            1.0,
+            interaction,
+            mu,
+            beta,
+            slices,
+        )
+        .expect("model")
+    }
+
+    /// Direct `O(N^2)` DFT with the same convention as [`MomentumGrid`].
+    fn direct_transform(grid: &MomentumGrid, data: &[C64], inverse: bool) -> Vec<C64> {
+        let sites = grid.site_count();
+        let sign = if inverse { 1.0 } else { -1.0 };
+        let scale = if inverse { 1.0 / sites as f64 } else { 1.0 };
+        (0..sites)
+            .map(|quantum| {
+                let mut sum = C64::default();
+                for (position, value) in data.iter().enumerate() {
+                    let mut angle = 0.0;
+                    for axis in 0..grid.dims().len() {
+                        let length = grid.dims()[axis];
+                        let stride = grid.stride(axis);
+                        let q = (quantum / stride) % length;
+                        let p = (position / stride) % length;
+                        angle += TAU * (q * p) as f64 / length as f64;
+                    }
+                    sum += *value * C64::exp_i(sign * angle);
+                }
+                sum.scale(scale)
+            })
+            .collect()
+    }
+
+    fn sample_data(grid: &MomentumGrid, seed: u64) -> Vec<C64> {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        (0..grid.site_count())
+            .map(|_| C64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5))
+            .collect()
+    }
+
+    #[test]
+    fn transforms_match_the_direct_dft() {
+        for grid in [
+            MomentumGrid::chain(4).expect("chain"),
+            MomentumGrid::chain(5).expect("odd chain"),
+            MomentumGrid::chain(8).expect("chain"),
+            MomentumGrid::square(4, 4).expect("square"),
+            MomentumGrid::square(3, 4).expect("rectangle"),
+        ] {
+            let data = sample_data(&grid, 0xA11CE);
+            for inverse in [false, true] {
+                let mut work = data.clone();
+                if inverse {
+                    grid.inverse_transform(&mut work);
+                } else {
+                    grid.transform(&mut work);
+                }
+                let reference = direct_transform(&grid, &data, inverse);
+                for (site, (value, expected)) in work.iter().zip(&reference).enumerate() {
+                    assert!(
+                        (value.re - expected.re).abs() < 1e-12
+                            && (value.im - expected.im).abs() < 1e-12,
+                        "{} dims {:?} inverse {inverse} site {site}: {value:?} vs {expected:?}",
+                        grid.site_count(),
+                        grid.dims()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transforms_round_trip() {
+        let grid = MomentumGrid::square(4, 4).expect("square");
+        let data = sample_data(&grid, 7);
+        let mut work = data.clone();
+        grid.transform(&mut work);
+        grid.inverse_transform(&mut work);
+        for (value, expected) in work.iter().zip(&data) {
+            assert!((value.re - expected.re).abs() < 1e-12);
+            assert!((value.im - expected.im).abs() < 1e-12);
+        }
+    }
+
+    /// The kernel rebuilt from `MomentumGrid` must reproduce the real-space
+    /// slice propagator of the validated [`HubbardModel`]. This pins the
+    /// dispersion, the sign of every plane wave, the `1/V`, and the weight
+    /// convention in one shot.
+    #[test]
+    fn kernel_reproduces_the_model_slice_matrix() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51CE);
+        for (model, grid) in [
+            (
+                chain_model(4, 0.0, 0.0, 2.0, 4),
+                MomentumGrid::chain(4).expect("chain"),
+            ),
+            (
+                chain_model(4, 4.0, 0.3, 2.0, 4),
+                MomentumGrid::chain(4).expect("chain"),
+            ),
+            (
+                chain_model(8, 2.0, -0.2, 3.0, 5),
+                MomentumGrid::chain(8).expect("chain"),
+            ),
+            (
+                square_model(4, 4.0, 0.0, 2.0, 4),
+                MomentumGrid::square(4, 4).expect("square"),
+            ),
+            (
+                square_model(4, 0.0, 0.4, 2.0, 6),
+                MomentumGrid::square(4, 4).expect("square"),
+            ),
+        ] {
+            let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+            let fields: Vec<i8> = (0..model.field_count())
+                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+                .collect();
+            kernel.set_fields(&fields).expect("fields");
+            let sites = model.site_count();
+            for slice in 0..model.slices() {
+                for spin in 0..SPINS {
+                    let expected = model.slice_matrix(sigma(spin), slice, &fields);
+                    let actual = kernel.real_space_matrix(slice, spin);
+                    for row in 0..sites {
+                        for column in 0..sites {
+                            let value = actual[row * sites + column];
+                            let reference = expected[(row, column)];
+                            assert!(
+                                (value - reference).abs() < 1e-11,
+                                "slice {slice} spin {spin} ({row},{column}): \
+                                 {value} vs {reference} ({} sites)",
+                                model.site_count()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A graph that is not the matching torus must be rejected rather than
+    /// silently describing a different model.
+    #[test]
+    fn non_matching_grid_is_rejected() {
+        // `CsrGraph::chain(2, true)` puts weight 2 on its single bond but
+        // `HubbardModel` ignores edge weights, so the model is a dimer while a
+        // two-site momentum grid assumes eps = +-2t.
+        let model = chain_model(2, 0.0, 0.0, 2.0, 4);
+        let error = FourierKernel::from_hubbard(&model, MomentumGrid::chain(2).expect("grid"))
+            .expect_err("the dimer must not match a two-site torus");
+        assert!(matches!(error, FftError::GridModelMismatch { .. }));
+        // `CsrGraph::square(2, 2, true)` is a four-cycle in the label order
+        // 0-1-3-2, which is *not* a four-site ring in index order, so neither
+        // tensor grid nor the ring grid may be accepted.
+        let square = square_model(2, 1.0, 0.0, 2.0, 4);
+        for grid in [
+            MomentumGrid::square(2, 2).expect("square"),
+            MomentumGrid::chain(4).expect("ring"),
+        ] {
+            assert!(
+                FourierKernel::from_hubbard(&square, grid.clone()).is_err(),
+                "a 2x2 periodic square must not match {:?}",
+                grid.dims()
+            );
+        }
+        // The matching graphs are the tensor tori of size 3 and larger.
+        for (model, grid) in [
+            (
+                chain_model(4, 1.0, 0.0, 2.0, 4),
+                MomentumGrid::chain(4).expect("ring"),
+            ),
+            (
+                square_model(3, 1.0, 0.0, 2.0, 4),
+                MomentumGrid::square(3, 3).expect("square"),
+            ),
+        ] {
+            FourierKernel::from_hubbard(&model, grid).expect("matching torus");
+        }
+    }
+
+    #[test]
+    fn convolution_matches_the_dense_convolution() {
+        let model = chain_model(8, 3.0, 0.1, 2.0, 5);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(8).expect("chain"))
+                .expect("kernel");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xC0DE);
+        let fields: Vec<i8> = (0..model.field_count())
+            .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+            .collect();
+        kernel.set_fields(&fields).expect("fields");
+        let sites = kernel.site_count();
+        let input: Vec<C64> = (0..sites)
+            .map(|_| C64::new(rng.random::<f64>(), rng.random::<f64>()))
+            .collect();
+        for slice in 0..kernel.slices() {
+            for spin in 0..SPINS {
+                let mut output = vec![C64::default(); sites];
+                kernel.convolve(slice, spin, &input, &mut output);
+                let reference = kernel.convolve_direct(slice, spin, &input);
+                for (site, (value, expected)) in output.iter().zip(&reference).enumerate() {
+                    assert!(
+                        (value.re - expected.re).abs() < 1e-12
+                            && (value.im - expected.im).abs() < 1e-12,
+                        "slice {slice} spin {spin} site {site}: {value:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// FFT path sums must equal the dense product of the kernel matrices.
+    #[test]
+    fn segment_propagator_matches_the_dense_product() {
+        let model = chain_model(4, 4.0, 0.0, 2.0, 4);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(4).expect("chain"))
+                .expect("kernel");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xF00D);
+        let fields: Vec<i8> = (0..model.field_count())
+            .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+            .collect();
+        kernel.set_fields(&fields).expect("fields");
+        let sites = kernel.site_count();
+        let slices = kernel.slices();
+        let mut scratch = MessageScratch::new(sites, slices + 1);
+        for spin in 0..SPINS {
+            let mut product = vec![C64::default(); sites * sites];
+            for site in 0..sites {
+                product[site * sites + site] = C64::real(1.0);
+            }
+            for slice in 0..slices {
+                let factor = kernel.matrix(slice, spin);
+                let mut next = vec![C64::default(); sites * sites];
+                for row in 0..sites {
+                    for column in 0..sites {
+                        let mut sum = C64::default();
+                        for inner in 0..sites {
+                            sum += factor[row * sites + inner] * product[inner * sites + column];
+                        }
+                        next[row * sites + column] = sum;
+                    }
+                }
+                product = next;
+            }
+            let actual = kernel.propagator(spin, &mut scratch).expect("propagator");
+            for row in 0..sites {
+                for column in 0..sites {
+                    let value = actual[row * sites + column];
+                    let expected = product[row * sites + column];
+                    assert!(
+                        (value.re - expected.re).abs() < 1e-11
+                            && (value.im - expected.im).abs() < 1e-11,
+                        "spin {spin} ({row},{column}): {value:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The cycle expansion must reproduce the free-fermion canonical weight
+    /// `sum_{k1<...<kN} prod e^{-beta eps}` exactly.
+    #[test]
+    fn free_sector_weight_matches_the_analytic_sum() {
+        let beta = 2.0;
+        let slices = 4;
+        let model = chain_model(4, 0.0, 0.0, beta, slices);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(4).expect("chain"))
+                .expect("kernel");
+        let fields = vec![1i8; model.field_count()];
+        kernel.set_fields(&fields).expect("fields");
+        let sites = kernel.site_count();
+        let mut scratch = MessageScratch::new(sites, slices + 1);
+        for particles in 1..=sites {
+            let propagator = kernel
+                .propagator(SPIN_UP, &mut scratch)
+                .expect("propagator");
+            let weight = canonical_sector_weight(&propagator, sites, particles).expect("weight");
+            // Analytic canonical free-fermion weight: choose `particles` of the
+            // site momenta and multiply exp(-beta eps).
+            let energies: Vec<f64> = (0..sites)
+                .map(|momentum| kernel.grid().dispersion(momentum, 1.0, 0.0))
+                .collect();
+            let mut expected = 0.0;
+            for mask in 0u32..(1 << sites) {
+                if mask.count_ones() as usize != particles {
+                    continue;
+                }
+                let mut term = 1.0;
+                for (momentum, energy) in energies.iter().enumerate() {
+                    if mask >> momentum & 1 == 1 {
+                        term *= (-beta * energy).exp();
+                    }
+                }
+                expected += term;
+            }
+            // The cycle sum cancels catastrophically (see the printed
+            // efficiency), so the tolerance is set relative to the summed
+            // magnitude of the terms, which is the natural error scale.
+            let tolerance = 1e-11 * weight.absolute.max(1.0);
+            assert!(
+                (weight.signed.re - expected).abs() <= tolerance
+                    && weight.signed.im.abs() <= tolerance,
+                "particles {particles}: {:?} vs {expected} (tolerance {tolerance:e})",
+                weight.signed
+            );
+            // The canonical weight is the sum of cycle products with the
+            // fermionic parity; for a single spin species at `U = 0` the
+            // identity and swap sectors nearly cancel. Record, do not assert,
+            // the cancellation: it is exactly the price the determinant-free
+            // cycle sum pays.
+            println!(
+                "free sector particles {particles}: weight {expected:.6e}, \
+                 cycle-expansion sign efficiency {:.4}",
+                weight.sign_efficiency()
+            );
+        }
+    }
+
+    /// The half-filled two-particle sector weight must equal the sum of the
+    /// `2x2` principal minors of the propagator, which is an independent
+    /// evaluation of `e_2` (and must be positive, because it is the trace of a
+    /// product of positive many-body operators in that sector).
+    #[test]
+    fn half_filled_sector_weight_matches_the_closed_form() {
+        let beta = 2.0;
+        let slices = 4;
+        for (model, grid) in [
+            (
+                chain_model(4, 4.0, 0.0, beta, slices),
+                MomentumGrid::chain(4).expect("chain"),
+            ),
+            (
+                square_model(4, 4.0, 0.0, beta, slices),
+                MomentumGrid::square(4, 4).expect("square"),
+            ),
+        ] {
+            let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xBEEF);
+            let fields: Vec<i8> = (0..model.field_count())
+                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+                .collect();
+            kernel.set_fields(&fields).expect("fields");
+            let sites = kernel.site_count();
+            let mut scratch = MessageScratch::new(sites, slices + 1);
+            let propagator = kernel
+                .propagator(SPIN_UP, &mut scratch)
+                .expect("propagator");
+            let weight = canonical_sector_weight(&propagator, sites, 2).expect("weight");
+            // `e_2 = sum_{i<j} (T_ii T_jj - T_ij T_ji)`: the definition, with no
+            // permutation enumeration involved.
+            let mut expected = C64::default();
+            for first in 0..sites {
+                for second in (first + 1)..sites {
+                    let diagonal =
+                        propagator[first * sites + first] * propagator[second * sites + second];
+                    let exchange =
+                        propagator[first * sites + second] * propagator[second * sites + first];
+                    expected += diagonal - exchange;
+                }
+            }
+            let scale = expected.re.abs().max(1.0);
+            assert!(
+                (weight.signed.re - expected.re).abs() <= 1e-9 * scale
+                    && (weight.signed.im - expected.im).abs() <= 1e-9 * scale,
+                "{} sites: {:?} vs {expected:?}",
+                sites,
+                weight.signed
+            );
+            assert!(
+                weight.signed.re > 0.0,
+                "the half-filled sector weight must be positive, got {:?}",
+                weight.signed
+            );
+            println!(
+                "{} sites, U = 4, beta = 2: e_2 = {:.6e}, \
+                 cycle-expansion sign efficiency {:.4}",
+                sites,
+                weight.signed.re,
+                weight.sign_efficiency()
+            );
+        }
+    }
+
+    /// Injected non-negative potential: `W(r) = 1 + 0.5 cos(2 pi r / L)` has a
+    /// non-negative transform, so every kernel entry is non-negative and
+    /// `sample_segment` must be an exact Gibbs step. Check the sampled block
+    /// distribution against brute-force enumeration.
+    #[test]
+    fn block_sampling_is_exact_for_a_non_negative_kernel() {
+        let slices = 3;
+        let sites = 4;
+        let model = chain_model(sites, 0.0, 0.0, 2.0, slices);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(sites).expect("chain"))
+                .expect("kernel");
+        let weights: Vec<f64> = (0..sites)
+            .map(|site| 1.0 + 0.5 * (TAU * site as f64 / sites as f64).cos())
+            .collect();
+        for slice in 0..slices {
+            for spin in 0..SPINS {
+                kernel
+                    .set_potential_weight(slice, spin, &weights)
+                    .expect("weights");
+            }
+        }
+        // Every entry must be non-negative for the exactness claim.
+        for slice in 0..slices {
+            for spin in 0..SPINS {
+                for value in kernel.matrix(slice, spin) {
+                    assert!(value.re >= 0.0 && value.im.abs() < 1e-12);
+                }
+            }
+        }
+        let mut scratch = MessageScratch::new(sites, slices + 1);
+        // One interior slice (indices [0, 1, 2]) with both endpoints fixed.
+        let indices = [0usize, 1, 2];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1234);
+        for (start, end) in [(0usize, 0usize), (1, 3), (2, 2)] {
+            let mut exact = vec![0.0; sites];
+            for (interior, value) in exact.iter_mut().enumerate() {
+                let first = kernel.element(0, SPIN_UP, interior, start).re;
+                let second = kernel.element(1, SPIN_UP, end, interior).re;
+                *value = first * second;
+            }
+            let total: f64 = exact.iter().sum();
+            let mut counts = vec![0.0; sites];
+            let draws = 20_000;
+            for _ in 0..draws {
+                let mut momenta = vec![start, 1, end, 0];
+                let mut path = momenta.clone();
+                kernel
+                    .sample_segment(SPIN_UP, &indices, &mut path, &mut scratch, &mut rng)
+                    .expect("segment");
+                counts[path[1]] += 1.0;
+                momenta.clear();
+            }
+            for (momentum, count) in counts.iter().enumerate() {
+                let observed = count / draws as f64;
+                let expected = exact[momentum] / total;
+                assert!(
+                    (observed - expected).abs() < 0.02,
+                    "start {start} end {end} momentum {momentum}: \
+                     observed {observed} vs exact {expected}"
+                );
+            }
+        }
+    }
+
+    /// Gibbs conditional: the closed form, the limits, and the Bernoulli
+    /// sampling of [`gibbs_field_sweep`].
+    #[test]
+    fn gibbs_conditional_matches_its_definition() {
+        assert!((gibbs_probability_plus(0.0, 3) - 0.5).abs() < 1e-15);
+        assert!((gibbs_probability_plus(0.7, 0) - 0.5).abs() < 1e-15);
+        assert!(
+            (gibbs_probability_plus(0.7, 2) - gibbs_probability_plus(0.7, -2) - 0.0).abs() > 0.1
+        );
+        for lambda in [0.3, 0.8, 1.5] {
+            for imbalance in -3..=3 {
+                let probability = gibbs_probability_plus(lambda, imbalance);
+                // `P(+) / P(-) = exp(2 lambda m)` because the field couples as
+                // `exp(lambda s (n_up - n_down))` to both spin species.
+                let ratio = (2.0 * lambda * f64::from(imbalance)).exp();
+                let expected = ratio / (1.0 + ratio);
+                assert!((probability - expected).abs() < 1e-12);
+            }
+        }
+        // An exact Gibbs sweep must reproduce the conditional frequency.
+        let model = chain_model(4, 4.0, 0.0, 2.0, 4);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(4).expect("chain"))
+                .expect("kernel");
+        let mut fields = vec![1i8; model.field_count()];
+        kernel.set_fields(&fields).expect("fields");
+        let imbalance = vec![1i32; model.field_count()];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(99);
+        let mut plus = 0.0;
+        let draws = 4_000;
+        for _ in 0..draws {
+            gibbs_field_sweep(&mut kernel, &mut fields, &imbalance, &mut rng).expect("sweep");
+            plus += fields.iter().map(|&field| f64::from(field)).sum::<f64>();
+        }
+        let observed = 0.5 * (1.0 + plus / (draws as f64 * fields.len() as f64));
+        let expected = gibbs_probability_plus(kernel.lambda(), 1);
+        assert!(
+            (observed - expected).abs() < 0.02,
+            "observed {observed} vs {expected}"
+        );
+    }
+
+    /// The FFT convolution must actually be cheaper than the dense one for the
+    /// lattice sizes this prototype targets. The counters are deterministic, so
+    /// this is a measured operation count rather than a wall-clock claim.
+    #[test]
+    fn fft_convolution_costs_less_than_the_dense_convolution() {
+        for (model, grid) in [
+            (
+                chain_model(4, 4.0, 0.0, 2.0, 4),
+                MomentumGrid::chain(4).expect("chain"),
+            ),
+            (
+                square_model(3, 4.0, 0.0, 2.0, 4),
+                MomentumGrid::square(3, 3).expect("square"),
+            ),
+            (
+                square_model(4, 4.0, 0.0, 2.0, 4),
+                MomentumGrid::square(4, 4).expect("square"),
+            ),
+        ] {
+            let mut kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel");
+            kernel
+                .set_fields(&vec![1i8; model.field_count()])
+                .expect("fields");
+            kernel.reset_counters();
+            let input = vec![C64::real(1.0); kernel.site_count()];
+            let mut output = vec![C64::default(); kernel.site_count()];
+            kernel.convolve(0, SPIN_UP, &input, &mut output);
+            let counters = kernel.counters();
+            assert!(
+                counters.multiplies < counters.direct_multiplies,
+                "{} sites: {} pointwise products vs {} dense ones",
+                kernel.site_count(),
+                counters.multiplies,
+                counters.direct_multiplies
+            );
+            println!(
+                "{} sites: {} transforms of length {}, {} pointwise products, \
+                 {} dense products",
+                kernel.site_count(),
+                counters.transforms,
+                counters.transform_length,
+                counters.multiplies,
+                counters.direct_multiplies
+            );
+        }
+    }
+
+    /// The worldline sampler must be bitwise reproducible for a fixed seed, and
+    /// the free (`U = 0`) kernel must freeze the momenta (it is diagonal).
+    #[test]
+    fn sampler_is_reproducible_and_the_free_kernel_is_diagonal() {
+        let model = chain_model(4, 0.0, 0.0, 2.0, 4);
+        let build = |seed: u64| {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            let kernel =
+                FourierKernel::from_hubbard(&model, MomentumGrid::chain(4).expect("chain"))
+                    .expect("kernel");
+            let mut sampler = WorldlineSampler::new(kernel, 2, FieldUpdate::Metropolis, &mut rng)
+                .expect("sampler");
+            let mut reports = Vec::new();
+            for _ in 0..5 {
+                reports.push(sampler.sweep(&mut rng));
+            }
+            (sampler.momenta().to_vec(), reports)
+        };
+        let (first_momenta, first_reports) = build(0x515EED);
+        let (second_momenta, second_reports) = build(0x515EED);
+        assert_eq!(first_momenta, second_momenta);
+        for (left, right) in first_reports.iter().zip(&second_reports) {
+            assert_eq!(left.segments, right.segments);
+            assert_eq!(left.field_accepted, right.field_accepted);
+            assert_eq!(left.log_weight.to_bits(), right.log_weight.to_bits());
+        }
+        // `U = 0` gives `What(q) = V delta_{q,0}`, so the kernel is diagonal.
+        let kernel = FourierKernel::from_hubbard(&model, MomentumGrid::chain(4).expect("chain"))
+            .expect("kernel");
+        for slice in 0..kernel.slices() {
+            let matrix = kernel.matrix(slice, SPIN_UP);
+            for row in 0..4 {
+                for column in 0..4 {
+                    let value = matrix[row * 4 + column];
+                    if row == column {
+                        assert!(value.re > 0.0);
+                    } else {
+                        assert!(value.abs() < 1e-12, "off-diagonal {value:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_parameters_are_rejected() {
+        assert!(matches!(
+            MomentumGrid::new(&[]),
+            Err(FftError::InvalidGrid { .. })
+        ));
+        assert!(matches!(
+            MomentumGrid::new(&[0, 2]),
+            Err(FftError::InvalidGrid { .. })
+        ));
+        let grid = MomentumGrid::chain(4).expect("grid");
+        assert!(matches!(
+            FourierKernel::new(grid.clone(), 1.0, 0.0, -1.0, 2.0, 4),
+            Err(FftError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            FourierKernel::new(grid.clone(), 1.0, 0.0, 1.0, -2.0, 4),
+            Err(FftError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            FourierKernel::new(grid.clone(), 1.0, 0.0, 1.0, 2.0, 1),
+            Err(FftError::InvalidParameter { .. })
+        ));
+        let kernel = FourierKernel::new(grid, 1.0, 0.0, 1.0, 2.0, 4).expect("kernel");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        assert!(matches!(
+            WorldlineSampler::new(kernel.clone(), 0, FieldUpdate::Fixed, &mut rng),
+            Err(FftError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            WorldlineSampler::new(kernel, 9, FieldUpdate::Fixed, &mut rng),
+            Err(FftError::InvalidParameter { .. })
+        ));
+    }
+}

@@ -4,11 +4,18 @@
 //! LU factorization, determinant sign/magnitude, inverse, and the
 //! Sherman-Morrison rank-one update. CT-INT already uses it; the lattice
 //! DQMC/CT-INT/CT-AUX and AFQMC families build on the same module.
+//!
+//! [`fft`] is a separate, *determinant-free* research prototype: a momentum-space
+//! single-particle transfer kernel with FFT-accelerated convolutions, an FFBS
+//! worldline block sampler, the exact Hirsch Gibbs conditional, and a
+//! permutation-cycle sector weight. What it validates (and what it does not) is
+//! documented in that module.
 
 pub mod afqmc;
 pub mod ctaux;
 pub mod ctint;
 pub mod dqmc;
+pub mod fft;
 pub mod hubbard;
 pub mod mc;
 pub mod stabilization;
@@ -17,6 +24,10 @@ pub use afqmc::AfqmcSampler;
 pub use ctaux::{LatticeAuxSampler, LatticeAuxSweepReport, LatticeAuxVertex};
 pub use ctint::{CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex};
 pub use dqmc::{DqmcSampler, DqmcSweepReport};
+pub use fft::{
+    canonical_sector_weight, FftError, FourierKernel, MessageScratch, MomentumGrid, SectorWeight,
+    WorldlineSampler, C64,
+};
 pub use hubbard::{DqmcObservables, HubbardModel};
 pub use mc::{AfqmcHubbard, CtauxHubbard, CtintHubbard, DqmcHubbard};
 pub use stabilization::StabilizedProduct;
