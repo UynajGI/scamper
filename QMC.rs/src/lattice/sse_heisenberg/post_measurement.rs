@@ -15,6 +15,13 @@
 //! nearest-neighbour bonds (item (a)) and triplet outcomes on non-overlapping
 //! next-nearest-neighbour bonds (item (b)); see its documentation for the
 //! operator string, the update kernels and the sign rule.
+//!
+//! The operator-string representation (propagation classes, measurement
+//! vertices, their loop connections and the union-find building blocks) is
+//! shared with [`super::weak_measurement`] and therefore `pub(super)`. The
+//! finite-strength (weak) measurement sampler extends the projective vertex
+//! catalog of Eqs. (20)-(22) by the `d = 0` coefficients of Eq. (31); it does
+//! not change any projective weight or update.
 
 use rand::{Rng, RngExt};
 
@@ -316,13 +323,13 @@ pub enum BondOutcome {
 /// the `d = 0 <-> d = 1` moves are its local diagonal update of the
 /// measurement strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Propagation {
+pub(super) enum Propagation {
     Identity,
     Diagonal,
     Swap,
 }
 
-const fn toggled(propagation: Propagation) -> Propagation {
+pub(super) const fn toggled(propagation: Propagation) -> Propagation {
     match propagation {
         Propagation::Identity => Propagation::Identity,
         Propagation::Diagonal => Propagation::Swap,
@@ -338,7 +345,7 @@ const fn toggled(propagation: Propagation) -> Propagation {
 /// change the pair (`O_0^1`, `O_1^s`) keeps `out == in`; a swap vertex has
 /// `out == swap(in)`, i.e. `out_j = in_k` and `out_k = in_j`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Connection {
+pub(super) enum Connection {
     /// `in_j -- in_k` and `out_j -- out_k`: the legs are joined at equal
     /// imaginary time. Used by the singlet operators `O_1^0`, `O_2^0`, whose
     /// both operator types act on an antiparallel pair, so flipping one of the
@@ -360,7 +367,7 @@ enum Connection {
 }
 
 /// Connection of a measurement vertex, determined by its operator type.
-const fn connection(outcome: BondOutcome, propagation: Propagation) -> Connection {
+pub(super) const fn connection(outcome: BondOutcome, propagation: Propagation) -> Connection {
     match propagation {
         Propagation::Identity => Connection::Vertical,
         Propagation::Diagonal | Propagation::Swap => match outcome {
@@ -373,7 +380,7 @@ const fn connection(outcome: BondOutcome, propagation: Propagation) -> Connectio
 /// Whether a measurement vertex of this type is connected at equal imaginary
 /// time (`O_1`, `O_2`) and therefore toggles its operator type under a loop
 /// flip; the identity `O_0^1` passes straight through and never toggles.
-const fn toggles(connection: Connection) -> bool {
+pub(super) const fn toggles(connection: Connection) -> bool {
     !matches!(connection, Connection::Vertical)
 }
 
@@ -389,27 +396,27 @@ const fn initial_propagation(outcome: BondOutcome) -> Propagation {
 /// One measured bond together with the propagation class carried by each of
 /// the two measurement strings (`P_c` and `P_b` of Baweja Eq. (25)).
 #[derive(Debug, Clone, Copy)]
-struct MeasuredBond {
-    source: usize,
-    target: usize,
-    outcome: BondOutcome,
+pub(super) struct MeasuredBond {
+    pub(super) source: usize,
+    pub(super) target: usize,
+    pub(super) outcome: BondOutcome,
     /// Propagation class in the right (`P_c`) string, applied to the trace
     /// state.
-    right: Propagation,
+    pub(super) right: Propagation,
     /// Propagation class in the left (`P_b`) string, which must restore the
     /// trace state.
-    left: Propagation,
+    pub(super) left: Propagation,
 }
 
 impl MeasuredBond {
-    const fn propagation(self, side: MeasurementSide) -> Propagation {
+    pub(super) const fn propagation(self, side: MeasurementSide) -> Propagation {
         match side {
             MeasurementSide::Right => self.right,
             MeasurementSide::Left => self.left,
         }
     }
 
-    fn set_propagation(&mut self, side: MeasurementSide, propagation: Propagation) {
+    pub(super) fn set_propagation(&mut self, side: MeasurementSide, propagation: Propagation) {
         match side {
             MeasurementSide::Right => self.right = propagation,
             MeasurementSide::Left => self.left = propagation,
@@ -419,7 +426,7 @@ impl MeasuredBond {
 
 /// Which of the two measurement strings a bond operator belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeasurementSide {
+pub(super) enum MeasurementSide {
     /// `P_c`: acts on the trace state and produces the first propagated state.
     Right,
     /// `P_b`: acts after the Hamiltonian string and must restore the trace.
@@ -428,21 +435,21 @@ enum MeasurementSide {
 
 /// One slot of the Hamiltonian operator string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HamiltonianOperator {
+pub(super) enum HamiltonianOperator {
     Null,
     Diagonal { bond: usize },
     Exchange { bond: usize },
 }
 
 impl HamiltonianOperator {
-    const fn bond(self) -> Option<usize> {
+    pub(super) const fn bond(self) -> Option<usize> {
         match self {
             Self::Null => None,
             Self::Diagonal { bond } | Self::Exchange { bond } => Some(bond),
         }
     }
 
-    const fn toggled(self) -> Self {
+    pub(super) const fn toggled(self) -> Self {
         match self {
             Self::Null => Self::Null,
             Self::Diagonal { bond } => Self::Exchange { bond },
@@ -704,6 +711,14 @@ impl NonDiagonalPostMeasurementHeisenberg {
     }
 
     /// Physical Heisenberg energy `-<n>/beta + J N_b/4`.
+    ///
+    /// The relation follows from `d ln Z^s / d beta = -<H>^s` and so is exact
+    /// for the sampled ensemble. It is validated against ED for triplet
+    /// outcomes; for singlet outcomes the sampled operator-order distribution
+    /// is biased and the estimator drifts from the exact post-measurement
+    /// `<H>` (see the limitation documented in [`super::weak_measurement`]).
+    /// Singlet state observables such as
+    /// [`Self::measurement_slice_correlation`] are unaffected.
     pub fn energy(&self) -> f64 {
         -(self.order() as f64) / self.model.beta() + self.model.energy_shift()
     }
@@ -1197,7 +1212,11 @@ impl NonDiagonalPostMeasurementHeisenberg {
     }
 }
 
-fn is_nearest_neighbor(model: &SseHeisenbergModel, source: usize, target: usize) -> bool {
+pub(super) fn is_nearest_neighbor(
+    model: &SseHeisenbergModel,
+    source: usize,
+    target: usize,
+) -> bool {
     model
         .graph()
         .neighbors(source)
@@ -1205,7 +1224,7 @@ fn is_nearest_neighbor(model: &SseHeisenbergModel, source: usize, target: usize)
         .any(|neighbor| neighbor.site == target)
 }
 
-fn union_measurement_string(
+pub(super) fn union_measurement_string(
     parent: &mut [usize],
     bonds: &[MeasuredBond],
     mask: &mut [bool],
@@ -1249,7 +1268,7 @@ fn union_measurement_string(
 
 /// Apply one measurement string to `input`, writing the propagated state into
 /// `output`. Returns `false` when an operator annihilates the configuration.
-fn apply_measurement_string(
+pub(super) fn apply_measurement_string(
     bonds: &[MeasuredBond],
     side: MeasurementSide,
     input: &[i8],
@@ -1285,7 +1304,7 @@ fn apply_measurement_string(
     true
 }
 
-fn find(parent: &mut [usize], mut node: usize) -> usize {
+pub(super) fn find(parent: &mut [usize], mut node: usize) -> usize {
     while parent[node] != node {
         parent[node] = parent[parent[node]];
         node = parent[node];
@@ -1293,7 +1312,7 @@ fn find(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
-fn union(parent: &mut [usize], first: usize, second: usize) {
+pub(super) fn union(parent: &mut [usize], first: usize, second: usize) {
     let first_root = find(parent, first);
     let second_root = find(parent, second);
     if first_root != second_root {

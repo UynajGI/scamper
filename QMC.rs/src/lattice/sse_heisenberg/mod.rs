@@ -12,11 +12,18 @@
 //! (`PostMeasurementHeisenberg`, `FrozenPostMeasurementHeisenberg`) and the
 //! sign-free non-diagonal total-spin measurements of Baweja, Luitz & Garratt
 //! 2025 (`NonDiagonalPostMeasurementHeisenberg`, nearest-neighbour singlets).
+//!
+//! `weak_measurement` adds the finite-strength generalization
+//! `rho_mu^s ∝ W^s e^{-beta H} W^s` of that paper's Sec. III B, with
+//! `W^s = w_s exp[(s - 1/2) mu S_j . S_k]`: `WeakMeasurementHeisenberg`
+//! interpolates between the unmeasured thermal state (`mu = 0`) and the
+//! projective ensembles (`mu -> infinity`).
 
 pub mod mc;
 pub mod model;
 pub mod post_measurement;
 pub mod sampler;
+pub mod weak_measurement;
 
 pub use mc::SseHeisenberg;
 pub use model::SseHeisenbergModel;
@@ -25,3 +32,4 @@ pub use post_measurement::{
     PostMeasurementHeisenberg,
 };
 pub use sampler::SseHeisenbergSampler;
+pub use weak_measurement::WeakMeasurementHeisenberg;
