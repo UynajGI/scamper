@@ -621,6 +621,57 @@ fn exact_projected(
     (dot, z_product, weight)
 }
 
+/// Exact probability that a measured triplet pair is parallel in the
+/// measurement slice,
+/// `Tr[P_par P^1 e^{-beta H} P^1] / Tr[P^1 e^{-beta H} P^1]`.
+///
+/// `P_par = 1/2 + 2 S_j^z S_k^z` and `P^1 = 3/4 + S_j . S_k` are both SU(2)
+/// invariant, so `rho^1 ∝ P^1 e^{-beta H} P^1` keeps the weak SU(2) symmetry
+/// of the thermal state and `<S_j . S_k>^1 = 3 <S_j^z S_k^z>^1`. On the
+/// measured pair the projector enforces `<S_j . S_k>^1 = 1/4` (the triplet
+/// eigenvalue), hence `<S_j^z S_k^z>^1 = 1/12` and the parallel fraction is
+/// `1/2 + 2/12 = 2/3` for every `beta` and every graph. It is therefore an
+/// exact reference value for the orientation-class sampling performed by the
+/// identity (`O_0^1`) measurement vertices.
+fn exact_triplet_parallel_fraction(model: &SseHeisenbergModel, bond: (usize, usize)) -> f64 {
+    let sites = model.sites();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in model.graph().edges() {
+            let source = spin_of(basis, edge.source) as f64 * 0.5;
+            let target = spin_of(basis, edge.target) as f64 * 0.5;
+            hamiltonian[(basis, basis)] += model.coupling() * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += model.coupling() * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let mut triplet = DMatrix::<f64>::identity(dimension, dimension) * 0.75;
+    triplet += spin_dot(sites, bond.0, bond.1);
+    // `P e^{-beta H} P = L L^T` with `L = P V exp(-beta E / 2)`.
+    let mut root = triplet * eigen.eigenvectors.clone();
+    for column in 0..dimension {
+        let factor = (-model.beta() * eigen.eigenvalues[column] / 2.0).exp();
+        for row in 0..dimension {
+            root[(row, column)] *= factor;
+        }
+    }
+    let density = &root * root.transpose();
+    let mut total = 0.0;
+    let mut parallel = 0.0;
+    for basis in 0..dimension {
+        let entry = density[(basis, basis)];
+        total += entry;
+        if spin_of(basis, bond.0) == spin_of(basis, bond.1) {
+            parallel += entry;
+        }
+    }
+    parallel / total
+}
+
 fn run_non_diagonal(
     model: SseHeisenbergModel,
     bonds: Vec<((usize, usize), BondOutcome)>,
@@ -643,6 +694,119 @@ fn run_non_diagonal(
         sampler.loop_acceptance(),
         sampler.loop_flip_rate(),
     )
+}
+
+/// Exact post-measurement densities for a triplet on each measured bond:
+/// `rho^1 ∝ P^1 e^{-beta H} P^1` with `P^1 = 3/4 + S_j . S_k`
+/// (Baweja Eqs. (8), (9), (18)).
+///
+/// Returns `(<S_a . S_b>^1, <S_a^z S_b^z>^1, Tr P^1 e^{-beta H} P^1, <H>^1)`.
+/// `<H>^1` is the second independent anchor of the operator-string weights:
+/// the sampled expansion order obeys `<H> = -<n>/beta + J N_b/4`, so comparing
+/// it with `<H>^1` tests the weight of the whole string, not only the
+/// distribution of the trace state.
+fn exact_projected_triplet(
+    model: &SseHeisenbergModel,
+    bonds: &[(usize, usize)],
+    site_a: usize,
+    site_b: usize,
+) -> (f64, f64, f64, f64) {
+    let sites = model.sites();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in model.graph().edges() {
+            let source = spin_of(basis, edge.source) as f64 * 0.5;
+            let target = spin_of(basis, edge.target) as f64 * 0.5;
+            hamiltonian[(basis, basis)] += model.coupling() * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += model.coupling() * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian.clone());
+    let mut projector = DMatrix::<f64>::identity(dimension, dimension);
+    for &(source, target) in bonds {
+        let mut triplet = DMatrix::<f64>::identity(dimension, dimension) * 0.75;
+        triplet += spin_dot(sites, source, target);
+        projector *= triplet;
+    }
+    // `P e^{-beta H} P = L L^T` with `L = P V exp(-beta E / 2)`.
+    let mut root = projector * eigen.eigenvectors.clone();
+    for column in 0..dimension {
+        let factor = (-model.beta() * eigen.eigenvalues[column] / 2.0).exp();
+        for row in 0..dimension {
+            root[(row, column)] *= factor;
+        }
+    }
+    let density = &root * root.transpose();
+    let weight = density.trace();
+    let dot = (&density * spin_dot(sites, site_a, site_b)).trace() / weight;
+    let z_product = (&density * spin_z_product(sites, site_a, site_b)).trace() / weight;
+    let energy = (&density * hamiltonian).trace() / weight;
+    (dot, z_product, weight, energy)
+}
+
+/// Averages of one triplet post-measurement run.
+#[derive(Debug)]
+struct TripletRun {
+    /// `<S_a^z S_b^z>` at the measurement slice for the probe pair.
+    z_product: f64,
+    /// `3 <S_a^z S_b^z>`, the weak-SU(2) estimate of `<S_a . S_b>`.
+    dot: f64,
+    /// `-<n>/beta + J N_b/4`, the SSE energy estimator.
+    energy: f64,
+    /// Fraction of sweeps in which the *measured* pair is parallel, which is
+    /// the orientation class sampled by the identity `O_0^1` vertices.
+    parallel_fraction: f64,
+    sign: f64,
+    loop_acceptance: f64,
+    flip_rate: f64,
+}
+
+/// Run the triplet post-measurement sampler once and average every estimator
+/// over the same sweeps.
+fn run_triplet(
+    model: SseHeisenbergModel,
+    measured: (usize, usize),
+    probe: (usize, usize),
+    seed: u64,
+    burn_in: usize,
+    samples: usize,
+) -> TripletRun {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = NonDiagonalPostMeasurementHeisenberg::new(
+        model,
+        vec![(measured, BondOutcome::Triplet)],
+        &mut rng,
+    )
+    .expect("sampler");
+    for _ in 0..burn_in {
+        sampler.sweep(&mut rng);
+    }
+    let mut z_product = 0.0;
+    let mut energy = 0.0;
+    let mut parallel = 0usize;
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        z_product += sampler.measurement_slice_correlation(probe.0, probe.1);
+        energy += sampler.energy();
+        if sampler.measurement_slice_spin(measured.0) == sampler.measurement_slice_spin(measured.1)
+        {
+            parallel += 1;
+        }
+    }
+    let scale = samples as f64;
+    TripletRun {
+        z_product: z_product / scale,
+        dot: 3.0 * z_product / scale,
+        energy: energy / scale,
+        parallel_fraction: parallel as f64 / scale,
+        sign: sampler.average_sign(),
+        loop_acceptance: sampler.loop_acceptance(),
+        flip_rate: sampler.loop_flip_rate(),
+    }
 }
 
 #[test]
@@ -744,6 +908,114 @@ fn non_diagonal_post_measurement_creates_a_nonlocal_singlet() {
 }
 
 #[test]
+fn non_diagonal_post_measurement_triplet_matches_ed() {
+    // Baweja Sec. III C item (b) and Fig. 4, lower row: a triplet outcome on a
+    // next-nearest-neighbour bond is the second sign-free class. The benchmark
+    // is a 4-site *periodic* ring with the triplet measured on the
+    // non-overlapping next-nearest-neighbour pair (1, 3); both endpoints lie on
+    // the same sublattice, so the `O_2^1 = S_j^+ S_k^- + S_j^- S_k^+` hop of
+    // the measurement string stays inside one sublattice and does not change
+    // the staggered magnetization. The parity constraint of Eq. (25) therefore
+    // only acts on the Hamiltonian string and every weight of
+    // `C_a^H C_b^1 C_c^1` is positive. The probe pair (0, 2) is the other
+    // next-nearest-neighbour pair of the ring and is not measured.
+    //
+    // Tolerances: a seven-seed scatter study of exactly this run (seeds 91-97,
+    // burn-in 4,000, 40,000 sweeps) gives
+    //   beta = 2: <S^z_0 S^z_2> = 0.0706 +- 0.0011, <H> = -1.617 +- 0.016,
+    //             parallel fraction 0.66746 +- 0.0025;
+    //   beta = 4: <S^z_0 S^z_2> = 0.0828 +- 0.0023, <H> = -1.9450 +- 0.0067,
+    //             parallel fraction 0.66576 +- 0.0044.
+    // The windows below are at least four sigma on the larger of the two
+    // scatters. Because the seeds are fixed the test itself is deterministic.
+    for (beta, seed) in [(2.0, 91_u64), (4.0, 92_u64)] {
+        let graph = CsrGraph::chain(4, true).expect("ring");
+        let model = SseHeisenbergModel::new(graph, 1.0, beta, 128).expect("model");
+        let (expected_dot, expected_z, weight, expected_energy) =
+            exact_projected_triplet(&model, &[(1, 3)], 0, 2);
+        // `P^1 = 3/4 + S_j . S_k` and `H` are SU(2) invariant, so the exact
+        // post-measurement state keeps the weak SU(2) symmetry and the ED
+        // values themselves must satisfy <S.S> = 3 <S^z S^z>.
+        assert!(
+            (expected_dot - 3.0 * expected_z).abs() < 1e-10,
+            "ED violates SU(2) at beta {beta}: {expected_dot} vs 3 * {expected_z}"
+        );
+        let expected_parallel = exact_triplet_parallel_fraction(&model, (1, 3));
+        // `<S_j . S_k>^1 = 1/4` on the measured pair plus weak SU(2) gives
+        // `<S_j^z S_k^z>^1 = 1/12`, i.e. a parallel fraction of exactly 2/3
+        // (see `exact_triplet_parallel_fraction`), so the orientation class of
+        // the measured pair has an exact reference value.
+        assert!(
+            (expected_parallel - 2.0 / 3.0).abs() < 1e-8,
+            "ED parallel fraction {expected_parallel} is not 2/3 at beta {beta}"
+        );
+        let run = run_triplet(model, (1, 3), (0, 2), seed, 4_000, 40_000);
+        println!(
+            "4-site ring triplet (1,3), beta {beta}, seed {seed}: \
+             <Sz0 Sz2> = {:.5} (ED {expected_z:.5}), <S0.S2> = {:.5} \
+             (ED {expected_dot:.5}), <H> = {:.5} (ED {expected_energy:.5}), \
+             parallel fraction {:.5} (ED {expected_parallel:.5}), \
+             weight {weight:.5}, sign {}, loop acceptance {:.4}, flip rate {:.4}",
+            run.z_product,
+            run.dot,
+            run.energy,
+            run.parallel_fraction,
+            run.sign,
+            run.loop_acceptance,
+            run.flip_rate
+        );
+        assert!(
+            (run.z_product - expected_z).abs() < 0.01,
+            "conditional <Sz0 Sz2> {} vs ED {expected_z} at beta {beta}",
+            run.z_product
+        );
+        assert!(
+            (run.dot - expected_dot).abs() < 0.03,
+            "conditional <S0.S2> {} vs ED {expected_dot} at beta {beta}",
+            run.dot
+        );
+        assert!(
+            (run.energy - expected_energy).abs() < 0.05,
+            "post-measurement <H> {} vs ED {expected_energy} at beta {beta}",
+            run.energy
+        );
+        assert!(
+            (run.parallel_fraction - expected_parallel).abs() < 0.02,
+            "parallel fraction {} vs ED {expected_parallel} at beta {beta}",
+            run.parallel_fraction
+        );
+        assert_eq!(
+            run.sign, 1.0,
+            "the next-nearest-neighbour triplet class is sign free"
+        );
+        assert!(
+            run.loop_acceptance > 0.99,
+            "loop updates must be valid, got {}",
+            run.loop_acceptance
+        );
+        assert!(
+            (0.3..0.7).contains(&run.flip_rate),
+            "loop flip rate should be near 1/2, got {}",
+            run.flip_rate
+        );
+    }
+}
+
+#[test]
+fn non_diagonal_triplet_post_measurement_is_reproducible() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 96).expect("model");
+    let bonds = vec![((1, 3), BondOutcome::Triplet)];
+    let (first, ..) = run_non_diagonal(model.clone(), bonds.clone(), 95, 500, 5_000, (0, 2));
+    let (second, ..) = run_non_diagonal(model, bonds, 95, 500, 5_000, (0, 2));
+    assert_eq!(
+        first.to_bits(),
+        second.to_bits(),
+        "same seed must reproduce the triplet post-measurement correlation"
+    );
+}
+
+#[test]
 fn non_diagonal_post_measurement_keeps_singlet_pairs_antiparallel() {
     let graph = CsrGraph::chain(4, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -801,8 +1073,31 @@ fn non_diagonal_post_measurement_rejects_invalid_input() {
         &mut rng
     )
     .is_err());
-    // Triplet outcomes are not implemented.
-    assert!(build(vec![((1, 3), BondOutcome::Triplet)], &mut rng).is_err());
+    assert!(build(
+        vec![
+            ((1, 3), BondOutcome::Triplet),
+            ((3, 1), BondOutcome::Triplet)
+        ],
+        &mut rng
+    )
+    .is_err());
+    // A triplet on a nearest-neighbour bond mixes sublattices and is sign
+    // problematic (Baweja Sec. III C).
+    assert!(build(vec![((0, 1), BondOutcome::Triplet)], &mut rng).is_err());
+    // A triplet needs a bond whose endpoints share a sublattice. On the open
+    // chain (0, 3) is neither a graph bond nor a same-sublattice pair, so it
+    // exercises the color check rather than the nearest-neighbour check.
+    assert!(build(vec![((0, 3), BondOutcome::Triplet)], &mut rng).is_err());
+    // Triplets on next-nearest-neighbour (same-sublattice) bonds are the
+    // second sign-free class and must be accepted.
+    assert!(
+        build(vec![((1, 3), BondOutcome::Triplet)], &mut rng).is_ok(),
+        "a next-nearest-neighbour triplet must be accepted"
+    );
+    assert!(
+        build(vec![((0, 2), BondOutcome::Triplet)], &mut rng).is_ok(),
+        "a next-nearest-neighbour triplet must be accepted"
+    );
 
     let mut sampler = build(vec![((0, 1), BondOutcome::Singlet)], &mut rng).expect("sampler");
     assert!(sampler

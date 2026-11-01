@@ -10,10 +10,11 @@
 //! Non-diagonal measurements of the total spin on a bond,
 //! `S_(jk)^2 = (S_j + S_k)^2`, need the generalized post-measurement SSE of
 //! Baweja, Luitz & Garratt 2025 (PRX/DOI 10.1103/2tx2-7z18), Sec. III A
-//! Eqs. (18)-(26). [`NonDiagonalPostMeasurementHeisenberg`] implements the
-//! sign-free nearest-neighbour singlet class of that algorithm (Sec. III C,
-//! item (a)); see its documentation for the operator string and the sign
-//! rule.
+//! Eqs. (18)-(26). [`NonDiagonalPostMeasurementHeisenberg`] implements both
+//! sign-free classes of Sec. III C: singlet outcomes on non-overlapping
+//! nearest-neighbour bonds (item (a)) and triplet outcomes on non-overlapping
+//! next-nearest-neighbour bonds (item (b)); see its documentation for the
+//! operator string, the update kernels and the sign rule.
 
 use rand::{Rng, RngExt};
 
@@ -275,58 +276,143 @@ impl FrozenPostMeasurementHeisenberg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BondOutcome {
     /// Singlet outcome, `s = 0`, `P^0 = 1/4 - S_j . S_k` (Baweja Eq. 7).
+    ///
+    /// Sign free on nearest-neighbour bonds of a bipartite graph, the class
+    /// (a) of Baweja Sec. III C.
     Singlet,
     /// Triplet outcome, `s = 1`, `P^1 = 3/4 + S_j . S_k` (Baweja Eq. 8).
     ///
-    /// Accepted by the public API but rejected at construction: only the
-    /// nearest-neighbour singlet class is sampled (see the type-level docs of
-    /// [`NonDiagonalPostMeasurementHeisenberg`]).
+    /// Sign free on next-nearest-neighbour bonds, i.e. bonds whose endpoints
+    /// lie on the same sublattice, the class (b) of Baweja Sec. III C. On such
+    /// a bond the exchange hop of `O_2^1` does not change the staggered
+    /// magnetization, so the parity constraint only forces the number of
+    /// Hamiltonian exchange operators to be even and every weight of
+    /// `C_a^H C_b^1 C_c^1` is positive.
     Triplet,
 }
 
-/// One non-identity term of the decomposition of a bond projector into the
-/// local operators `O_d` of Baweja Eqs. (20)-(22).
+/// One operator type `O_d^s` of the decomposition of a bond projector,
+/// Baweja Eqs. (20)-(22).
 ///
-/// The singlet projector `P^0 = (O_1^0 - O_2^0)/2` (Eq. (20), rotated into the
-/// sublattice basis used here) contains only `d = 1` and `d = 2` operators,
-/// which is why the singlet measurement string has no identity vertex and no
-/// diagonal (type 0 <-> type 1) moves.
+/// * [`Self::Identity`] is `O_0^1 = 1` (triplet outcomes only). It acts on
+///   either spin orientation and does not touch the propagated state, so in the
+///   deterministic-loop decomposition its legs pass straight through
+///   (`in_j--out_j`, `in_k--out_k`, Fig. 4 lower row).
+/// * [`Self::Diagonal`] is `O_1^s = 1/2 + 2 S_j^z S_k^z` on a triplet outcome
+///   and `O_1^0 = 1/2 - 2 S_j^z S_k^z` on a singlet outcome. It annihilates an
+///   antiparallel pair for a triplet and a parallel pair for a singlet, and it
+///   does not change the pair.
+/// * [`Self::Swap`] is `O_2^s = S_j^+ S_k^- + S_j^- S_k^+`. It annihilates a
+///   parallel pair and exchanges an antiparallel one.
+///
+/// The two non-identity types are the operators that the loop update toggles,
+/// so they share the same connection; it is equal-time for a singlet outcome
+/// and crossed for a triplet outcome, see [`Connection`] for why.
+///
+/// Every coefficient in Eq. (20) is `1/2` in the rotated basis used by the
+/// sampler, so for a fixed Hamiltonian string all assignments of types to the
+/// measurement vertices have the same weight. The `d = 1 <-> d = 2` moves are
+/// the off-diagonal loop update of [`NonDiagonalPostMeasurementHeisenberg`];
+/// the `d = 0 <-> d = 1` moves are its local diagonal update of the
+/// measurement strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeasurementOperator {
-    /// `d = 1`, diagonal in the `S^z` basis: `O_1^0 = 1/2 - 2 S_j^z S_k^z`.
-    /// Non-zero only on an antiparallel pair.
+enum Propagation {
+    Identity,
     Diagonal,
-    /// `d = 2`, the exchange operator `S_j^+ S_k^- + S_j^- S_k^+`.
-    /// Non-zero only on an antiparallel pair.
-    Exchange,
+    Swap,
 }
 
-/// One measured bond together with the operator type carried by each of the
-/// two measurement strings (`P_c` and `P_b` of Baweja Eq. (25)).
+const fn toggled(propagation: Propagation) -> Propagation {
+    match propagation {
+        Propagation::Identity => Propagation::Identity,
+        Propagation::Diagonal => Propagation::Swap,
+        Propagation::Swap => Propagation::Diagonal,
+    }
+}
+
+/// How a measurement vertex is connected in the deterministic-loop
+/// decomposition of `P_b H P_c` (Baweja Appendix A and Fig. 4).
+///
+/// The four legs of a vertex are the two states entering it (`in_j`, `in_k`)
+/// and the two states leaving it (`out_j`, `out_k`). A vertex that does not
+/// change the pair (`O_0^1`, `O_1^s`) keeps `out == in`; a swap vertex has
+/// `out == swap(in)`, i.e. `out_j = in_k` and `out_k = in_j`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    /// `in_j -- in_k` and `out_j -- out_k`: the legs are joined at equal
+    /// imaginary time. Used by the singlet operators `O_1^0`, `O_2^0`, whose
+    /// both operator types act on an antiparallel pair, so flipping one of the
+    /// two pairs only toggles `O_1 <-> O_2`.
+    Horizontal,
+    /// `in_j -- out_j` and `in_k -- out_k`: each site propagates straight
+    /// through, the reading of the identity `O_0^1` (Fig. 4, lower row). The
+    /// operator type is unchanged, but the orientation class of the measured
+    /// pair flips when exactly one of the two site loops is flipped, which is
+    /// what samples the two-fold spin orientation of a triplet.
+    Vertical,
+    /// `in_j -- out_k` and `in_k -- out_j`: the loop follows the action of the
+    /// operator. Used by the triplet operators `O_1^1`, `O_2^1`: since `O_1^1`
+    /// acts on a parallel pair and `O_2^1` on an antiparallel one, flipping one
+    /// of the two pairs changes the orientation class *and* the operator type,
+    /// so `O_1 <-> O_2` is an allowed move (with an equal-time connection it
+    /// never is).
+    Crossed,
+}
+
+/// Connection of a measurement vertex, determined by its operator type.
+const fn connection(outcome: BondOutcome, propagation: Propagation) -> Connection {
+    match propagation {
+        Propagation::Identity => Connection::Vertical,
+        Propagation::Diagonal | Propagation::Swap => match outcome {
+            BondOutcome::Singlet => Connection::Horizontal,
+            BondOutcome::Triplet => Connection::Crossed,
+        },
+    }
+}
+
+/// Whether a measurement vertex of this type is connected at equal imaginary
+/// time (`O_1`, `O_2`) and therefore toggles its operator type under a loop
+/// flip; the identity `O_0^1` passes straight through and never toggles.
+const fn toggles(connection: Connection) -> bool {
+    !matches!(connection, Connection::Vertical)
+}
+
+/// Starting operator type of the two measurement strings (Baweja Sec. III C):
+/// `O_1` for singlet outcomes, `O_0` (identity) for triplet outcomes.
+const fn initial_propagation(outcome: BondOutcome) -> Propagation {
+    match outcome {
+        BondOutcome::Singlet => Propagation::Diagonal,
+        BondOutcome::Triplet => Propagation::Identity,
+    }
+}
+
+/// One measured bond together with the propagation class carried by each of
+/// the two measurement strings (`P_c` and `P_b` of Baweja Eq. (25)).
 #[derive(Debug, Clone, Copy)]
 struct MeasuredBond {
     source: usize,
     target: usize,
     outcome: BondOutcome,
-    /// Operator type in the right (`P_c`) string, applied to the trace state.
-    right: MeasurementOperator,
-    /// Operator type in the left (`P_b`) string, which must restore the trace
+    /// Propagation class in the right (`P_c`) string, applied to the trace
     /// state.
-    left: MeasurementOperator,
+    right: Propagation,
+    /// Propagation class in the left (`P_b`) string, which must restore the
+    /// trace state.
+    left: Propagation,
 }
 
 impl MeasuredBond {
-    const fn operator(self, side: MeasurementSide) -> MeasurementOperator {
+    const fn propagation(self, side: MeasurementSide) -> Propagation {
         match side {
             MeasurementSide::Right => self.right,
             MeasurementSide::Left => self.left,
         }
     }
 
-    fn set_operator(&mut self, side: MeasurementSide, operator: MeasurementOperator) {
+    fn set_propagation(&mut self, side: MeasurementSide, propagation: Propagation) {
         match side {
-            MeasurementSide::Right => self.right = operator,
-            MeasurementSide::Left => self.left = operator,
+            MeasurementSide::Right => self.right = propagation,
+            MeasurementSide::Left => self.left = propagation,
         }
     }
 }
@@ -383,30 +469,63 @@ impl HamiltonianOperator {
 /// evaluated in the trace state `|alpha>`, which is the `p = 0` slice of
 /// Eq. (26).
 ///
-/// # Supported class
+/// # Supported classes
 ///
-/// Only the sign-free class of Sec. III C item (a) is implemented: singlet
-/// outcomes on non-overlapping nearest-neighbour bonds of the (bipartite)
-/// graph. For this class the total number of type-2 (`Exchange`) operators in
-/// `P_b H P_c` is even for every allowed configuration, because each type-2
-/// operator acts on a nearest-neighbour bond and therefore changes the
-/// staggered magnetization by `±2`. Hence every weight of
-/// `C_a^H C_b^s C_c^s` (Eqs. 15, 23) is positive and the average sign is
-/// `+1`; [`Self::average_sign`] records the parity
-/// `(-1)^(L_2^H + L_2^b + L_2^c)` explicitly as a diagnostic.
+/// The two sign-free classes of Sec. III C are implemented.
 ///
-/// In the sublattice-rotated basis used by [`SseHeisenbergModel`] the same
-/// statement is manifest: the rotated singlet projector is
-/// `P~^0 = (O_1^0 + O_2^0)/2`, so both operator types carry the positive
-/// weight `1/2` and a boolean matrix element, exactly like the positive
-/// decomposition of `-H`.
+/// * *Class (a)*, singlet outcomes on non-overlapping nearest-neighbour bonds:
+///   the total number of type-2 operators in `P_b H P_c` is even for every
+///   allowed configuration, because each type-2 operator of the measurement
+///   strings and of the (bipartite) Hamiltonian string moves an up spin
+///   between sublattices. Hence every weight of `C_a^H C_b^s C_c^s`
+///   (Eqs. 15, 23) is positive.
+/// * *Class (b)*, triplet outcomes on non-overlapping next-nearest-neighbour
+///   bonds, i.e. bonds whose endpoints share a sublattice: the `O_2^1` hops of
+///   the measurement strings connect sites of the same sublattice and
+///   therefore do not change the staggered magnetization, while the `O_2^1`
+///   coefficient of Eq. (23) carries no sign. The parity condition of
+///   Eq. (25)'s matrix element therefore only forces the number of
+///   Hamiltonian type-2 operators to be even, and again every weight is
+///   positive. [`Self::average_sign`] records the parity
+///   `(-1)^(L_2^H + L_2^b + L_2^c)` of the singlet strings as a diagnostic;
+///   it is exactly `+1` for both classes.
 ///
-/// Triplet outcomes on next-nearest-neighbour bonds are the second sign-free
-/// class of Sec. III C item (b); they are *not* implemented (see
-/// [`BondOutcome::Triplet`]) because their measurement string also needs
-/// type-0 operators and the associated diagonal updates, plus a loop
-/// decomposition that distinguishes the `O_1^1` (parallel-spin) vertices of
-/// Fig. 4. Generic outcomes are sign-problematic in any site-local basis.
+/// Triplet outcomes on nearest-neighbour bonds and singlet outcomes on
+/// next-nearest-neighbour bonds are sign problematic and are rejected at
+/// construction.
+///
+/// # Update
+///
+/// The Hamiltonian string is sampled by the diagonal update of Eq. (15). The
+/// two measurement strings carry one operator `O_d^s` per measured bond
+/// (Eq. 24) and are sampled by the two updates of Sec. III C:
+///
+/// * a local *diagonal* update of the measurement strings, which exchanges
+///   `O_0^1 <-> O_1^1` on a parallel triplet pair. Both operators act as the
+///   identity there and have coefficient `1/2` in Eq. (20), so the move is a
+///   Gibbs resampling of the vertex type and is always accepted. This is the
+///   `d = 0 <-> d = 1` update of Baweja Sec. III C item (b); it is the only
+///   move that changes the operator type of one measurement string
+///   independently of the other, which is what makes the two strings
+///   independent; and
+/// * a deterministic-loop *off-diagonal* update of the whole
+///   `P_b H P_c` string (Baweja Appendix A, Fig. 4), which toggles
+///   `O_1 <-> O_2` at the non-identity measurement vertices and
+///   `Diagonal <-> Exchange` at the Hamiltonian vertices. The connection is
+///   chosen per vertex from its operator type ([`Connection`]): the identity
+///   `O_0^1` passes straight through, the singlet operators connect at equal
+///   imaginary time, and the triplet operators connect input to output
+///   (`in_j--out_k`, `in_k--out_j`). The last rule matters: because `O_1^1`
+///   acts on a parallel pair while `O_2^1` acts on an antiparallel one, only a
+///   connection that follows the action of the operator makes
+///   `O_1 <-> O_2` an allowed move, and the singlet loop update of class (a)
+///   is unchanged.
+///
+/// All coefficients of the two measurement strings are `1/2` in the rotated
+/// basis, so every allowed type assignment of a fixed Hamiltonian string has
+/// the same weight and the loop update accepts every allowed flip. The
+/// equality of the diagonal and off-diagonal weights is also what makes the
+/// loop update satisfy detailed balance (Baweja Sec. III C).
 #[derive(Debug, Clone)]
 pub struct NonDiagonalPostMeasurementHeisenberg {
     model: SseHeisenbergModel,
@@ -416,6 +535,9 @@ pub struct NonDiagonalPostMeasurementHeisenberg {
     /// `tau = 0` measurement slice; row `k + 1` is the state entering
     /// Hamiltonian slot `k` and row `slices + 1` is the state entering `P_b`.
     spins: Vec<Vec<i8>>,
+    /// Whether at least one measured bond has a triplet outcome, i.e. whether
+    /// the vertical kernel is required.
+    has_triplet: bool,
     diagonal_proposed: u64,
     diagonal_accepted: u64,
     loop_proposed: u64,
@@ -439,8 +561,12 @@ impl NonDiagonalPostMeasurementHeisenberg {
     ///
     /// `measured` lists `((j, k), outcome)` pairs; the pairs must not share a
     /// site. Singlet outcomes require `(j, k)` to be a nearest-neighbour bond
-    /// of the model graph. The initial configuration is a random spin state
-    /// with every measured pair forced into an antiparallel (singlet) pair.
+    /// of the model graph, triplet outcomes require the two endpoints to lie
+    /// on the same sublattice, i.e. to be next-nearest neighbours. The initial
+    /// configuration is a random spin state with every singlet pair forced
+    /// into an antiparallel pair. Both measurement strings start from the
+    /// operator type of Baweja Sec. III C: `O_1` for singlets and `O_0`
+    /// (identity) for triplets.
     pub fn new(
         model: SseHeisenbergModel,
         measured: Vec<((usize, usize), BondOutcome)>,
@@ -455,6 +581,7 @@ impl NonDiagonalPostMeasurementHeisenberg {
         let sites = model.sites();
         let mut used = vec![false; sites];
         let mut bonds = Vec::with_capacity(measured.len());
+        let mut has_triplet = false;
         for &((source, target), outcome) in &measured {
             if source >= sites || target >= sites {
                 return Err(LatticeQmcError::parameter(
@@ -479,17 +606,30 @@ impl NonDiagonalPostMeasurementHeisenberg {
                     if !is_nearest_neighbor(&model, source, target) {
                         return Err(LatticeQmcError::parameter(
                             "measured",
-                            "singlet outcomes are only sign-free on nearest-neighbour bonds \
-                             of the model graph",
+                            "singlet outcomes are only sign-free on nearest-neighbour \
+                             bonds of the model graph",
                         ));
                     }
                 }
                 BondOutcome::Triplet => {
-                    return Err(LatticeQmcError::parameter(
-                        "outcome",
-                        "triplet outcomes are not implemented; only the sign-free \
-                         nearest-neighbour singlet class is available",
-                    ));
+                    if is_nearest_neighbor(&model, source, target) {
+                        return Err(LatticeQmcError::parameter(
+                            "outcome",
+                            "a triplet outcome is only sign-free on next-nearest-neighbour \
+                             bonds; a nearest-neighbour triplet mixes sublattices and \
+                             generates a sign problem (Baweja, Luitz & Garratt 2025, \
+                             Sec. III C)",
+                        ));
+                    }
+                    if model.color(source) != model.color(target) {
+                        return Err(LatticeQmcError::parameter(
+                            "measured",
+                            "triplet outcomes need a bond whose endpoints share a \
+                             sublattice, so that an O_2 hop does not change the staggered \
+                             magnetization",
+                        ));
+                    }
+                    has_triplet = true;
                 }
             }
             used[source] = true;
@@ -498,8 +638,10 @@ impl NonDiagonalPostMeasurementHeisenberg {
                 source,
                 target,
                 outcome,
-                right: MeasurementOperator::Diagonal,
-                left: MeasurementOperator::Diagonal,
+                // Baweja Sec. III C: the singlet strings start from `O_1`
+                // operators, the triplet strings from `O_0` identities.
+                right: initial_propagation(outcome),
+                left: initial_propagation(outcome),
             });
         }
 
@@ -510,13 +652,17 @@ impl NonDiagonalPostMeasurementHeisenberg {
             .collect();
         for bond in &bonds {
             // A singlet projector annihilates the parallel pair, so the
-            // measurement slice only carries antiparallel measured pairs.
-            trace[bond.target] = -trace[bond.source];
+            // measurement slice only carries antiparallel singlet pairs. The
+            // triplet operators all accept either orientation.
+            if bond.outcome == BondOutcome::Singlet {
+                trace[bond.target] = -trace[bond.source];
+            }
         }
         Ok(Self {
             measured: bonds,
             hamiltonian: vec![HamiltonianOperator::Null; slices],
             spins: vec![trace; rows],
+            has_triplet,
             model,
             diagonal_proposed: 0,
             diagonal_accepted: 0,
@@ -591,9 +737,12 @@ impl NonDiagonalPostMeasurementHeisenberg {
 
     /// Mean sign `(-1)^(L_2^H + L_2^b + L_2^c)` of the sampled configurations.
     ///
-    /// The nearest-neighbour singlet class is sign-free, so this is `+1` for
-    /// every configuration and the estimate is exactly `1.0`; a value below
-    /// one would indicate a sign problem (or a bug in the operator string).
+    /// Both supported classes are sign free, so this is `+1` for every
+    /// configuration and the estimate is exactly `1.0`; a value below one
+    /// would indicate a sign problem (or a bug in the operator string). The
+    /// `O_2^1` hops of a triplet measurement string connect sites of the same
+    /// sublattice and carry no coefficient sign, so they are excluded from the
+    /// parity.
     pub fn average_sign(&self) -> f64 {
         if self.sign_samples == 0 {
             1.0
@@ -616,10 +765,13 @@ impl NonDiagonalPostMeasurementHeisenberg {
             }
         }
         for bond in &self.measured {
-            if bond.right == MeasurementOperator::Exchange {
+            if bond.outcome != BondOutcome::Singlet {
+                continue;
+            }
+            if bond.right == Propagation::Swap {
                 parity += 1;
             }
-            if bond.left == MeasurementOperator::Exchange {
+            if bond.left == Propagation::Swap {
                 parity += 1;
             }
         }
@@ -646,10 +798,14 @@ impl NonDiagonalPostMeasurementHeisenberg {
         f64::from(self.spins[0][site_a] * self.spins[0][site_b]) / 4.0
     }
 
-    /// One sweep: Hamiltonian diagonal update, then the deterministic loop
-    /// update of the full measurement/Hamiltonian string.
+    /// One sweep: Hamiltonian diagonal update, the local diagonal update of the
+    /// measurement strings (triplet outcomes only) and the deterministic-loop
+    /// off-diagonal update of the full measurement/Hamiltonian string.
     pub fn sweep(&mut self, rng: &mut impl Rng) {
         self.diagonal_update(rng);
+        if self.has_triplet {
+            self.measurement_diagonal_update(rng);
+        }
         self.loop_update(rng);
         self.sign_sum += self.configuration_sign();
         self.sign_samples += 1;
@@ -805,15 +961,50 @@ impl NonDiagonalPostMeasurementHeisenberg {
         }
     }
 
+    /// Local diagonal update of the two measurement strings: the
+    /// `d = 0 <-> d = 1` update of Baweja Sec. III C item (b).
+    ///
+    /// On a parallel pair the triplet operators `O_0^1 = 1` and
+    /// `O_1^1 = 1/2 + 2 S_j^z S_k^z` both have matrix element one and
+    /// coefficient `1/2` (Eqs. 20, 22), so resampling the vertex type
+    /// uniformly is a Gibbs update of the operator string. On an
+    /// antiparallel pair `O_1^1` annihilates the configuration and the vertex
+    /// is `O_0^1` or `O_2^1`; that choice is made by the off-diagonal loop
+    /// update. Singlet outcomes have no type-0 operator and are skipped, so
+    /// the class (a) algorithm is unchanged.
+    fn measurement_diagonal_update(&mut self, rng: &mut impl Rng) {
+        let last = self.spins.len() - 1;
+        for index in 0..self.measured.len() {
+            if self.measured[index].outcome != BondOutcome::Triplet {
+                continue;
+            }
+            let source = self.measured[index].source;
+            let target = self.measured[index].target;
+            for (side, row) in [(MeasurementSide::Right, 0), (MeasurementSide::Left, last)] {
+                if self.spins[row][source] != self.spins[row][target] {
+                    continue;
+                }
+                let next = if rng.random::<bool>() {
+                    Propagation::Diagonal
+                } else {
+                    Propagation::Identity
+                };
+                self.measured[index].set_propagation(side, next);
+            }
+        }
+    }
+
     /// Deterministic-loop decomposition of `P_b H P_c` (Baweja Appendix A).
     ///
-    /// The connection rules are the ones of
+    /// The connection rules of the Hamiltonian vertices are the ones of
     /// [`SseHeisenbergSampler`]: a non-identity operator pairs its two input
     /// legs and its two output legs, and every other site propagates straight
-    /// through. For a singlet measurement operator the same rule applies,
-    /// because both `O_1^0` and `O_2^0` act only on the antiparallel pair, so
-    /// flipping the pair keeps the vertex allowed while toggling the operator
-    /// type (Baweja Fig. 4, upper row).
+    /// through. Each measurement vertex is connected according to its own
+    /// operator type ([`connection`]): the identity `O_0^1` passes straight
+    /// through and `O_1^s`, `O_2^s` connect at equal imaginary time
+    /// (Fig. 4). Because the `O_1 <-> O_2` toggle keeps the connection type,
+    /// the partition of the nodes into loops does not depend on the operator
+    /// types that the loop update changes.
     fn build_loops(&mut self) {
         let rows = self.spins.len();
         let sites = self.model.sites();
@@ -824,13 +1015,23 @@ impl NonDiagonalPostMeasurementHeisenberg {
         }
         for row in 0..rows {
             let next = (row + 1) % rows;
-            if row == 0 || row == rows - 1 {
+            if row == 0 {
                 union_measurement_string(
                     &mut self.parent,
                     &self.measured,
                     &mut self.mask,
                     row,
                     next,
+                    MeasurementSide::Right,
+                );
+            } else if row == rows - 1 {
+                union_measurement_string(
+                    &mut self.parent,
+                    &self.measured,
+                    &mut self.mask,
+                    row,
+                    next,
+                    MeasurementSide::Left,
                 );
             } else {
                 match self.hamiltonian[row - 1] {
@@ -885,8 +1086,12 @@ impl NonDiagonalPostMeasurementHeisenberg {
             }
         }
         self.apply_flips();
+        // All weights of `C_a^H C_b^s C_c^s` with a fixed Hamiltonian string
+        // are equal (Baweja Sec. III C), so a symmetric loop flip is accepted
+        // exactly when every vertex stays allowed.
+        let accepted = self.recompute() && self.check == self.spins;
         self.loop_proposed += 1;
-        if self.recompute() && self.check == self.spins {
+        if accepted {
             self.loop_accepted += 1;
         } else {
             // The flip pattern is an involution, so re-applying it restores the
@@ -896,7 +1101,8 @@ impl NonDiagonalPostMeasurementHeisenberg {
     }
 
     /// Flip every loop that was selected, toggling the operator types of the
-    /// bonds whose input and output legs end up in differently flipped loops.
+    /// Hamiltonian vertices and of the non-identity measurement vertices whose
+    /// input and output legs end up in differently flipped loops.
     ///
     /// The flip pattern is an involution, so calling this twice restores the
     /// previous configuration (including the operator types).
@@ -906,8 +1112,7 @@ impl NonDiagonalPostMeasurementHeisenberg {
         for row in 0..rows {
             for site in 0..sites {
                 if self.flip[self.root[row * sites + site]] {
-                    let flipped = -self.spins[row][site];
-                    self.spins[row][site] = flipped;
+                    self.spins[row][site] = -self.spins[row][site];
                 }
             }
         }
@@ -928,14 +1133,20 @@ impl NonDiagonalPostMeasurementHeisenberg {
         for index in 0..self.measured.len() {
             let source = self.measured[index].source;
             // `P_c` acts from row 0 to row 1, `P_b` from row `last` back to
-            // row 0.
-            if self.flip[self.root[source]] ^ self.flip[self.root[sites + source]] {
-                let operator = self.measured[index].operator(MeasurementSide::Right);
-                self.measured[index].set_operator(MeasurementSide::Right, toggled(operator));
+            // row 0. Only the non-identity vertices (`O_1`, `O_2`) toggle their
+            // operator type; the identity `O_0` connects straight through and
+            // is left alone.
+            let right = self.measured[index].propagation(MeasurementSide::Right);
+            if toggles(connection(self.measured[index].outcome, right))
+                && self.flip[self.root[source]] ^ self.flip[self.root[sites + source]]
+            {
+                self.measured[index].set_propagation(MeasurementSide::Right, toggled(right));
             }
-            if self.flip[self.root[last * sites + source]] ^ self.flip[self.root[source]] {
-                let operator = self.measured[index].operator(MeasurementSide::Left);
-                self.measured[index].set_operator(MeasurementSide::Left, toggled(operator));
+            let left = self.measured[index].propagation(MeasurementSide::Left);
+            if toggles(connection(self.measured[index].outcome, left))
+                && self.flip[self.root[last * sites + source]] ^ self.flip[self.root[source]]
+            {
+                self.measured[index].set_propagation(MeasurementSide::Left, toggled(left));
             }
         }
     }
@@ -986,13 +1197,6 @@ impl NonDiagonalPostMeasurementHeisenberg {
     }
 }
 
-fn toggled(operator: MeasurementOperator) -> MeasurementOperator {
-    match operator {
-        MeasurementOperator::Diagonal => MeasurementOperator::Exchange,
-        MeasurementOperator::Exchange => MeasurementOperator::Diagonal,
-    }
-}
-
 fn is_nearest_neighbor(model: &SseHeisenbergModel, source: usize, target: usize) -> bool {
     model
         .graph()
@@ -1007,21 +1211,34 @@ fn union_measurement_string(
     mask: &mut [bool],
     row: usize,
     next: usize,
+    side: MeasurementSide,
 ) {
     let sites = mask.len();
     mask.fill(false);
     for bond in bonds {
         mask[bond.source] = true;
         mask[bond.target] = true;
-        // Both `O_1^0` and `O_2^0` act only on the antiparallel pair, so the
-        // same-time connection of the deterministic-loop update applies
-        // (Baweja Fig. 4, upper row).
-        union(parent, row * sites + bond.source, row * sites + bond.target);
-        union(
-            parent,
-            next * sites + bond.source,
-            next * sites + bond.target,
-        );
+        let (source, target) = (bond.source, bond.target);
+        match connection(bond.outcome, bond.propagation(side)) {
+            // Same-time pairs: the vertex shared with the Hamiltonian bonds
+            // (`O_1^0`, `O_2^0`, Baweja Fig. 4, upper row).
+            Connection::Horizontal => {
+                union(parent, row * sites + source, row * sites + target);
+                union(parent, next * sites + source, next * sites + target);
+            }
+            // Straight-through pairs: the reading of the identity `O_0^1`
+            // (Baweja Fig. 4, lower row).
+            Connection::Vertical => {
+                union(parent, row * sites + source, next * sites + source);
+                union(parent, row * sites + target, next * sites + target);
+            }
+            // Crossed pairs: the loop follows the action of `O_1^1`, `O_2^1`,
+            // so that `O_1 <-> O_2` changes the orientation class as well.
+            Connection::Crossed => {
+                union(parent, row * sites + source, next * sites + target);
+                union(parent, row * sites + target, next * sites + source);
+            }
+        }
     }
     for (site, measured) in mask.iter().enumerate() {
         if !measured {
@@ -1031,8 +1248,7 @@ fn union_measurement_string(
 }
 
 /// Apply one measurement string to `input`, writing the propagated state into
-/// `output`. Returns `false` when an operator annihilates the configuration
-/// (Baweja Fig. 4: `O_1^0` and `O_2^0` both require an antiparallel pair).
+/// `output`. Returns `false` when an operator annihilates the configuration.
 fn apply_measurement_string(
     bonds: &[MeasuredBond],
     side: MeasurementSide,
@@ -1041,19 +1257,24 @@ fn apply_measurement_string(
 ) -> bool {
     output.copy_from_slice(input);
     for bond in bonds {
-        debug_assert_eq!(
-            bond.outcome,
-            BondOutcome::Singlet,
-            "only singlet outcomes are constructed"
-        );
         let parallel = input[bond.source] == input[bond.target];
-        match bond.operator(side) {
-            MeasurementOperator::Diagonal => {
-                if parallel {
+        match bond.propagation(side) {
+            // `O_0^1 = 1` accepts either orientation and does not change it.
+            Propagation::Identity => {}
+            // `O_1^1 = 1/2 + 2 S_j^z S_k^z` needs a parallel pair, while the
+            // singlet operator `O_1^0 = 1/2 - 2 S_j^z S_k^z` needs an
+            // antiparallel one (Baweja Eqs. 21, 22 and Fig. 4).
+            Propagation::Diagonal => {
+                let allowed = match bond.outcome {
+                    BondOutcome::Singlet => !parallel,
+                    BondOutcome::Triplet => parallel,
+                };
+                if !allowed {
                     return false;
                 }
             }
-            MeasurementOperator::Exchange => {
+            // `O_2^s = S_j^+ S_k^- + S_j^- S_k^+` needs an antiparallel pair.
+            Propagation::Swap => {
                 if parallel {
                     return false;
                 }
