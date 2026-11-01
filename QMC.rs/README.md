@@ -550,6 +550,36 @@ sign-problematic in any site-local basis and remain out of scope. There is
 no Carlo adapter for this post-measurement solver; it is a library API used
 through tests. The implementation does not fake the sign problem.
 
+### Weak measurements
+
+`WeakMeasurementHeisenberg` replaces the projective bond projectors by the
+finite-strength Kraus operators of Baweja et al. Sec. III B (Eqs. 27-32):
+
+```text
+W^0 = N (P^0 + y P^1),   W^1 = N (y P^0 + P^1),
+y = exp(-mu/2),         N = 1/sqrt(1 + y^2)
+```
+
+The expansion of each Kraus operator in the paper's `O_0/O_1/O_2` basis is
+exactly three terms per bond, so the same two-copy operator string is used
+at any `mu`; no variable-length measurement string is needed. The kernel
+adds a state-preserving local vertex resample and reuses the deterministic
+loop flip for `O_1 <-> O_2`.
+
+Validated on a four-site chain: `mu=0` reproduces the unmeasured thermal ED;
+`mu -> infinity` reproduces the projective singlet ED and the committed
+projective sampler; finite `mu=0.5,2` matches the explicit Kraus-operator ED
+for `<S^z S^z>`, `<S_0.S_1>` and the parallel fraction; the triplet class at
+`mu=2` matches ED on a four-site ring; POVM completeness holds to `1e-12`;
+average sign is exactly `+1`, loop acceptance `>0.99`, and the same seed is
+bitwise reproducible.
+
+Limitations: uniform `mu` and a single measured bond class; no Carlo.rs
+adapter. The singlet `energy()` estimator has a pre-existing order-
+distribution bias (F6-W7; `mu=0` and triplets are unbiased), so use the
+correlation observables rather than `energy()` for singlet weak
+measurements.
+
 ## Gutzwiller VMC for the half-filled Hubbard model
 
 `qmc_rs::lattice::gutzwiller` samples the projected state
@@ -1081,6 +1111,31 @@ not measured yet, the cached `stabilize=true` arithmetic is not bitwise
 identical to the reference, and a 4x4 `beta=4` run needs a smaller rebuild
 interval (the measured drift is pre-existing and identical on both paths).
 
+### Determinant-free FFT prototype
+
+`qmc_rs::fermion::fft` is a research prototype of the Kong et al. (2025)
+determinant-free route: particle worldlines are sampled jointly with the
+Hirsch fields, and the single-particle transfer kernel is applied in
+momentum space as a convolution. It provides a Fourier kernel, FFBS block
+sampling with exact backward conditionals, closed-form Gibbs field updates,
+and a determinant-free cycle-expansion sector weight. The existing
+`HubbardModel`/DQMC objects are reused read-only as anchors.
+
+Validated: the momentum kernel matches `HubbardModel::slice_matrix` to
+`<1e-11` on 4/8-site rings and a 4x4 torus; the FFT path sum matches the
+committed DQMC propagator to `<1e-9`; the noninteracting `n_k`, density and
+energy match the Fermi sums to `<1e-9`; FFBS agrees with brute-force
+enumeration within `0.02`. The half-filled sector weight is real and
+positive, but the worldline cycle sign efficiency is only `7e-3..5e-2`.
+
+Limitations: the **coupled interacting sampler is not validated** — the
+plane-wave kernel is complex, the momentum-marginal proposal samples the
+modulus, and the measured average phase is `~0.08`; antisymmetrisation is
+the factorial cycle sum, not a production permutation sampler; no
+interaction-energy/double-occupancy estimator; 4x4 timing is ignored. This
+is a foundation for F3-W1, not a replacement for DQMC, and no `O(N log N)`
+total-sampler claim is made.
+
 ### Lattice CT-INT
 
 `qmc_rs::fermion::CtintHubbard` is the interaction-expansion sibling for the
@@ -1206,9 +1261,18 @@ used by the tests. The solver is validated against that solution for a
 driven/damped/dephased trajectory and against the closed-form ground state
 for pure decay; same-seed runs are bitwise reproducible.
 
-Scope note: this is the stochastic-wave-function route to a steady state, not
-the Keldysh continuous-time QMC of Erpenbeck–Gull–Cohen (2023); the latter
-and post-measurement QMC remain roadmap items.
+Scope note: this is the stochastic-wave-function route to a steady state.
+`qmc_rs::steady::inchworm` adds a deterministic Keldysh Dyson/Hartree
+skeleton for the single-orbital Anderson model: it formulates the steady
+state directly in the time-difference representation, resums the exact
+one-loop hybridisation self-energy through the Keldysh Dyson equation, adds
+the static Hartree vertex, and tracks the fixed-point residual. It is
+benchmark-exact for the noninteracting resonant level and its finite-band
+Dyson checks, but the NCA/OCA restricted propagators and the full inchworm
+`F_inch` self-consistency (Hubbard bands, Kondo regime) are **not**
+implemented; there is no Monte Carlo or Carlo adapter. The full
+steady-state inchworm, the Kondo regime, and the non-diagonal
+post-measurement roadmap remain open.
 
 ## Variational family (L0–L3)
 
