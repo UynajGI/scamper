@@ -47,13 +47,35 @@ impl StabilizedProduct {
 
     /// Left-multiply the accumulated product by `matrix`.
     pub fn push(&mut self, matrix: &DMatrix<f64>) -> Result<(), MatrixError> {
+        self.check(matrix)?;
+        let current = matrix * (&self.q * &self.r);
+        self.absorb(current)
+    }
+
+    /// Right-multiply the accumulated product by `matrix`.
+    ///
+    /// This is the time-ordered direction of a suffix product
+    /// `B_{L-1} .. B_l`: extending it downwards adds factors on the right, so
+    /// the interval checkpoints of a DQMC slice chain need `push_right`,
+    /// whereas `push` builds the prefix product `B_{l-1} .. B_0`.
+    pub fn push_right(&mut self, matrix: &DMatrix<f64>) -> Result<(), MatrixError> {
+        self.check(matrix)?;
+        let current = (&self.q * &self.r) * matrix;
+        self.absorb(current)
+    }
+
+    fn check(&self, matrix: &DMatrix<f64>) -> Result<(), MatrixError> {
         if matrix.nrows() != self.size || matrix.ncols() != self.size {
             return Err(MatrixError::DimensionMismatch {
                 expected: self.size * self.size,
                 actual: matrix.nrows() * matrix.ncols(),
             });
         }
-        let current = matrix * (&self.q * &self.r);
+        Ok(())
+    }
+
+    /// Re-orthogonalize `current` and record its determinant.
+    fn absorb(&mut self, current: DMatrix<f64>) -> Result<(), MatrixError> {
         let decomposition = current.qr();
         let q = decomposition.q();
         let r = decomposition.r();
@@ -163,6 +185,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn right_push_tracks_the_product() {
+        let factors = [
+            rotation(0.3),
+            DMatrix::from_row_slice(2, 2, &[2.0, 0.5, 0.0, 1.5]),
+            rotation(-0.9),
+        ];
+        let mut product = StabilizedProduct::new(2, 2).expect("product");
+        let mut exact = DMatrix::<f64>::identity(2, 2);
+        for factor in &factors {
+            product.push_right(factor).expect("push");
+            exact = &exact * factor;
+        }
+        let (sign, log_abs) = product.sign_and_log_abs_determinant();
+        let determinant = exact.determinant();
+        assert_eq!(sign, determinant.signum());
+        assert!((log_abs - determinant.abs().ln()).abs() < 1e-12);
+        let recovered = product.product();
+        for row in 0..2 {
+            for column in 0..2 {
+                assert!(
+                    (recovered[(row, column)] - exact[(row, column)]).abs() < 1e-12,
+                    "entry ({row},{column}): {} vs {}",
+                    recovered[(row, column)],
+                    exact[(row, column)]
+                );
+            }
+        }
+        assert_eq!(product.steps(), 3);
+        // `push` and `push_right` commute with the matrix order they build.
+        let mut left = StabilizedProduct::new(2, 2).expect("product");
+        let mut right = StabilizedProduct::new(2, 2).expect("product");
+        for factor in &factors {
+            left.push(factor).expect("push");
+        }
+        for factor in factors.iter().rev() {
+            right.push_right(factor).expect("push");
+        }
+        assert!((left.product() - right.product()).amax() < 1e-12);
     }
 
     #[test]

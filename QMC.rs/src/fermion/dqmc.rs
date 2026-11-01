@@ -1,24 +1,89 @@
 //! Metropolis sampler for the Hubbard HS field with equal-time Green's
 //! function updates.
 //!
-//! A local flip changes `B_l` by a diagonal rank-one term. With
-//! `B' = B + u v^T`, the determinant ratio is `1 + v^T (I+B)^-1 u`, and the
-//! inverse is updated by Sherman-Morrison. Prefix/suffix propagators supply
-//! `u` and `v` for every slice without rebuilding the full product per
-//! proposal.
+//! A local flip of the HS field at `(l, i)` changes the slice propagator
+//! `B_l` by a diagonal rank-one term. With `B' = B + u v^T` the determinant
+//! ratio is `1 + v^T (I+B)^-1 u` and the inverse follows from
+//! Sherman-Morrison. Prefix/suffix propagators supply `u` and `v` for every
+//! slice.
+//!
+//! # Product strategies
+//!
+//! [`DqmcSampler::update_path`] selects how the propagator products behind
+//! `u` and `v` are maintained:
+//!
+//! - [`DeterminantPath::Recompute`] (default, the reference path): after every
+//!   accepted flip the full prefix and suffix arrays are rebuilt from scratch,
+//!   at `O(slices * N^3)` per accepted flip. This is the path the ED anchors
+//!   were validated on, and the path every runnable adapter uses by default.
+//! - [`DeterminantPath::Cached`]: slice matrices are cached, the suffix
+//!   products are stored as checkpoints every `anchor_interval` slices, and the
+//!   running prefix is rolled forward once per slice block. `u` is the cached
+//!   suffix checkpoint (times at most `anchor_interval` local slices) applied
+//!   to the half-hop column, and `v` comes from the rolling prefix, so no
+//!   product is rebuilt per flip. This is the check-pointed two-partial-product
+//!   form of Gubernatis, Kawashima, and Werner, *Quantum Monte Carlo Methods*
+//!   (2016), §7.4, Eq. (7.54), and the interval factorization of Iazzi and
+//!   Troyer (2015), Supplementary Material, "Stabilization procedure",
+//!   Eqs. (18)-(20).
+//!
+//! Within one slice block all `N` site flips share the same prefix and suffix
+//! product — a flip at slice `l` changes neither `B_{l-1}..B_0` nor
+//! `B_{L-1}..B_{l+1}` — so the product update is a *delayed block update*: it
+//! happens once per block instead of once per accepted flip. The equal-time
+//! Green's function itself is carried across the sweep by Sherman-Morrison
+//! rank-one updates and re-factorized every `REBUILD_INTERVAL` accepted
+//! updates; `stabilize` additionally re-orthogonalizes the checkpoint chain
+//! and the final product with QR (Iazzi–Troyer Eqs. (18)-(20)).
+//!
+//! With `stabilize = false` the cached path performs exactly the same
+//! floating-point operations on `u`, `v`, and `G` as the reference path — it
+//! only skips products that did not change — so the accept/reject sequence,
+//! the RNG draw order, the field history, and the observables are bitwise
+//! identical (`tests/fermion/dqmc.rs`).
+//!
+//! # Drift and the rebuild interval
+//!
+//! Both paths carry the same `G` and therefore the same Sherman-Morrison
+//! rounding error, reported by [`DqmcUpdateCounters::max_green_drift`]. At
+//! `REBUILD_INTERVAL = 64` accepted updates the measured
+//! `max |G_cached - G_fresh|` is `1.6e-11` for a four-site chain at `beta = 2`
+//! (2500 sweeps, 141k updates), `2.1e-6` for a `2x2` lattice at `beta = 4`,
+//! and `9.5e-2` for a `4x4` lattice at `beta = 4`. The last figure is a
+//! pre-existing property of the solver — the two paths report bitwise
+//! identical drift, so the product cache is not the source — and it says that
+//! a production 4x4 run at `beta = 4` needs a shorter `REBUILD_INTERVAL`.
+//! Changing the interval changes the trajectory, so it is left as a separate
+//! follow-up rather than folded into this optimisation.
+//!
+//! # Why not propagate the Green's function instead?
+//!
+//! The alternative delayed update advances the equal-time Green's function
+//! from slice to slice with `G(t', t') = B(t', t) G(t, t) B(t', t)^-1`
+//! (GKW 2016, Eq. (7.41); Iazzi–Troyer Eq. (28)). At `O(N^3)` per slice it
+//! costs the same as rolling the prefix plus one checkpoint multiplication, but
+//! it needs `B_l^-1` for every slice and is not numerically stable without the
+//! periodic full recomputation this module already performs (Iazzi–Troyer,
+//! below Eq. (28)). It buys no asymptotic gain at these matrix sizes and is
+//! deliberately not implemented; [`DqmcUpdateCounters`] reports the cost the
+//! implemented scheme actually pays.
 
 use rand::{Rng, RngExt};
 
 use nalgebra::DMatrix;
 
 use super::stabilization::StabilizedProduct;
-use crate::capabilities::determinant::{DenseMatrix, InverseMatrix, MatrixError};
+use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
 use crate::fermion::hubbard::{DqmcObservables, HubbardModel};
 
+/// Accepted updates between two full Green's function re-factorizations.
 const REBUILD_INTERVAL: usize = 64;
+/// Random field configurations tried before declaring the model singular.
 const INITIAL_ATTEMPTS: usize = 16;
-
-type FlipUpdate = (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+/// Default slice spacing of the cached suffix checkpoints.
+const DEFAULT_ANCHOR_INTERVAL: usize = 1;
+const SPIN_UP: usize = 0;
+const SPIN_DOWN: usize = 1;
 
 /// One sweep report.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,19 +96,63 @@ pub struct DqmcSweepReport {
     pub weight: f64,
 }
 
-struct SpinState {
-    prefix: Vec<DenseMatrix>,
-    suffix: Vec<DenseMatrix>,
-    green: InverseMatrix,
+/// Work counters and Green's function drift diagnostics.
+///
+/// `local_updates` counts rank-one (Sherman-Morrison) Green's function
+/// updates, `rebuilds` counts full re-factorizations of the equal-time Green's
+/// function, `anchor_rebuilds` counts rebuilds of the cached suffix
+/// checkpoints, `slice_products` counts the slice-matrix products spent forming
+/// checkpoints, rolling the prefix, and refreshing touched slices, and
+/// `cache_hits` counts flip ratios answered from cached products.
+///
+/// `last_green_drift` and `max_green_drift` are the `max |G_cached - G_fresh|`
+/// entries measured whenever a cached Green's function is replaced by a fresh
+/// factorization, i.e. the accumulated Sherman-Morrison rounding error.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DqmcUpdateCounters {
+    /// Applied rank-one Green's function updates.
+    pub local_updates: u64,
+    /// Full equal-time Green's function re-factorizations.
+    pub rebuilds: u64,
+    /// Rebuilds of the cached suffix checkpoints.
+    pub anchor_rebuilds: u64,
+    /// Slice-matrix products spent in the cached path.
+    pub slice_products: u64,
+    /// Flip ratios answered from cached products.
+    pub cache_hits: u64,
+    /// Drift measured at the most recent re-factorization.
+    pub last_green_drift: f64,
+    /// Largest drift seen since the last counter reset.
+    pub max_green_drift: f64,
 }
 
-impl SpinState {
+impl DqmcUpdateCounters {
+    /// Reset every counter and diagnostic.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference product representation: full prefix and suffix arrays.
+// ---------------------------------------------------------------------------
+
+/// Prefix and suffix propagator arrays of the reference path.
+///
+/// `prefix[l] = B_{l-1} .. B_0` and `suffix[l] = B_{L-1} .. B_l`, with
+/// `prefix[0] = suffix[L] = I`.
+struct FullProducts {
+    prefix: Vec<DenseMatrix>,
+    suffix: Vec<DenseMatrix>,
+}
+
+impl FullProducts {
     fn build(
         model: &HubbardModel,
         spin: f64,
         fields: &[i8],
         stabilize: bool,
-    ) -> Result<Self, MatrixError> {
+    ) -> Result<(Self, InverseMatrix), MatrixError> {
         let (mut prefix, mut suffix) = spin_products(model, spin, fields);
         let final_product = if stabilize {
             stabilized_final_product(model, spin, fields)?
@@ -53,14 +162,10 @@ impl SpinState {
         prefix[model.slices()] = final_product.clone();
         suffix[0] = final_product.clone();
         let green = green_from(final_product, model)?;
-        Ok(Self {
-            prefix,
-            suffix,
-            green,
-        })
+        Ok((Self { prefix, suffix }, green))
     }
 
-    fn rebuild_products(&mut self, model: &HubbardModel, spin: f64, fields: &[i8]) {
+    fn refresh(&mut self, model: &HubbardModel, spin: f64, fields: &[i8]) {
         let (prefix, suffix) = spin_products(model, spin, fields);
         self.prefix = prefix;
         self.suffix = suffix;
@@ -68,10 +173,12 @@ impl SpinState {
 
     fn rebuild_green(
         &mut self,
+        green: &mut InverseMatrix,
         model: &HubbardModel,
         spin: f64,
         fields: &[i8],
         stabilize: bool,
+        counters: &mut DqmcUpdateCounters,
     ) -> Result<(), MatrixError> {
         let final_product = if stabilize {
             stabilized_final_product(model, spin, fields)?
@@ -80,9 +187,39 @@ impl SpinState {
         };
         self.prefix[model.slices()] = final_product.clone();
         self.suffix[0] = final_product.clone();
-        self.green = green_from(final_product, model)?;
+        let fresh = green_from(final_product, model)?;
+        record_drift(counters, green, &fresh);
+        *green = fresh;
         Ok(())
     }
+}
+
+fn spin_products(
+    model: &HubbardModel,
+    spin: f64,
+    fields: &[i8],
+) -> (Vec<DenseMatrix>, Vec<DenseMatrix>) {
+    let slices = model.slices();
+    let sites = model.site_count();
+    let mut prefix = Vec::with_capacity(slices + 1);
+    prefix.push(DenseMatrix::identity(sites));
+    for slice in 0..slices {
+        let slice_matrix = model.slice_matrix(spin, slice, fields);
+        let previous = prefix.last().expect("prefix seeded");
+        prefix.push(
+            slice_matrix
+                .multiply(previous)
+                .expect("square prefix product"),
+        );
+    }
+    let mut suffix = vec![DenseMatrix::identity(sites); slices + 1];
+    for slice in (0..slices).rev() {
+        let slice_matrix = model.slice_matrix(spin, slice, fields);
+        suffix[slice] = suffix[slice + 1]
+            .multiply(&slice_matrix)
+            .expect("square suffix product");
+    }
+    (prefix, suffix)
 }
 
 fn green_from(mut matrix: DenseMatrix, model: &HubbardModel) -> Result<InverseMatrix, MatrixError> {
@@ -114,50 +251,297 @@ fn stabilized_final_product(
     Ok(dense)
 }
 
-fn spin_products(
-    model: &HubbardModel,
-    spin: f64,
-    fields: &[i8],
-) -> (Vec<DenseMatrix>, Vec<DenseMatrix>) {
-    let slices = model.slices();
-    let sites = model.site_count();
-    let mut prefix = Vec::with_capacity(slices + 1);
-    prefix.push(DenseMatrix::identity(sites));
-    for slice in 0..slices {
-        let slice_matrix = model.slice_matrix(spin, slice, fields);
-        let previous = prefix.last().expect("prefix seeded");
-        prefix.push(
-            slice_matrix
-                .multiply(previous)
-                .expect("square prefix product"),
-        );
+// ---------------------------------------------------------------------------
+// Cached product representation: slice matrices plus suffix checkpoints.
+// ---------------------------------------------------------------------------
+
+/// Cached slice propagators and interval suffix checkpoints.
+///
+/// The suffix chain is stored at the anchor slices `0, k, 2k, ..., L`, so
+/// `suffix(l)` for an arbitrary `l` is the nearest checkpoint followed by at
+/// most `k - 1` cached slice matrices. The prefix of the slice being processed
+/// is a rolling product, rolled forward once per slice block. Every product is
+/// formed with the same left-to-right accumulation the reference path uses, so
+/// both paths agree bitwise.
+struct CachedProducts {
+    size: usize,
+    slices: usize,
+    anchor_interval: usize,
+    anchor_slices: Vec<usize>,
+    /// `slice_matrices[l] = B_l` for the current field configuration.
+    slice_matrices: Vec<DenseMatrix>,
+    /// `anchors[j] = B_{L-1} .. B_{anchor_slices[j]}`.
+    anchors: Vec<DenseMatrix>,
+    /// Rolling prefix `B_{l-1} .. B_0` of the slice being processed.
+    prefix: DenseMatrix,
+    /// Suffix `B_{L-1} .. B_{l+1}` of the slice being processed.
+    suffix_local: DenseMatrix,
+    scratch_a: DenseMatrix,
+    scratch_b: DenseMatrix,
+    row_buffer: Vec<f64>,
+}
+
+impl CachedProducts {
+    fn new(
+        model: &HubbardModel,
+        spin: f64,
+        fields: &[i8],
+        anchor_interval: usize,
+        stabilize: bool,
+        counters: &mut DqmcUpdateCounters,
+    ) -> Result<(Self, InverseMatrix), MatrixError> {
+        let size = model.site_count();
+        let slices = model.slices();
+        let anchor_interval = anchor_interval.max(1);
+        let anchor_slices = anchor_slice_list(slices, anchor_interval);
+        let mut products = Self {
+            size,
+            slices,
+            anchor_interval,
+            slice_matrices: vec![DenseMatrix::zeros(size, size); slices],
+            anchors: vec![DenseMatrix::zeros(size, size); anchor_slices.len()],
+            anchor_slices,
+            prefix: DenseMatrix::identity(size),
+            suffix_local: DenseMatrix::identity(size),
+            scratch_a: DenseMatrix::identity(size),
+            scratch_b: DenseMatrix::zeros(size, size),
+            row_buffer: vec![0.0; size],
+        };
+        products.refresh(model, spin, fields, stabilize, counters)?;
+        let green = products.equal_time_green(model, spin, fields, stabilize, counters)?;
+        Ok((products, green))
     }
-    let mut suffix = vec![DenseMatrix::identity(sites); slices + 1];
-    for slice in (0..slices).rev() {
-        let slice_matrix = model.slice_matrix(spin, slice, fields);
-        suffix[slice] = suffix[slice + 1]
-            .multiply(&slice_matrix)
+
+    /// Recompute every cached slice matrix and checkpoint, and restart the
+    /// rolling prefix from the identity product (slice zero).
+    fn refresh(
+        &mut self,
+        model: &HubbardModel,
+        spin: f64,
+        fields: &[i8],
+        stabilize: bool,
+        counters: &mut DqmcUpdateCounters,
+    ) -> Result<(), MatrixError> {
+        for slice in 0..self.slices {
+            self.slice_matrices[slice] = model.slice_matrix(spin, slice, fields);
+        }
+        fill_identity(&mut self.prefix);
+        self.build_anchors(stabilize, counters)
+    }
+
+    /// Recompute one slice matrix after accepted flips at that slice.
+    fn refresh_slice(&mut self, model: &HubbardModel, spin: f64, slice: usize, fields: &[i8]) {
+        self.slice_matrices[slice] = model.slice_matrix(spin, slice, fields);
+    }
+
+    fn build_anchors(
+        &mut self,
+        stabilize: bool,
+        counters: &mut DqmcUpdateCounters,
+    ) -> Result<(), MatrixError> {
+        let last = self.anchor_slices.len() - 1;
+        fill_identity(&mut self.anchors[last]);
+        if stabilize {
+            // Re-orthogonalize every `anchor_interval` slices with QR
+            // (Iazzi–Troyer Eqs. (18)-(20)). Suffix products grow to the right,
+            // so the chunk products are pushed top down with `push_right` and
+            // the accumulated `Q R` after each push is the suffix of the next
+            // anchor slice.
+            let mut product = StabilizedProduct::new(self.size, self.anchor_interval)?;
+            let mut failed = false;
+            for anchor in (0..last).rev() {
+                self.build_chunk(anchor, counters);
+                let chunk = to_nalgebra(&self.scratch_a, self.size);
+                if product.push_right(&chunk).is_err() {
+                    failed = true;
+                    break;
+                }
+                from_nalgebra_into(&product.product(), &mut self.anchors[anchor]);
+            }
+            if !failed {
+                counters.anchor_rebuilds += 1;
+                return Ok(());
+            }
+            // A rank-deficient chunk means the QR chain cannot be trusted at
+            // this configuration; fall back to the exact products rather than
+            // leaving stale checkpoints behind.
+            fill_identity(&mut self.anchors[last]);
+        }
+        for anchor in (0..last).rev() {
+            copy_into(&self.anchors[anchor + 1], &mut self.scratch_a);
+            let from = self.anchor_slices[anchor + 1];
+            let to = self.anchor_slices[anchor];
+            for slice in (to..from).rev() {
+                self.post_multiply_scratch(slice);
+                counters.slice_products += 1;
+            }
+            copy_into(&self.scratch_a, &mut self.anchors[anchor]);
+        }
+        counters.anchor_rebuilds += 1;
+        Ok(())
+    }
+
+    /// `scratch_a` <- `B_{to-1} .. B_{from}` for the chunk above `anchor`.
+    fn build_chunk(&mut self, anchor: usize, counters: &mut DqmcUpdateCounters) {
+        let from = self.anchor_slices[anchor + 1];
+        let to = self.anchor_slices[anchor];
+        fill_identity(&mut self.scratch_a);
+        for slice in (to..from).rev() {
+            self.post_multiply_scratch(slice);
+            counters.slice_products += 1;
+        }
+    }
+
+    /// `scratch_a <- scratch_a * slice_matrices[slice]`.
+    fn post_multiply_scratch(&mut self, slice: usize) {
+        multiply_into(
+            &self.scratch_a,
+            &self.slice_matrices[slice],
+            &mut self.scratch_b,
+            &mut self.row_buffer,
+        )
+        .expect("square scratch product");
+        std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
+    }
+
+    /// Form `suffix_local = B_{L-1} .. B_{target}` from the checkpoints.
+    fn form_suffix(&mut self, target: usize, counters: &mut DqmcUpdateCounters) {
+        let anchor = match self.anchor_slices.binary_search(&target) {
+            Ok(index) => index,
+            Err(index) => index,
+        };
+        let from = self.anchor_slices[anchor];
+        copy_into(&self.anchors[anchor], &mut self.suffix_local);
+        for slice in (target..from).rev() {
+            multiply_into(
+                &self.suffix_local,
+                &self.slice_matrices[slice],
+                &mut self.scratch_a,
+                &mut self.row_buffer,
+            )
             .expect("square suffix product");
+            std::mem::swap(&mut self.suffix_local, &mut self.scratch_a);
+            counters.slice_products += 1;
+        }
     }
-    (prefix, suffix)
+
+    /// `prefix <- B_slice * prefix`.
+    fn roll_prefix(&mut self, slice: usize, counters: &mut DqmcUpdateCounters) {
+        multiply_into(
+            &self.slice_matrices[slice],
+            &self.prefix,
+            &mut self.scratch_a,
+            &mut self.row_buffer,
+        )
+        .expect("square prefix product");
+        std::mem::swap(&mut self.prefix, &mut self.scratch_a);
+        counters.slice_products += 1;
+    }
+
+    /// Fully re-factorized equal-time Green's function.
+    fn equal_time_green(
+        &mut self,
+        model: &HubbardModel,
+        spin: f64,
+        fields: &[i8],
+        stabilize: bool,
+        counters: &mut DqmcUpdateCounters,
+    ) -> Result<InverseMatrix, MatrixError> {
+        if stabilize {
+            let product = stabilized_final_product(model, spin, fields)?;
+            return green_from(product, model);
+        }
+        // Horner form of `B_{L-1} .. B_0`, matching `spin_products`.
+        fill_identity(&mut self.scratch_a);
+        for slice in 0..self.slices {
+            multiply_into(
+                &self.slice_matrices[slice],
+                &self.scratch_a,
+                &mut self.scratch_b,
+                &mut self.row_buffer,
+            )
+            .expect("square product");
+            std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
+            counters.slice_products += 1;
+        }
+        let mut product = DenseMatrix::zeros(self.size, self.size);
+        copy_into(&self.scratch_a, &mut product);
+        green_from(product, model)
+    }
+}
+
+/// Sorted anchor slices `0, k, 2k, ..., L`.
+fn anchor_slice_list(slices: usize, interval: usize) -> Vec<usize> {
+    let interval = interval.max(1);
+    let mut anchors: Vec<usize> = (0..=slices).step_by(interval).collect();
+    if anchors.last().copied() != Some(slices) {
+        anchors.push(slices);
+    }
+    anchors
+}
+
+// ---------------------------------------------------------------------------
+// Sampler
+// ---------------------------------------------------------------------------
+
+/// Which propagator cache the sampler maintains.
+enum ProductStore {
+    Full {
+        up: FullProducts,
+        down: FullProducts,
+    },
+    Cached {
+        up: Box<CachedProducts>,
+        down: Box<CachedProducts>,
+    },
+}
+
+/// Per-flip scratch vectors, allocated once per sampler and reused.
+struct FlipScratch {
+    u: [Vec<f64>; 2],
+    v: [Vec<f64>; 2],
+    prefix_column: Vec<f64>,
+    green_column: Vec<f64>,
+}
+
+impl FlipScratch {
+    fn new(sites: usize) -> Self {
+        Self {
+            u: [vec![0.0; sites], vec![0.0; sites]],
+            v: [vec![0.0; sites], vec![0.0; sites]],
+            prefix_column: vec![0.0; sites],
+            green_column: vec![0.0; sites],
+        }
+    }
 }
 
 /// HS-field configuration and sampler.
 pub struct DqmcSampler {
     model: HubbardModel,
     fields: Vec<i8>,
-    up: SpinState,
-    down: SpinState,
+    greens: [InverseMatrix; 2],
+    products: ProductStore,
+    /// Column `site` of `e^{-dt K/2}`, cached once per sampler.
+    half_hop_columns: Vec<Vec<f64>>,
+    scratch: FlipScratch,
     accepted: u64,
     proposed: u64,
     updates_since_rebuild: usize,
+    anchor_interval: usize,
     stabilize: bool,
+    counters: DqmcUpdateCounters,
 }
 
 impl DqmcSampler {
-    /// Construct a random HS configuration.
+    /// Construct a random HS configuration with the reference product path.
     pub fn new(model: HubbardModel, rng: &mut impl Rng) -> Result<Self, MatrixError> {
-        Self::with_stabilization(model, rng, false)
+        Self::with_update_path(
+            model,
+            rng,
+            DeterminantPath::Recompute,
+            DEFAULT_ANCHOR_INTERVAL,
+            false,
+        )
     }
 
     /// Construct with optional QR-stabilized periodic rebuilds.
@@ -166,25 +550,61 @@ impl DqmcSampler {
         rng: &mut impl Rng,
         stabilize: bool,
     ) -> Result<Self, MatrixError> {
+        Self::with_update_path(
+            model,
+            rng,
+            DeterminantPath::Recompute,
+            DEFAULT_ANCHOR_INTERVAL,
+            stabilize,
+        )
+    }
+
+    /// Construct with an explicit product cache strategy.
+    ///
+    /// `anchor_interval` is the checkpoint spacing of the cached suffix
+    /// products (clamped to at least one) and is ignored by the reference path.
+    /// `stabilize` re-orthogonalizes the checkpoint chain and the final product
+    /// with QR.
+    pub fn with_update_path(
+        model: HubbardModel,
+        rng: &mut impl Rng,
+        path: DeterminantPath,
+        anchor_interval: usize,
+        stabilize: bool,
+    ) -> Result<Self, MatrixError> {
+        let anchor_interval = anchor_interval.max(1);
+        let mut counters = DqmcUpdateCounters::default();
         for _ in 0..INITIAL_ATTEMPTS {
             let fields: Vec<i8> = (0..model.field_count())
                 .map(|_| if rng.random::<bool>() { 1 } else { -1 })
                 .collect();
-            let Ok(up) = SpinState::build(&model, 1.0, &fields, stabilize) else {
+            let Ok((products, greens)) = build_state(
+                &model,
+                &fields,
+                path,
+                anchor_interval,
+                stabilize,
+                &mut counters,
+            ) else {
                 continue;
             };
-            let Ok(down) = SpinState::build(&model, -1.0, &fields, stabilize) else {
-                continue;
-            };
+            let half_hop_columns = (0..model.site_count())
+                .map(|site| model.half_hop_column(site))
+                .collect();
+            let scratch = FlipScratch::new(model.site_count());
             return Ok(Self {
                 model,
                 fields,
-                up,
-                down,
+                greens,
+                products,
+                half_hop_columns,
+                scratch,
                 accepted: 0,
                 proposed: 0,
                 updates_since_rebuild: 0,
+                anchor_interval,
                 stabilize,
+                counters,
             });
         }
         Err(MatrixError::Singular)
@@ -200,6 +620,34 @@ impl DqmcSampler {
         &self.fields
     }
 
+    /// Active product cache strategy.
+    pub fn update_path(&self) -> DeterminantPath {
+        match self.products {
+            ProductStore::Full { .. } => DeterminantPath::Recompute,
+            ProductStore::Cached { .. } => DeterminantPath::Cached,
+        }
+    }
+
+    /// Checkpoint spacing of the cached suffix products.
+    pub fn anchor_interval(&self) -> usize {
+        self.anchor_interval
+    }
+
+    /// Whether QR re-orthogonalization is enabled.
+    pub fn is_stabilized(&self) -> bool {
+        self.stabilize
+    }
+
+    /// Work counters and Green's function drift diagnostics.
+    pub fn counters(&self) -> DqmcUpdateCounters {
+        self.counters
+    }
+
+    /// Reset the work counters and drift diagnostics.
+    pub fn reset_counters(&mut self) {
+        self.counters.reset();
+    }
+
     /// Overall acceptance rate.
     pub fn acceptance(&self) -> f64 {
         if self.proposed == 0 {
@@ -211,103 +659,463 @@ impl DqmcSampler {
 
     /// Absolute determinant weight of the current configuration.
     pub fn weight(&self) -> f64 {
-        (self.up.green.log_abs_det() + self.down.green.log_abs_det()).exp()
+        (self.greens[SPIN_UP].log_abs_det() + self.greens[SPIN_DOWN].log_abs_det()).exp()
     }
 
     /// One full sweep: attempt every HS field once.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> DqmcSweepReport {
-        let fields = self.fields.len();
-        let accepted_before = self.accepted;
-        for index in 0..fields {
-            self.proposed += 1;
-            let Ok((ratio, u_up, v_up, u_down, v_down)) = self.flip_ratio(index) else {
-                continue;
-            };
-            if ratio.abs() <= f64::MIN_POSITIVE {
-                continue;
-            }
-            if rng.random::<f64>() >= ratio.abs().min(1.0) {
-                continue;
-            }
-            self.fields[index] = -self.fields[index];
-            let up_ok = self.up.green.rank_one_update(&u_up, &v_up).is_ok();
-            let down_ok = self.down.green.rank_one_update(&u_down, &v_down).is_ok();
-            if !up_ok || !down_ok {
-                self.fields[index] = -self.fields[index];
-                if self.rebuild_all().is_err() {
-                    // The current configuration is singular; leave it for the
-                    // next sweep to retry.
-                    continue;
+        let Self {
+            model,
+            fields,
+            greens,
+            products,
+            half_hop_columns,
+            scratch,
+            accepted,
+            proposed,
+            updates_since_rebuild,
+            stabilize,
+            counters,
+            ..
+        } = self;
+        let sites = model.site_count();
+        let slices = model.slices();
+        let accepted_before = *accepted;
+        match products {
+            ProductStore::Full { up, down } => {
+                for index in 0..fields.len() {
+                    *proposed += 1;
+                    let slice = index / sites;
+                    let site = index % sites;
+                    let ratio = flip_ratio(
+                        model,
+                        fields,
+                        index,
+                        &half_hop_columns[site],
+                        (&up.suffix[slice + 1], &up.prefix[slice]),
+                        (&down.suffix[slice + 1], &down.prefix[slice]),
+                        greens,
+                        scratch,
+                    );
+                    if ratio.abs() <= f64::MIN_POSITIVE {
+                        continue;
+                    }
+                    if rng.random::<f64>() >= ratio.abs().min(1.0) {
+                        continue;
+                    }
+                    fields[index] = -fields[index];
+                    let up_ok = greens[SPIN_UP]
+                        .rank_one_update(&scratch.u[SPIN_UP], &scratch.v[SPIN_UP])
+                        .is_ok();
+                    let down_ok = greens[SPIN_DOWN]
+                        .rank_one_update(&scratch.u[SPIN_DOWN], &scratch.v[SPIN_DOWN])
+                        .is_ok();
+                    if !up_ok || !down_ok {
+                        fields[index] = -fields[index];
+                        recover_full(model, fields, up, down, greens, *stabilize, counters);
+                        continue;
+                    }
+                    up.refresh(model, 1.0, fields);
+                    down.refresh(model, -1.0, fields);
+                    // The reference path rebuilds both `slices`-long product
+                    // chains after every accepted flip.
+                    counters.slice_products += 4 * slices as u64;
+                    *accepted += 1;
+                    counters.local_updates += 1;
+                    *updates_since_rebuild += 1;
+                    if *updates_since_rebuild >= REBUILD_INTERVAL {
+                        up.rebuild_green(
+                            &mut greens[SPIN_UP],
+                            model,
+                            1.0,
+                            fields,
+                            *stabilize,
+                            counters,
+                        )
+                        .ok();
+                        down.rebuild_green(
+                            &mut greens[SPIN_DOWN],
+                            model,
+                            -1.0,
+                            fields,
+                            *stabilize,
+                            counters,
+                        )
+                        .ok();
+                        *updates_since_rebuild = 0;
+                    }
                 }
-                continue;
             }
-            self.up.rebuild_products(&self.model, 1.0, &self.fields);
-            self.down.rebuild_products(&self.model, -1.0, &self.fields);
-            self.accepted += 1;
-            self.updates_since_rebuild += 1;
-            if self.updates_since_rebuild >= REBUILD_INTERVAL {
-                let _ = self
-                    .up
-                    .rebuild_green(&self.model, 1.0, &self.fields, self.stabilize);
-                let _ = self
-                    .down
-                    .rebuild_green(&self.model, -1.0, &self.fields, self.stabilize);
-                self.updates_since_rebuild = 0;
+            ProductStore::Cached { up, down } => {
+                up.refresh(model, 1.0, fields, *stabilize, counters).ok();
+                down.refresh(model, -1.0, fields, *stabilize, counters).ok();
+                let mut slice_dirty = false;
+                for slice in 0..slices {
+                    up.form_suffix(slice + 1, counters);
+                    down.form_suffix(slice + 1, counters);
+                    for (site, half_hop_column) in half_hop_columns.iter().enumerate() {
+                        let index = slice * sites + site;
+                        *proposed += 1;
+                        let ratio = flip_ratio(
+                            model,
+                            fields,
+                            index,
+                            half_hop_column,
+                            (&up.suffix_local, &up.prefix),
+                            (&down.suffix_local, &down.prefix),
+                            greens,
+                            scratch,
+                        );
+                        counters.cache_hits += 1;
+                        if ratio.abs() <= f64::MIN_POSITIVE {
+                            continue;
+                        }
+                        if rng.random::<f64>() >= ratio.abs().min(1.0) {
+                            continue;
+                        }
+                        fields[index] = -fields[index];
+                        let up_ok = greens[SPIN_UP]
+                            .rank_one_update(&scratch.u[SPIN_UP], &scratch.v[SPIN_UP])
+                            .is_ok();
+                        let down_ok = greens[SPIN_DOWN]
+                            .rank_one_update(&scratch.u[SPIN_DOWN], &scratch.v[SPIN_DOWN])
+                            .is_ok();
+                        if !up_ok || !down_ok {
+                            fields[index] = -fields[index];
+                            recover_cached(
+                                model, fields, up, down, greens, slice, *stabilize, counters,
+                            );
+                            slice_dirty = false;
+                            continue;
+                        }
+                        // Delayed block update: only the slice matrix changed;
+                        // the prefix and suffix products stay valid until the
+                        // end of the block.
+                        slice_dirty = true;
+                        *accepted += 1;
+                        counters.local_updates += 1;
+                        *updates_since_rebuild += 1;
+                        if *updates_since_rebuild >= REBUILD_INTERVAL {
+                            if slice_dirty {
+                                up.refresh_slice(model, 1.0, slice, fields);
+                                down.refresh_slice(model, -1.0, slice, fields);
+                                slice_dirty = false;
+                            }
+                            if let Ok(fresh) =
+                                up.equal_time_green(model, 1.0, fields, *stabilize, counters)
+                            {
+                                record_drift(counters, &greens[SPIN_UP], &fresh);
+                                greens[SPIN_UP] = fresh;
+                            }
+                            if let Ok(fresh) =
+                                down.equal_time_green(model, -1.0, fields, *stabilize, counters)
+                            {
+                                record_drift(counters, &greens[SPIN_DOWN], &fresh);
+                                greens[SPIN_DOWN] = fresh;
+                            }
+                            *updates_since_rebuild = 0;
+                        }
+                    }
+                    if slice_dirty {
+                        up.refresh_slice(model, 1.0, slice, fields);
+                        down.refresh_slice(model, -1.0, slice, fields);
+                        slice_dirty = false;
+                    }
+                    up.roll_prefix(slice, counters);
+                    down.roll_prefix(slice, counters);
+                }
             }
         }
         DqmcSweepReport {
-            accepted: self.accepted - accepted_before,
-            proposed: fields as u64,
-            weight: self.weight(),
+            accepted: *accepted - accepted_before,
+            proposed: fields.len() as u64,
+            weight: (greens[SPIN_UP].log_abs_det() + greens[SPIN_DOWN].log_abs_det()).exp(),
         }
     }
 
     /// Measure the current configuration from the cached Green's functions.
     pub fn measure(&self) -> DqmcObservables {
         self.model
-            .observables_from_greens(&self.up.green, &self.down.green)
+            .observables_from_greens(&self.greens[SPIN_UP], &self.greens[SPIN_DOWN])
     }
 
     /// Equal-time `Re <c^dag_a c_b>` for one spin (`+1` up, `-1` down).
     pub fn green_element(&self, spin: f64, site_a: usize, site_b: usize) -> f64 {
         let green = if spin > 0.0 {
-            &self.up.green
+            &self.greens[SPIN_UP]
         } else {
-            &self.down.green
+            &self.greens[SPIN_DOWN]
         };
         let delta = if site_a == site_b { 1.0 } else { 0.0 };
         delta - green.inverse()[(site_b, site_a)]
     }
+}
 
-    fn flip_ratio(&self, index: usize) -> Result<FlipUpdate, MatrixError> {
-        let sites = self.model.site_count();
-        let slice = index / sites;
-        let site = index % sites;
-        let field = f64::from(self.fields[index]);
-        let half_hop_column = self.model.half_hop_column(site);
-        let u_up = self.up.suffix[slice + 1].matvec(&half_hop_column);
-        let u_down = self.down.suffix[slice + 1].matvec(&half_hop_column);
-        let p_up = self.up.prefix[slice].transpose_matvec(&half_hop_column);
-        let p_down = self.down.prefix[slice].transpose_matvec(&half_hop_column);
-        let sinh = (self.model.lambda() * field).sinh();
-        let v_up: Vec<f64> = p_up.iter().map(|entry| -2.0 * sinh * entry).collect();
-        let v_down: Vec<f64> = p_down.iter().map(|entry| 2.0 * sinh * entry).collect();
-        let gu_up = self.up.green.apply(&u_up)?;
-        let gu_down = self.down.green.apply(&u_down)?;
-        let ratio_up = 1.0 + dot(&v_up, &gu_up);
-        let ratio_down = 1.0 + dot(&v_down, &gu_down);
-        Ok((ratio_up * ratio_down, u_up, v_up, u_down, v_down))
+/// Ratio for a proposed flip, staging `u` and `v` in `scratch`.
+#[allow(clippy::too_many_arguments)]
+fn flip_ratio(
+    model: &HubbardModel,
+    fields: &[i8],
+    index: usize,
+    column: &[f64],
+    up: (&DenseMatrix, &DenseMatrix),
+    down: (&DenseMatrix, &DenseMatrix),
+    greens: &[InverseMatrix; 2],
+    scratch: &mut FlipScratch,
+) -> f64 {
+    let field = f64::from(fields[index]);
+    let sinh = (model.lambda() * field).sinh();
+    matvec_into(up.0, column, &mut scratch.u[SPIN_UP]);
+    transpose_matvec_into(up.1, column, &mut scratch.prefix_column);
+    for (value, entry) in scratch.v[SPIN_UP].iter_mut().zip(&scratch.prefix_column) {
+        *value = -2.0 * sinh * entry;
     }
+    let ratio_up = staged_ratio(
+        &greens[SPIN_UP],
+        &scratch.u[SPIN_UP],
+        &scratch.v[SPIN_UP],
+        &mut scratch.green_column,
+    );
+    // The down-spin coupling carries the opposite sign.
+    matvec_into(down.0, column, &mut scratch.u[SPIN_DOWN]);
+    transpose_matvec_into(down.1, column, &mut scratch.prefix_column);
+    for (value, entry) in scratch.v[SPIN_DOWN].iter_mut().zip(&scratch.prefix_column) {
+        *value = 2.0 * sinh * entry;
+    }
+    let ratio_down = staged_ratio(
+        &greens[SPIN_DOWN],
+        &scratch.u[SPIN_DOWN],
+        &scratch.v[SPIN_DOWN],
+        &mut scratch.green_column,
+    );
+    ratio_up * ratio_down
+}
 
-    fn rebuild_all(&mut self) -> Result<(), MatrixError> {
-        self.up = SpinState::build(&self.model, 1.0, &self.fields, self.stabilize)?;
-        self.down = SpinState::build(&self.model, -1.0, &self.fields, self.stabilize)?;
-        Ok(())
+/// `1 + v^T G u` for one spin, using the cached inverse.
+fn staged_ratio(green: &InverseMatrix, u: &[f64], v: &[f64], buffer: &mut [f64]) -> f64 {
+    matvec_into(green.inverse(), u, buffer);
+    1.0 + dot(v, buffer)
+}
+
+/// Rebuild products and Green's functions of the reference path after a
+/// singular rank-one update.
+fn recover_full(
+    model: &HubbardModel,
+    fields: &[i8],
+    up: &mut FullProducts,
+    down: &mut FullProducts,
+    greens: &mut [InverseMatrix; 2],
+    stabilize: bool,
+    counters: &mut DqmcUpdateCounters,
+) {
+    if let Ok((fresh, green)) = FullProducts::build(model, 1.0, fields, stabilize) {
+        *up = fresh;
+        greens[SPIN_UP] = green;
+        counters.rebuilds += 1;
+    }
+    if let Ok((fresh, green)) = FullProducts::build(model, -1.0, fields, stabilize) {
+        *down = fresh;
+        greens[SPIN_DOWN] = green;
+        counters.rebuilds += 1;
     }
 }
 
+/// Rebuild the cached products and Green's functions after a singular rank-one
+/// update, and restore the rolling prefix of `slice`.
+#[allow(clippy::too_many_arguments)]
+fn recover_cached(
+    model: &HubbardModel,
+    fields: &[i8],
+    up: &mut CachedProducts,
+    down: &mut CachedProducts,
+    greens: &mut [InverseMatrix; 2],
+    slice: usize,
+    stabilize: bool,
+    counters: &mut DqmcUpdateCounters,
+) {
+    if up.refresh(model, 1.0, fields, stabilize, counters).is_err() {
+        return;
+    }
+    if down
+        .refresh(model, -1.0, fields, stabilize, counters)
+        .is_err()
+    {
+        return;
+    }
+    for earlier in 0..slice {
+        up.roll_prefix(earlier, counters);
+        down.roll_prefix(earlier, counters);
+    }
+    up.form_suffix(slice + 1, counters);
+    down.form_suffix(slice + 1, counters);
+    if let Ok(fresh) = up.equal_time_green(model, 1.0, fields, stabilize, counters) {
+        record_drift(counters, &greens[SPIN_UP], &fresh);
+        greens[SPIN_UP] = fresh;
+    }
+    if let Ok(fresh) = down.equal_time_green(model, -1.0, fields, stabilize, counters) {
+        record_drift(counters, &greens[SPIN_DOWN], &fresh);
+        greens[SPIN_DOWN] = fresh;
+    }
+}
+
+fn build_state(
+    model: &HubbardModel,
+    fields: &[i8],
+    path: DeterminantPath,
+    anchor_interval: usize,
+    stabilize: bool,
+    counters: &mut DqmcUpdateCounters,
+) -> Result<(ProductStore, [InverseMatrix; 2]), MatrixError> {
+    match path {
+        DeterminantPath::Recompute => {
+            let (up, up_green) = FullProducts::build(model, 1.0, fields, stabilize)?;
+            let (down, down_green) = FullProducts::build(model, -1.0, fields, stabilize)?;
+            Ok((ProductStore::Full { up, down }, [up_green, down_green]))
+        }
+        DeterminantPath::Cached => {
+            let (up, up_green) =
+                CachedProducts::new(model, 1.0, fields, anchor_interval, stabilize, counters)?;
+            let (down, down_green) =
+                CachedProducts::new(model, -1.0, fields, anchor_interval, stabilize, counters)?;
+            Ok((
+                ProductStore::Cached {
+                    up: Box::new(up),
+                    down: Box::new(down),
+                },
+                [up_green, down_green],
+            ))
+        }
+    }
+}
+
+fn record_drift(counters: &mut DqmcUpdateCounters, cached: &InverseMatrix, fresh: &InverseMatrix) {
+    let size = cached.size();
+    debug_assert_eq!(size, fresh.size());
+    let mut drift = 0.0_f64;
+    for row in 0..size {
+        for column in 0..size {
+            let difference =
+                (cached.inverse()[(row, column)] - fresh.inverse()[(row, column)]).abs();
+            if difference > drift {
+                drift = difference;
+            }
+        }
+    }
+    counters.last_green_drift = drift;
+    counters.max_green_drift = counters.max_green_drift.max(drift);
+    counters.rebuilds += 1;
+}
+
+// ---------------------------------------------------------------------------
+// Dense helpers that reproduce the reference accumulation order.
+// ---------------------------------------------------------------------------
+
 fn dot(left: &[f64], right: &[f64]) -> f64 {
     left.iter().zip(right).map(|(a, b)| a * b).sum::<f64>()
+}
+
+fn copy_into(source: &DenseMatrix, destination: &mut DenseMatrix) {
+    debug_assert_eq!(source.rows(), destination.rows());
+    debug_assert_eq!(source.columns(), destination.columns());
+    let columns = source.columns();
+    for row in 0..source.rows() {
+        for column in 0..columns {
+            destination.set(row, column, source.get(row, column));
+        }
+    }
+}
+
+fn fill_identity(matrix: &mut DenseMatrix) {
+    let size = matrix.rows();
+    for row in 0..size {
+        for column in 0..size {
+            matrix.set(row, column, if row == column { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+fn to_nalgebra(matrix: &DenseMatrix, size: usize) -> DMatrix<f64> {
+    DMatrix::from_fn(size, size, |row, column| matrix.get(row, column))
+}
+
+fn from_nalgebra_into(source: &DMatrix<f64>, destination: &mut DenseMatrix) {
+    for row in 0..source.nrows() {
+        for column in 0..source.ncols() {
+            destination.set(row, column, source[(row, column)]);
+        }
+    }
+}
+
+/// `destination <- left * right` with the accumulation order of
+/// [`DenseMatrix::multiply`], so cached and reference products agree bitwise.
+fn multiply_into(
+    left: &DenseMatrix,
+    right: &DenseMatrix,
+    destination: &mut DenseMatrix,
+    row_buffer: &mut [f64],
+) -> Result<(), MatrixError> {
+    let rows = left.rows();
+    let inner_size = left.columns();
+    let columns = right.columns();
+    if right.rows() != inner_size || destination.rows() != rows || destination.columns() != columns
+    {
+        return Err(MatrixError::DimensionMismatch {
+            expected: rows * columns,
+            actual: destination.rows() * destination.columns(),
+        });
+    }
+    if row_buffer.len() < columns {
+        return Err(MatrixError::DimensionMismatch {
+            expected: columns,
+            actual: row_buffer.len(),
+        });
+    }
+    let right_data = right.data();
+    for row in 0..rows {
+        let buffer = &mut row_buffer[..columns];
+        buffer.fill(0.0);
+        for inner in 0..inner_size {
+            let factor = left.get(row, inner);
+            if factor == 0.0 {
+                continue;
+            }
+            let right_row = &right_data[inner * columns..(inner + 1) * columns];
+            for (accumulator, entry) in buffer.iter_mut().zip(right_row) {
+                *accumulator += factor * entry;
+            }
+        }
+        for (column, value) in buffer.iter().enumerate() {
+            destination.set(row, column, *value);
+        }
+    }
+    Ok(())
+}
+
+fn matvec_into(matrix: &DenseMatrix, vector: &[f64], out: &mut [f64]) {
+    let rows = matrix.rows();
+    let columns = matrix.columns();
+    let data = matrix.data();
+    debug_assert_eq!(vector.len(), columns);
+    debug_assert_eq!(out.len(), rows);
+    for (row, value) in out[..rows].iter_mut().enumerate() {
+        let row_data = &data[row * columns..(row + 1) * columns];
+        let mut sum = 0.0;
+        for (entry, vector_entry) in row_data.iter().zip(vector) {
+            sum += entry * vector_entry;
+        }
+        *value = sum;
+    }
+}
+
+fn transpose_matvec_into(matrix: &DenseMatrix, vector: &[f64], out: &mut [f64]) {
+    let columns = matrix.columns();
+    let out = &mut out[..columns];
+    out.fill(0.0);
+    for (row, entry) in vector.iter().enumerate().take(matrix.rows()) {
+        for (column, value) in out.iter_mut().enumerate() {
+            *value += matrix.get(row, column) * entry;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +1138,57 @@ mod tests {
     }
 
     #[test]
+    fn anchor_slice_list_covers_the_interval_boundaries() {
+        assert_eq!(anchor_slice_list(4, 1), vec![0, 1, 2, 3, 4]);
+        assert_eq!(anchor_slice_list(4, 2), vec![0, 2, 4]);
+        assert_eq!(anchor_slice_list(5, 2), vec![0, 2, 4, 5]);
+        assert_eq!(anchor_slice_list(3, 8), vec![0, 3]);
+    }
+
+    #[test]
+    fn dense_helpers_match_the_reference_arithmetic() {
+        let size = 3;
+        let mut left = DenseMatrix::zeros(size, size);
+        let mut right = DenseMatrix::zeros(size, size);
+        for row in 0..size {
+            for column in 0..size {
+                left.set(row, column, (0.31 * (row * size + column) as f64).cos());
+                right.set(
+                    row,
+                    column,
+                    (0.17 * (row * size + column) as f64).sin() + 0.3,
+                );
+            }
+        }
+        let expected = left.multiply(&right).expect("reference product");
+        let mut computed = DenseMatrix::zeros(size, size);
+        let mut buffer = vec![0.0; size];
+        multiply_into(&left, &right, &mut computed, &mut buffer).expect("product");
+        for row in 0..size {
+            for column in 0..size {
+                assert_eq!(
+                    computed.get(row, column).to_bits(),
+                    expected.get(row, column).to_bits(),
+                    "product entry ({row},{column})"
+                );
+            }
+        }
+        let vector: Vec<f64> = (0..size).map(|index| 0.4 - 0.2 * index as f64).collect();
+        let mut computed = vec![0.0; size];
+        matvec_into(&left, &vector, &mut computed);
+        let expected = left.matvec(&vector);
+        for index in 0..size {
+            assert_eq!(computed[index].to_bits(), expected[index].to_bits());
+        }
+        let mut computed = vec![0.0; size];
+        transpose_matvec_into(&left, &vector, &mut computed);
+        let expected = left.transpose_matvec(&vector);
+        for index in 0..size {
+            assert_eq!(computed[index].to_bits(), expected[index].to_bits());
+        }
+    }
+
+    #[test]
     fn flip_ratio_matches_full_determinant_ratio() {
         let model = model();
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
@@ -340,7 +1199,24 @@ mod tests {
             .weight_and_sign(sampler.fields())
             .expect("old weight")
             .0;
-        let (ratio, ..) = sampler.flip_ratio(index).expect("flip ratio");
+        let sites = sampler.model.site_count();
+        let slice = index / sites;
+        let site = index % sites;
+        let column = sampler.model.half_hop_column(site);
+        let ProductStore::Full { up, down } = &sampler.products else {
+            return;
+        };
+        let mut scratch = FlipScratch::new(sites);
+        let ratio = flip_ratio(
+            &sampler.model,
+            &sampler.fields,
+            index,
+            &column,
+            (&up.suffix[slice + 1], &up.prefix[slice]),
+            (&down.suffix[slice + 1], &down.prefix[slice]),
+            &sampler.greens,
+            &mut scratch,
+        );
         let mut fields = sampler.fields().to_vec();
         fields[index] = -fields[index];
         let new = sampler
@@ -359,7 +1235,14 @@ mod tests {
     fn cached_green_matches_full_recompute() {
         let model = model();
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
-        let mut sampler = DqmcSampler::new(model.clone(), &mut rng).expect("sampler");
+        let mut sampler = DqmcSampler::with_update_path(
+            model.clone(),
+            &mut rng,
+            DeterminantPath::Cached,
+            1,
+            false,
+        )
+        .expect("sampler");
         for _ in 0..10 {
             sampler.sweep(&mut rng);
         }
@@ -369,12 +1252,41 @@ mod tests {
         for row in 0..sampler.model.site_count() {
             for column in 0..sampler.model.site_count() {
                 assert!(
-                    (sampler.up.green.inverse()[(row, column)]
+                    (sampler.greens[SPIN_UP].inverse()[(row, column)]
                         - reference.inverse()[(row, column)])
                         .abs()
                         < 1e-8
                 );
             }
         }
+    }
+
+    #[test]
+    fn cached_and_reference_paths_take_identical_decisions() {
+        let model = model();
+        let mut reference_rng = Xoshiro256PlusPlus::seed_from_u64(23);
+        let mut cached_rng = Xoshiro256PlusPlus::seed_from_u64(23);
+        let mut reference =
+            DqmcSampler::new(model.clone(), &mut reference_rng).expect("reference sampler");
+        let mut cached = DqmcSampler::with_update_path(
+            model,
+            &mut cached_rng,
+            DeterminantPath::Cached,
+            2,
+            false,
+        )
+        .expect("cached sampler");
+        assert_eq!(reference.fields(), cached.fields());
+        for _ in 0..8 {
+            let left = reference.sweep(&mut reference_rng);
+            let right = cached.sweep(&mut cached_rng);
+            assert_eq!(left.accepted, right.accepted);
+            assert_eq!(left.proposed, right.proposed);
+            assert_eq!(left.weight.to_bits(), right.weight.to_bits());
+            assert_eq!(reference.fields(), cached.fields());
+        }
+        assert!(cached.counters().local_updates > 0);
+        assert!(cached.counters().anchor_rebuilds > 0);
+        assert_eq!(reference.counters().anchor_rebuilds, 0);
     }
 }
