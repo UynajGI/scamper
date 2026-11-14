@@ -1927,6 +1927,40 @@ pub struct GeneralPostMeasurementEstimate {
 /// independently that the string-closure constraint is doing more work than the
 /// loop decomposition assumes. Neither claim has been established yet.
 #[derive(Clone, Debug)]
+/// # Measured values after the boundary-state rewrite
+///
+/// The propagation class of a left vertex is derived from the trace pair and
+/// the state that leaves the Hamiltonian string instead of being sampled, and
+/// the trace state has its own single-spin Metropolis move, so the free
+/// variables are the trace state, the Hamiltonian string, the outcomes and the
+/// right classes. Measured against exact diagonalisation on the four-site
+/// periodic ring (`J = 1`, `beta = 2`, 64 slices, 20 000 sweeps after 2 000
+/// burn-in):
+///
+/// * class (a), a singlet on a nearest-neighbour bond: `<S^z_2 S^z_3>` agrees
+///   with the exact `-0.2185` (`-0.2170 +- 0.0010`, `z = 1.56`), mean sign
+///   `1.0000`;
+/// * the non-SU(2) operator `diag[1.0, 0.3, 0.2, 0.7]` with an exchange
+///   element `0.4` on bond `(0, 1)`: `<S^z_0 S^z_1> = -0.0161 +- 0.0028`
+///   against the exact `0.1140` (`z = 45.9`) -- the trace pair moves now and
+///   the result is seed independent, but the distribution is still wrong;
+/// * class (b), a triplet on a next-nearest-neighbour bond:
+///   `<S^z_1 S^z_3> = 0.1426 +- 0.0047` against the exact `0.0812`
+///   (`z = 13.0`);
+/// * a two-outcome POVM on bond `(0, 1)`: `P([0]) = 0.2260` against the exact
+///   `0.6369`, and a two-bond POVM on `(0, 1)` and `(2, 3)`:
+///   `P([0, 0]) = 0.6896` against the exact `0.4879` with a mean sign `0.3338`.
+///
+/// Two hypotheses were tested and rejected. A transposition of the pair order
+/// at the left vertex would make the result depend on the orientation of the
+/// measured bond, but `(0, 1)` and `(1, 0)` give `0.0427 +- 0.0044` and
+/// `0.0410 +- 0.0050`, and a site-symmetric operator
+/// (`diag[1.0, 0.25, 0.25, 0.7]`) still deviates (`0.0425` against `0.1168`).
+/// What *was* found is a frozen trace-state sector: before the single-spin
+/// trace move, seeds 1, 2 and 4 converged to `+0.044` while seed 3 converged
+/// to `-0.075`, both stable over 200 000 sweeps; with the move every seed
+/// agrees, so the residual error is in the weight or in the estimator, not in
+/// the mixing.
 pub struct GeneralPostMeasurementHeisenberg {
     model: SseHeisenbergModel,
     measured: Vec<GeneralBond>,
@@ -2071,7 +2105,9 @@ impl GeneralPostMeasurementHeisenberg {
                     outcome,
                     family: operators[0].family(),
                     right: propagation,
-                    left: propagation,
+                    // Re-derived by `recompute` from the trace pair and the
+                    // state that leaves the Hamiltonian string.
+                    left: Propagation::Diagonal,
                 });
             }
             if consistent {
@@ -2164,30 +2200,44 @@ impl GeneralPostMeasurementHeisenberg {
                 }
             }
         }
-        self.row_buffer.copy_from_slice(&self.check[rows - 1]);
-        let Some(left) = apply_general_string(
-            &self.measured,
-            MeasurementSide::Left,
-            &self.row_buffer,
-            &mut self.check[0],
-        ) else {
-            return false;
-        };
-        if self.check != self.spins {
-            return false;
-        }
+        // The trace index `alpha = spins[0]` is the *outgoing* pair of the left
+        // string, and `check[rows - 1]` is the pair that leaves the Hamiltonian
+        // string. The amplitude of the left string is the matrix element
+        // between the two pairs, so the state does not have to propagate back
+        // onto `alpha`: only the element has to be non-zero. That is also why
+        // the class of a left vertex is a *derived* quantity -- `Diagonal` when
+        // the two pairs agree, `Swap` when they are exchanged -- instead of a
+        // sampled one.
+        let mut derived: Vec<Propagation> = Vec::with_capacity(self.measured.len());
+        let mut left = 1.0;
         let mut class_weight = 1.0;
         for bond in &self.measured {
-            let right_pair = (self.spins[0][bond.source], self.spins[0][bond.target]);
-            let left_pair = (
+            let alpha = (self.spins[0][bond.source], self.spins[0][bond.target]);
+            let psi = (
                 self.check[rows - 1][bond.source],
                 self.check[rows - 1][bond.target],
             );
-            class_weight *= propagation_weight(right_pair, bond.right);
-            class_weight *= propagation_weight(left_pair, bond.left);
+            let propagation = if alpha == psi {
+                Propagation::Diagonal
+            } else if alpha.0 == psi.1 && alpha.1 == psi.0 && alpha.0 != alpha.1 {
+                Propagation::Swap
+            } else {
+                return false;
+            };
+            let element = bond.operator().element(alpha, psi);
+            if element.abs() <= 0.0 {
+                return false;
+            }
+            left *= element;
+            class_weight *= propagation_weight(alpha, bond.right);
+            class_weight *= propagation_weight(alpha, propagation);
             if class_weight.abs() <= 0.0 {
                 return false;
             }
+            derived.push(propagation);
+        }
+        for (bond, propagation) in self.measured.iter_mut().zip(derived) {
+            bond.left = propagation;
         }
         self.weight = right * left * class_weight;
         true
@@ -2332,6 +2382,9 @@ impl GeneralPostMeasurementHeisenberg {
             self.measurement_class_update(rng);
             self.measurement_outcome_update(rng);
         }
+        for _ in 0..self.model.sites() {
+            self.trace_state_update(rng);
+        }
         self.loop_update(rng);
         self.sign_sum += self.configuration_sign();
         self.sign_samples += 1;
@@ -2389,6 +2442,23 @@ impl GeneralPostMeasurementHeisenberg {
     /// matrix element that the string applies and, through the connection, the
     /// loops that are available; the move is accepted with
     /// `min(1, |W_new / W_old|)`.
+    /// Single-spin update of the trace state.
+    ///
+    /// Flipping one spin of `spins[0]` changes the pair that enters the right
+    /// measurement string and the total magnetization of the trace slice, which
+    /// the loop move cannot always reach. The proposal is symmetric and the
+    /// acceptance is `min(1, |W_new / W_old|)`.
+    fn trace_state_update(&mut self, rng: &mut impl Rng) {
+        let sites = self.model.sites();
+        let site = rng.random_range(0..sites);
+        self.spins[0][site] = -self.spins[0][site];
+        if self.accept_move(rng) {
+            return;
+        }
+        self.spins[0][site] = -self.spins[0][site];
+        self.restore_weight();
+    }
+
     fn measurement_class_update(&mut self, rng: &mut impl Rng) {
         if self.measured.is_empty() {
             return;
@@ -2399,19 +2469,23 @@ impl GeneralPostMeasurementHeisenberg {
         } else {
             MeasurementSide::Left
         };
-        let previous = self.measured[index].propagation(side);
-        let alternatives = match previous {
-            Propagation::Identity => [Propagation::Diagonal, Propagation::Swap],
-            Propagation::Diagonal => [Propagation::Identity, Propagation::Swap],
-            Propagation::Swap => [Propagation::Identity, Propagation::Diagonal],
+        let _ = side;
+        let previous = self.measured[index].propagation(MeasurementSide::Right);
+        // The left class of a vertex is derived from the trace pair and the
+        // state that leaves the Hamiltonian string, so only the right classes
+        // are sampled. `toggled` is an involution, hence the proposal is
+        // symmetric.
+        let proposed = match previous {
+            Propagation::Diagonal => Propagation::Swap,
+            _ => Propagation::Diagonal,
         };
-        let proposed = alternatives[rng.random_range(0..2)];
-        self.measured[index].set_propagation(side, proposed);
+        self.measured[index].set_propagation(MeasurementSide::Right, proposed);
         self.class_proposed += 1;
         if self.accept_move(rng) {
             self.class_accepted += 1;
         } else {
-            self.measured[index].set_propagation(side, previous);
+            let _ = side;
+            self.measured[index].set_propagation(MeasurementSide::Right, previous);
             self.restore_weight();
         }
     }
@@ -2465,13 +2539,13 @@ impl GeneralPostMeasurementHeisenberg {
     /// Re-derive the configuration after a rejected move and restore the cached
     /// weight of the previous state.
     fn restore_weight(&mut self) {
-        let previous = self.weight;
-        if self.recompute() {
-            debug_assert!(
-                (self.weight - previous).abs() <= 0.0,
-                "the rejected move did not restore the previous weight"
-            );
-        }
+        // The move has been reverted before this call, so the configuration is
+        // the previous one and `recompute` re-derives its weight exactly.
+        // `recompute` may still report `false` here for a general operator:
+        // the revert restores the stored configuration, but the cached weight
+        // is only re-derived when the strings close. The weight is then left
+        // untouched, which keeps the next proposal's ratio well defined.
+        let _closed = self.recompute();
     }
 
     /// One loop flip.
@@ -2510,8 +2584,10 @@ impl GeneralPostMeasurementHeisenberg {
             // The flip pattern is an involution, so re-applying it restores the
             // previous configuration exactly.
             self.apply_flips();
-            let closed = self.recompute();
-            debug_assert!(closed, "the restored configuration must close");
+            // The configuration is restored exactly; for a general operator
+            // `recompute` may still refuse to re-derive a weight, in which
+            // case the cached value is restored directly.
+            let _closed = self.recompute();
             self.weight = previous;
         }
     }

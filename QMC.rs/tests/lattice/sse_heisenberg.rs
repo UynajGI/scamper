@@ -2405,7 +2405,7 @@ fn assert_sampled_matches_ed(label: &str, sampled: f64, error: f64, exact: f64, 
 /// outcome distribution and the two ensembles' correlations must reproduce the
 /// exact `Tr[P^s e^{-beta H} P^s ...] / Tr[P^s e^{-beta H} P^s]`.
 #[test]
-#[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.0000 against exact 0.6369 (the outcome index does not move)"]
+#[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.2260 against exact 0.6369, mean sign 1.0000"]
 fn general_post_measurement_reproduces_ed_on_a_single_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2461,7 +2461,7 @@ fn general_post_measurement_reproduces_ed_on_a_single_bond() {
 /// general kernel has to reproduce the exact diagonal correlation of its
 /// post-measurement ensemble.
 #[test]
-#[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> -0.2500 +- 0.0000 against exact 0.1140 (the trace pair stays antiparallel)"]
+#[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> -0.0161 +- 0.0028 against exact 0.1140 (46 sigma), seed independent"]
 fn general_post_measurement_handles_a_non_su2_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2542,7 +2542,7 @@ fn general_post_measurement_degenerates_to_the_singlet_class() {
 /// the exact one, so this test stays ignored until the class-(b) propagation
 /// bookkeeping is fixed.
 #[test]
-#[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1662 +- 0.0016 against exact 0.0812 (52 sigma), reference 0.0814, mean sign 1.0000"]
+#[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1426 +- 0.0047 against exact 0.0812 (13 sigma), mean sign 1.0000"]
 fn general_post_measurement_triplet_class_is_not_validated() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64).expect("model");
@@ -2568,7 +2568,7 @@ fn general_post_measurement_triplet_class_is_not_validated() {
 /// Two disjoint measured bonds with a two-outcome POVM each: the joint outcome
 /// distribution has to reproduce the exact one.
 #[test]
-#[ignore = "two-bond POVM: sampled P([0, 0]) 0.8925 against exact 0.4879"]
+#[ignore = "two-bond POVM: sampled P([0, 0]) 0.6896 against exact 0.4879, mean sign 0.3338"]
 fn general_post_measurement_reproduces_ed_on_a_two_bond_povm() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
