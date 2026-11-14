@@ -1,0 +1,1 @@
+../../.agents/agents/qmc-rs-engineer.md
