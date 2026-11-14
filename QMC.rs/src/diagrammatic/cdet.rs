@@ -32,10 +32,12 @@
 //! `(1 + M) 2^M`-dimensional (`80` states for `M = 4`), which is what the
 //! exact-diagonalization cross-check in the test suite exploits.
 //!
-//! The bath ring is diagonalized in the one-particle sector,
-//! `h_c = -t_c A` with `A` the ring adjacency, giving eigenvalues
-//! `eps_k` and real modes `phi_k(i)`. The values used here are the exact
-//! ring values (`2 pi k / M` momenta), not a fit.
+//! The one-body Hamiltonians are diagonalized in the one-particle sector,
+//! `h_c = -t_c A - mu` for the built-in ring (`A` the ring adjacency), giving
+//! eigenvalues `xi_k = eps_k - mu` and real modes `phi_k(i)`. The ring values
+//! used by [`PolaronModel::new`] are the exact `2 pi k / M` momenta, not a fit;
+//! [`PolaronModel::from_matrices`] diagonalizes whatever one-body matrices the
+//! caller supplies (see "Custom models" below).
 //!
 //! # Diagrams
 //!
@@ -158,6 +160,34 @@
 //! the routine refuses to start above [`MAX_CONFIGURATIONS`] instead of
 //! hanging.
 //!
+//! # Custom models
+//!
+//! [`PolaronModel::from_matrices`] takes the two one-body Hamiltonians
+//! directly, so the model is not tied to the ring:
+//!
+//! * `bath_one_body` is the `M x M` real-symmetric bath Hamiltonian `h^c_ij`
+//!   in the level basis -- any hopping pattern, any on-site energies, and the
+//!   chemical potential `-mu` already on its diagonal. Its eigenvalues are the
+//!   bath levels `xi_k`, and its eigenvectors give the site amplitudes
+//!   `phi_k(i)`; that is all the expansion needs.
+//! * `impurity_one_body` is the same object for the impurity band, and it must
+//!   have the same dimension: the impurity and the bath live on the *same*
+//!   level set, and the interaction `U n^d_i n^c_i` couples them pointwise on
+//!   that set.
+//! * `interaction` (`U`, either sign) and `beta` stay scalar.
+//!
+//! The legacy constructor [`PolaronModel::new`] is the ring special case: it
+//! builds `-t_c A - mu` for the bath and `-t_d A + eps_d` for the impurity on
+//! the ring adjacency `A`, then delegates to `from_matrices`, so both paths
+//! evaluate the same expansion.
+//!
+//! Supported by the matrix path: any finite, real-symmetric (to `1e-12`
+//! relative) one-body matrices, any dimension `M >= 1`, and either sign of
+//! `U`. Not supported: more than one impurity; an interacting bath (`det`
+//! needs a genuine one-body propagator); a coupling that is not pointwise on
+//! the level set (a finite-range `V_ij n^d_i n^c_j` needs a different
+//! expansion); and thermal (Matsubara) quantities only.
+//!
 //! # Known limitations
 //!
 //! * One impurity only; the closed impurity loop is a constant, so no
@@ -172,13 +202,16 @@
 //! * `U`-expansion: the series is asymptotic. The deterministic evaluator
 //!   truncates at [`MAX_SERIES_ORDER`]; the sampler's order is capped by
 //!   `max_order` and by the sign problem, which grows with `U beta`.
-//! * The ring needs `sites >= 3` for a genuine two-directional hopping;
-//!   `sites <= 2` is treated as an isolated set of levels (no bonds).
+//! * The ring constructor needs `sites >= 3` for a genuine two-directional
+//!   hopping; `sites <= 2` is treated as an isolated set of levels (no bonds).
+//!   [`PolaronModel::from_matrices`] has no such restriction.
 //! * Thermal (Matsubara) quantities only: no real-frequency continuation
 //!   (see [`crate::analysis`] for that step in other families).
 
-use nalgebra::{DMatrix, SymmetricEigen};
+use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
+
+use crate::capabilities::FreeFermionBasis;
 
 use super::DiagrammaticError;
 
@@ -212,19 +245,25 @@ impl Vertex {
     }
 }
 
-/// A single-impurity Fermi polaron on a finite ring.
+/// A single-impurity Fermi polaron on a finite set of levels.
+///
+/// The bath and the impurity are free fermions with arbitrary real-symmetric
+/// one-body Hamiltonians over the same level set, coupled pointwise by the
+/// contact interaction `U`. The ring is the built-in special case.
 ///
 /// See the [module documentation](self) for the Hamiltonian, the diagrammatic
-/// definition and the normalization.
+/// definition, the normalization, and the "Custom models" section.
 #[derive(Debug, Clone)]
 pub struct PolaronModel {
     sites: usize,
     beta: f64,
-    bath_hopping: f64,
-    impurity_hopping: f64,
-    impurity_offset: f64,
     interaction: f64,
-    chemical_potential: f64,
+    bath_one_body: DMatrix<f64>,
+    impurity_one_body: DMatrix<f64>,
+    bath_hopping: Option<f64>,
+    impurity_hopping: Option<f64>,
+    impurity_offset: Option<f64>,
+    chemical_potential: Option<f64>,
     bath_energies: Vec<f64>,
     bath_modes: Vec<Vec<f64>>,
     impurity_energies: Vec<f64>,
@@ -236,7 +275,12 @@ pub struct PolaronModel {
 }
 
 impl PolaronModel {
-    /// Build a model.
+    /// Build the ring model from its parameterization.
+    ///
+    /// This is the ring special case of [`PolaronModel::from_matrices`]: the
+    /// bath one-body matrix is `-t_c A - mu` and the impurity one-body matrix
+    /// is `-t_d A + eps_d`, with `A` the ring adjacency (`sites` bonds for
+    /// `sites >= 3`, none below).
     ///
     /// * `sites` -- number of levels (ring sites), `>= 1`;
     /// * `bath_hopping` -- `t_c >= 0`, nearest-neighbour bath hopping;
@@ -291,16 +335,79 @@ impl PolaronModel {
                 "hopping amplitudes are magnitudes; use mu or eps_d for signs".to_string(),
             ));
         }
-        let (bath_energies, bath_modes) = one_particle_spectrum(sites, bath_hopping);
-        let (impurity_energies, impurity_modes) = one_particle_spectrum(sites, impurity_hopping);
-        let impurity_energies: Vec<f64> = impurity_energies
-            .iter()
-            .map(|energy| energy + impurity_offset)
-            .collect();
+        let bath_one_body = ring_one_body(sites, bath_hopping, -chemical_potential);
+        let impurity_one_body = ring_one_body(sites, impurity_hopping, impurity_offset);
+        let mut model = Self::from_matrices(bath_one_body, impurity_one_body, interaction, beta)?;
+        model.bath_hopping = Some(bath_hopping);
+        model.impurity_hopping = Some(impurity_hopping);
+        model.impurity_offset = Some(impurity_offset);
+        model.chemical_potential = Some(chemical_potential);
+        Ok(model)
+    }
+
+    /// Build the model from the two one-body Hamiltonian matrices.
+    ///
+    /// * `bath_one_body` -- `M x M` real-symmetric `h^c`, chemical potential
+    ///   included: its eigenvalues are the bath levels `xi_k = eps_k - mu`
+    ///   (the ring path folds `-mu` onto the diagonal);
+    /// * `impurity_one_body` -- `M x M` real-symmetric `h^d` on the same level
+    ///   set, with the impurity on-site energy already on its diagonal;
+    /// * `interaction` -- `U`, the pointwise contact coupling (either sign);
+    /// * `beta` -- inverse temperature, `> 0`.
+    ///
+    /// Both matrices are symmetrised as `(h + h^T)/2` before diagonalization,
+    /// which is a bitwise no-op for exactly symmetric input, and their levels
+    /// are sorted ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagrammaticError::InvalidParameter`] (`field` set to
+    /// `"bath_one_body"` or `"impurity_one_body"`) when a matrix is empty, not
+    /// square, has a non-finite entry, or is not symmetric to a relative
+    /// `1e-12`; when the two dimensions disagree; when `interaction` is not
+    /// finite; or when `beta` is not finite and positive.
+    pub fn from_matrices(
+        bath_one_body: DMatrix<f64>,
+        impurity_one_body: DMatrix<f64>,
+        interaction: f64,
+        beta: f64,
+    ) -> Result<Self, DiagrammaticError> {
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(DiagrammaticError::parameter(
+                "beta",
+                format!("beta must be finite and positive, got {beta}"),
+            ));
+        }
+        if !interaction.is_finite() {
+            return Err(DiagrammaticError::parameter(
+                "interaction",
+                format!("interaction must be finite, got {interaction}"),
+            ));
+        }
+        let bath = FreeFermionBasis::from_one_body(&bath_one_body)
+            .map_err(|error| DiagrammaticError::parameter("bath_one_body", error.to_string()))?;
+        let impurity = FreeFermionBasis::from_one_body(&impurity_one_body).map_err(|error| {
+            DiagrammaticError::parameter("impurity_one_body", error.to_string())
+        })?;
+        if bath.dimension() != impurity.dimension() {
+            return Err(DiagrammaticError::parameter(
+                "impurity_one_body",
+                format!(
+                    "the impurity and bath matrices must have the same dimension, got {} and {}",
+                    impurity.dimension(),
+                    bath.dimension()
+                ),
+            ));
+        }
+        let sites = bath.dimension();
+        let bath_energies: Vec<f64> = bath.energies().to_vec();
+        let bath_modes = bath.modes();
+        let impurity_energies: Vec<f64> = impurity.energies().to_vec();
+        let impurity_modes = impurity.modes();
         let mut bath_density = vec![0.0; sites];
         let mut bath_partition = 1.0;
         for mode in 0..sites {
-            let xi = bath_energies[mode] - chemical_potential;
+            let xi = bath_energies[mode];
             let occupation = fermi_dirac(beta * xi);
             bath_partition *= 1.0 + (-xi * beta).exp();
             for site in 0..sites {
@@ -315,11 +422,13 @@ impl PolaronModel {
         Ok(Self {
             sites,
             beta,
-            bath_hopping,
-            impurity_hopping,
-            impurity_offset,
             interaction,
-            chemical_potential,
+            bath_one_body: bath.one_body().clone(),
+            impurity_one_body: impurity.one_body().clone(),
+            bath_hopping: None,
+            impurity_hopping: None,
+            impurity_offset: None,
+            chemical_potential: None,
             bath_energies,
             bath_modes,
             impurity_energies,
@@ -349,37 +458,56 @@ impl PolaronModel {
         self.interaction
     }
 
-    /// Chemical potential `mu`.
+    /// Bath one-body Hamiltonian `h^c` (chemical potential included).
     #[must_use]
-    pub fn chemical_potential(&self) -> f64 {
+    pub fn bath_one_body(&self) -> &DMatrix<f64> {
+        &self.bath_one_body
+    }
+
+    /// Impurity one-body Hamiltonian `h^d` (onsite energy included).
+    #[must_use]
+    pub fn impurity_one_body(&self) -> &DMatrix<f64> {
+        &self.impurity_one_body
+    }
+
+    /// Chemical potential `mu`, or `None` for a matrix-built model (where `mu`
+    /// is already inside [`PolaronModel::bath_one_body`]).
+    #[must_use]
+    pub fn chemical_potential(&self) -> Option<f64> {
         self.chemical_potential
     }
 
-    /// Bath hopping `t_c`.
+    /// Bath hopping `t_c`, or `None` for a matrix-built model.
     #[must_use]
-    pub fn bath_hopping(&self) -> f64 {
+    pub fn bath_hopping(&self) -> Option<f64> {
         self.bath_hopping
     }
 
-    /// Impurity hopping `t_d`.
+    /// Impurity hopping `t_d`, or `None` for a matrix-built model.
     #[must_use]
-    pub fn impurity_hopping(&self) -> f64 {
+    pub fn impurity_hopping(&self) -> Option<f64> {
         self.impurity_hopping
     }
 
-    /// Impurity onsite energy `eps_d`.
+    /// Impurity onsite energy `eps_d`, or `None` for a matrix-built model
+    /// (where it is already on the diagonal of
+    /// [`PolaronModel::impurity_one_body`]).
     #[must_use]
-    pub fn impurity_offset(&self) -> f64 {
+    pub fn impurity_offset(&self) -> Option<f64> {
         self.impurity_offset
     }
 
-    /// One-particle bath energies `eps_k`.
+    /// One-particle bath energies, the eigenvalues of
+    /// [`PolaronModel::bath_one_body`] (in the ring shortcut `xi_k = eps_k - mu`),
+    /// ascending.
     #[must_use]
     pub fn bath_energies(&self) -> &[f64] {
         &self.bath_energies
     }
 
-    /// One-particle impurity energies `eps_k + eps_d`.
+    /// One-particle impurity energies, the eigenvalues of
+    /// [`PolaronModel::impurity_one_body`] (in the ring shortcut `eps_k + eps_d`),
+    /// ascending.
     #[must_use]
     pub fn impurity_energies(&self) -> &[f64] {
         &self.impurity_energies
@@ -438,7 +566,7 @@ impl PolaronModel {
         let delta = tau_first - tau_second;
         let mut value = 0.0;
         for mode in 0..self.sites {
-            let xi = self.bath_energies[mode] - self.chemical_potential;
+            let xi = self.bath_energies[mode];
             let occupation = self.fermi(xi);
             let statistical = if delta >= 0.0 {
                 occupation
@@ -650,37 +778,28 @@ impl PolaronModel {
     }
 }
 
-/// One-particle spectrum `(-hopping A)` of the ring, sorted ascending.
+/// Ring one-body matrix `-t A + diagonal`, with the hopping on the ring bonds
+/// and the chemical potential (or onsite energy) on the diagonal.
 ///
-/// Returns `(energies, modes)` with `modes[k][site]` the real amplitude of
-/// level `k` on `site`. Rings with fewer than three sites have no bonds and
-/// are returned as an isolated degenerate level set.
-fn one_particle_spectrum(sites: usize, hopping: f64) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let mut matrix = vec![0.0; sites * sites];
+/// Rings with fewer than three sites have no genuine two-directional hopping
+/// and are returned as a diagonal matrix, matching the historical parameter
+/// path.
+fn ring_one_body(sites: usize, hopping: f64, diagonal: f64) -> DMatrix<f64> {
+    let mut matrix = DMatrix::<f64>::zeros(sites, sites);
+    for site in 0..sites {
+        // Adding +0.0 normalises a `-0.0` diagonal to `+0.0` and leaves every
+        // other value untouched, so a ring built from `mu = 0` reproduces the
+        // matrix that starts from zeros.
+        matrix[(site, site)] = diagonal + 0.0;
+    }
     if sites >= 3 {
         for site in 0..sites {
             let neighbour = (site + 1) % sites;
-            matrix[site * sites + neighbour] -= hopping;
-            matrix[neighbour * sites + site] -= hopping;
+            matrix[(site, neighbour)] -= hopping;
+            matrix[(neighbour, site)] -= hopping;
         }
     }
-    let matrix = DMatrix::from_row_slice(sites, sites, &matrix);
-    let eigen = SymmetricEigen::new(matrix);
-    let mut order: Vec<usize> = (0..sites).collect();
-    order.sort_by(|left, right| eigen.eigenvalues[*left].total_cmp(&eigen.eigenvalues[*right]));
-    let energies = order
-        .iter()
-        .map(|&level| eigen.eigenvalues[level])
-        .collect();
-    let modes = order
-        .iter()
-        .map(|&level| {
-            (0..sites)
-                .map(|site| eigen.eigenvectors[(site, level)])
-                .collect()
-        })
-        .collect();
-    (energies, modes)
+    matrix
 }
 
 /// Fermi function `1/(1 + exp(x))`, overflow safe at large `|x|`.

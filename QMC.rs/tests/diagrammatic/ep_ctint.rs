@@ -704,3 +704,230 @@ fn invalid_parameters_are_rejected() {
     let model = single_site(0.1, 1.0, 4.0);
     expect_parameter(EpCtintSampler::new(model, 0), "proposals_per_sweep");
 }
+
+// ── Anchor 6: custom one-body matrices ──────────────────────────────────
+
+/// Explicit open-chain tridiagonal matrix, written out independently of the
+/// parameter constructor.
+fn chain_matrix(sites: usize, hopping: f64, epsilon: f64) -> DMatrix<f64> {
+    let mut matrix = DMatrix::<f64>::zeros(sites, sites);
+    for site in 0..sites {
+        matrix[(site, site)] = epsilon;
+        if site + 1 < sites {
+            matrix[(site, site + 1)] = -hopping;
+            matrix[(site + 1, site)] = -hopping;
+        }
+    }
+    matrix
+}
+
+/// Periodic ring: the bonds close around the ring, a geometry the parameter
+/// constructor cannot express.
+fn ring_matrix(sites: usize, hopping: f64) -> DMatrix<f64> {
+    let mut matrix = DMatrix::<f64>::zeros(sites, sites);
+    for row in 0..sites {
+        for column in 0..sites {
+            if (row + 1) % sites == column || (column + 1) % sites == row {
+                matrix[(row, column)] = -hopping;
+            }
+        }
+    }
+    matrix
+}
+
+/// The parameter constructor is the open chain: `new` and an explicit
+/// tridiagonal matrix hand back the same spectrum, occupations, propagators
+/// and kernels.
+#[test]
+fn parameter_path_matches_explicit_matrix_path() {
+    let tolerance = 1.0e-12;
+    // (sites, flavors, hopping, epsilon, omega, coupling, beta)
+    let cases = [
+        (1usize, 1usize, 0.0, 0.2, 1.0, 0.0, 4.0),
+        (4, 2, 1.0, -0.35, 1.0, 0.3, 4.0),
+        (5, 1, 0.6, 0.1, 0.9, 0.5, 6.0),
+    ];
+    for &(sites, flavors, hopping, epsilon, omega, coupling, beta) in &cases {
+        let parameters =
+            HolsteinLattice::new(sites, flavors, hopping, epsilon, omega, coupling, beta)
+                .expect("parameter model");
+        let matrix = chain_matrix(sites, hopping, epsilon);
+        let matrices = HolsteinLattice::from_matrix(matrix.clone(), flavors, omega, coupling, beta)
+            .expect("matrix model");
+        assert_eq!(parameters.hopping(), Some(hopping));
+        assert_eq!(parameters.epsilon(), Some(epsilon));
+        assert_eq!(matrices.hopping(), None);
+        assert_eq!(matrices.epsilon(), None);
+
+        let mut worst = (parameters.free_density() - matrices.free_density()).abs();
+        worst = worst.max((parameters.boson_occupation() - matrices.boson_occupation()).abs());
+        for row in 0..sites {
+            for column in 0..sites {
+                worst =
+                    worst.max((parameters.one_body()[(row, column)] - matrix[(row, column)]).abs());
+                worst =
+                    worst.max((parameters.eigenvalues()[row] - matrices.eigenvalues()[row]).abs());
+                worst = worst.max(
+                    (parameters.free_density_matrix(row, column)
+                        - matrices.free_density_matrix(row, column))
+                    .abs(),
+                );
+                for &(tau_a, tau_b) in &[(0.0, 0.0), (0.7, 0.2), (0.2, 0.7), (0.0, beta)] {
+                    worst = worst.max(
+                        (parameters.free_green(row, tau_a, column, tau_b)
+                            - matrices.free_green(row, tau_a, column, tau_b))
+                        .abs(),
+                    );
+                }
+            }
+        }
+        for &delta in &[0.0, 0.4, 1.3] {
+            worst = worst.max((parameters.kernel(delta) - matrices.kernel(delta)).abs());
+            worst = worst.max(
+                (parameters.kernel_log_derivative(delta) - matrices.kernel_log_derivative(delta))
+                    .abs(),
+            );
+        }
+        println!("{sites} sites: explicit-chain difference {worst:.3e}");
+        assert!(worst <= tolerance, "{sites} sites: difference {worst:.3e}");
+    }
+}
+
+/// Periodic ring at zero coupling: the geometry is not the chain, yet every
+/// observable is still the exact free-fermion value.
+#[test]
+fn periodic_ring_free_limit_is_exact() {
+    let sites = 4;
+    let flavors = 2;
+    let beta = 4.0;
+    let hopping = 0.5;
+    let omega = 1.3;
+    let model =
+        HolsteinLattice::from_matrix(ring_matrix(sites, hopping), flavors, omega, 0.0, beta)
+            .expect("ring model");
+
+    // the ring spectrum is the analytic dispersion -2 t cos(2 pi k / M)
+    let mut expected: Vec<f64> = (0..sites)
+        .map(|mode| -2.0 * hopping * (std::f64::consts::TAU * mode as f64 / sites as f64).cos())
+        .collect();
+    expected.sort_by(f64::total_cmp);
+    for (level, energy) in expected.iter().enumerate() {
+        let gap = (model.eigenvalues()[level] - energy).abs();
+        println!(
+            "ring level {level}: {} vs {energy} (gap {gap:.3e})",
+            model.eigenvalues()[level]
+        );
+        assert!(
+            gap < 1.0e-13,
+            "level {level}: {} vs {energy}",
+            model.eigenvalues()[level]
+        );
+    }
+
+    // half filling: one particle per site and flavour
+    assert!((model.free_density() - 1.0).abs() < 1.0e-13);
+
+    let mut kinetic = 0.0;
+    for &energy in &expected {
+        kinetic += energy * fermi(energy, beta);
+    }
+    let kinetic = flavors as f64 * kinetic / sites as f64;
+    let phonon = omega * model.boson_occupation();
+
+    let mut sampler = EpCtintSampler::new(model.clone(), 16).expect("sampler");
+    let mut rng = seeded(53);
+    let run = sampler.run(50, 500, &mut rng);
+    assert_eq!(sampler.order(), 0);
+    println!(
+        "ring g=0: density {:.15} energy {:.15} (free {:.15})",
+        run.density,
+        run.energy,
+        kinetic + phonon
+    );
+    assert!((run.average_sign - 1.0).abs() < 1.0e-15);
+    assert!(
+        (run.density - 1.0).abs() < 1.0e-12,
+        "density {}",
+        run.density
+    );
+    assert!(
+        (run.kinetic_energy - kinetic).abs() < 1.0e-12,
+        "kinetic {} vs {kinetic}",
+        run.kinetic_energy
+    );
+    assert!(
+        (run.energy - (kinetic + phonon)).abs() < 1.0e-12,
+        "energy {} vs {}",
+        run.energy,
+        kinetic + phonon
+    );
+}
+
+/// The second-order coefficient is a local property, so the periodic ring
+/// reproduces the same `beta g^2 <n^2>_0 / omega` average order as the chain.
+#[test]
+fn periodic_ring_second_order_coefficient_is_unchanged() {
+    let sites = 4;
+    let flavors = 2;
+    let beta = 2.0;
+    let hopping = 0.5;
+    let omega = 1.0;
+    let coupling = 0.05;
+    let model =
+        HolsteinLattice::from_matrix(ring_matrix(sites, hopping), flavors, omega, coupling, beta)
+            .expect("ring model");
+    let mut sampler = EpCtintSampler::new(model, 16).expect("sampler");
+    let mut rng = seeded(59);
+    let run = sampler.run(500, 4_000, &mut rng);
+    // <m> = M beta g^2 <n^2>_0 / omega with <n^2>_0 = 3/2 at half filling.
+    let expected = sites as f64 * beta * coupling * coupling * 1.5 / omega;
+    println!(
+        "ring g^2 order: mc {:.6}, expected {expected:.6}",
+        run.average_order
+    );
+    assert!(
+        (run.average_order - expected).abs() < 1.0e-2,
+        "average order {} vs {expected}",
+        run.average_order
+    );
+}
+
+/// Malformed one-body matrices are reported as invalid parameters.
+#[test]
+fn invalid_matrices_are_rejected() {
+    let good = chain_matrix(3, 1.0, 0.0);
+    expect_parameter(
+        HolsteinLattice::from_matrix(DMatrix::zeros(3, 4), 1, 1.0, 0.0, 4.0),
+        "fermion_one_body",
+    );
+    let mut asymmetric = good.clone();
+    asymmetric[(0, 1)] = 0.5;
+    expect_parameter(
+        HolsteinLattice::from_matrix(asymmetric, 1, 1.0, 0.0, 4.0),
+        "fermion_one_body",
+    );
+    let mut not_finite = good.clone();
+    not_finite[(2, 2)] = f64::NAN;
+    expect_parameter(
+        HolsteinLattice::from_matrix(not_finite, 1, 1.0, 0.0, 4.0),
+        "fermion_one_body",
+    );
+    expect_parameter(
+        HolsteinLattice::from_matrix(DMatrix::zeros(0, 0), 1, 1.0, 0.0, 4.0),
+        "fermion_one_body",
+    );
+    // the scalar parameters are validated on the matrix path too
+    expect_parameter(
+        HolsteinLattice::from_matrix(good.clone(), 3, 1.0, 0.0, 4.0),
+        "flavors",
+    );
+    expect_parameter(
+        HolsteinLattice::from_matrix(good.clone(), 1, 0.0, 0.0, 4.0),
+        "omega",
+    );
+    expect_parameter(
+        HolsteinLattice::from_matrix(good.clone(), 1, 1.0, -1.0, 4.0),
+        "coupling",
+    );
+    expect_parameter(HolsteinLattice::from_matrix(good, 1, 1.0, 0.0, 0.0), "beta");
+}

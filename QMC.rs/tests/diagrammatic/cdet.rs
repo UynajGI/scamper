@@ -27,6 +27,7 @@
 
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::diagrammatic::cdet::{decay_energy, CdetChannel, CdetSampler, PolaronModel, Vertex};
+use qmc_rs::diagrammatic::DiagrammaticError;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -65,7 +66,10 @@ fn jordan_wigner(mask: usize, from: usize, to: usize) -> f64 {
     }
 }
 
-/// Exact diagonalization of the polaron ring on a finite bath.
+/// Exact diagonalization of the polaron on a finite bath.
+///
+/// It reads the one-body matrices from the model, so it works for any
+/// symmetric bath and impurity hopping (the ring is just one case).
 ///
 /// Sector `N_d = 0` has dimension `2^M` and is labelled by the bath occupancy
 /// mask; sector `N_d = 1` has dimension `M 2^M` and is labelled by
@@ -95,62 +99,67 @@ struct ExactPolaron {
 impl ExactPolaron {
     fn new(model: &PolaronModel) -> Self {
         let sites = model.sites();
-        let bath_hop = model.bath_hopping();
-        let impurity_hop = model.impurity_hopping();
-        let mu = model.chemical_potential();
-        let offset = model.impurity_offset();
         let interaction = model.interaction();
-        assert!(sites >= 3, "the ring bonds need at least three sites");
+        let bath_one_body = model.bath_one_body();
+        let impurity_one_body = model.impurity_one_body();
         let bath_dim = 1usize << sites;
         let impurity_dim = sites * bath_dim;
         let mut bath_block: DMatrix<f64> = DMatrix::zeros(bath_dim, bath_dim);
         let mut impurity_block: DMatrix<f64> = DMatrix::zeros(impurity_dim, impurity_dim);
         let impurity_index = |site: usize, mask: usize| site * bath_dim + mask;
-        for mask in 0..bath_dim {
-            // Bath hopping, identical in both impurity sectors.  Every ring
-            // bond is visited once, and only the `low -> high` direction seeds
-            // both triangles, so each transition is added exactly once.
-            for bond in 0..sites {
-                let next = (bond + 1) % sites;
-                let (low, high) = if bond < next {
-                    (bond, next)
-                } else {
-                    (next, bond)
-                };
-                let low_occupied = (mask >> low) & 1 == 1;
-                let high_occupied = (mask >> high) & 1 == 1;
-                if !(low_occupied && !high_occupied) {
-                    continue;
-                }
-                let target = mask ^ (1 << low) ^ (1 << high);
-                let amplitude = -bath_hop * jordan_wigner(mask, low, high);
-                bath_block[(mask, target)] += amplitude;
-                bath_block[(target, mask)] += amplitude;
-                for site in 0..sites {
-                    let row = impurity_index(site, mask);
-                    let column = impurity_index(site, target);
-                    impurity_block[(row, column)] += amplitude;
-                    impurity_block[(column, row)] += amplitude;
+        // One-body hopping, in both sectors.  A bath hop is independent of the
+        // impurity position; an impurity hop leaves the bath mask untouched and
+        // carries no Jordan-Wigner sign because only one impurity is present.
+        for low in 0..sites {
+            for high in low + 1..sites {
+                let bath_amplitude = bath_one_body[(low, high)];
+                let impurity_amplitude = impurity_one_body[(low, high)];
+                for mask in 0..bath_dim {
+                    if impurity_amplitude != 0.0 {
+                        let row = impurity_index(low, mask);
+                        let column = impurity_index(high, mask);
+                        impurity_block[(row, column)] += impurity_amplitude;
+                        impurity_block[(column, row)] += impurity_amplitude;
+                    }
+                    if bath_amplitude == 0.0 {
+                        continue;
+                    }
+                    let low_occupied = (mask >> low) & 1 == 1;
+                    let high_occupied = (mask >> high) & 1 == 1;
+                    if !(low_occupied && !high_occupied) {
+                        continue;
+                    }
+                    let target = mask ^ (1 << low) ^ (1 << high);
+                    let amplitude = bath_amplitude * jordan_wigner(mask, low, high);
+                    bath_block[(mask, target)] += amplitude;
+                    bath_block[(target, mask)] += amplitude;
+                    for site in 0..sites {
+                        let row = impurity_index(site, mask);
+                        let column = impurity_index(site, target);
+                        impurity_block[(row, column)] += amplitude;
+                        impurity_block[(column, row)] += amplitude;
+                    }
                 }
             }
-            let occupied = mask.count_ones() as f64;
-            let chemical = -mu * occupied;
+        }
+        for mask in 0..bath_dim {
+            // Bath diagonal from the one-body matrix, identical in both
+            // impurity sectors, plus the impurity onsite energy and the
+            // pointwise interaction.
+            let mut chemical = 0.0;
+            for site in 0..sites {
+                if (mask >> site) & 1 == 1 {
+                    chemical += bath_one_body[(site, site)];
+                }
+            }
             bath_block[(mask, mask)] += chemical;
             for site in 0..sites {
                 let index = impurity_index(site, mask);
-                let mut diagonal = chemical + offset;
+                let mut diagonal = chemical + impurity_one_body[(site, site)];
                 if (mask >> site) & 1 == 1 {
                     diagonal += interaction;
                 }
                 impurity_block[(index, index)] += diagonal;
-            }
-            // impurity hopping (both triangles) and the contact interaction
-            for from in 0..sites {
-                let to = (from + 1) % sites;
-                impurity_block[(impurity_index(from, mask), impurity_index(to, mask))] -=
-                    impurity_hop;
-                impurity_block[(impurity_index(to, mask), impurity_index(from, mask))] -=
-                    impurity_hop;
             }
         }
         let bath = SymmetricEigen::new(bath_block);
@@ -758,4 +767,309 @@ fn invalid_parameters_are_rejected() {
     assert!(CdetSampler::new(&model, CdetChannel::Partition, 0.5 * beta, 4).is_err());
     assert!(CdetSampler::new(&model, CdetChannel::LocalGreen, beta, 0).is_err());
     assert!(decay_energy(1.0, 1.0, 0.5, 0.5).is_nan());
+}
+
+// ---------------------------------------------------------------------------
+// custom models
+// ---------------------------------------------------------------------------
+
+/// The ring one-body matrix written out from its definition, independently of
+/// the constructor: `-hopping` on every ring bond, `diagonal` on the diagonal.
+fn circulant(sites: usize, hopping: f64, diagonal: f64) -> DMatrix<f64> {
+    let mut matrix = DMatrix::<f64>::zeros(sites, sites);
+    for row in 0..sites {
+        for column in 0..sites {
+            let bonded = (row + 1) % sites == column || (column + 1) % sites == row;
+            if sites >= 3 && bonded {
+                matrix[(row, column)] = -hopping;
+            }
+        }
+        matrix[(row, row)] = diagonal;
+    }
+    matrix
+}
+
+/// Largest entrywise difference of two equally sized matrices.
+fn matrix_gap(first: &DMatrix<f64>, second: &DMatrix<f64>) -> f64 {
+    let mut worst = 0.0f64;
+    for row in 0..first.nrows() {
+        for column in 0..first.ncols() {
+            worst = worst.max((first[(row, column)] - second[(row, column)]).abs());
+        }
+    }
+    worst
+}
+
+/// The parameter constructor and the matrix constructor describe the same
+/// model: the ring is the circulant matrix, and both paths hand back the same
+/// spectrum, occupations, propagators, diagrams and series.
+#[test]
+fn parameter_path_matches_explicit_matrix_path() {
+    // (sites, bath hopping, mu, impurity hopping, eps_d, interaction, beta)
+    let cases = [
+        (1usize, 0.0, 0.3, 0.0, 0.1, 1.2, 1.7),
+        (2, 0.5, -0.2, 0.4, 0.05, 0.6, 2.3),
+        (4, 0.5, 0.0, 0.3, 0.0, 0.4, 2.0),
+        (5, 1.1, -0.37, 0.45, 0.2, -0.9, 3.1),
+    ];
+    let tolerance = 1.0e-12;
+    for &(
+        sites,
+        bath_hopping,
+        chemical_potential,
+        impurity_hopping,
+        impurity_offset,
+        interaction,
+        beta,
+    ) in &cases
+    {
+        let parameters = PolaronModel::new(
+            sites,
+            bath_hopping,
+            chemical_potential,
+            impurity_hopping,
+            impurity_offset,
+            interaction,
+            beta,
+        )
+        .expect("parameter model");
+        let bath = circulant(sites, bath_hopping, -chemical_potential);
+        let impurity = circulant(sites, impurity_hopping, impurity_offset);
+        let matrices =
+            PolaronModel::from_matrices(bath.clone(), impurity.clone(), interaction, beta)
+                .expect("matrix model");
+
+        let matrix_error = matrix_gap(parameters.bath_one_body(), &bath)
+            .max(matrix_gap(parameters.impurity_one_body(), &impurity));
+        assert!(
+            matrix_error <= tolerance,
+            "sites {sites}: the constructor matrix differs by {matrix_error:.3e}"
+        );
+
+        let mut value_error = (parameters.bath_number() - matrices.bath_number()).abs();
+        value_error =
+            value_error.max((parameters.bath_partition() - matrices.bath_partition()).abs());
+        value_error = value_error
+            .max((parameters.impurity_partition() - matrices.impurity_partition()).abs());
+        value_error = value_error
+            .max((parameters.free_local_green(0.7) - matrices.free_local_green(0.7)).abs());
+        for level in 0..sites {
+            value_error = value_error
+                .max((parameters.bath_energies()[level] - matrices.bath_energies()[level]).abs());
+            value_error = value_error.max(
+                (parameters.impurity_energies()[level] - matrices.impurity_energies()[level]).abs(),
+            );
+            value_error = value_error
+                .max((parameters.bath_density()[level] - matrices.bath_density()[level]).abs());
+            for other in 0..sites {
+                value_error = value_error.max(
+                    (parameters.bath_propagator(level, 0.3, other, 0.1)
+                        - matrices.bath_propagator(level, 0.3, other, 0.1))
+                    .abs(),
+                );
+                value_error = value_error.max(
+                    (parameters.bath_propagator(level, 1.7, other, 0.2)
+                        - matrices.bath_propagator(level, 1.7, other, 0.2))
+                    .abs(),
+                );
+                value_error = value_error.max(
+                    (parameters.impurity_kernel(level, 0.9, other, 0.2)
+                        - matrices.impurity_kernel(level, 0.9, other, 0.2))
+                    .abs(),
+                );
+            }
+        }
+        let vertices = [Vertex::new(0, 0.4), Vertex::new(sites - 1, 1.1)];
+        value_error = value_error
+            .max((parameters.closed_weight(&vertices) - matrices.closed_weight(&vertices)).abs());
+        value_error = value_error.max(
+            (parameters.open_weight(1.5, &vertices) - matrices.open_weight(1.5, &vertices)).abs(),
+        );
+        let series_error = (parameters.series_partition(3, 12).expect("series").total
+            - matrices.series_partition(3, 12).expect("series").total)
+            .abs();
+        println!(
+            "sites {sites}: matrix {matrix_error:.3e}, values {value_error:.3e}, series {series_error:.3e}"
+        );
+        assert!(
+            value_error <= tolerance,
+            "sites {sites}: the two paths differ by {value_error:.3e}"
+        );
+        assert!(
+            series_error <= tolerance,
+            "sites {sites}: the series differ by {series_error:.3e}"
+        );
+    }
+}
+
+/// A four-site ring with alternating hopping -- a geometry the parameter
+/// constructor cannot express -- checked against exact diagonalization.
+fn dimerized_ring(beta: f64) -> PolaronModel {
+    let mut bath = DMatrix::<f64>::zeros(4, 4);
+    for &(from, to, amplitude) in &[
+        (0usize, 1usize, 0.7),
+        (2, 3, 0.7),
+        (1, 2, 0.25),
+        (3, 0, 0.25),
+    ] {
+        bath[(from, to)] -= amplitude;
+        bath[(to, from)] -= amplitude;
+    }
+    let mut impurity = DMatrix::<f64>::zeros(4, 4);
+    for &(from, to, amplitude) in &[
+        (0usize, 1usize, 0.4),
+        (2, 3, 0.4),
+        (1, 2, 0.15),
+        (3, 0, 0.15),
+    ] {
+        impurity[(from, to)] -= amplitude;
+        impurity[(to, from)] -= amplitude;
+    }
+    for site in 0..4 {
+        impurity[(site, site)] = 0.1;
+    }
+    PolaronModel::from_matrices(bath, impurity, 0.6, beta).expect("dimerized ring")
+}
+
+/// Dimerized ring: the matrix path is not a relabelled chain, so the free
+/// spectrum, the partition function and the Green's function are compared with
+/// an independent diagonalization of the many-body Hamiltonian.
+#[test]
+fn dimerized_ring_matches_exact_diagonalization() {
+    let beta = 1.8;
+    let model = dimerized_ring(beta);
+    let exact = ExactPolaron::new(&model);
+
+    // the ordered free spectrum of the bath
+    let mut expected: Vec<f64> = SymmetricEigen::new(model.bath_one_body().clone())
+        .eigenvalues
+        .iter()
+        .copied()
+        .collect();
+    expected.sort_by(f64::total_cmp);
+    for (level, energy) in expected.iter().enumerate() {
+        let spectral_gap = (model.bath_energies()[level] - energy).abs();
+        assert!(
+            spectral_gap < 1e-12,
+            "level {level}: {} vs {energy}",
+            model.bath_energies()[level]
+        );
+    }
+    let density_gap = (model.bath_number() - exact.bath_number).abs();
+    assert!(
+        density_gap < 1e-12,
+        "bath number {} vs {}",
+        model.bath_number(),
+        exact.bath_number
+    );
+
+    let expected_partition = exact.partition_ratio(&model);
+    let third = model.series_partition(3, 12).expect("order 3");
+    let third_fine = model.series_partition(3, 16).expect("order 3");
+    let fourth = model.series_partition(4, 12).expect("order 4");
+    println!(
+        "dimerized ring: ed={expected_partition:.9} order3 s12={:.9} s16={:.9} order4 s12={:.9}",
+        third.total, third_fine.total, fourth.total
+    );
+    let third_gap = (third_fine.total - expected_partition).abs();
+    let fourth_gap = (fourth.total - expected_partition).abs();
+    assert!(third_gap < 2.5e-2, "third order gap {third_gap:.3e}");
+    assert!(fourth_gap < 8e-3, "fourth order gap {fourth_gap:.3e}");
+    assert!(
+        fourth_gap < third_gap,
+        "order four did not improve: {fourth_gap:.3e} vs {third_gap:.3e}"
+    );
+
+    // impurity Green's function at several times
+    for &tau in &[0.4, 1.0] {
+        let expected = exact.local_green(tau);
+        let fourth = model.series_green(tau, 4, 12).expect("order 4").local();
+        let error = (fourth - expected).abs();
+        println!("dimerized G({tau:.2}): ed={expected:.9} order4={fourth:.9} gap={error:.3e}");
+        assert!(error < 2e-3, "tau {tau}: {fourth} vs {expected}");
+    }
+
+    // closed and open series are the same expansion
+    let green = model.series_green(beta, 2, 8).expect("green series");
+    let identity = model.sites() as f64 * green.local() / model.impurity_partition();
+    let partition = model.series_partition(2, 8).expect("partition series");
+    assert!(
+        (partition.total - identity).abs() < 1e-12,
+        "partition {} vs identity {identity}",
+        partition.total
+    );
+}
+
+/// Malformed one-body matrices are reported as invalid parameters.
+#[test]
+fn invalid_matrices_are_rejected() {
+    fn expect_invalid(result: Result<PolaronModel, DiagrammaticError>, field: &str, needle: &str) {
+        match result {
+            Err(DiagrammaticError::InvalidParameter {
+                field: actual,
+                reason,
+            }) => {
+                assert_eq!(actual, field, "reason: {reason}");
+                assert!(
+                    reason.contains(needle),
+                    "reason {reason:?} does not mention {needle:?}"
+                );
+            }
+            other => panic!("expected an invalid parameter, got {other:?}"),
+        }
+    }
+    let bath = DMatrix::<f64>::zeros(3, 3);
+    let impurity = DMatrix::<f64>::zeros(3, 3);
+    // not square
+    expect_invalid(
+        PolaronModel::from_matrices(DMatrix::zeros(3, 4), impurity.clone(), 0.4, 2.0),
+        "bath_one_body",
+        "square",
+    );
+    // different dimensions
+    expect_invalid(
+        PolaronModel::from_matrices(bath.clone(), DMatrix::zeros(4, 4), 0.4, 2.0),
+        "impurity_one_body",
+        "same dimension",
+    );
+    // asymmetric
+    let mut asymmetric = bath.clone();
+    asymmetric[(0, 1)] = 0.3;
+    expect_invalid(
+        PolaronModel::from_matrices(asymmetric, impurity.clone(), 0.4, 2.0),
+        "bath_one_body",
+        "symmetric",
+    );
+    let mut asymmetric = impurity.clone();
+    asymmetric[(2, 1)] = -0.25;
+    expect_invalid(
+        PolaronModel::from_matrices(bath.clone(), asymmetric, 0.4, 2.0),
+        "impurity_one_body",
+        "symmetric",
+    );
+    // non-finite
+    let mut not_finite = bath.clone();
+    not_finite[(1, 1)] = f64::NAN;
+    expect_invalid(
+        PolaronModel::from_matrices(not_finite, impurity.clone(), 0.4, 2.0),
+        "bath_one_body",
+        "not finite",
+    );
+    // empty
+    expect_invalid(
+        PolaronModel::from_matrices(DMatrix::zeros(0, 0), DMatrix::zeros(0, 0), 0.4, 2.0),
+        "bath_one_body",
+        "empty",
+    );
+    // scalar parameters
+    expect_invalid(
+        PolaronModel::from_matrices(bath.clone(), impurity.clone(), f64::INFINITY, 2.0),
+        "interaction",
+        "finite",
+    );
+    expect_invalid(
+        PolaronModel::from_matrices(bath, impurity, 0.4, 0.0),
+        "beta",
+        "positive",
+    );
 }
