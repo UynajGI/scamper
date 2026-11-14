@@ -69,7 +69,7 @@
 | F5-W2 | F5 | CDet | no | no | no | Fermi polaron ED |
 | F5-W3 | F5 | electron-phonon CT-INT | no | no | no | 声子 Fock ED |
 | F5-W4 | F5 | 级数重求和接口 | no | no | no | 合成级数 |
-| F6-W1 | F6 | Keldysh 实时 CT-QMC | no | no | no | 共振能级/解析极限 |
+| F6-W1 | F6 | Keldysh 实时 CT-QMC | yes | yes | no | `steady/keldysh.rs`：闭合 Keldysh 轮廓（前/后支 + Matsubara 尾，雅可比 `+1/−1/−i`）上的弱耦合 CT-INT，`w(C)=(1/k!)∏(−iU·J)·det²`；已修关键 bug：`sweep` 固定 move 顺序把扫描边界锁在“删除后”扇区（`P1/P0` 实测偏离 6.07×/1.96×，方向相反），改为每个 move 均匀抽 {插入,删除,平移} 后回到精确值；U=0 逐点 `<1e-9`、U=0.05 `n=0.61941` vs ED `0.61880`（0.4σ）、U=0.2 `0.58599` vs `0.58203`（0.6σ）、轮廓长度不敏感（Δn=3.4e-4，G^< 逐点 ≤1.6e-3）；局限：离散浴无真正稳态、U=0.2 长时差 G^< 实部仍偏低（−0.3411 vs −0.2729）、无自能/解析续推、相位窗口 U≲0.2 |
 | F6-W2 | F6 | steady-state inchworm | partial | partial | no | deterministic Keldysh Dyson/Hartree skeleton；U=0 resonant-level 解析、finite-band sum rules、Hartree fixed point；NCA/OCA restricted propagators 与 F_inch 自洽未实现；无 MC/adapter，`steady/inchworm.rs` 文档明确标注 |
 | F6-W3 | F6 | 弱测量 | yes | yes | no | finite-μ 3-term Kraus（单键，uniform μ）；μ→0 热态、μ→∞ projective、4-site finite-μ ED；sign=1；energy 估计子已改为测量切片关联（weak SU(2)），Kraus ED 验证；无 adapter |
 | F6-W4 | F6 | NNN triplet post-measurement | yes | yes | no | 4-site periodic ring β=2/4；triplet on (1,3)，probe (0,2)；`<SzSz>`/`<S·S>`/`<H>`/p=2/3 对 ED；sign=1；仅 sign-free 类；无 Carlo adapter |
@@ -77,7 +77,7 @@
 | F6-W6 | F6 | 量子轨迹/纠缠 | no | no | no | 小体系 ED |
 | F6-W7 | F6 | 修正 singlet post-measurement 能量估计子 bias | yes | yes | no | 已修：`energy()` 改用 trace-state `3J Σ<S^zS^z>`，不再用 `-<n>/β+JN_b/4`；精确恒等式与 SU(2) 求和规则验证；旧值保留为 `beta_derivative_energy()`（`-d ln Z/dβ`） |
 
-**当前 in-flight（不计入完成）**：F5-W2（`wt/w5-cdet`）、F6-W1（`wt/w2-keldysh`）仍在独立 worktree 开发；F6-W5 的第二次尝试（边界态传播 + Gibbs）在 `wt/w3-postmeasure` 上进行，当前已合并的是 partial 版本。已合并：F2-W2（merge `f300de0`）、F2-W1 截断版（merge `50b5215`）、F6-W5 partial（merge `23ad89c`）、F1-W2（merge 本轮）。基线提交 `56c6aed`。
+**当前 in-flight（不计入完成）**：F5-W2（`wt/w5-cdet`）仍在独立 worktree 开发；F6-W5 的第二次尝试（边界态传播 + Gibbs）在 `wt/w3-postmeasure` 上进行，当前已合并的是 partial 版本。已合并：F2-W2（merge `f300de0`）、F2-W1 截断版（merge `50b5215`）、F6-W5 partial（merge `23ad89c`）、F1-W2、F6-W1。基线提交 `56c6aed`。
 
 **最近已收口**：F1-W8 TFIM worm、F2-W7 hybridization/通用 CT-INT、F3-W2 adapter cached path、F4-W4 GFMC、F6-W7 能量估计子修正、F6-W2 steady-state Dyson/Hartree skeleton、F6-W3 弱测量、F3-W1 determinant-free FFT kernel/FFBS、F6-W4 NNN triplet、F3-W2 DQMC interval Q/R + delayed block、F1-W1 玻色 winding/环流、F5-W1 拓扑 DiagMC、F2-W5 快速更新（`fcd0974`）、CT-HYB 完整 Green（残差 0.012）、F6 NN singlet、F1 worldline pair（链/树）、Holstein g⁴ crossed。旧矩阵中对应行已过时，以本表为准。
 
