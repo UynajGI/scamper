@@ -46,7 +46,7 @@ test-fast:
         exit 1
     fi
 
-    crates=(carlo-rs cmc-rs qmc-rs mcmc-rs scamper)
+    crates=(carlo-rs cmc-rs qmc-rs statmc-rs scamper)
     pids=()
     for crate in "${crates[@]}"; do
         cargo test -p "$crate" --no-fail-fast &

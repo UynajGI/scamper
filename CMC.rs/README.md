@@ -518,7 +518,7 @@ existing solvers — they are the next application frontiers.
 ### Dynamics and irreversible methods
 
 - **Momentum HMC / Langevin / Brownian-dynamics integrators** — molecular
-  systems currently provide pure MC moves; the HMC in MCMC.rs is
+  systems currently provide pure MC moves; the HMC in StatMC.rs is
   statistical-posterior HMC, not a physical momentum coupling.
 - **Geometric cluster algorithm (Dress–Krauth)** — global reflection moves
   for hard disks/polygons; complements event chain, which covers hard

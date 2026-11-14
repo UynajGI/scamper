@@ -212,7 +212,7 @@ All outcomes match the expected rank structure; no anomaly.
 - `cargo test -p cmc-rs` (full crate) — **214 lib + 488 suite + 1 doc-test
   passed, 0 failed** (17 suite tests feature-ignored, pre-existing).
 - `cargo test --workspace` — **all test targets passed, 0 failed** (Carlo.rs,
-  QMC.rs, MCMC.rs, scamper, cmc-rs; re-run with full result-line capture after
+  QMC.rs, StatMC.rs, scamper, cmc-rs; re-run with full result-line capture after
   a first background run's log was truncated by `tail`; the captured result
   lines show every target `ok`).
 

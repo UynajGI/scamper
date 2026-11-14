@@ -35,8 +35,7 @@ forwards MPI support and requires a usable native MPI installation.
 cargo add scamper@0.1.0-dev2 --features hdf5,mpi
 ```
 
-`mcmc-rs` remains repository-only because that crate name is already occupied
-on crates.io by an unrelated package.
+`statmc-rs` remains repository-only while it is under development.
 
 ## License
 

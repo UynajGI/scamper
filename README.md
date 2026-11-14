@@ -14,7 +14,7 @@ guarantees.
 | [`carlo-rs`](https://crates.io/crates/carlo-rs) | Core framework — scheduler, measurements, MPI backend, checkpointing |
 | [`qmc-rs`](https://crates.io/crates/qmc-rs) | Quantum Monte Carlo — general continuous-time lattice QMC (arbitrary graph/spin) + quantum impurity (retarded-interaction) wormhole QMC |
 | [`cmc-rs`](https://crates.io/crates/cmc-rs) | Classical Monte Carlo — lattice (CSR graph, Ising/Potts/O(N), Metropolis/Wolff/SW/Heat-bath/Microcanonical, multi-spin coding, JSON snapshot v2) + particle (periodic cells, Lennard-Jones NVT/NPT/μVT, rigid molecules with dipolar external fields, cell lists, Metropolis-Hastings) + generalized ensembles (Wang-Landau, multicanonical, umbrella sampling) + classical worm (Ising HT graph, persistent physical/worm sectors, multi-component lattices) + classical dynamics (Kawasaki, Gillespie/BKL, hard-sphere event-chain, explicit event time) |
-| [`mcmc-rs`](MCMC.rs/README.md) | Workspace-only statistical MCMC — RW/slice/Gibbs/composed kernels, static HMC, NUTS, adaptive unit/diagonal/dense metrics, differentiable constrained transforms, replica exchange, traces and multi-chain diagnostics (E-BFMI). Its crates.io name belongs to an unrelated package. |
+| [`statmc-rs`](StatMC.rs/README.md) | Workspace-only statistical MCMC — RW/slice/Gibbs/composed kernels, static HMC, NUTS, adaptive unit/diagonal/dense metrics, differentiable constrained transforms, replica exchange, traces and multi-chain diagnostics (E-BFMI). Not yet published. |
 
 ## Quick Start
 

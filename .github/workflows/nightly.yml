@@ -49,9 +49,9 @@ jobs:
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
       - run: cargo test --release -p qmc-rs --all-features -- --ignored --nocapture
 
-  # ── MCMC.rs long-running statistical tests ─────────────────────────────
+  # ── StatMC.rs long-running statistical tests ─────────────────────────────
   mcmc-physics:
-    name: mcmc-rs physics
+    name: statmc-rs physics
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -64,7 +64,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
-      - run: cargo test --release -p mcmc-rs --all-features -- --ignored --nocapture
+      - run: cargo test --release -p statmc-rs --all-features -- --ignored --nocapture
 
   # ── Multi-seed z-score monitoring (P2.8) ────────────────────────────────
   # Re-runs every z-score test at a much higher seed count than every-PR CI

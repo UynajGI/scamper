@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["Carlo.rs", "QMC.rs", "CMC.rs", "MCMC.rs", "scamper"]
+members = ["Carlo.rs", "QMC.rs", "CMC.rs", "StatMC.rs", "scamper"]
 
 [workspace.package]
 version = "0.1.0-dev2"
