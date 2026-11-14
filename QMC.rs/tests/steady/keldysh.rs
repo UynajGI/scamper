@@ -17,7 +17,7 @@
 //! discrepancy against the reference is documented in the module's limitation
 //! section, not hidden behind a loose tolerance here.
 
-use nalgebra::Complex;
+use nalgebra::{Complex, DMatrix};
 use qmc_rs::steady::keldysh::{
     exact_reference, BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe,
     KeldyshSampler,
@@ -305,4 +305,223 @@ fn rejects_invalid_parameters() {
     let mut idle = config();
     idle.measurements = 0;
     assert!(sampler.run(&idle, &empty).is_err());
+}
+
+/// A bath handed in as a matrix must reproduce the star-shaped constructor
+/// bit-for-bit, because `new` is `from_matrices` with a diagonal one-body
+/// matrix and the same flat single-particle matrix feeds the Jacobi sweeps.
+#[test]
+fn matrix_bath_reproduces_star_bath() {
+    let contour = KeldyshContour::new(4.0, 5.0).expect("contour");
+    let star = KeldyshModel::new(-0.3, 0.4, contour, &bath()).expect("star model");
+    let matrix = KeldyshModel::from_matrices(
+        DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, 1.0]),
+        vec![0.8, 0.8],
+        -0.3,
+        0.4,
+        contour,
+    )
+    .expect("matrix model");
+    assert_eq!(
+        star, matrix,
+        "the two construction paths must agree bitwise"
+    );
+    println!(
+        "levels bitwise equal: {} modes, orbitals = {}",
+        star.levels().len(),
+        star.orbitals()
+    );
+    for (index, level) in star.levels().iter().enumerate() {
+        println!(
+            "  mode {index}  eps={:+.12}  weight={:.12}  u={:+.12}",
+            level.energy(),
+            level.weight(),
+            level.amplitude()
+        );
+    }
+
+    let probe = probe(4.0);
+    let left = exact_reference(&star, probe.offsets()).expect("reference");
+    let right = exact_reference(&matrix, probe.offsets()).expect("reference");
+    let occupation = (left.occupation() - right.occupation()).abs();
+    let partition = (left.partition_ratio() - right.partition_ratio()).abs();
+    println!("  |dn| = {occupation:.3e}  |dZ| = {partition:.3e}");
+    assert!(occupation <= 1e-12, "occupations must agree to 1e-12");
+    assert!(partition <= 1e-12, "partition ratios must agree to 1e-12");
+    for index in 0..probe.offsets().len() {
+        let lesser = modulus(left.lesser()[index] - right.lesser()[index]);
+        let greater = modulus(left.greater()[index] - right.greater()[index]);
+        assert!(
+            lesser <= 1e-12,
+            "G^< must agree to 1e-12 at dt={}",
+            probe.offsets()[index]
+        );
+        assert!(
+            greater <= 1e-12,
+            "G^> must agree to 1e-12 at dt={}",
+            probe.offsets()[index]
+        );
+    }
+}
+
+/// A dimerised bath: two bath orbitals that hybridise with *each other*
+/// (`h != 0`) as well as with the impurity. That is not expressible with
+/// [`BathLevel`], and the eigenvalues/weights are not those of `h = 0`, so the
+/// `U = 0` agreement below is a check of the matrix path against a
+/// diagonalisation that builds the hopping into the many-body Hamiltonian.
+fn dimerized_model(hopping: f64) -> KeldyshModel {
+    let contour = KeldyshContour::new(2.0, 5.0).expect("contour");
+    KeldyshModel::from_matrices(
+        DMatrix::from_row_slice(2, 2, &[-0.6, hopping, hopping, 0.6]),
+        vec![0.7, 0.7],
+        -0.3,
+        0.0,
+        contour,
+    )
+    .expect("dimer model")
+}
+
+#[test]
+fn dimerized_bath_matches_exact_diagonalisation() {
+    let model = dimerized_model(0.55);
+    let probe = probe(2.0);
+    let reference = exact_reference(&model, probe.offsets()).expect("reference");
+    let mut sampler = KeldyshSampler::new(&model, 0x5EED_0010);
+    let result = sampler.run(&exact_config(), &probe).expect("run");
+    println!(
+        "dimer h=0.55  mean phase = {:.6}  order = {:.3e}  n(exact) = {:.9}",
+        result.mean_phase(),
+        result.mean_order(),
+        reference.occupation()
+    );
+    assert!(
+        result.mean_order() < 1e-12,
+        "U=0 must not generate vertices"
+    );
+    for (index, estimate) in result.lesser().iter().enumerate() {
+        let exact = reference.lesser()[index];
+        println!(
+            "  dt={:.2}  G^<={}  exact={}",
+            probe.offsets()[index],
+            format_complex(estimate.mean(), estimate.error()),
+            format_complex(exact, C::new(0.0, 0.0))
+        );
+        assert!(
+            modulus(estimate.mean() - exact) < 1e-9,
+            "U=0 G^< must be exact at dt={}",
+            probe.offsets()[index]
+        );
+    }
+    let occupation = result.occupation().mean();
+    assert!((occupation.re - reference.occupation()).abs() < 1e-9);
+    assert!(occupation.im.abs() < 1e-9);
+
+    // The bath hopping must actually change the physics: switching it off
+    // changes the bath spectrum, hence the occupation.
+    let decoupled = dimerized_model(0.0);
+    let decoupled_reference = exact_reference(&decoupled, probe.offsets()).expect("reference");
+    let shift = (reference.occupation() - decoupled_reference.occupation()).abs();
+    println!(
+        "  n(h=0.55) = {:.9}  n(h=0) = {:.9}  |dn| = {shift:.3e}",
+        reference.occupation(),
+        decoupled_reference.occupation()
+    );
+    assert!(
+        shift > 1e-3,
+        "bath-bath hopping must change the impurity occupation"
+    );
+}
+
+/// Every matrix argument is validated, and the failure names the offending
+/// field rather than surfacing as a NaN downstream.
+#[test]
+fn matrix_bath_validates_its_arguments() {
+    use qmc_rs::steady::SteadyError;
+
+    let contour = KeldyshContour::new(4.0, 5.0).expect("contour");
+    let good = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, 1.0]);
+    let field = |result: Result<KeldyshModel, SteadyError>| match result {
+        Err(SteadyError::InvalidParameter { field, .. }) => field,
+        Ok(_) => panic!("expected an invalid parameter"),
+    };
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            DMatrix::zeros(2, 3),
+            vec![0.5, 0.5],
+            -0.3,
+            0.2,
+            contour
+        )),
+        "bath_one_body"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            DMatrix::zeros(0, 0),
+            Vec::new(),
+            -0.3,
+            0.2,
+            contour
+        )),
+        "bath"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            DMatrix::from_row_slice(2, 2, &[0.0, 1.0, -1.0, 0.0]),
+            vec![0.5, 0.5],
+            -0.3,
+            0.2,
+            contour
+        )),
+        "bath_one_body"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            DMatrix::from_row_slice(2, 2, &[f64::NAN, 0.0, 0.0, 1.0]),
+            vec![0.5, 0.5],
+            -0.3,
+            0.2,
+            contour
+        )),
+        "bath_one_body"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            good.clone(),
+            vec![0.5],
+            -0.3,
+            0.2,
+            contour
+        )),
+        "couplings"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            good.clone(),
+            vec![0.5, f64::INFINITY],
+            -0.3,
+            0.2,
+            contour
+        )),
+        "couplings"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            good.clone(),
+            vec![0.5, 0.5],
+            f64::NAN,
+            0.2,
+            contour
+        )),
+        "epsilon_0"
+    );
+    assert_eq!(
+        field(KeldyshModel::from_matrices(
+            good,
+            vec![0.5, 0.5],
+            -0.3,
+            f64::INFINITY,
+            contour
+        )),
+        "interaction"
+    );
 }
