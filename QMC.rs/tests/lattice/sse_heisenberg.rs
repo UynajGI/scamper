@@ -2636,24 +2636,40 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 }
 /// The next-nearest-neighbour triplet class (b) of the paper is **not**
 /// validated by the general kernel: the sampled diagonal correlation is still
-/// 1.6 times the exact one, so this test stays ignored until the class-(b)
-/// propagation bookkeeping is fixed.
-// 2026-11-15 (w20-rotated): still biased (0.1458 +- 0.0061 against 0.0812,
-// 10.7 sigma) and still ignored. The measured bond (0, 2) is a *same-colour*
-// pair of the ring, so the extra sublattice rotation is trivial on it: the
-// operator keeps its diagonal-plus-swap form and no flip channel is opened.
-// Two exact references bound the failure: with the exchange switched off
-// (diagonal-only [1, 0.5, 0.5, 1]) the exact value is 0.1695, and the full
-// operator gives 0.0812, so the chain samples neither kernel: it sits between
-// them, i.e. the `d * e` weight of the (Diagonal, Swap) class pairs is
-// under-counted. Two further connections were measured and rejected: crossed
-// for every non-identity class gives 0.1270, crossed only for `Swap` on a
-// same-colour pair gives 0.2113; the uniform equal-time connection is the best
-// of the three. See the "Unsampled parity sector" note on
-// `configuration_sign` -- on a same-colour pair the swap path leaves a
-// parallel pair at a later vertex, so the sector stays unreachable.
+/// 1.8 times the exact one, so this test stays ignored until the class-(b)
+/// attachment bookkeeping is fixed.
+// 2026-11-15 (w21-nnn): the bias is *not* a weight error, and no choice of
+// connection repairs it -- it is a missing configuration family. The sampled
+// weight `M[alpha, psi] M[gamma, alpha] <psi|string|gamma>` is exactly the term
+// of `Tr[P e^{-beta H} P]`, so per trace state the exact total runs over the
+// four attachment products `(psi, gamma)` in `{alpha, s alpha}^2`, but only the
+// `psi == gamma` pair is ever produced. Measured here on the real anchor (beta 3,
+// 64 slices, seed 920, 40000 sweeps): the class joint histogram `[right][left]`
+// is `[(D,D): 35793, (S,S): 4207]` and `(D,S)`/`(S,D)` never occur -- class
+// acceptance is 5e-4, because a class flip alone moves the pair by one swap and
+// on the 4-ring every graph bond (01, 12, 23, 30) touches site 0 or 2, so every
+// surviving diagonal vertex is annihilated and the move is rejected. The loop
+// channel flips *both* sites of the pair inside one row, which equals the swap
+// only on an antiparallel pair (the same fact `propagation_weight` encodes), so
+// it only reaches `(D,D) <-> (S,S)`. The missing cross family halves the
+// antiparallel sector, which keeps 2 of its 4 products, and rescales the rest by
+// `1 / (1 - 1/3 * 1/2) = 1.2`: that model predicts 0.1441 against the sampled
+// 0.1458, and the measured per-alpha ratio `p/q` is two-valued exactly that way
+// (1.17..1.39 where (0, 2) is parallel, 0.49..0.61 where it is antiparallel;
+// ED parallel fraction 0.6667 against a sampled 0.8267). This also explains the
+// earlier scan: diagonal-only 0.1695, all-Horizontal 0.1458, all-Crossed 0.1270
+// and same-colour `Swap`-Crossed 0.2113 all sit between 0.1695 and the exact
+// 0.0812 because each connection populates a different fraction of the missing
+// family, not because its pairing is wrong; per-class connections cannot be the
+// fix either, since they would change the loop count and break the symmetric
+// proposal. Two sound repairs remain for a later wave: a move that flips the
+// measured pair at only *one* end of the string (a loop confined to row 0 or row
+// `slices - 1`, needing an involution/Hastings check), or the paper's indicator
+// decomposition `O_0/O_1/O_2` with unit weights and one class per orientation,
+// which `NonDiagonalPostMeasurementHeisenberg` already reproduces (0.0814) on
+// this very geometry.
 #[test]
-#[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000; diagonal-only reference 0.1695"]
+#[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000, diagonal-only reference 0.1695; the weight is exact but the (psi != gamma) attachment family is never sampled"]
 fn general_post_measurement_triplet_class_is_not_validated() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64).expect("model");
