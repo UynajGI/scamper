@@ -66,18 +66,18 @@
 | F4-W7 | F4 | reptation 完整化 | partial | partial | no | 端部 reptation 已有 |
 | F4-W8 | F4 | NQS 更大体系/自动微分 | partial | partial | no | 小体系 TFIM |
 | F5-W1 | F5 | 全阶 DiagMC 拓扑采样 | yes | partial | no | word-space topology sampler；g² 精确 1e-12；nested/crossed/sequential；ED g=0.1/0.3；外部点/等时插入未实现，非收敛全阶；CDet 仍缺 |
-| F5-W2 | F5 | CDet | no | no | no | Fermi polaron ED |
+| F5-W2 | F5 | CDet（determinant expansion） | yes | yes | no | `diagrammatic/cdet.rs`（1415 行）：单杂质 Fermi polaron 于 M 格点环，n 阶权重 `w_n=(−U)^n det M·(杂质世界线因子)`，`det M` 用 Wick 一次求和全部浴气泡/交换；确定性求和在有序单纯形上做"非降 slab 多重集 + 精确 cell 体积 h^n/Πc_j! + 质心"二阶求积；M=1 闭式锚点 `orders[n]` vs `(−U)^n f β^n/n!` <2e-8、G 四点 ≤2.5e-7；**M=4 有限浴 ED 主锚点** `Z_1/(Z_cZ_d)` 四阶 0.709193477 vs ED 0.708381491（gap 5.4e-3→8.1e-4），G 最差 7.649e-4；MC（seed 0x5eed_1234）partition 0.712120126±0.005936572（0.63σ）、LocalGreen τ=1（1.1σ）；⟨sgn⟩ 0.456200±0.005968（=0.708/1.552）；局限：单杂质、有限无相互作用浴、接触瞬时势、渐近 U 展开（max_order 8、slices≤64）、仅虚时 |
 | F5-W3 | F5 | electron-phonon CT-INT | no | no | no | 声子 Fock ED |
 | F5-W4 | F5 | 级数重求和接口 | no | no | no | 合成级数 |
 | F6-W1 | F6 | Keldysh 实时 CT-QMC | yes | yes | no | `steady/keldysh.rs`：闭合 Keldysh 轮廓（前/后支 + Matsubara 尾，雅可比 `+1/−1/−i`）上的弱耦合 CT-INT，`w(C)=(1/k!)∏(−iU·J)·det²`；已修关键 bug：`sweep` 固定 move 顺序把扫描边界锁在“删除后”扇区（`P1/P0` 实测偏离 6.07×/1.96×，方向相反），改为每个 move 均匀抽 {插入,删除,平移} 后回到精确值；U=0 逐点 `<1e-9`、U=0.05 `n=0.61941` vs ED `0.61880`（0.4σ）、U=0.2 `0.58599` vs `0.58203`（0.6σ）、轮廓长度不敏感（Δn=3.4e-4，G^< 逐点 ≤1.6e-3）；局限：离散浴无真正稳态、U=0.2 长时差 G^< 实部仍偏低（−0.3411 vs −0.2729）、无自能/解析续推、相位窗口 U≲0.2 |
 | F6-W2 | F6 | steady-state inchworm | partial | partial | no | deterministic Keldysh Dyson/Hartree skeleton；U=0 resonant-level 解析、finite-band sum rules、Hartree fixed point；NCA/OCA restricted propagators 与 F_inch 自洽未实现；无 MC/adapter，`steady/inchworm.rs` 文档明确标注 |
 | F6-W3 | F6 | 弱测量 | yes | yes | no | finite-μ 3-term Kraus（单键，uniform μ）；μ→0 热态、μ→∞ projective、4-site finite-μ ED；sign=1；energy 估计子已改为测量切片关联（weak SU(2)），Kraus ED 验证；无 adapter |
 | F6-W4 | F6 | NNN triplet post-measurement | yes | yes | no | 4-site periodic ring β=2/4；triplet on (1,3)，probe (0,2)；`<SzSz>`/`<S·S>`/`<H>`/p=2/3 对 ED；sign=1；仅 sign-free 类；无 Carlo adapter |
-| F6-W5 | F6 | 一般非对角测量/sign | no | no | no | 小体系 ED |
+| F6-W5 | F6 | 一般非对角测量/sign | partial | partial | no | `sse_heisenberg/post_measurement.rs` 的 `BondOperator` + `GeneralPostMeasurementHeisenberg`：任意键列表、任意 4×4 实对称 S^z 守恒键算符、符号重加权 `Σsign·A/Σsign`、重叠键显式拒绝（`InvalidParameter`）。**已验证**：NN 单态 class (a) 单键 (0,1) β=3 → `⟨S^z_2S^z_3⟩=−0.2185±0.0008` vs ED −0.2185（z=0.00）、⟨sgn⟩=1；`bond_operator_conventions_hold`。**未验证**（4 条测试 `#[ignore]`，数字写进 ignore reason）：class (b) NNN 三重态 +0.1711±0.0018 vs 0.0812（z=+50）；非 SU(2) `diag[1.0,0.3,0.2,0.7]`/exch 0.4 → −0.0734±0.0068 vs +0.1140（z=−27.4，符号反）；单/双键 POVM 直方图全偏。根因在左端点配对类的矩阵元次序（已改成边界态传播 `left=∏M_b[alpha,psi]`，仍疑似 `{|↑↑>,|↑↓>,|↓↑>,|↓↓>}` 的 diag[1]↔diag[2] 转置，诊断进行中）；重叠键已证明无良定义后测量系综 |
 | F6-W6 | F6 | 量子轨迹/纠缠 | no | no | no | 小体系 ED |
 | F6-W7 | F6 | 修正 singlet post-measurement 能量估计子 bias | yes | yes | no | 已修：`energy()` 改用 trace-state `3J Σ<S^zS^z>`，不再用 `-<n>/β+JN_b/4`；精确恒等式与 SU(2) 求和规则验证；旧值保留为 `beta_derivative_energy()`（`-d ln Z/dβ`） |
 
-**当前 in-flight（不计入完成）**：F5-W2（`wt/w5-cdet`）仍在独立 worktree 开发；F6-W5 的第二次尝试（边界态传播 + Gibbs）在 `wt/w3-postmeasure` 上进行，当前已合并的是 partial 版本。已合并：F2-W2（merge `f300de0`）、F2-W1 截断版（merge `50b5215`）、F6-W5 partial（merge `23ad89c`）、F1-W2、F6-W1。基线提交 `56c6aed`。
+**当前 in-flight（不计入完成）**：wave 2 的四个包在独立 worktree 并行开发——F1-W3 SU(N) 定向 loop（`wt/w7-sun`）、F4-W1 RVB 试探波函数（`wt/w8-rvb`）、F5-W3 电子-声子 CT-INT（`wt/w9-eppt`）、F6-W6 量子轨迹/纠缠熵（`wt/w10-trajectory`）；F6-W5 的第三次尝试（左端点 `element_ordered` 转置假设）在 `wt/w3-postmeasure`。已合并：F2-W2（merge `f300de0`）、F2-W1 截断版（`50b5215`，改名 `dressed_second_order`）、F6-W5 partial（`23ad89c` 后继续修）、F1-W2（估计量按构型归一后全绿）、F6-W1（`358fbb6`，phase-lock 已修）、F5-W2（`4982854`/`cd870f1`）。基线 `56c6aed`。
 
 **最近已收口**：F1-W8 TFIM worm、F2-W7 hybridization/通用 CT-INT、F3-W2 adapter cached path、F4-W4 GFMC、F6-W7 能量估计子修正、F6-W2 steady-state Dyson/Hartree skeleton、F6-W3 弱测量、F3-W1 determinant-free FFT kernel/FFBS、F6-W4 NNN triplet、F3-W2 DQMC interval Q/R + delayed block、F1-W1 玻色 winding/环流、F5-W1 拓扑 DiagMC、F2-W5 快速更新（`fcd0974`）、CT-HYB 完整 Green（残差 0.012）、F6 NN singlet、F1 worldline pair（链/树）、Holstein g⁴ crossed。旧矩阵中对应行已过时，以本表为准。
 
