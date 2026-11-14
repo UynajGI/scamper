@@ -19,12 +19,22 @@
 //! bare bath propagators, the closed impurity loop factors out, and the
 //! truncated series is validated against exact diagonalization of the finite
 //! ring. It also carries a Metropolis sampler for the same weights.
+//!
+//! [`ep_ctint`] adds the retarded-interaction continuous-time Monte Carlo
+//! (CT-INT) expansion of a Holstein chain: the phonons are traced out exactly,
+//! every diagram is a pair of density operators joined by the retarded kernel
+//! `D(tau) = g^2 [(1+n_B) e^(-omega tau) + n_B e^(omega tau)]`, and the fermion
+//! sector is a determinant over the bare lattice propagators. It is validated
+//! against the closed-form single-site trace, against Fock-space exact
+//! diagonalization, and against second-order perturbation theory.
 
 pub mod cdet;
 pub mod diagmc;
+pub mod ep_ctint;
 pub mod holstein;
 pub mod quasi_mc;
 
+pub use ep_ctint::{EpCtintRun, EpCtintSampler, HolsteinLattice, PhononLine};
 pub use holstein::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};
 pub use quasi_mc::PathIntegralModel;
 

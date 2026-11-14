@@ -11,6 +11,8 @@ mod zscore_seeds;
 
 #[path = "diagrammatic/cdet.rs"]
 mod diagrammatic_cdet;
+#[path = "diagrammatic/ep_ctint.rs"]
+mod diagrammatic_ep_ctint;
 #[path = "diagrammatic/quasi_mc.rs"]
 mod diagrammatic_quasi_mc;
 #[path = "diagrammatic/second_order.rs"]
