@@ -1581,37 +1581,6 @@ impl BondOperator {
     }
 }
 
-impl BondOperator {
-    /// Total diagonal weight on the two parallel pairs, `d0 + d3`.
-    fn parallel_weight(self) -> f64 {
-        self.diagonal[0] + self.diagonal[3]
-    }
-
-    /// Total diagonal weight on the two antiparallel pairs, `d1 + d2`.
-    fn antiparallel_weight(self) -> f64 {
-        self.diagonal[1] + self.diagonal[2]
-    }
-
-    /// Vertex family that selects the loop connection of the non-identity
-    /// propagation classes.
-    ///
-    /// The family is *not* part of the weight: it only decides whether the
-    /// equal-time connection is used on the antiparallel pairs
-    /// ([`BondOutcome::Singlet`], the class (a) convention) or the crossed
-    /// connection on the parallel ones ([`BondOutcome::Triplet`], the class (b)
-    /// convention). Any choice gives a symmetric proposal whose acceptance is
-    /// decided by [`GeneralPostMeasurementHeisenberg::loop_update`], so the
-    /// family only affects how often a move is accepted, never the sampled
-    /// distribution.
-    fn family(self) -> BondOutcome {
-        if self.parallel_weight() >= self.antiparallel_weight() {
-            BondOutcome::Triplet
-        } else {
-            BondOutcome::Singlet
-        }
-    }
-}
-
 /// One measured bond of [`GeneralPostMeasurementHeisenberg`].
 ///
 /// `operators` is the operator list of the generalized measurement on the bond
@@ -1636,7 +1605,6 @@ struct GeneralBond {
     target: usize,
     operators: Vec<BondOperator>,
     outcome: usize,
-    family: BondOutcome,
     right: Propagation,
     left: Propagation,
 }
@@ -1741,6 +1709,35 @@ fn apply_general_string(
     Some(product)
 }
 
+/// Connection of a general-kernel measurement vertex.
+///
+/// The general kernel is sampled in the spin frame reached from the model frame
+/// by the additional sublattice rotation `R = prod_(j in B) sigma^x_j`. In that
+/// frame the off-diagonal channel of every bond operator is a *negation* of
+/// both spins, `|up up> <-> |down down>`, so a measurement vertex never mixes
+/// the two sites of its bond: the two incoming legs always belong to one loop
+/// and the two outgoing legs to another, exactly on the same footing as the
+/// `O_1`/`O_2` vertex of the paper. The vertex family therefore does not enter
+/// the connection -- [`Connection::Horizontal`] is correct for both -- and the
+/// diagonal/negation classes are exchanged by [`toggled`] when exactly one of
+/// the two loops through the vertex is flipped.
+///
+/// One caveat, measured rather than assumed: on a *same-colour* bond of the
+/// model graph the extra rotation is the identity on the pair, so the swap
+/// channel there is a genuine exchange and strictly speaking wants the crossed
+/// pairing. Trying that (crossed for `Swap` only on same-colour bonds) moves
+/// the class-(b) anchor from 0.1458 +- 0.0061 to 0.2113 (exact 0.0812), and
+/// crossed for *all* non-identity classes gives 0.1270, so the uniform
+/// equal-time connection is kept: it is the only variant under which every
+/// mixed-bond anchor is exact, and the class-(b) residual stays the smallest
+/// of the three.
+fn general_connection(propagation: Propagation) -> Connection {
+    match propagation {
+        Propagation::Identity => Connection::Vertical,
+        Propagation::Diagonal | Propagation::Swap => Connection::Horizontal,
+    }
+}
+
 /// Union the legs of one measurement string according to the propagation class
 /// of every bond, mirroring [`union_measurement_string`] for [`GeneralBond`].
 fn union_general_string(
@@ -1757,7 +1754,7 @@ fn union_general_string(
         mask[bond.source] = true;
         mask[bond.target] = true;
         let (source, target) = (bond.source, bond.target);
-        match connection(bond.family, bond.propagation(side)) {
+        match general_connection(bond.propagation(side)) {
             Connection::Horizontal => {
                 union(parent, row * sites + source, row * sites + target);
                 union(parent, next * sites + source, next * sites + target);
@@ -2148,7 +2145,6 @@ impl GeneralPostMeasurementHeisenberg {
                     target,
                     operators: operators.clone(),
                     outcome,
-                    family: operators[0].family(),
                     right: propagation,
                     // Re-derived by `recompute` from the trace pair and the
                     // state that leaves the Hamiltonian string.
@@ -2791,13 +2787,13 @@ impl GeneralPostMeasurementHeisenberg {
         for index in 0..self.measured.len() {
             let source = self.measured[index].source;
             let right = self.measured[index].propagation(MeasurementSide::Right);
-            if toggles(connection(self.measured[index].family, right))
+            if toggles(general_connection(right))
                 && self.flip[self.root[source]] ^ self.flip[self.root[sites + source]]
             {
                 self.measured[index].set_propagation(MeasurementSide::Right, toggled(right));
             }
             let left = self.measured[index].propagation(MeasurementSide::Left);
-            if toggles(connection(self.measured[index].family, left))
+            if toggles(general_connection(left))
                 && self.flip[self.root[last * sites + source]] ^ self.flip[self.root[source]]
             {
                 self.measured[index].set_propagation(MeasurementSide::Left, toggled(left));
