@@ -111,6 +111,9 @@ mod fermion_dqmc;
 #[path = "steady/two_level.rs"]
 mod steady_two_level;
 
+#[path = "steady/keldysh.rs"]
+mod steady_keldysh;
+
 // ── Variational — continuum VMC (L0) ─────────────────────────────────────
 
 #[path = "variational/correlated.rs"]
