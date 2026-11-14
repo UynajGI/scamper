@@ -13,7 +13,14 @@
 //! enumeration of its own configuration space; the external-point and
 //! equal-time insertions that would be needed for a converged
 //! arbitrary-order result are documented as not implemented.
+//!
+//! [`cdet`] adds the determinant ("CDet") expansion for a single Fermi
+//! polaron: the bath exchange bubbles are summed by an `n x n` determinant of
+//! bare bath propagators, the closed impurity loop factors out, and the
+//! truncated series is validated against exact diagonalization of the finite
+//! ring. It also carries a Metropolis sampler for the same weights.
 
+pub mod cdet;
 pub mod diagmc;
 pub mod holstein;
 pub mod quasi_mc;
