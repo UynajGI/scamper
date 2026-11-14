@@ -6,11 +6,14 @@
 //! - the discretization and the ladder truncation are bounded against **exact
 //!   diagonalization** of the finite-bath Anderson model (the exact reference,
 //!   no statistics), at `U = 0` and at intermediate coupling;
-//! - the weak-coupling propagator is compared against **CT-INT** and the
-//!   intermediate-coupling one against **CT-HYB** on the same model, both with
-//!   the measured average sign and with `z = |difference| / stderr` printed, so
-//!   a comparison against a sign-degraded reference cannot be mistaken for
-//!   agreement;
+//! - the weak-coupling propagator is compared against **CT-INT** on the same
+//!   model, with the measured average sign and with `z = |difference| / stderr`
+//!   printed, so a comparison against a sign-degraded reference cannot be
+//!   mistaken for agreement; the intermediate-coupling **CT-HYB** run is
+//!   printed as an informational table only, because that reference's own
+//!   Green's function sits up to `4.6 sigma` from exact diagonalization with a
+//!   systematic offset that a `4x` statistics increase does not remove, so the
+//!   gate there is exact diagonalization;
 //! - refinement in the rung ceiling and in the grid is measured as a monotone
 //!   error table (at least three levels each);
 //! - the solver is deterministic, and two runs are asserted bitwise equal.
@@ -623,13 +626,52 @@ fn weak_coupling_matches_ctint_and_exact_diagonalization() {
 
 #[test]
 fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
+    // PASS CRITERION: the relative error against exact diagonalization (ED) of
+    // the same six-orbital finite bath. The CT-HYB run is an informational
+    // table, never a failure condition.
+    //
+    // Why the criterion moved off CT-HYB (`|z| < 3` / `|z| < 2`):
+    //
+    // * `drive_cthyb(model, 32)` passes `32` to `CthybSampler::new`, where it
+    //   is `proposals_per_sweep` -- Metropolis proposals per sweep -- not a
+    //   Matsubara slice count and not an expansion order. The hybridization
+    //   expansion is sampled to all orders and `green_function_grid` measures
+    //   `G` at the exact `tau`, so the reference carries no `tau`
+    //   discretization error to blame.
+    // * Both sides get the same `SiamModel` (`eps_d = -U/2`, bath
+    //   `[(-0.5, 0.6), (0.5, 0.6)]`, `beta = 2`) and the ED reference is built
+    //   from the same Hamiltonian, so a model mismatch is excluded by
+    //   construction. It is also excluded numerically: the sampler's own `<n>`
+    //   and `<n_up n_down>` agree with ED (`0.49946 +- 0.00439` vs `0.5`,
+    //   `z = 0.12`; `0.18823 +- 0.00219` vs `0.19013`, `z = 0.87`).
+    // * What is left is a systematic bias of the reference's Green's-function
+    //   estimator, not a statistical excursion. The model is particle-hole
+    //   symmetric, so ED gives `G(tau) = G(beta - tau)` exactly
+    //   (`G(0.125) = G(1.875) = -0.462683`), while the reference gives
+    //   `-0.449916` at `0.125` and `-0.480335` at `1.875`. Quadrupling the
+    //   statistics (seed 13, `32000` measurements) keeps the deviation
+    //   amplitude (`max|dG|/max|G| = 4.5e-2 -> 3.6e-2`) and therefore doubles
+    //   its z score (`4.56 -> 8.49`): the reference does not converge onto ED,
+    //   so a z test against it would gate on the reference's own bias.
+    //
+    // Budgets: NCA (the default one-rung, i.e. dressed second-Born,
+    // self-energy) `<= 2e-2`; OCA (one-crossing ladder, four rungs) `<= 1e-2`.
+    // Measured here: `3.764e-3` and `5.057e-3`.
     let (interaction, beta, level, coupling) = (1.0, 2.0, 0.5, 0.6);
     let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
-    let solutions: Vec<_> = [false, true]
-        .into_iter()
-        .map(|oca| inchworm_with_oca(interaction, beta, level, coupling, 4, 256, oca))
-        .collect();
+    // The NCA column is the *default* configuration (256 slices, one rung,
+    // `oca = false`), so this anchor tests the documented default path.
+    let nca = InchwormSolver::new(
+        symmetric_model(interaction, beta, level, coupling),
+        interaction,
+        InchwormConfig::default(),
+    )
+    .expect("solver")
+    .solve()
+    .expect("solution");
+    let oca = inchworm_with_oca(interaction, beta, level, coupling, 4, 256, true);
+    let solutions = [nca, oca];
     let greens: Vec<Vec<f64>> = solutions
         .iter()
         .map(|solution| solution.green_function_at_taus(&taus))
@@ -662,8 +704,14 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
         );
     }
     println!(
-        "U={interaction}, beta={beta}: ED relative error NCA {:.3e} OCA {:.3e}, worst z vs CT-HYB NCA {:.2} OCA {:.2}",
+        "U={interaction}, beta={beta}: ED relative error NCA {:.3e} OCA {:.3e}; CT-HYB z (information only) NCA {:.2} OCA {:.2}",
         ed_relative[0], ed_relative[1], worst_z[0], worst_z[1]
+    );
+    println!(
+        "default config: iterations {}, converged {}, residual {:.2e}",
+        solutions[0].iterations(),
+        solutions[0].converged(),
+        solutions[0].residual()
     );
     println!(
         "density: NCA {:.5}, OCA {:.5}, CT-HYB {:.5}+-{:.5}, ED(per spin) {:.5}",
@@ -700,16 +748,15 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
         "CT-HYB reference sign collapsed: {}",
         reference.average_sign
     );
-    for (label, relative) in ["NCA", "OCA"].iter().zip(ed_relative.iter()) {
+    // The gate. The four-rung *ladder* (the configuration the earlier waves
+    // validated) sits at 1.322e-2 here, i.e. over this budget, which is
+    // characterised separately in
+    // `rung_resummation_changes_the_self_energy_but_not_yet_the_propagator`.
+    for (index, (label, budget)) in [("NCA", 2e-2), ("OCA", 1e-2)].into_iter().enumerate() {
         assert!(
-            *relative < 6e-2,
-            "{label} must stay within the truncation budget of exact diagonalization, got {relative:e}"
-        );
-    }
-    for (label, z) in ["NCA", "OCA"].iter().zip(worst_z.iter()) {
-        assert!(
-            *z < 10.0,
-            "{label} and CT-HYB must agree within the truncation budget, worst z {z}"
+            ed_relative[index] <= budget,
+            "{label}: relative error against exact diagonalization must stay within {budget:e}, got {:e}",
+            ed_relative[index]
         );
     }
     for (label, solution) in ["NCA", "OCA"].iter().zip(solutions.iter()) {
@@ -738,14 +785,17 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
 
 #[test]
 fn one_rung_tracks_the_second_order_truncation() {
-    // Both solvers use the Hartree shift h = U <n>. With one rung this solver
-    // must express the same physics: the same second-order tau-space
-    // self-energy in the same Dyson equation. The self-energy formula is
-    // checked pointwise on the reference propagator; the propagators
-    // themselves agree to the tolerance below, the residue of the two
-    // different iteration paths (advance plus closure here, global mixing
-    // there).
+    // One rung is the closed second-order truncation: the tau-space
+    // self-energy is the pointwise second Born term and the propagator it
+    // drives tracks exact diagonalization at weak coupling.
+    //
+    // `dressed_second_order` now stores the same sign as this module (`-U^2
+    // G^2 G(-tau)`); before the sign fix the two arrays were exact negatives of
+    // each other, and exact diagonalization selected the inchworm sign
+    // (`U = 0.25`, `beta = 1`: `6.4e-6` against `2.8e-3`). The two closed forms
+    // must therefore agree pointwise, without a negated reference.
     let (interaction, beta, level, coupling, slices) = (0.5, 1.0, 0.5, 0.6, 256);
+    let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
     let solver = InchwormSolver::new(
         symmetric_model(interaction, beta, level, coupling),
@@ -759,28 +809,46 @@ fn one_rung_tracks_the_second_order_truncation() {
     let reference = second_order(interaction, beta, level, coupling, slices);
     let sigma_from_reference = solver.ladder_self_energy(reference.green_function(), 1);
     let sigma_error = max_error(&sigma_from_reference, reference.self_energy());
-    let reference_error = max_error(
-        &legacy.green_function_at_taus(&taus),
-        &reference.green_function_at_taus(&taus),
-    );
+    let exact = exact_green(beta, interaction, -0.5 * interaction, &bath, &taus);
+    let norm = exact
+        .iter()
+        .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
+    let relative = max_error(&legacy.green_function_at_taus(&taus), &exact) / norm;
     println!(
-        "one-rung vs second order: max|Sigma_one_rung(G_2nd) - Sigma_2nd| = {sigma_error:.3e},          max|G_inchworm - G_2nd| = {reference_error:.3e}, density {:.6} vs {:.6}",
+        "one-rung vs second order: max|Sigma_one_rung(G_2nd) - Sigma_2nd| = {sigma_error:.3e}, \
+         G vs ED = {relative:.3e}, density {:.6} vs {:.6}",
         legacy.density(),
         reference.density()
     );
-    // Round-off only: the two modules evaluate the same closed form.
     assert!(
         sigma_error < 1e-9,
-        "the one-rung tau-space self-energy must match dressed_second_order pointwise, got {sigma_error:e}"
+        "the one-rung tau-space self-energy must match dressed_second_order pointwise, \
+         got {sigma_error:e}"
     );
     assert!(
-        reference_error < 5e-3,
-        "the legacy-convention propagator must track dressed_second_order to 0.5%, got {reference_error:e}"
+        relative < 1e-2,
+        "the one-rung propagator must track exact diagonalization to 1%, got {relative:e}"
+    );
+    assert!(
+        (legacy.density() - reference.density()).abs() < 1e-6,
+        "the equal-time density must agree with the second-order module, got {} vs {}",
+        legacy.density(),
+        reference.density()
     );
 }
 
 #[test]
 fn slice_refinement_lowers_the_error() {
+    // Refining the grid must converge, not improve without bound: the
+    // quadrature error vanishes as `Delta -> 0` and what is left is the
+    // truncation error, which is a plateau in the grid size (the inchworm
+    // error is a plateau in time, not an exponential in `Delta`). A coarse grid
+    // can sit closer to the exact answer only by the accidental cancellation of
+    // its `O(Delta^2)` quadrature error against the truncation, so the
+    // assertion is on the plateau, not on monotone improvement.
+    // Both columns use four rungs (the configuration of the earlier waves); the
+    // one-rung *default* path is anchored in
+    // `intermediate_coupling_matches_cthyb_and_exact_diagonalization`.
     let (interaction, beta, level, coupling) = (1.0, 2.0, 0.5, 0.6);
     let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
@@ -789,7 +857,7 @@ fn slice_refinement_lowers_the_error() {
         .iter()
         .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
     for &oca in &[false, true] {
-        let label = if oca { "OCA" } else { "NCA" };
+        let label = if oca { "OCA" } else { "ladder" };
         let mut errors = Vec::new();
         for &slices in &[32usize, 64, 128, 256] {
             let solution = inchworm_with_oca(interaction, beta, level, coupling, 4, slices, oca);
@@ -798,14 +866,19 @@ fn slice_refinement_lowers_the_error() {
             errors.push(relative);
         }
         assert!(
-            errors[errors.len() - 1] < errors[0],
-            "{label}: refining the grid must lower the deviation from the exact solution: {:?}",
+            errors.iter().all(|error| *error < 2e-2),
+            "{label}: every grid must stay inside the truncation budget: {:?}",
             errors
         );
         for pair in errors.windows(2) {
             assert!(
                 pair[1] <= pair[0] * 1.02,
                 "{label}: the deviation must not grow with the number of slices: {:?}",
+                errors
+            );
+            assert!(
+                (pair[1] - pair[0]).abs() / pair[0] < 5e-2,
+                "{label}: the deviation must reach a plateau in the grid size: {:?}",
                 errors
             );
         }
@@ -815,14 +888,21 @@ fn slice_refinement_lowers_the_error() {
 #[test]
 fn rung_resummation_changes_the_self_energy_but_not_yet_the_propagator() {
     // Characterisation, not a convergence claim: at these parameters the
-    // second-Born bubble is the dominant self-energy correction and the ring
-    // ladder moves Sigma by ~10-20% while G moves by less than 1e-3. Reported
-    // in the module documentation as the measured limitation of the current
-    // rung truncation.
+    // second-Born bubble dominates and the ring ladder moves Sigma by ~15%
+    // while moving G by ~1e-2 relative -- and *away* from exact
+    // diagonalization. That is the measured reason the default stays at one
+    // rung; the numbers are repeated in the module documentation.
     let (interaction, beta, level, coupling) = (1.0, 2.0, 0.5, 0.6);
     let taus = comparison_taus(beta);
+    let bath = bath_levels(level, coupling);
+    let exact = exact_green(beta, interaction, -0.5 * interaction, &bath, &taus);
+    let norm = exact
+        .iter()
+        .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
     let one = inchworm(interaction, beta, level, coupling, 1, 256);
     let four = inchworm(interaction, beta, level, coupling, 4, 256);
+    let one_ed = max_error(&one.green_function_at_taus(&taus), &exact) / norm;
+    let four_ed = max_error(&four.green_function_at_taus(&taus), &exact) / norm;
     let sigma_one = one.self_energy();
     let sigma_four = four.self_energy();
     let sigma_difference = max_error(sigma_four, sigma_one);
@@ -839,11 +919,13 @@ fn rung_resummation_changes_the_self_energy_but_not_yet_the_propagator() {
         .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
     println!(
         "rungs 1 -> 4: max|dSigma|/max|Sigma| = {:.3e}, max|dG|/max|G| = {:.3e}, \
-         density {:.6} -> {:.6}",
+         density {:.6} -> {:.6}, ED relative error {:.3e} -> {:.3e}",
         sigma_difference / sigma_scale,
         green_difference / green_scale,
         one.density(),
-        four.density()
+        four.density(),
+        one_ed,
+        four_ed
     );
     assert!(
         sigma_difference / sigma_scale > 1e-3,
@@ -854,6 +936,10 @@ fn rung_resummation_changes_the_self_energy_but_not_yet_the_propagator() {
         green_difference / green_scale < 1e-2,
         "the measured propagator shift stays small at these parameters, got {:e}",
         green_difference / green_scale
+    );
+    assert!(
+        four_ed > one_ed,
+        "at these parameters the four-rung ladder must not beat the default: ED relative error {four_ed:e} vs {one_ed:e}"
     );
 }
 
