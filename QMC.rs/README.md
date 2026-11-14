@@ -893,6 +893,29 @@ pure-diagonal and pure-exchange kernels pass. Fixing it requires rewriting
 the class update with the two sides as explicit degrees of freedom, as in
 `NonDiagonalPostMeasurementHeisenberg`.
 
+A later round pinned the root cause down to an unreachable parity sector.
+All four moves preserve the parity of the exchange-vertex count:
+`diagonal_update` only inserts or deletes diagonal vertices; the loop move
+turns a vertex into an exchange vertex only when its two legs sit on
+different loops; the class and outcome moves never touch the Hamiltonian
+string; and the trace-state move is rejected by `recompute` except when the
+measured pair happens to be equal. A class-joint probe (four-site ring,
+`beta = 2`, 120 000 samples, seed 311) confirms it: the `(right, left)`
+counts are `[[0, 78231, 0], [0, 0, 41769]]`, i.e. `right == left` always, the
+negative-configuration fraction is `0.00000` and the mean sign is `1.00000`.
+That is exactly why the pure-diagonal and pure-exchange kernels are exact
+(their other sector has zero weight) while any mixture is biased: the two
+sectors carry different weights (`d e` for the exchange route, `d^2` for the
+diagonal one) and only one of them is sampled. A prototype
+`hamiltonian_type_update` (uniformly pick a filled vertex and flip
+`Diagonal <-> Exchange`, Metropolis on `|W_new / W_old|`) did connect the
+sectors — negative-configuration fraction `0.38005` — and improved the mixed
+kernel from `37.7 sigma` to `8.3 sigma`, but it pushed the pure-diagonal
+anchor from `0.1427` to `0.1744 +- 0.0024` (`13.1 sigma`, stable over eight
+seeds of 60 000 samples), so it was reverted and is documented as a dead end:
+the swap route stays over-weighted by roughly three times, and the class
+weight has to be fixed first.
+
 Consequently four tests stay `#[ignore]`d with their measured deviations in
 the reason strings: single-bond two-outcome POVM `P([0]) = 0.6069` against
 `0.6369` (mean sign `0.6703`); non-SU(2) `diag[1.0, 0.3, 0.2, 0.7]` with
@@ -1581,9 +1604,25 @@ from one to four rungs changes the self-energy by `16.3%` but the propagator
 by only `1.8e-4`, so the rung resummation is not yet converged enough to
 claim an order-by-order bound; only the slice refinement is monotone.
 
-Limitations: **NCA level** — the OCA and higher crossing diagrams are not
-implemented, and the sum is over ring/ladder diagrams rather than the full
-hybridization expansion; no double-occupancy estimator; the segment advance
+An optional one-crossing (OCA) channel exists
+(`InchwormConfig::oca`, off by default). It replaces exactly one bubble in
+the ladder chain by the crossed bubble `Pi_x(tau) = G(tau) G(tau)`; at half
+filling `Pi_x = -Pi_ph`, so the single-crossing `U^3` term cancels 96.2% of
+the ladder bubble. Measured honestly: the channel does **not** improve the
+Green's function (`3.833e-2 -> 3.839e-2` relative error at `U = 1`,
+`beta = 2`), which is why it stays off by default, but it does fix the local
+moment — the double occupancy moves from NCA `0.20466` to OCA `0.19090`
+against `0.19013` (exact diagonalisation) and `0.18823(219)` (CT-HYB), i.e.
+`z = 7.50 -> 1.22`. The double-occupancy estimator itself is available in
+both modes, `InchwormSolution::double_occupancy()`, from
+`U (<n>^2 - <n_up n_down>) = int_0^beta dtau Sigma_c(-tau) G(tau)`, which is
+exact as `U -> 0` where it returns `<n>^2`.
+
+Limitations: **NCA level by default** — the OCA channel above is a
+single-crossing sum, not a pseudoparticle resummation, and the multi-crossing
+diagrams are not implemented; the sum is over ring/ladder diagrams rather
+than the full hybridization expansion; the double-occupancy estimator is
+validated only for the half-filled single-orbital model; the segment advance
 is deterministic (no worm sampling of the undetermined region); imaginary
 time only.
 
