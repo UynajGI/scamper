@@ -19,6 +19,7 @@ pub mod ctint_general;
 pub mod dmft;
 pub mod dressed_second_order;
 pub mod hybridization;
+pub mod inchworm;
 pub mod mc;
 pub mod siam;
 
@@ -35,5 +36,6 @@ pub use dressed_second_order::{
     DressedSecondOrderSolver,
 };
 pub use hybridization::{ClosureBath, Hybridization, ANALYTIC_BATH_SLICES};
+pub use inchworm::{InchwormConfig, InchwormSolution, InchwormSolver, InchwormWindow};
 pub use mc::{CauxSiam, CthybSiam, CtiSiam};
 pub use siam::{BathLevel, SiamModel};

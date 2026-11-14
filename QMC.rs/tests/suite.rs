@@ -88,6 +88,8 @@ mod impurity_ctint;
 mod impurity_dressed_second_order;
 #[path = "impurity/ergodicity.rs"]
 mod impurity_ergodicity;
+#[path = "impurity/inchworm.rs"]
+mod impurity_inchworm;
 #[path = "impurity/occupation.rs"]
 mod occupation;
 #[path = "impurity/occupation_detailed_balance.rs"]
