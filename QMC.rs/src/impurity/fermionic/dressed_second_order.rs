@@ -382,10 +382,17 @@ pub fn equal_time_density(green: &[f64]) -> f64 {
     1.0 + extrapolated
 }
 
-/// Second Born self-energy `Sigma^(2)(tau) = U^2 G(tau)^2 G(-tau)` on the
-/// midpoint grid.
+/// Connected second Born self-energy on the midpoint grid, stored with the
+/// sign the Dyson equation below needs:
 ///
+/// `Sigma_corr(tau) = -U^2 G(tau)^2 G(-tau)`, with
 /// `G(-tau_i) = -G(tau_{N-1-i})` by the antiperiodic convention.
+///
+/// The convolution enters [`DressedSecondOrderSolver::solve_dyson`] with a
+/// `+Delta^2` prefactor, so the negative sign is the one that makes the
+/// truncation match exact diagonalization: at `U = 0.25`, `beta = 1` the
+/// propagator is then within `6.4e-6` of the exact result, against `2.8e-3`
+/// for the opposite sign.
 fn second_order_self_energy(green: &[f64], interaction: f64) -> Vec<f64> {
     let slices = green.len();
     let coupling = interaction * interaction;
@@ -393,7 +400,7 @@ fn second_order_self_energy(green: &[f64], interaction: f64) -> Vec<f64> {
         .map(|index| {
             let forward = green[index];
             let backward = -green[slices - 1 - index];
-            coupling * forward * forward * backward
+            -coupling * forward * forward * backward
         })
         .collect()
 }
@@ -649,11 +656,14 @@ impl<H: Hybridization> DressedSecondOrderSolver<H> {
     /// The tabulated self-energy is linearly interpolated at the (off-grid)
     /// time differences; the jump at `tau = 0` is again replaced by the cell
     /// average of the one-sided limits,
-    /// `U^2 <n> (<n> - 1) (2 <n> - 1) / 2`, which vanishes at half filling.
+    /// `-U^2 <n> (<n> - 1) (2 <n> - 1) / 2`, which vanishes at half filling.
+    /// The overall sign is the one of [`second_order_self_energy`]; the entry
+    /// only contributes a single cell, `O(Delta^2)`, so it is numerically
+    /// small away from half filling.
     pub fn self_energy_kernel(&self, self_energy: &[f64], density: f64) -> Vec<f64> {
         let slices = self.taus.len();
         let vacuum = density - 1.0;
-        let diagonal = 0.5
+        let diagonal = -0.5
             * self.interaction
             * self.interaction
             * (vacuum * vacuum * density + density * density * vacuum);
@@ -833,7 +843,7 @@ mod tests {
         let slices = bare.len();
         for index in 0..slices {
             let expected =
-                interaction * interaction * bare[index] * bare[index] * -bare[slices - 1 - index];
+                -interaction * interaction * bare[index] * bare[index] * -bare[slices - 1 - index];
             assert!(
                 (solution.self_energy()[index] - expected).abs() < 1e-14,
                 "slice {index}: {} vs {expected}",

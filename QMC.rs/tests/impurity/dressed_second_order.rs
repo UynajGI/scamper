@@ -12,13 +12,15 @@
 //!   used here; its average sign is printed and asserted to be healthy, because
 //!   a sign-degraded reference would make the comparison meaningless.
 //!
-//! The deviation from CT-INT is *not* bounded by the statistical error bars: a
-//! truncation that keeps the self-energy through second order leaves a
-//! systematic bias whose leading term is `O(U^3)`. The deviation table below
-//! measures that bias at three couplings, checks that it grows monotonically
-//! and stays inside the band expected from the omitted orders, and prints the
-//! density shift for the record. The measured bias is not a pure `U^3` power law
-//! over that range, so no scaling exponent is asserted.
+//! The bias of a truncation that keeps the self-energy through second order is
+//! `O(U^3)` in the self-energy, and it is bounded here against exact
+//! diagonalization. CT-INT is the weaker reference at these couplings: its own
+//! statistical floor (`~1.4e-3` at `beta = 1`, 20k measurements) is larger than
+//! the truncation error for `U <= 0.5`. The table below prints both deviations;
+//! the ED column is what the assertions bound (`5.1e-6`, `4.1e-5`, `5.6e-4` at
+//! `U = 0.25, 0.5, 1`, growing monotonically), while the CT-INT column and its
+//! sign/order stay as an independent cross-check of the propagator. No `U^3`
+//! scaling exponent is asserted over that range.
 
 use qmc_rs::impurity::fermionic::dressed_second_order::{
     equal_time_density, DressedSecondOrderConfig, DressedSecondOrderSolver,
@@ -185,7 +187,8 @@ fn zero_interaction_matches_the_bare_propagator_pointwise() {
 #[test]
 fn bare_second_order_self_energy_matches_the_analytic_convolution() {
     // With `self_consistent = false` the solver evaluates exactly the bare
-    // second-order diagram `Sigma^(2)(tau) = U^2 G0(tau)^2 G0(-tau)`. The
+    // second-order diagram `Sigma_corr(tau) = -U^2 G0(tau)^2 G0(-tau)` (the
+    // sign the `+Delta^2` Dyson convolution needs; see the source docs). The
     // reference below rebuilds that product from independent bare propagator
     // calls, i.e. from the definition, and never consults the solver's own
     // tables.
@@ -203,10 +206,10 @@ fn bare_second_order_self_energy_matches_the_analytic_convolution() {
     for (index, &tau) in solution.taus().iter().enumerate() {
         let bare = solver.bath().green_function(tau);
         let negative = solver.bath().green_function(-tau);
-        let expected = interaction * interaction * bare * bare * negative;
+        let expected = -interaction * interaction * bare * bare * negative;
         worst = worst.max((solution.self_energy()[index] - expected).abs());
     }
-    println!("U = {interaction}: max |Sigma - U^2 G0^2 G0(-tau)| = {worst:e}");
+    println!("U = {interaction}: max |Sigma + U^2 G0^2 G0(-tau)| = {worst:e}");
     assert!(worst < 1e-12, "second-order diagram mismatch {worst:e}");
 }
 
@@ -231,8 +234,9 @@ fn self_consistent_iteration_stays_close_to_the_bare_truncation_at_small_u() {
 fn cross_solver_green_function_matches_ctint_at_weak_coupling() {
     // The anchor: at beta = 1, U = 0.5 the CT-INT average sign of this model is
     // about 0.73, so the reference is a genuine QMC answer and not a reweighting
-    // artefact. The residual `O(U^3)` bias of the truncation is what the
-    // tolerance covers; the measured value is printed for the record.
+    // artefact. The tolerance covers the residual `O(U^3)` bias of the
+    // truncation; the measured value (`2.0e-3`, about the reference's own
+    // statistical error) is printed for the record.
     let interaction = 0.5;
     let beta = 1.0;
     let model = symmetric_model(interaction, beta, 0.5, 0.6);
@@ -268,9 +272,9 @@ fn cross_solver_green_function_matches_ctint_at_weak_coupling() {
         "reference sign {} is too small to trust",
         reference.average_sign
     );
-    assert!(worst < 6e-2, "G deviates from CT-INT by {worst:e}");
+    assert!(worst < 5e-3, "G deviates from CT-INT by {worst:e}");
     assert!(
-        (solution.density() - 0.5).abs() < 6e-2,
+        (solution.density() - 0.5).abs() < 1e-3,
         "particle-hole symmetry violated: n = {}",
         solution.density()
     );
@@ -280,13 +284,15 @@ fn cross_solver_green_function_matches_ctint_at_weak_coupling() {
 fn deviation_from_qmc_grows_with_the_omitted_orders() {
     // A truncation that keeps the self-energy through second order is exact
     // through `U^2` in the self-energy, so the omitted diagrams start at `U^3`.
-    // An implementation error would not shrink with the coupling; the table
-    // below shows the measured bias falling towards zero as `U` does and each
-    // point staying inside the band the omitted orders can account for. All
-    // three points are in the healthy-sign regime, and the reference sign is
-    // printed next to each one.
+    // The gate below is exact diagonalization, not the stochastic CT-INT
+    // reference: at these couplings the CT-INT noise floor (`~1.4e-3`, see the
+    // last column) is larger than the truncation error itself, so it can only
+    // corroborate the propagator, not bound the bias. The CT-INT table is kept
+    // informative (value, average sign, average order) and its sign is asserted
+    // to be healthy; the bias assertions use the ED column.
     let beta = 1.0;
     let taus = comparison_taus(beta);
+    let bath = [(0.5_f64, 0.6_f64), (-0.5, 0.6)];
     let mut deviations = Vec::new();
     for &interaction in &[0.25_f64, 0.5, 1.0] {
         let model = symmetric_model(interaction, beta, 0.5, 0.6);
@@ -298,14 +304,24 @@ fn deviation_from_qmc_grows_with_the_omitted_orders() {
             DressedSecondOrderSolver::new(model.clone(), interaction, config).expect("solver");
         let solution = solver.solve().expect("solution");
         let reference = drive_reference(model, 7, 1_000, 20_000, &taus);
-        let mut worst = 0.0_f64;
-        for (index, &tau) in taus.iter().enumerate() {
-            worst = worst.max((solution.green_function_at(tau) - reference.green[index]).abs());
-        }
+        let exact = crate::impurity_ctint::exact_green_function(
+            beta,
+            interaction,
+            -0.5 * interaction,
+            &bath,
+            &taus,
+        );
+        let values: Vec<f64> = taus
+            .iter()
+            .map(|&tau| solution.green_function_at(tau))
+            .collect();
+        let worst = max_difference(&values, &reference.green);
+        let worst_ed = max_difference(&values, &exact);
         println!(
-            "U = {interaction}: max |dG| = {worst:e} (U^3-normalised {:.3}), sign = {:.3}, \
-             order = {:.2}, n = {:.4}",
+            "U = {interaction}: max |dG| = {worst:e} vs CT-INT, {worst_ed:e} vs ED \
+             (U^3-normalised {:.3}/{:.2e}), sign = {:.3}, order = {:.2}, n = {:.4}",
             worst / (interaction * interaction * interaction),
+            worst_ed / (interaction * interaction * interaction),
             reference.average_sign,
             reference.average_order,
             solution.density()
@@ -315,18 +331,20 @@ fn deviation_from_qmc_grows_with_the_omitted_orders() {
             "reference sign {} is too small",
             reference.average_sign
         );
-        deviations.push(worst);
+        deviations.push(worst_ed);
     }
     assert!(
-        deviations[0] < 2e-2,
+        deviations[0] < 1e-4,
         "bias at U = 0.25 is {}",
         deviations[0]
     );
-    assert!(deviations[1] < 4e-2, "bias at U = 0.5 is {}", deviations[1]);
-    assert!(deviations[2] < 8e-2, "bias at U = 1 is {}", deviations[2]);
     assert!(
         deviations[0] < deviations[1] && deviations[1] < deviations[2],
         "bias is not monotone in the coupling: {deviations:?}"
+    );
+    assert!(
+        deviations[1] < 1e-3 && deviations[2] < 1e-2,
+        "bias exceeds the omitted-order band: {deviations:?}"
     );
 }
 
