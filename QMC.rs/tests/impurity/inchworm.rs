@@ -649,13 +649,14 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
 }
 
 #[test]
-fn legacy_hartree_convention_tracks_the_second_order_truncation() {
-    // `dressed_second_order` uses h = U <n> / 2. With that convention and one
-    // rung this solver must express the same physics: the same second-order
-    // tau-space self-energy in the same Dyson equation. The self-energy formula
-    // is checked pointwise on the reference propagator; the propagators
-    // themselves agree to 0.6%, the residue of the two different iteration
-    // paths (advance plus closure here, global mixing there).
+fn one_rung_tracks_the_second_order_truncation() {
+    // Both solvers use the Hartree shift h = U <n>. With one rung this solver
+    // must express the same physics: the same second-order tau-space
+    // self-energy in the same Dyson equation. The self-energy formula is
+    // checked pointwise on the reference propagator; the propagators
+    // themselves agree to the tolerance below, the residue of the two
+    // different iteration paths (advance plus closure here, global mixing
+    // there).
     let (interaction, beta, level, coupling, slices) = (0.5, 1.0, 0.5, 0.6, 256);
     let taus = comparison_taus(beta);
     let solver = InchwormSolver::new(
@@ -663,8 +664,7 @@ fn legacy_hartree_convention_tracks_the_second_order_truncation() {
         interaction,
         InchwormConfig::default()
             .with_slices(slices)
-            .with_max_rungs(1)
-            .with_hartree_fraction(0.5),
+            .with_max_rungs(1),
     )
     .expect("solver");
     let legacy = solver.solve().expect("solution");
@@ -676,7 +676,7 @@ fn legacy_hartree_convention_tracks_the_second_order_truncation() {
         &reference.green_function_at_taus(&taus),
     );
     println!(
-        "legacy Hartree convention: max|Sigma_one_rung(G_2nd) - Sigma_2nd| = {sigma_error:.3e},          max|G_inchworm - G_2nd| = {reference_error:.3e}, density {:.6} vs {:.6}",
+        "one-rung vs second order: max|Sigma_one_rung(G_2nd) - Sigma_2nd| = {sigma_error:.3e},          max|G_inchworm - G_2nd| = {reference_error:.3e}, density {:.6} vs {:.6}",
         legacy.density(),
         reference.density()
     );

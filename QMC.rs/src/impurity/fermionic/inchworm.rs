@@ -122,11 +122,12 @@
 //! The Hartree shift is `U <n_sigma> = U <n>`, which at the symmetric point
 //! `eps_d = -U/2` moves the level exactly to zero and restores the exact
 //! particle-hole density `0.5`; the self-consistent solve keeps it at
-//! `0.5000(4)`. [`super::dressed_second_order`] uses `U <n> / 2`, which leaves
-//! the level at `-U/4` and pushes the density of the same symmetric model to
-//! `0.5265` with a 4% propagator bias. That convention is available here as
-//! [`InchwormConfig::hartree_fraction`] `= 0.5` for parity checks only; it is
-//! not the default.
+//! `0.5000(4)`. [`super::dressed_second_order`] used `U <n> / 2` in its first
+//! version, which left the level at `-U/4` and pushed the density of the same
+//! symmetric model to `0.5265`; that factor was corrected to `U <n>` in the
+//! same change that added this module, so both solvers now share the
+//! convention and the parity test below runs at the default
+//! [`InchwormConfig::hartree_fraction`] `= 1.0`.
 //!
 //! # Discretization
 //!
@@ -886,10 +887,7 @@ mod tests {
         let solver = InchwormSolver::new(
             model.clone(),
             interaction,
-            InchwormConfig::default()
-                .with_slices(256)
-                .with_max_rungs(1)
-                .with_hartree_fraction(0.5),
+            InchwormConfig::default().with_slices(256).with_max_rungs(1),
         )
         .unwrap();
         let inchworm = solver.solve().unwrap();
@@ -917,7 +915,7 @@ mod tests {
         );
         assert!(
             worst < 5e-3,
-            "the legacy-convention propagator must track second order to 0.5%, got {worst:e}"
+            "the one-rung propagator must track second order, got {worst:e}"
         );
     }
 
