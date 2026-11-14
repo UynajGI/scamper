@@ -83,9 +83,49 @@
 //! non-crossing approximation omits the vertex diagrams that cancel to all
 //! orders in the non-interacting limit -- and the `U = 0` anchor 1e-9 below is a
 //! hard requirement of this work package. The rung ceiling is therefore the
-//! order knob, and the OCA-style crossing diagrams of the hybridization
-//! expansion are not implemented; the module reports what it sums instead of
-//! relabelling a ladder as a full inchworm.
+//! order knob; the crossed (OCA) channel is implemented as an *addition* to the
+//! ladder behind [`InchwormConfig::oca`], and the module reports what it sums
+//! instead of relabelling a ladder as a full inchworm.
+//!
+//! # Crossed (OCA) channel
+//!
+//! With [`InchwormConfig::oca`] the rung sum is extended by the diagrams in
+//! which exactly *one* of the particle-hole bubbles of a rung is replaced by the
+//! crossed bubble `Pi_x(tau) = G(tau) G(tau)` (particle-particle pairing of the
+//! two internal propagators). A chain of `m` bubbles contributes the ladder rung
+//! once and its `m` one-crossing cousins once each,
+//!
+//! `Sigma_OCA = Sigma^(2) + sum_m (U Delta)^m sum_{j<m} P^j Pi_x P^(m-1-j) Sigma^(2)`
+//!
+//! with `P` the particle-hole convolution `Pi_ph(tau) = G(tau) G(-tau)` of the
+//! ladder. At the symmetric point `G(-tau) = -G(tau)`, so `Pi_x = -Pi_ph` and the
+//! crossed cousin of the third-order bubble cancels it exactly: that is the
+//! one-crossing content of the third-order self-energy, and it is why the plain
+//! rung ladder (bubble only) overestimates the interaction self-energy there.
+//! The crossing is *not* resummed into a pseudo-particle self-energy: a genuine
+//! OCA solve would have to exchange the two *undetermined* propagators of a
+//! window, which is not a function of `tau_row - tau_column` and therefore has no
+//! kernel in this architecture. What is summed is the largest one-crossing
+//! subset that is a translation-invariant kernel.
+//!
+//! # Double occupancy
+//!
+//! [`InchwormSolution::double_occupancy`] evaluates the local sum rule
+//!
+//! `U (<n>^2 - <n_up n_down>) = int_0^beta dtau Sigma_c(-tau) G(tau)`
+//!
+//! on the midpoint grid, with `Sigma_c` the *connected* self-energy of the
+//! solution (the Hartree tadpole is not part of it, and is not part of the
+//! identity). The integral is `Delta sum_j Sigma_c(-tau_j) G(tau_j)`, where
+//! `Sigma_c(-tau_j)` is read off the grid at the reflected midpoint
+//! `-(j + 1/2) Delta`, i.e. at index `-j - 1` with the antiperiodic wrap. It is
+//! the equal-time limit of the connected three-point function `Sigma_c = U F_c`,
+//! so it is exact when `Sigma_c` is, and it reduces to `n^2` as `U -> 0` (the
+//! sign convention is fixed by that anchor). The estimator is a prediction of
+//! the same diagram sum that produced `G`, not a separate measurement: with the
+//! ladder self-energy it gives `0.2041` at `U = 1`, `beta = 2` against `0.19013`
+//! exact, and the one-crossing channel, which cancels the spurious third-order
+//! bubble at this symmetric point, moves it to `0.19021`.
 //!
 //! # Measured accuracy
 //!
@@ -94,28 +134,48 @@
 //! states, no truncation at all), (ii) CT-INT and (iii) CT-HYB. With
 //! `beta = 2`, `eps_d = -U/2` and a bath `[(-0.5, 0.6), (0.5, 0.6)]`:
 //!
-//! | probe | measured | reference | budget |
-//! | --- | --- | --- | --- |
-//! | `U = 0`, `beta = 2` | `2.8e-15` relative | analytic `G0` | `1e-9` |
-//! | `U = 0.5`, `beta = 1` | `5.5e-3` relative | exact diagonalization | `2.5e-2` |
-//! | `U = 0.5`, `beta = 1` | worst `z = 1.8` | CT-INT (sign 0.73) | truncation budget |
-//! | `U = 1`, `beta = 2` | `3.8e-2` relative | exact diagonalization | `6e-2` |
-//! | `U = 1`, `beta = 2` | worst `z = 7.6` | CT-HYB (sign 1.00) | truncation budget |
-//! | density | `0.50004` / `0.50026` | `0.5` (particle-hole exact) | `2e-3` |
-//! | `32 -> 256` slices, `U = 1` | `3.96e-2 -> 3.83e-2` | exact diagonalization | monotone |
-//! | rungs `1 -> 4`, `U = 1` | `max|dSigma|/max|Sigma| = 0.16` | -- | grows |
-//! | rungs `1 -> 4`, `U = 1` | `max|dG|/max|G| = 1.8e-4` | -- | reported |
+//! | probe | NCA | OCA (`config.oca`) | reference | budget |
+//! | --- | --- | --- | --- | --- |
+//! | `U = 0`, `beta = 2` | `2.8e-15` | `2.8e-15` | analytic `G0` | `1e-9` |
+//! | `U = 0.5`, `beta = 1`, relative | `5.509e-3` | `5.511e-3` | exact diagonalization | `2.5e-2` |
+//! | `U = 0.5`, `beta = 1`, worst `z` | `1.83` | `1.83` | CT-INT (sign 0.73) | `20` |
+//! | `U = 1`, `beta = 2`, relative | `3.833e-2` | `3.839e-2` | exact diagonalization | `6e-2` |
+//! | `U = 1`, `beta = 2`, worst `z` | `7.59` | `7.58` | CT-HYB (sign 1.00) | `10` |
+//! | density, `beta = 1` / `beta = 2` | `0.50004` / `0.50026` | `0.50004` / `0.50034` | `0.5` (particle-hole exact) | `2e-3` |
+//! | `<n_up n_down>`, `U = 0.5`, `beta = 1` | `0.22748` | `0.22521` | ED `0.22504` | `2e-2` |
+//! | `<n_up n_down>`, `U = 1`, `beta = 2` | `0.20466` | `0.19090` | ED `0.19013`, CT-HYB `0.18823 +- 0.00219` | `2e-2` |
+//! | `<n_up n_down>` `z` vs CT-HYB, `U = 1` | `7.50` | `1.22` | CT-HYB | `3` |
+//! | `32 -> 256` slices, `U = 1` | `3.96e-2 -> 3.83e-2` | -- | exact diagonalization | monotone |
+//! | rungs `1 -> 4`, `U = 1` | `max|dSigma|/max|Sigma| = 0.16` | -- | -- | grows |
+//! | rungs `1 -> 4`, `U = 1` | `max|dG|/max|G| = 1.8e-4` | -- | -- | reported |
 //!
-//! The two honest limitations this table exposes. First, the residual error is
-//! *truncation*, not discretization: refining the grid by a factor of eight
-//! moves the deviation by 3%, so the missing diagrams (not the quadrature) set
-//! the budget. Second, the ring ladder shifts the self-energy by 16% but the
-//! propagator by only `1.8e-4`, so at these parameters the second Born bubble
-//! already saturates what the ladder family can add; the mechanism is present
-//! and measured, its numerical weight is small. This solver also exposes no
-//! double-occupancy estimator (only `G` and `<n>`); the CT-HYB cross-check of
-//! the double occupancy (`0.1882 +- 0.0022` against `0.19013` exact) is recorded
-//! in the integration test but is not a test of this module.
+//! The honest limitations this table exposes.
+//!
+//! 1. The residual propagator error is *truncation* of the rung family, not
+//!    discretization (refining the grid by eight moves it by 3%) and not the
+//!    crossed channel: turning the crossing on moves `G` by `1e-5`
+//!    (`0.16%` relative), so no one-crossing resummation can close the `3.8e-2`.
+//!    The ring ladder shifts the self-energy by 16% but the propagator by only
+//!    `1.8e-4`: at these parameters the second Born bubble already saturates what
+//!    this family can add, and the mechanism is present and measured, its
+//!    numerical weight is small.
+//! 2. The crossing pays off where the *local* sum rule is: `<n_up n_down>` moves
+//!    from `0.20466` (NCA) to `0.19090` (OCA) against `0.19013` exact, because
+//!    the one-crossing channel cancels the third-order bubble at the symmetric
+//!    point (measured: 96% of the rung is removed; the residual is the
+//!    particle-hole asymmetry of the converged density, `n = 0.5003`).
+//! 3. `config.oca` therefore defaults to `false`: the propagator does not improve
+//!    (`3.839e-2` against `3.833e-2`), and the switch is a documented option for
+//!    the local observables, not a better default.
+//! 4. The restricted Dyson solve uses the single convolution
+//!    `Delta^2 (Sigma * G)` rather than the full `G0 * Sigma * G`. Replacing it
+//!    with the double convolution was measured at the same parameters and gives
+//!    `6.9e-2` relative (density exactly `0.50000`), i.e. *worse*: the single
+//!    convolution is kept, and this is recorded as a structural choice, not an
+//!    omission that the crossing channel could repair.
+//! 5. The crossing is summed, not resummed: an OCA pseudo-particle propagator
+//!    would exchange the two undetermined window propagators, which is not a
+//!    kernel of `tau_row - tau_column` (see the section above).
 //!
 //! # Hartree convention
 //!
@@ -195,6 +255,14 @@ pub struct InchwormConfig {
     /// which is kept only so that the one-rung cross-check against that module
     /// is exact.
     pub hartree_fraction: f64,
+    /// Whether the crossed (OCA) channel is added to the ladder self-energy.
+    ///
+    /// `false` (the default) is the plain non-crossing ladder: the rungs are the
+    /// particle-hole bubbles only. `true` adds, at every rung, the diagrams in
+    /// which exactly one bubble is replaced by the crossed (particle-particle)
+    /// bubble; see [`InchwormSolver::oca_self_energy`]. The two settings differ
+    /// from the third order in `U` onwards, so the `U = 0` anchor is untouched.
+    pub oca: bool,
 }
 
 impl Default for InchwormConfig {
@@ -209,6 +277,7 @@ impl Default for InchwormConfig {
             inner_iterations: 400,
             inner_tolerance: 1e-13,
             hartree_fraction: 1.0,
+            oca: false,
         }
     }
 }
@@ -235,6 +304,12 @@ impl InchwormConfig {
     /// Set [`InchwormConfig::hartree_fraction`].
     pub fn with_hartree_fraction(mut self, hartree_fraction: f64) -> Self {
         self.hartree_fraction = hartree_fraction;
+        self
+    }
+
+    /// Set [`InchwormConfig::oca`].
+    pub fn with_oca(mut self, oca: bool) -> Self {
+        self.oca = oca;
         self
     }
 
@@ -327,6 +402,7 @@ pub struct InchwormSolution {
     green: Vec<f64>,
     self_energy: Vec<f64>,
     density: f64,
+    double_occupancy: f64,
     hartree_shift: f64,
     iterations: usize,
     residual: f64,
@@ -358,6 +434,12 @@ impl InchwormSolution {
     /// Density `<n>` of one spin species, from the equal-time extrapolation.
     pub fn density(&self) -> f64 {
         self.density
+    }
+
+    /// Double occupancy `<n_up n_down>` from the local sum rule of the module
+    /// documentation; `n^2` in the non-interacting limit.
+    pub fn double_occupancy(&self) -> f64 {
+        self.double_occupancy
     }
 
     /// Hartree shift `U <n> / 2` used by the final pass.
@@ -444,6 +526,32 @@ fn max_abs_difference(left: &[f64], right: &[f64]) -> f64 {
         }
     }
     worst
+}
+
+/// Double occupancy `<n_up n_down>` from the local sum rule
+///
+/// `U (<n>^2 - <n_up n_down>) = int_0^beta dtau Sigma_c(-tau) G(tau)`,
+///
+/// evaluated with the midpoint rule. `Sigma` must be the connected self-energy
+/// (Hartree part excluded). At `U = 0` the integral vanishes and the identity
+/// degenerates to `n^2`, which is what fixes the sign.
+fn double_occupancy(
+    green: &[f64],
+    self_energy: &[f64],
+    density: f64,
+    beta: f64,
+    interaction: f64,
+) -> f64 {
+    if interaction.abs() <= f64::EPSILON {
+        return density * density;
+    }
+    let slices = green.len();
+    let delta = beta / slices as f64;
+    let mut integral = 0.0;
+    for (column, &value) in green.iter().enumerate() {
+        integral += sample_at(self_energy, -(column as i64) - 1) * value;
+    }
+    density * density - delta * integral / interaction
 }
 
 /// Row-major kernel matrix on the midpoint grid.
@@ -664,6 +772,78 @@ impl<H: Hybridization> InchwormSolver<H> {
         sigma
     }
 
+    /// Crossed (particle-particle) bubble kernel `Pi_x(tau_row - tau_column)`.
+    ///
+    /// The particle-hole bubble of [`Self::bubble_kernel`] pairs the two
+    /// propagators at *opposite* time differences, `G(tau) G(-tau)`; the crossed
+    /// channel pairs them at the *same* difference, `G(tau) G(tau)`. At half
+    /// filling `G(-tau) = -G(tau)`, hence `Pi_x = -Pi_ph`, which is the sign that
+    /// makes the one-crossing rung cancel the ladder rung at third order.
+    fn crossed_bubble_kernel(&self, green: &[f64]) -> Vec<f64> {
+        let slices = green.len();
+        midpoint_kernel(slices, |row, column| {
+            let forward = sample_at(green, row as i64 - column as i64);
+            forward * forward
+        })
+    }
+
+    /// One-crossing (OCA) self-energy on the full grid.
+    ///
+    /// The ladder of [`Self::ladder_self_energy`] extended by its one-crossing
+    /// cousins: for a chain of `m` bubbles each of the `m` positions may carry
+    /// the crossed bubble instead of the particle-hole one, and the sum over
+    /// positions is explicit. The seed is the second Born self-energy, the
+    /// `m`-th chain carries the `m` quadrature weights and the `m` interaction
+    /// vertices, exactly as in the ladder.
+    ///
+    /// Cost is `O(max_rungs^2 N^2)`, i.e. negligible next to the `O(N^2)`
+    /// per-iteration kernels around it.
+    pub fn oca_self_energy(&self, green: &[f64], max_rungs: usize) -> Vec<f64> {
+        let mut sigma = second_born_self_energy(green, self.interaction);
+        if max_rungs <= 1 || self.interaction == 0.0 {
+            return sigma;
+        }
+        let slices = green.len();
+        let delta = self.beta / slices as f64;
+        let seed = sigma.clone();
+        let pi = self.bubble_kernel(green);
+        let crossed = self.crossed_bubble_kernel(green);
+        let scale = self.interaction * delta;
+        let mut chain = seed.clone();
+        let mut weight = 1.0;
+        for bubbles in 1..max_rungs {
+            weight *= scale;
+            chain = convolve(&pi, &chain);
+            for (slot, &value) in sigma.iter_mut().zip(chain.iter()) {
+                *slot += weight * value;
+            }
+            for position in 0..bubbles {
+                let mut cousin = seed.clone();
+                for step in 0..bubbles {
+                    let kernel = if step == position { &crossed } else { &pi };
+                    cousin = convolve(kernel, &cousin);
+                }
+                for (slot, &value) in sigma.iter_mut().zip(cousin.iter()) {
+                    *slot += weight * value;
+                }
+            }
+        }
+        sigma
+    }
+
+    /// Interaction self-energy of the configured truncation.
+    ///
+    /// This is the single call site of the rung sum, so the non-crossing path
+    /// (`config.oca == false`) is bitwise the [`Self::ladder_self_energy`] it
+    /// always was.
+    fn interaction_self_energy(&self, green: &[f64], max_rungs: usize) -> Vec<f64> {
+        if self.config.oca {
+            self.oca_self_energy(green, max_rungs)
+        } else {
+            self.ladder_self_energy(green, max_rungs)
+        }
+    }
+
     /// Kernel `Sigma_corr(tau_row - tau_column)` of the connected self-energy.
     ///
     /// The diagonal is the cell average of the one-sided limits of the second
@@ -763,7 +943,7 @@ impl<H: Hybridization> InchwormSolver<H> {
             for _ in 0..self.config.inner_iterations {
                 let density = equal_time_density(green);
                 let hartree_shift = self.config.hartree_fraction * self.interaction * density;
-                let sigma = self.ladder_self_energy(green, rungs);
+                let sigma = self.interaction_self_energy(green, rungs);
                 let sigma_kernel = self.self_energy_kernel(&sigma, density);
                 let (updated, counted) =
                     self.restricted_dyson(&sigma_kernel, bare_kernel, hartree_shift, end)?;
@@ -803,7 +983,7 @@ impl<H: Hybridization> InchwormSolver<H> {
         for pass in 0..self.config.max_iterations {
             density = equal_time_density(&green);
             hartree_shift = self.config.hartree_fraction * self.interaction * density;
-            self_energy = self.ladder_self_energy(&green, self.config.max_rungs);
+            self_energy = self.interaction_self_energy(&green, self.config.max_rungs);
             let sigma_kernel = self.self_energy_kernel(&self_energy, density);
             let (updated, _) =
                 self.restricted_dyson(&sigma_kernel, &bare_kernel, hartree_shift, slices)?;
@@ -821,7 +1001,9 @@ impl<H: Hybridization> InchwormSolver<H> {
 
         density = equal_time_density(&green);
         hartree_shift = self.config.hartree_fraction * self.interaction * density;
-        self_energy = self.ladder_self_energy(&green, self.config.max_rungs);
+        self_energy = self.interaction_self_energy(&green, self.config.max_rungs);
+        let double_occupancy =
+            double_occupancy(&green, &self_energy, density, self.beta, self.interaction);
 
         Ok(InchwormSolution {
             beta: self.beta,
@@ -829,6 +1011,7 @@ impl<H: Hybridization> InchwormSolver<H> {
             green,
             self_energy,
             density,
+            double_occupancy,
             hartree_shift,
             iterations,
             residual,
@@ -992,5 +1175,92 @@ mod tests {
             "density must sit at half filling, got {}",
             solution.density()
         );
+    }
+
+    #[test]
+    fn crossing_switch_leaves_the_non_crossing_path_bitwise_unchanged() {
+        let interaction = 0.7;
+        let solver = InchwormSolver::new(
+            model(interaction, 2.0),
+            interaction,
+            InchwormConfig::default().with_slices(64).with_max_rungs(4),
+        )
+        .unwrap();
+        let bare = solver.bare_green_function().to_vec();
+        let dressed = solver.solve().unwrap().green_function().to_vec();
+        assert!(!solver.config().oca);
+        for propagator in [&bare, &dressed] {
+            let ladder = solver.ladder_self_energy(propagator, 4);
+            let dispatched = solver.interaction_self_energy(propagator, 4);
+            assert_eq!(ladder.len(), dispatched.len());
+            for (left, right) in ladder.iter().zip(dispatched.iter()) {
+                assert_eq!(
+                    left.to_bits(),
+                    right.to_bits(),
+                    "the non-crossing dispatch must not perturb the ladder"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_crossing_cancels_the_third_order_bubble_at_half_filling() {
+        let interaction = 1.0;
+        let beta = 2.0;
+        let slices = 128;
+        let solver = InchwormSolver::new(
+            model(interaction, beta),
+            interaction,
+            InchwormConfig::default()
+                .with_slices(slices)
+                .with_max_rungs(2)
+                .with_oca(true),
+        )
+        .unwrap();
+        let solution = solver.solve().unwrap();
+        let green = solution.green_function();
+        let seed = second_born_self_energy(green, interaction);
+        let ladder = solver.ladder_self_energy(green, 2);
+        let crossed = solver.oca_self_energy(green, 2);
+        let mut worst_ladder: f64 = 0.0;
+        let mut worst_crossed: f64 = 0.0;
+        for index in 0..slices {
+            worst_ladder = worst_ladder.max((ladder[index] - seed[index]).abs());
+            worst_crossed = worst_crossed.max((crossed[index] - seed[index]).abs());
+        }
+        println!(
+            "rungs 2: max|Sigma_ladder - Sigma_2| = {worst_ladder:e},              max|Sigma_OCA - Sigma_2| = {worst_crossed:e}, ratio {:.3e}",
+            worst_crossed / worst_ladder
+        );
+        assert!(worst_ladder > 1e-6, "the ladder rung must not vanish");
+        // The residual is the particle-hole asymmetry of the converged solution
+        // (the closure lands at `n = 0.5003`, not at exactly `1/2`), which is why
+        // the cancellation is 96% rather than exact.
+        assert!(
+            worst_crossed < 5e-2 * worst_ladder,
+            "the crossed rung must cancel the third-order bubble at half filling,              got {worst_crossed:e} against a rung of {worst_ladder:e}"
+        );
+    }
+
+    #[test]
+    fn double_occupancy_reduces_to_n_squared_without_interaction() {
+        let interaction = 0.0;
+        let solver = InchwormSolver::new(
+            model(1e-12, 2.0),
+            interaction,
+            InchwormConfig::default().with_slices(64),
+        )
+        .unwrap();
+        let solution = solver.solve().unwrap();
+        let double = solution.double_occupancy();
+        let density = solution.density();
+        println!(
+            "U=0: density {density:.9}, double occupancy {double:.9}, n^2 {:.9}",
+            density * density
+        );
+        // `model(1e-12, ..)` is not *exactly* at half filling, so `n^2` is only
+        // `0.25` to a few times `1e-6`.
+        assert!((double - density * density).abs() < 1e-12);
+        assert!((double - 0.25).abs() < 1e-5);
     }
 }

@@ -380,6 +380,28 @@ fn inchworm(
     .expect("solution")
 }
 
+fn inchworm_with_oca(
+    interaction: f64,
+    beta: f64,
+    level: f64,
+    coupling: f64,
+    rungs: usize,
+    slices: usize,
+    oca: bool,
+) -> qmc_rs::impurity::fermionic::inchworm::InchwormSolution {
+    InchwormSolver::new(
+        symmetric_model(interaction, beta, level, coupling),
+        interaction,
+        InchwormConfig::default()
+            .with_slices(slices)
+            .with_max_rungs(rungs)
+            .with_oca(oca),
+    )
+    .expect("solver")
+    .solve()
+    .expect("solution")
+}
+
 fn second_order(
     interaction: f64,
     beta: f64,
@@ -508,10 +530,16 @@ fn weak_coupling_matches_ctint_and_exact_diagonalization() {
     let (interaction, beta, level, coupling) = (0.5, 1.0, 0.5, 0.6);
     let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
-    let solution = inchworm(interaction, beta, level, coupling, 4, 256);
-    let green = solution.green_function_at_taus(&taus);
+    let solutions: Vec<_> = [false, true]
+        .into_iter()
+        .map(|oca| inchworm_with_oca(interaction, beta, level, coupling, 4, 256, oca))
+        .collect();
+    let greens: Vec<Vec<f64>> = solutions
+        .iter()
+        .map(|solution| solution.green_function_at_taus(&taus))
+        .collect();
     let exact = exact_green(beta, interaction, -0.5 * interaction, &bath, &taus);
-    let (total_density, _) = exact_observables(beta, interaction, -0.5 * interaction, &bath);
+    let (total_density, double) = exact_observables(beta, interaction, -0.5 * interaction, &bath);
     let reference = drive_ctint(
         symmetric_model(interaction, beta, level, coupling),
         11,
@@ -522,27 +550,38 @@ fn weak_coupling_matches_ctint_and_exact_diagonalization() {
     let norm = exact
         .iter()
         .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
-    let ed_relative = max_error(&green, &exact) / norm;
-    let mut worst_z = 0.0_f64;
+    let ed_relative: Vec<f64> = greens.iter().map(|g| max_error(g, &exact) / norm).collect();
+    let mut worst_z = [0.0_f64; 2];
     for (index, &tau) in taus.iter().enumerate() {
-        let z = (green[index] - reference.green[index]).abs() / reference.green_stderr[index];
-        if z > worst_z {
-            worst_z = z;
-        }
+        let z_nca =
+            (greens[0][index] - reference.green[index]).abs() / reference.green_stderr[index];
+        let z_oca =
+            (greens[1][index] - reference.green[index]).abs() / reference.green_stderr[index];
+        worst_z[0] = worst_z[0].max(z_nca);
+        worst_z[1] = worst_z[1].max(z_oca);
         println!(
-            "  tau={tau:.4} inchworm={:.6} ED={:.6} CT-INT={:.6}+-{:.6} z_CTINT={z:.2}",
-            green[index], exact[index], reference.green[index], reference.green_stderr[index]
+            "  tau={tau:.4} NCA={:.6} OCA={:.6} ED={:.6} CT-INT={:.6}+-{:.6} z_NCA={z_nca:.2} z_OCA={z_oca:.2}",
+            greens[0][index], greens[1][index], exact[index], reference.green[index],
+            reference.green_stderr[index]
         );
     }
     println!(
-        "U={interaction}, beta={beta}: ED relative error {ed_relative:.3e}, worst z vs CT-INT {worst_z:.2}"
+        "U={interaction}, beta={beta}: ED relative error NCA {:.3e} OCA {:.3e}, worst z vs CT-INT NCA {:.2} OCA {:.2}",
+        ed_relative[0], ed_relative[1], worst_z[0], worst_z[1]
     );
     println!(
-        "density: inchworm {:.5}, CT-INT {:.5}+-{:.5}, ED(per spin) {:.5}",
-        solution.density(),
+        "density: NCA {:.5}, OCA {:.5}, CT-INT {:.5}+-{:.5}, ED(per spin) {:.5}",
+        solutions[0].density(),
+        solutions[1].density(),
         reference.density,
         reference.density_stderr,
         total_density / 2.0
+    );
+    println!(
+        "double occupancy: NCA {:.5}, OCA {:.5}, ED {:.5}",
+        solutions[0].double_occupancy(),
+        solutions[1].double_occupancy(),
+        double
     );
     println!(
         "CT-INT: average sign {:.4}, average order {:.3}, acceptance {:.3}",
@@ -556,24 +595,30 @@ fn weak_coupling_matches_ctint_and_exact_diagonalization() {
     // The interaction expansion is truncated at the second-Born level plus a
     // ladder resummation, so agreement is asserted at the truncation budget
     // (a few percent at U beta = 0.5), not at the statistical precision.
-    assert!(
-        ed_relative < 2.5e-2,
-        "inchworm must stay within the truncation budget of exact diagonalization, got {ed_relative:e}"
-    );
-    assert!(
-        worst_z < 20.0,
-        "inchworm and CT-INT must agree within the truncation budget, worst z {worst_z}"
-    );
-    assert!(
-        (solution.density() - 0.5).abs() < 2e-3,
-        "half filling must be reproduced, got {}",
-        solution.density()
-    );
-    let density_z = (solution.density() - reference.density).abs() / reference.density_stderr;
-    assert!(
-        density_z < 4.0,
-        "density must agree with CT-INT within statistics, z {density_z}"
-    );
+    for (label, relative) in ["NCA", "OCA"].iter().zip(ed_relative.iter()) {
+        assert!(
+            *relative < 2.5e-2,
+            "{label} must stay within the truncation budget of exact diagonalization, got {relative:e}"
+        );
+    }
+    for (label, z) in ["NCA", "OCA"].iter().zip(worst_z.iter()) {
+        assert!(
+            *z < 20.0,
+            "{label} and CT-INT must agree within the truncation budget, worst z {z}"
+        );
+    }
+    for (label, solution) in ["NCA", "OCA"].iter().zip(solutions.iter()) {
+        assert!(
+            (solution.density() - 0.5).abs() < 2e-3,
+            "{label}: half filling must be reproduced, got {}",
+            solution.density()
+        );
+        let density_z = (solution.density() - reference.density).abs() / reference.density_stderr;
+        assert!(
+            density_z < 4.0,
+            "{label}: density must agree with CT-INT within statistics, z {density_z}"
+        );
+    }
 }
 
 #[test]
@@ -581,8 +626,14 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
     let (interaction, beta, level, coupling) = (1.0, 2.0, 0.5, 0.6);
     let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
-    let solution = inchworm(interaction, beta, level, coupling, 4, 256);
-    let green = solution.green_function_at_taus(&taus);
+    let solutions: Vec<_> = [false, true]
+        .into_iter()
+        .map(|oca| inchworm_with_oca(interaction, beta, level, coupling, 4, 256, oca))
+        .collect();
+    let greens: Vec<Vec<f64>> = solutions
+        .iter()
+        .map(|solution| solution.green_function_at_taus(&taus))
+        .collect();
     let exact = exact_green(beta, interaction, -0.5 * interaction, &bath, &taus);
     let (total_density, double) = exact_observables(beta, interaction, -0.5 * interaction, &bath);
     let reference = drive_cthyb(
@@ -595,31 +646,50 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
     let norm = exact
         .iter()
         .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
-    let ed_relative = max_error(&green, &exact) / norm;
-    let mut worst_z = 0.0_f64;
+    let ed_relative: Vec<f64> = greens.iter().map(|g| max_error(g, &exact) / norm).collect();
+    let mut worst_z = [0.0_f64; 2];
     for (index, &tau) in taus.iter().enumerate() {
-        let z = (green[index] - reference.green[index]).abs() / reference.green_stderr[index];
-        if z > worst_z {
-            worst_z = z;
-        }
+        let z_nca =
+            (greens[0][index] - reference.green[index]).abs() / reference.green_stderr[index];
+        let z_oca =
+            (greens[1][index] - reference.green[index]).abs() / reference.green_stderr[index];
+        worst_z[0] = worst_z[0].max(z_nca);
+        worst_z[1] = worst_z[1].max(z_oca);
         println!(
-            "  tau={tau:.4} inchworm={:.6} ED={:.6} CT-HYB={:.6}+-{:.6} z_CTHYB={z:.2}",
-            green[index], exact[index], reference.green[index], reference.green_stderr[index]
+            "  tau={tau:.4} NCA={:.6} OCA={:.6} ED={:.6} CT-HYB={:.6}+-{:.6} z_NCA={z_nca:.2} z_OCA={z_oca:.2}",
+            greens[0][index], greens[1][index], exact[index], reference.green[index],
+            reference.green_stderr[index]
         );
     }
     println!(
-        "U={interaction}, beta={beta}: ED relative error {ed_relative:.3e}, worst z vs CT-HYB {worst_z:.2}"
+        "U={interaction}, beta={beta}: ED relative error NCA {:.3e} OCA {:.3e}, worst z vs CT-HYB NCA {:.2} OCA {:.2}",
+        ed_relative[0], ed_relative[1], worst_z[0], worst_z[1]
     );
     println!(
-        "density: inchworm {:.5}, CT-HYB {:.5}+-{:.5}, ED(per spin) {:.5}",
-        solution.density(),
+        "density: NCA {:.5}, OCA {:.5}, CT-HYB {:.5}+-{:.5}, ED(per spin) {:.5}",
+        solutions[0].density(),
+        solutions[1].density(),
         reference.density,
         reference.density_stderr,
         total_density / 2.0
     );
+    let double_z: Vec<f64> = solutions
+        .iter()
+        .map(|solution| {
+            (solution.double_occupancy() - reference.double).abs() / reference.double_stderr
+        })
+        .collect();
     println!(
-        "double occupancy: CT-HYB {:.5}+-{:.5}, ED {:.5} (this solver has no double-occupancy estimator)",
-        reference.double, reference.double_stderr, double
+        "double occupancy: NCA {:.5} OCA {:.5}, CT-HYB {:.5}+-{:.5} (z {:.2}/{:.2}), ED {:.5} (deviation {:.2e}/{:.2e})",
+        solutions[0].double_occupancy(),
+        solutions[1].double_occupancy(),
+        reference.double,
+        reference.double_stderr,
+        double_z[0],
+        double_z[1],
+        double,
+        (solutions[0].double_occupancy() - double).abs(),
+        (solutions[1].double_occupancy() - double).abs()
     );
     println!(
         "CT-HYB: average sign {:.4}, average order {:.3}, acceptance {:.3}",
@@ -630,19 +700,37 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
         "CT-HYB reference sign collapsed: {}",
         reference.average_sign
     );
-    assert!(
-        ed_relative < 6e-2,
-        "inchworm must stay within the truncation budget of exact diagonalization, got {ed_relative:e}"
-    );
-    assert!(
-        worst_z < 10.0,
-        "inchworm and CT-HYB must agree within the truncation budget, worst z {worst_z}"
-    );
-    assert!(
-        (solution.density() - 0.5).abs() < 2e-3,
-        "half filling must be reproduced, got {}",
-        solution.density()
-    );
+    for (label, relative) in ["NCA", "OCA"].iter().zip(ed_relative.iter()) {
+        assert!(
+            *relative < 6e-2,
+            "{label} must stay within the truncation budget of exact diagonalization, got {relative:e}"
+        );
+    }
+    for (label, z) in ["NCA", "OCA"].iter().zip(worst_z.iter()) {
+        assert!(
+            *z < 10.0,
+            "{label} and CT-HYB must agree within the truncation budget, worst z {z}"
+        );
+    }
+    for (label, solution) in ["NCA", "OCA"].iter().zip(solutions.iter()) {
+        assert!(
+            (solution.density() - 0.5).abs() < 2e-3,
+            "{label}: half filling must be reproduced, got {}",
+            solution.density()
+        );
+        assert!(
+            (solution.double_occupancy() - double).abs() < 2e-2,
+            "{label}: double occupancy must track exact diagonalization, got {} vs {}",
+            solution.double_occupancy(),
+            double
+        );
+        assert!(
+            solution.double_occupancy() <= solution.density() * solution.density(),
+            "{label}: double occupancy cannot exceed n^2 = {}, got {}",
+            solution.density() * solution.density(),
+            solution.double_occupancy()
+        );
+    }
     let reference_density_z =
         (reference.density - total_density / 2.0).abs() / reference.density_stderr;
     println!("CT-HYB density vs exact: z = {reference_density_z:.2}");
@@ -700,24 +788,27 @@ fn slice_refinement_lowers_the_error() {
     let norm = exact
         .iter()
         .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
-    let mut errors = Vec::new();
-    for &slices in &[32usize, 64, 128, 256] {
-        let solution = inchworm(interaction, beta, level, coupling, 4, slices);
-        let relative = max_error(&solution.green_function_at_taus(&taus), &exact) / norm;
-        println!("  {slices} slices: max relative deviation {relative:.3e}");
-        errors.push(relative);
-    }
-    assert!(
-        errors[errors.len() - 1] < errors[0],
-        "refining the grid must lower the deviation from the exact solution: {:?}",
-        errors
-    );
-    for pair in errors.windows(2) {
+    for &oca in &[false, true] {
+        let label = if oca { "OCA" } else { "NCA" };
+        let mut errors = Vec::new();
+        for &slices in &[32usize, 64, 128, 256] {
+            let solution = inchworm_with_oca(interaction, beta, level, coupling, 4, slices, oca);
+            let relative = max_error(&solution.green_function_at_taus(&taus), &exact) / norm;
+            println!("  {label} {slices} slices: max relative deviation {relative:.3e}");
+            errors.push(relative);
+        }
         assert!(
-            pair[1] <= pair[0] * 1.02,
-            "the deviation must not grow with the number of slices: {:?}",
+            errors[errors.len() - 1] < errors[0],
+            "{label}: refining the grid must lower the deviation from the exact solution: {:?}",
             errors
         );
+        for pair in errors.windows(2) {
+            assert!(
+                pair[1] <= pair[0] * 1.02,
+                "{label}: the deviation must not grow with the number of slices: {:?}",
+                errors
+            );
+        }
     }
 }
 
@@ -790,4 +881,30 @@ fn repeated_runs_are_bitwise_identical() {
     assert!(identical, "two identical runs must be bitwise identical");
     assert_eq!(first.density().to_bits(), second.density().to_bits());
     assert!(first.converged());
+
+    // The crossed channel must be reproducible too, and it must not perturb the
+    // non-crossing path (that is asserted bit-for-bit in the unit tests).
+    let crossed_first = inchworm_with_oca(interaction, beta, level, coupling, 3, 96, true);
+    let crossed_second = inchworm_with_oca(interaction, beta, level, coupling, 3, 96, true);
+    let crossed_identical = crossed_first
+        .green_function()
+        .iter()
+        .zip(crossed_second.green_function().iter())
+        .all(|(left, right)| left.to_bits() == right.to_bits());
+    let moved = max_error(crossed_first.green_function(), first.green_function());
+    println!(
+        "OCA bitwise identical = {crossed_identical}, max|G_OCA - G_NCA| = {moved:.3e}, \
+         double occupancy {:.5} vs {:.5}",
+        crossed_first.double_occupancy(),
+        first.double_occupancy()
+    );
+    assert!(
+        crossed_identical,
+        "two identical crossed runs must be bitwise identical"
+    );
+    assert_eq!(
+        crossed_first.double_occupancy().to_bits(),
+        crossed_second.double_occupancy().to_bits()
+    );
+    assert!(crossed_first.converged());
 }
