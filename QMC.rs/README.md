@@ -1462,7 +1462,7 @@ second-order diagram evaluated with the **dressed** propagator and iterated
 together with the Dyson equation,
 
 ```text
-Sigma^(1) = U <n> / 2                        (Hartree, instantaneous)
+Sigma^(1) = U <n>                          (Hartree, instantaneous)
 Sigma^(2)(tau) = U^2 G(tau)^2 G(-tau),
 G = G0 + G0 (Sigma^(1) + Sigma^(2)) G,
 ```
@@ -1496,12 +1496,12 @@ let n = equal_time_density(g);
 Validated: `U = 0` reproduces the bare propagator pointwise to `5.6e-17`
 (`n = 0.689597569527`); the bare second-order self-energy equals the analytic
 convolution `U^2 G0^2 G0(-tau)` exactly; the dressed iteration moves the
-solution by only `5.1e-5` at `U = 0.05`; a fixed configuration reproduces the
+solution by only `2.0e-4` at `U = 0.05`; a fixed configuration reproduces the
 solution exactly while different `U` differ (`1.3e-2` between `U = 0.5` and
 `0.25`). The cross-solver anchor is honest about the truncation: at
 `beta = 1, U = 0.5` the dressed Green's function differs from CT-INT by
-`max |dG| = 2.584e-2` (`max z = 18.5`, `n = 0.5267` against the CT-INT
-`0.5004(14)`), and `max |dG|` grows with `U` (`1.12e-2`, `2.26e-2`, `4.98e-2`
+`max |dG| = 7.06e-3` (`max z = 5.7`, `n = 0.500000` against the CT-INT
+`0.5004(14)`), and `max |dG|` grows with `U` (`2.57e-3`, `5.14e-3`, `2.36e-2`
 at `U = 0.25, 0.5, 1`), consistent with the omitted third-order term; the
 CT-INT references quote their mean sign (`0.7251` at `U = 0.5`) and expansion
 order (`0.214`).

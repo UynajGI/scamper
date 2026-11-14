@@ -103,7 +103,7 @@
 //! ```text
 //! K0[j][k]      = G0(tau_j - tau_k),
 //! Sigma_k[j][k] = Sigma^(2)(tau_j - tau_k),
-//! G = G0 + Delta^2 K0 Sigma_k G + Delta h K0 G ,     h = U <n> / 2,
+//! G = G0 + Delta^2 K0 Sigma_k G + Delta h K0 G ,     h = U <n>,
 //! ```
 //!
 //! where `f(tau + beta) = -f(tau)` is applied to the time differences. Both
@@ -184,7 +184,11 @@
 //!
 //! Normalization follows [`SiamModel`]: `G(0^-) = <n_d>`, `G(0^+) = <n_d> - 1`,
 //! `G(tau + beta) = -G(tau)`, and `Sigma` carries the dimension of `G0^-1`, so
-//! `U` and `h = U <n_d> / 2` enter in the same units as the impurity energy.
+//! `U` and `h = U <n_d>` enter in the same units as the impurity energy, with
+//! `<n_d>` the per-spin density (`n = 1 + G(0^+)`, so `<n_d> = 1/2` at half
+//! filling). The Hartree shift of a level is `U <n_{d,sigma}> = U <n_d>`; writing
+//! it as `U <n_d> / 2` undercounts it by a factor of two and breaks the
+//! particle-hole symmetric point `eps_d = -U/2`.
 //!
 //! # Known limits and range of validity
 //!
@@ -738,7 +742,7 @@ impl<H: Hybridization> DressedSecondOrderSolver<H> {
 
         for pass in 0..passes {
             let density = equal_time_density(&green);
-            hartree_shift = 0.5 * self.interaction * density;
+            hartree_shift = self.interaction * density;
             self_energy = second_order_self_energy(&green, self.interaction);
             let sigma_kernel = self.self_energy_kernel(&self_energy, density);
             let updated = self.solve_dyson(&sigma_kernel, hartree_shift, &bare_kernel)?;
@@ -891,7 +895,7 @@ mod tests {
             &convolve(&sigma_kernel, solution.green_function()),
         );
         let hartree_part = convolve(&bare_kernel, solution.green_function());
-        let hartree = 0.5 * interaction * density;
+        let hartree = interaction * density;
         let mut worst = 0.0_f64;
         for index in 0..slices {
             let dressed = solver.bare_green_function()[index]
