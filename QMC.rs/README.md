@@ -916,6 +916,29 @@ seeds of 60 000 samples), so it was reverted and is documented as a dead end:
 the swap route stays over-weighted by roughly three times, and the class
 weight has to be fixed first.
 
+A third round closed the investigation with a mechanism proof and a verdict.
+A single loop flip necessarily toggles an even number of vertices: inside a
+closed loop every visit to a vertex consumes one pair of legs on the same
+row and vertical steps change the row by one, so the number of visits up and
+down must match and the visited vertex count is even — hence the parity of
+`n_exchange` is conserved by the loop move, and the four other moves conserve
+it as well. A single-vertex type flip only helps dilute strings: the
+exchange-count histogram has both parities for the identity and diagonal
+kernels, but for the NNN triplet at mean order `8.53` every odd bin is empty,
+because flipping one vertex makes a later vertex see a parallel pair that
+`recompute` rejects. Where the sectors *are* connected the sector weights are
+still wrong (identity `1.3 -> 3.2` sigma, diagonal `1.1 -> 5.0` sigma), which
+points at the loop move rather than the class update: the loop decomposition
+itself depends on the vertex types, so a Metropolis ratio built from `|W|`
+alone is missing a proposal-density factor for the decomposition. The sign
+convention is confirmed correct — dropping `(-1)^{n_exchange}` makes every
+anchor worse (identity `4.60`, diagonal `5.52`, non-SU(2) `60.35`, NNN
+`19.18` sigma). The type-flip prototype was reverted; the next attempt should
+(i) put the loop-decomposition ratio into the Hastings factor or use a
+symmetric global loop-flip proposal, (ii) add an exchange
+insertion/deletion pair that changes two vertices at once, and (iii) guard
+every step with the already-passing identity and diagonal anchors.
+
 Consequently four tests stay `#[ignore]`d with their measured deviations in
 the reason strings: single-bond two-outcome POVM `P([0]) = 0.6069` against
 `0.6369` (mean sign `0.6703`); non-SU(2) `diag[1.0, 0.3, 0.2, 0.7]` with
