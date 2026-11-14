@@ -26,9 +26,13 @@
 use std::fmt;
 
 pub mod inchworm;
+pub mod keldysh;
 pub mod mc;
 pub mod two_level;
 
+pub use keldysh::{
+    BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe, KeldyshSampler,
+};
 pub use mc::SteadyTwoLevel;
 pub use two_level::{QuantumJumpSampler, TwoLevelModel};
 
