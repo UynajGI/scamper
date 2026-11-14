@@ -848,37 +848,66 @@ let z_correlation = estimate.correlation;
 let mean_sign = post.average_sign();
 ```
 
-The kernel is **partial**. Validated: the nearest-neighbour singlet class
-reproduces the dedicated kernel and exact diagonalisation through the general
-path — `<S_2^z S_3^z> = -0.2170 +- 0.0010` against the exact `-0.2185`
-(`z = 1.56`, `beta = 2`) with mean sign exactly `1.0000` — and the
-`BondOperator` conventions, the overlap rejection and the input validation
-are covered by passing tests.
+The kernel is **partial**. Two independent defects were found on top of the
+half-finished kernel, one fixed and one located but not yet fixed.
 
-Not validated, with numbers kept in the `#[ignore]` reasons of the suite:
-class (b), a triplet on a next-nearest-neighbour bond, gives
-`<S_1^z S_3^z> = 0.1426 +- 0.0047` against the exact `0.0812` (13 sigma);
-the non-SU(2) operator `diag[1.0, 0.3, 0.2, 0.7]` with `exchange = 0.4` on
-bond `(0, 1)` gives `-0.0161 +- 0.0028` against the exact `0.1140`
-(46 sigma, seed independent); the single-bond two-outcome POVM gives
-`P([0]) = 0.2260` against the exact `0.6369`; and the two-bond POVM on
-`(0, 1), (2, 3)` gives `P([0, 0]) = 0.6896` against `0.4879` with mean sign
-`0.3338`. The root cause is not established. Two hypotheses were tested and rejected:
-a transposition of the pair order at the left vertex would make the result
-depend on the orientation of the measured bond, but `(0, 1)` and `(1, 0)`
-agree (`0.0427 +- 0.0044` and `0.0410 +- 0.0050`), and a site-symmetric
-operator `diag[1.0, 0.25, 0.25, 0.7]` still deviates (`0.0425` against the
-exact `0.1168`). What *was* found is a frozen trace-state sector: before the
-dedicated single-spin trace move the result depended on the seed — seeds 1,
-2 and 4 converged to `+0.044` while seed 3 converged to `-0.075`, both stable
-over 200 000 sweeps; with the move every seed agrees, so the residual error
-is in the weight or in the estimator, not in the mixing.
+*Defect 1 (fixed).* `recompute()` propagated the right-hand and Hamiltonian
+strings into the scratch row `check` but never wrote the result back into
+`spins`, the row that `diagonal_update` and every estimator read. Diagonal
+vertices were therefore inserted against a stale pair and produced
+non-closing configurations: with seed 99 the recompute step reported a
+non-closing string for 59 of 500 snapshots (identity kernel) and the two rows
+disagreed in 392 of 500 snapshots (25 466 rows). After the row sync the
+counters are zero and the two regression tests below pass where they used to
+fail by a wide margin (identity kernel: `<S_0^z S_1^z> = +0.0472 +- 0.0078`
+before, `-0.1340 +- 0.0040` after).
+
+Validated now (four-site ring, `beta = 2`, 64 slices, measured bond `(0, 1)`,
+5 000 burn-in + 200 000 samples in 20 blocks):
+
+| kernel | observable | sampled | exact |
+| --- | --- | --- | --- |
+| identity `[1,1,1,1]`, exchange 0 | `E` | `-1.5757 +- 0.0191` | `-1.5477` (1.5 sigma) |
+| identity | `<S_0^z S_1^z>` | `-0.1340 +- 0.0040` | `-0.1290` (1.3 sigma) |
+| diagonal `[1, .5, .5, .25]` | `<S_0^z S_1^z>` | `-0.0392 +- 0.0076` | `-0.0479` (1.1 sigma) |
+| singlet | `<S_0^z S_1^z>` | `-0.2500` | `-0.2500` |
+
+The trace marginals of the sign-free kernels agree with exact diagonalisation
+to `0.0031` (identity `0.0012`, pure diagonal `0.0031`, pure exchange
+`0.0026`), and the per-configuration weight was checked against the hand
+computed `M(beta, alpha) M(alpha, psi)` on 200 000 configurations with no
+mismatch.
+
+*Defect 2 (located, not fixed).* Kernels that mix diagonal and exchange
+entries on the same bond still have a biased stationary distribution. The
+weight formula and the exact reference were both verified, so the error is in
+the class/loop update: on a long Hamiltonian string the exchange route is
+over-represented about three times (`up-dn -> dn-up` weight `0.1638` sampled
+against `0.0549` exact, swap share `0.3269` vs `0.1098`), the signature
+`(d + 2e)^2` predicting a suppression ratio `2.09` against `2.24` measured.
+The defect needs a long operator string: the worst deviation is `0.0011` at
+`beta = 0.02` (mean order `0.02`), `0.0037` at `beta = 0.2` (order `0.24`)
+and `0.0673` at `beta = 2` (order `5.14`); it is not a family effect — the
+singlet (`0.0987`) and triplet-crossed (`0.0640`) families both fail while
+pure-diagonal and pure-exchange kernels pass. Fixing it requires rewriting
+the class update with the two sides as explicit degrees of freedom, as in
+`NonDiagonalPostMeasurementHeisenberg`.
+
+Consequently four tests stay `#[ignore]`d with their measured deviations in
+the reason strings: single-bond two-outcome POVM `P([0]) = 0.6069` against
+`0.6369` (mean sign `0.6703`); non-SU(2) `diag[1.0, 0.3, 0.2, 0.7]` with
+`exchange = 0.4` gives `0.0019 +- 0.0030` against `0.1140` (38 sigma, seed
+independent); class (b) NNN triplet `0.1270 +- 0.0050` against `0.0812`
+(9.1 sigma); two-bond POVM `P([0,0]) = 0.4883` against `0.4879` (mean sign
+`0.4280`) while `<S_0^z S_1^z> = -0.1251 +- 0.0034` against the singlet
+branch `-0.2500`.
 
 Limitations: real symmetric `S^z`-conserving operators on non-overlapping
 bonds only (no complex or spin-flip operators); no Carlo adapter; sign
 reweighting is mandatory and the sampled mean sign can be far below one
-(`0.3338` in the two-bond POVM check). The four rectification tests stay
-`#[ignore]`d until the bias is understood.
+(`0.4280` in the two-bond POVM check); mixed diagonal-plus-exchange kernels
+are biased at long operator strings (defect 2). The four rectification tests
+stay `#[ignore]`d until that class update is rewritten.
 
 ### Weak measurements
 
@@ -1468,8 +1497,9 @@ G = G0 + G0 (Sigma^(1) + Sigma^(2)) G,
 ```
 
 so it is a self-consistent second-order (GW-style) solver rather than a
-converged inchworm — the higher-order vertex diagrams and the
-segment-by-segment advance of the inchworm are missing. The antiperiodic
+converged inchworm. The segment-by-segment advance now exists in
+`impurity::fermionic::inchworm` (next section); what remains missing here is
+the higher-order vertex content beyond the ring/ladder family. The antiperiodic
 imaginary-time Dyson equation is solved by a Neumann series on the midpoint
 grid `tau_j = (j + 1/2) beta / N`, each iteration costing `O(N^2)`. The
 equal-time kernel is the exact diagonal limit `K0[j][j] = <n> - 1/2`, and the
@@ -1510,6 +1540,52 @@ Limitations: second-order truncation only; reliable roughly for
 `U/(pi Delta_bath) <~ 1` and `beta U <~ 10`; strong coupling misses the
 Kondo and atomic regimes; the iteration can fail to converge (the solution
 then reports `converged = false`); no real-frequency output.
+
+## Imaginary-time inchworm (NCA level, F2-W1)
+
+`qmc_rs::impurity::fermionic::inchworm` is the segment-by-segment advance of
+the hybridization expansion: the bath is summed exactly into `G0`, so the
+interaction enters only as an expansion parameter and the `U = 0` limit is
+structurally exact. The solver seeds the second-order self-energy
+
+```text
+Sigma^(2)(tau) = U^2 G(tau)^2 G(-tau)
+```
+
+and, for every additional rung, convolves one particle-hole bubble
+`Pi(tau) = G(tau) G(-tau)`; the default `max_rungs = 4` therefore resums the
+ring/ladder family through `O(U^8)`. The advance computes the self-energy on
+the determined interval `[0, tau_w]` only (a restricted propagator), raises
+the rung ceiling with the window, `1 + floor((max_rungs - 1) w / W)`, and
+uses the current best estimate in the undetermined region (the deterministic
+`F_inch`), closing the circle to `1e-10`. The mechanism is observable through
+`advance()`: for `N = 128` the windows `16..128` give rung ceilings
+`1,1,2,2,2,3,3,4` and `10,12,14,16,17,19,20,21` real Neumann terms in the
+restricted Dyson equation.
+
+```rust
+use qmc_rs::impurity::fermionic::inchworm::{InchwormConfig, InchwormSolver};
+```
+
+Validated against a finite-bath exact diagonalisation (six bath orbitals, 64
+states, `eps_d = -U/2`, bath `[(-0.5, 0.6), (0.5, 0.6)]`). At `U = 0` the
+Green's function is exact to `2.8e-15` (`n = 0.5000000394`). At weak coupling
+(`U = 0.5`, `beta = 1`, four rungs) it matches CT-INT to `z <= 1.83`
+(`max |dG| / max |G| = 5.5e-3`, CT-INT sign `0.7310`, order `0.203`) and
+`n = 0.50004` against `0.50062(363)`. At intermediate coupling (`U = 1`,
+`beta = 2`) the relative Green's-function error is `3.8e-2` against CT-HYB,
+with `n = 0.50026` against `0.49946(439)` (`z = 0.18`); that residual is the
+truncation, not the discretisation, since doubling the slice count eight
+times (`32 -> 256`) moves the error only from `3.96e-2` to `3.83e-2`. Going
+from one to four rungs changes the self-energy by `16.3%` but the propagator
+by only `1.8e-4`, so the rung resummation is not yet converged enough to
+claim an order-by-order bound; only the slice refinement is monotone.
+
+Limitations: **NCA level** — the OCA and higher crossing diagrams are not
+implemented, and the sum is over ring/ladder diagrams rather than the full
+hybridization expansion; no double-occupancy estimator; the segment advance
+is deterministic (no worm sampling of the undetermined region); imaginary
+time only.
 
 ## Constrained-path AFQMC for the Hubbard model
 
@@ -2258,15 +2334,19 @@ Implemented: **Keldysh real-time CT-INT** (finite-`U` window `U <= 0.2`),
 the deterministic Keldysh Dyson/Hartree skeleton in `steady::inchworm`, and
 **quantum trajectories with entanglement entropy** (`steady::trajectory`,
 pure-state unravelling; the ensemble solves the master equation of the chosen
-initial state, with no steady-state claim). Remaining: the full steady-state
-inchworm (NCA/OCA restricted propagators and the `F_inch` self-consistency)
-and the Kondo regime, **multi-impurity retarded interactions** (RKKY), and
+initial state, with no steady-state claim). The imaginary-time side now has
+the **NCA-level inchworm** (`impurity::fermionic::inchworm`, F2-W1):
+hybridization is summed exactly and the ring/ladder family is advanced
+segment by segment, but the OCA and higher crossing diagrams are still
+missing, so the Kondo regime is out of reach. Remaining: the full steady-state
+inchworm and the Kondo regime, **multi-impurity retarded interactions** (RKKY), and
 **non-Gaussian/anharmonic baths** — the current `Bath` API supports
 single-mode/power-law/tabulated Gaussian baths.
 
 ### Suggested priority (by reuse)
 
 Multi-orbital impurity solvers (CT-HYB/CT-AUX with a general interaction) →
+OCA and higher crossing diagrams on top of the NCA-level inchworm →
 bold/skeleton DiagMC with external-point insertions → the full steady-state
 inchworm and Kondo regime → multi-impurity RKKY baths. Discrete SSE with
 improved estimators, the lattice-boson worldline/worm, the determinantal
