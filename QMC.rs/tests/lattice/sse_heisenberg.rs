@@ -2404,6 +2404,14 @@ fn assert_sampled_matches_ed(label: &str, sampled: f64, error: f64, exact: f64, 
 /// Single measured bond, a two-outcome singlet/triplet POVM: the sampled
 /// outcome distribution and the two ensembles' correlations must reproduce the
 /// exact `Tr[P^s e^{-beta H} P^s ...] / Tr[P^s e^{-beta H} P^s]`.
+// 2026-11-14 (w13-postmeasure): re-measured on the current baseline, still
+// ignored. The residual bias is systematic, not statistical: eight seeds of
+// 60k samples each land in 0.1634..0.1848 for the pure diagonal reference,
+// while the exact value is 0.1427. See the "Unsampled parity sector" note on
+// `GeneralPostMeasurementHeisenberg::configuration_sign`: the chain samples
+// only one exchange-parity sector, and a prototype vertex-type flip that
+// connects the two is not sufficient because the swap-path class weight is
+// still ~3x too large.
 #[test]
 #[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.6069 against exact 0.6369, mean sign 0.6703 (the sign-reweighted histogram of a mixed diagonal-plus-exchange kernel is biased)"]
 fn general_post_measurement_reproduces_ed_on_a_single_bond() {
@@ -2460,6 +2468,11 @@ fn general_post_measurement_reproduces_ed_on_a_single_bond() {
 /// A bond operator that is neither a singlet nor a triplet projector: the
 /// general kernel has to reproduce the exact diagonal correlation of its
 /// post-measurement ensemble.
+// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the
+// sampled value is unchanged at 0.0019 +- 0.0030 against the exact 0.1140
+// (37.70 sigma). Root cause identified: the exchange-parity sector that
+// carries the `d * e` weight is unreachable for all four moves; see the
+// "Unsampled parity sector" note on `configuration_sign`.
 #[test]
 #[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> 0.0019 +- 0.0030 against exact 0.1140 (38 sigma), seed independent"]
 fn general_post_measurement_handles_a_non_su2_bond() {
@@ -2626,6 +2639,10 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 /// validated by the general kernel: the sampled diagonal correlation is still
 /// 1.6 times the exact one, so this test stays ignored until the class-(b)
 /// propagation bookkeeping is fixed.
+// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the
+// sampled value is 0.127 against the exact 0.0812 (9.13 sigma), mean sign
+// 1.0000 — the same unreachable-parity signature as the single-bond case
+// (see the "Unsampled parity sector" note on `configuration_sign`).
 #[test]
 #[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1270 +- 0.0050 against exact 0.0812 (9.1 sigma), mean sign 1.0000"]
 fn general_post_measurement_triplet_class_is_not_validated() {
@@ -2653,6 +2670,12 @@ fn general_post_measurement_triplet_class_is_not_validated() {
 /// Two disjoint measured bonds with a two-outcome POVM each: the joint outcome
 /// distribution has to reproduce the exact one, and so has the correlation of
 /// the resulting ensemble.
+// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the joint
+// outcome distribution is nearly exact (0.4883 / 0.1457 / 0.1348 / 0.2312
+// against 0.4879 / 0.1490 / 0.1490 / 0.2141) but the conditional correlation
+// is -0.1251 +- 0.0034 against -0.2500 (36.28 sigma), mean sign 0.4280: the
+// per-outcome sign-reweighted ensemble is the part that is still wrong. See
+// the "Unsampled parity sector" note on `configuration_sign`.
 #[test]
 #[ignore = "two-bond POVM: sampled P([0,0]) 0.4883 against exact 0.4879 and mean sign 0.4280, but <S^z_0 S^z_1> -0.1251 +- 0.0034 against the singlet branch -0.2500"]
 fn general_post_measurement_reproduces_ed_on_a_two_bond_povm() {

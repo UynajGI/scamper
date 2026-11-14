@@ -2320,6 +2320,39 @@ impl GeneralPostMeasurementHeisenberg {
     /// Both factors are explained in the type-level documentation: the first
     /// collects the negative matrix elements of the measurement operators, the
     /// second the negative off-diagonal element of `-H` in the physical basis.
+    ///
+    /// # Unsampled parity sector
+    ///
+    /// All four moves of [`Self::sweep`] preserve the parity of the exchange
+    /// count. `diagonal_update` inserts and removes diagonal vertices and
+    /// returns `Diagonal` vertices to `Null`, the loop move keeps a vertex
+    /// diagonal when `flips[in * sites + source] == flips[in * sites + target]`,
+    /// and the class/outcome moves do not touch the Hamiltonian string at all.
+    /// The trace-state move is the only one that can force a *different*
+    /// parity, but every such configuration is rejected by `recompute` unless
+    /// the measured pairs happen to agree, so in practice the chain stays in
+    /// the parity sector it started in. Measured with a class-joint probe (one
+    /// measured bond `(0, 1)` on a four-site ring, `beta = 2`, 64 slices): the
+    /// sampled joint distribution of `(right, left)` classes is
+    /// `[[0, 78231, 0], [0, 0, 41769]]`, i.e. `right == left` always, and the
+    /// mean sign is `1.0000` — the sign-reweighted ensemble never sees a
+    /// negative configuration.
+    ///
+    /// For a mixed diagonal-plus-exchange kernel the two parities carry
+    /// *different* weights (`d * e` for the exchange paths, `d * d` for the
+    /// diagonal ones), so the missing sector is a real bias: a bond operator
+    /// `diag[1.0, 0.3, 0.2, 0.7]` with exchange `0.4` gives a sampled
+    /// `<S^z_0 S^z_1>` of `0.0019 +- 0.0030` against the exact `0.1140`
+    /// (37.7 sigma). A pure diagonal kernel (exchange `0`) and a pure
+    /// exchange kernel (diagonal `0`) each reproduce their exact value, because
+    /// for them the other sector has weight exactly zero. Making the sector
+    /// reachable needs a vertex-type flip; a prototype was measured and is
+    /// **not** sufficient on its own: it moves the mixed anchor to
+    /// `0.0835 +- 0.0037` (8.3 sigma) but pushes the pure diagonal kernel to
+    /// `0.1744 +- 0.0024` against the exact `0.1427` (13.1 sigma, stable over
+    /// eight seeds), so the class weight of the swap paths is still off by the
+    /// ~3x that the earlier path histogram showed (`0.3269` sampled against
+    /// `0.1098` exact). Do not re-add the flip without fixing that weight.
     #[must_use]
     pub fn configuration_sign(&self) -> f64 {
         let exchanges = self
