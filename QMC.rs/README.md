@@ -25,8 +25,8 @@ CsrGraph (shared CSR adjacency-list topology)
   → LatticeQmc<M = SpinLatticeModel> (Carlo.rs adapter)
 ```
 
-`CsrGraph` is shared with future lattice-based families (SSE, lattice
-bosons, determinantal methods). `LatticeQmc<M>` is generic over
+`CsrGraph` is the shared topology type across the lattice and fermionic
+solvers (SSE, lattice bosons, Hubbard DQMC). `LatticeQmc<M>` is generic over
 `PositiveOperatorModel`: the built-in `SpinLatticeModel` is the default, and
 external models plug in through the same engine and observable plan.
 
@@ -166,7 +166,8 @@ trusted** without independent verification.
 
 **Sign-problem-free requirement:** the solver auto-detects and rejects
 frustrated (non-stoquastic) models via the Marshall Z2 gauge solver.
-Fermionic statistics are reserved but not implemented.
+Fermionic statistics are reserved but not implemented *in this directed-loop
+engine*; the fermionic solvers live in their own modules below.
 
 ## Path-integral TFIM (PIMC)
 
@@ -370,6 +371,76 @@ heat, the uniform susceptibility, and the loop off-diagonal bond
 correlation); every loop update is valid, the loop flip rate is 1/2, and
 same-seed runs are bitwise reproducible.
 
+## Heisenberg worm sampler
+
+`qmc_rs::lattice::worm::WormHeisenbergSampler` is an independent (single
+worm) sampler for the same antiferromagnetic Heisenberg model. A
+configuration is a continuous-time operator string in the sublattice-rotated
+basis, where every bond operator carries the positive matrix element `J/2`,
+so the weight of an order-`n` string is
+
+```text
+W(n) = (beta^n / n!) (J/2)^n
+```
+
+and the energy estimator is the closed-string one,
+
+```text
+E = -<n> / beta + J N_b / 4.
+```
+
+The worm is a directed pair of ends (tail and head) that diffuses through
+the operator string; the update set combines insertion, deletion, type
+toggle, trace-spin flip, subset toggle, flip-and-retoggle, and
+exchanging-pair insert/delete moves. Green's functions come from the gap
+between the worm ends (`green_open(tail, head)`); `correlation_z(a, b)`
+returns `<S_a^z S_b^z>`, `correlation(a, b)` returns the SU(2)-rotated
+`<S_a . S_b> = 3 <S_a^z S_b^z>`, and `correlation_matrix()` returns the full
+`N x N` matrix.
+
+```rust
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::lattice::worm::WormHeisenbergSampler;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let graph = CsrGraph::chain(4, true)?;                          // four-site ring
+let mut sampler = WormHeisenbergSampler::new(graph, 1.0, 2.0)?; // J = 1, beta = 2
+let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+for _ in 0..200 {
+    sampler.sweep(&mut rng);
+    sampler.worm(&mut rng);
+}
+let energy = sampler.energy();
+let dot = sampler.correlation(0, 1);   // <S_0 . S_1>
+let z = sampler.correlation_z(0, 1);   // <S_0^z S_1^z>
+let matrix = sampler.correlation_matrix();
+```
+
+The correlator is reduced **once per configuration**: the average over the
+`n + 1` operator gaps is taken first, then the configurations are averaged.
+Reducing per gap instead weights each configuration by its operator count and
+biases the correlator towards Néel order (an earlier revision returned
+`-0.4612` against the exact `-0.6347` on the two-site dimer at `beta = 2`;
+that normalisation bug is why its correlator tests were once `#[ignore]`d).
+
+Validated against dense `2^N` diagonalisation: the two-site dimer at
+`beta = 2` and `4` (`<S_0 . S_1>`, the exact on-site `3/4`, the energy and
+the total-spin sum rule), and the full `4 x 4` correlation matrix of the
+four-site periodic ring at `beta = 2` and `4`, element by element. The matrix
+anchor runs four independent chains with fixed seeds and quotes the standard
+error over chains; on the ring that error is about five times larger than the
+crude per-sample bound, and it is the error quoted. The ring energy also
+agrees with the deterministic-loop SSE sampler, and same-seed runs are
+bitwise reproducible.
+
+Limitations: bipartite nearest-neighbour graphs and `J > 0` only (the
+rotation needs a bipartition); there is no spin-flip or cluster move, so the
+autocorrelation time dominates the error budget and the naive
+`sqrt(3/(16 N_samples))` bound underestimates the seed scatter at `beta = 4`
+— quote multi-chain errors. Each proposal pays an `O(nN)` re-propagation of
+the operator string, and `head_visits` at `tau != 0` is not validated.
+
 ## Diagrammatic self-energy (single-site Holstein)
 
 `qmc_rs::diagrammatic` starts the F5 diagrammatic family with the
@@ -419,7 +490,78 @@ Limitations: the external-point and equal-time insertions needed for a
 converged arbitrary-order result are not implemented; the reported
 `average_sign` is the complex phase average of the word-space
 representation (`0.5` at `g = 0.1`, `0.27` at `g = 0.3`), not an
-exponential sign problem of the physical model. CDet remains missing.
+exponential sign problem of the physical model. CDet is
+implemented; see the next section.
+
+## CDet — determinant resummation for the Fermi polaron
+
+`qmc_rs::diagrammatic::cdet` closes the diagrammatic family with CDet: the
+determinant resummation of the impurity-bath diagrams for a single Fermi
+polaron. A configuration is a set of `U` vertices `x_a = (i_a, tau_a)` (site
+and imaginary time on the circle); the bath is traced out by Wick's theorem,
+so a whole class of diagrams is summed by one determinant instead of being
+sampled topology by topology. With one spin-up impurity (`d`) and a spinless
+bath (`c`) on an `M`-site ring,
+
+```text
+H = -t_c sum_<ij> c_i^dag c_j - mu sum_i n^c_i
+    -t_d sum_<ij> d_i^dag d_j + eps_d sum_i n^d_i + U sum_i n^d_i n^c_i,
+w(x_1..x_n) = (-U)^n [impurity world line] det[ g^c(x_a, x_b) ].
+```
+
+The determinant sums every exchange ("bubble") topology of the `n` vertices
+at once — connected, disconnected and self-contracted — so the cost grows as
+`n^3` instead of factorially in the number of topologies. Two evaluators
+exist:
+
+- `PolaronModel::series_partition` / `series_green` evaluate the truncated
+  `U`-expansion deterministically on ordered simplices. The cells are
+  non-decreasing multisets of slab labels, each carrying its exact ordered
+  volume `h^n / prod_j c_j!` and placed at its centroid (at coincident times
+  two rows of the determinant coincide, which biases a slab-midpoint rule at
+  `O(h)`); the cost is `C(slices + n - 1, n) M^n` configurations at order
+  `n`, and the routine refuses to start above `MAX_CONFIGURATIONS` instead of
+  hanging. `MAX_SERIES_ORDER` is 8 and `MAX_SERIES_SLICES` is 64.
+- `CdetSampler` samples the same expansion in the vacuum reference sector:
+  `Z_1/(Z_c Z_d) = <sgn>/pi_vac` and
+  `G_loc(tau) = |K_loc(tau)| <sgn>/pi_vac`, with
+  `CdetChannel::Partition` / `CdetChannel::LocalGreen` selecting the
+  observable and `MAX_SAMPLING_ORDER = 64`.
+
+```rust
+use qmc_rs::diagrammatic::cdet::{CdetChannel, CdetSampler, PolaronModel};
+
+let model = PolaronModel::new(4, 0.5, 0.0, 0.3, 0.2, 1.0, 2.0)?;
+let series = model.series_partition(6, 32)?;
+let green = model.series_green(1.0, 6, 32)?;
+let sampler = CdetSampler::new(&model, CdetChannel::Partition, 2.0, 8)?;
+let run = sampler.run(&mut rng, 2_000, 40_000, 20);
+```
+
+Validated: the one-site (`M = 1`) weights match the hand calculation to
+`1e-13` and the series reproduces the closed form order by order (`2e-8`,
+the total to `1e-12`); the ring weights match explicitly built determinants.
+At `M = 4`, the fourth-order partition ratio on the `slices = 24` grid is
+`0.709193477` against exact diagonalisation `0.708381491` (gap `8.1e-4`;
+third order `0.702958405`, gap `5.4e-3`; Richardson `0.711271835`), the
+fourth order improves monotonically with the grid, and the worst
+fourth-order Green's function error is `7.649e-4`. The Monte Carlo
+reproduces the ED partition ratio, `0.712120126 +- 0.005936572` (0.63 sigma)
+and `G_loc(tau = 1)` at 1.1 sigma, with mean sign
+`0.456200 +- 0.005968` matching the analytic `0.708/1.552`. Same-seed runs
+are bitwise reproducible, and raising `beta` grows the sampled order. The
+sweep draws insertion, deletion and displacement with probability `1/3` each;
+attempting an insertion and a deletion in every sweep would make the empty
+configuration absorbing, because the deletion that mirrors an accepted
+insertion is then always accepted.
+
+Limitations: one impurity only with a finite non-interacting bath (no
+thermodynamic limit, no impurity self-energy insertions); a contact,
+instantaneous interaction (no retardation or finite range); the `U`-series is
+asymptotic — truncated at order 8 deterministically, and bounded by
+`max_order` plus the sign problem in the sampler; the ring needs `sites >= 3`
+for a genuine two-directional hopping; imaginary time only (no real-frequency
+continuation).
 
 ## Quantum quasi-Monte Carlo path integral
 
@@ -548,7 +690,70 @@ singlet+triplet measurement sets are accepted but have no dedicated
 benchmark. Generic outcomes, NN triplets and NNN singlets are
 sign-problematic in any site-local basis and remain out of scope. There is
 no Carlo adapter for this post-measurement solver; it is a library API used
-through tests. The implementation does not fake the sign problem.
+through tests. The implementation does not fake the sign problem. A general
+bond-operator kernel that accepts arbitrary real `S^z`-conserving bond
+operators exists but is **partial**; it is described in the next
+subsection.
+
+### General non-diagonal bond operators (partial)
+
+`GeneralPostMeasurementHeisenberg` generalises the two sign-free classes
+above to an arbitrary real, `S^z`-conserving two-site operator. A measurement
+is specified per bond by a `BondOperator`, a real symmetric `4 x 4` matrix in
+the pair basis `{|up up>, |up down>, |down up>, |down down>}`: `diagonal`
+holds the four `S^z S^z` entries and `exchange` the `S^+ S^- + S^- S^+`
+coefficient. Constructors build the standard singlet (`diag = [0, 0.5, 0.5,
+0]`, `exchange = -0.5`) and triplet operators, but any finite, non-vanishing
+operator is accepted; overlapping measured bonds and zero operators are
+rejected. The observable is the sign-reweighted average
+`sum(sign A) / sum(sign)`; `sample_outcome_probabilities` returns the
+normalised POVM histogram `Tr[P_m rho P_m]` per outcome.
+
+```rust
+use qmc_rs::lattice::sse_heisenberg::{BondOperator, GeneralPostMeasurementHeisenberg};
+use qmc_rs::prelude::*;
+
+let graph = CsrGraph::chain(4, true)?;
+let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64)?;
+let measured = vec![((0usize, 1usize), vec![BondOperator::singlet()])];
+let mut post = GeneralPostMeasurementHeisenberg::new(model, measured, &mut rng)?;
+// Observe <S_2^z S_3^z> after the measurement on bond (0, 1).
+let estimate = post.sample(2, 3, 5_000, 40_000, 20, &mut rng)?;
+let z_correlation = estimate.correlation;
+let mean_sign = post.average_sign();
+```
+
+The kernel is **partial**. Validated: the nearest-neighbour singlet class
+reproduces the dedicated kernel and exact diagonalisation through the general
+path — `<S_2^z S_3^z> = -0.2170 +- 0.0010` against the exact `-0.2185`
+(`z = 1.56`, `beta = 2`) with mean sign exactly `1.0000` — and the
+`BondOperator` conventions, the overlap rejection and the input validation
+are covered by passing tests.
+
+Not validated, with numbers kept in the `#[ignore]` reasons of the suite:
+class (b), a triplet on a next-nearest-neighbour bond, gives
+`<S_1^z S_3^z> = 0.1426 +- 0.0047` against the exact `0.0812` (13 sigma);
+the non-SU(2) operator `diag[1.0, 0.3, 0.2, 0.7]` with `exchange = 0.4` on
+bond `(0, 1)` gives `-0.0161 +- 0.0028` against the exact `0.1140`
+(46 sigma, seed independent); the single-bond two-outcome POVM gives
+`P([0]) = 0.2260` against the exact `0.6369`; and the two-bond POVM on
+`(0, 1), (2, 3)` gives `P([0, 0]) = 0.6896` against `0.4879` with mean sign
+`0.3338`. The root cause is not established. Two hypotheses were tested and rejected:
+a transposition of the pair order at the left vertex would make the result
+depend on the orientation of the measured bond, but `(0, 1)` and `(1, 0)`
+agree (`0.0427 +- 0.0044` and `0.0410 +- 0.0050`), and a site-symmetric
+operator `diag[1.0, 0.25, 0.25, 0.7]` still deviates (`0.0425` against the
+exact `0.1168`). What *was* found is a frozen trace-state sector: before the
+dedicated single-spin trace move the result depended on the seed — seeds 1,
+2 and 4 converged to `+0.044` while seed 3 converged to `-0.075`, both stable
+over 200 000 sweeps; with the move every seed agrees, so the residual error
+is in the weight or in the estimator, not in the mixing.
+
+Limitations: real symmetric `S^z`-conserving operators on non-overlapping
+bonds only (no complex or spin-flip operators); no Carlo adapter; sign
+reweighting is mandatory and the sampled mean sign can be far below one
+(`0.3338` in the two-bond POVM check). The four rectification tests stay
+`#[ignore]`d until the bias is understood.
 
 ### Weak measurements
 
@@ -1010,6 +1215,119 @@ asymmetric-bath variant. Residual limitations are stated in
 systematic tilt of at most `0.012` on the eight-point grid.
 
 
+## DMFT self-consistency on the Bethe lattice
+
+`qmc_rs::impurity::fermionic::dmft` turns the impurity solvers into a
+single-site dynamical mean-field loop. The lattice is the
+infinite-coordination Bethe lattice, so the self-consistency is the local
+hybridisation relation
+
+```text
+G0^-1(i w_n) = i w_n + mu - Delta(i w_n),
+Delta(i w_n) = (W^2 / 4) G_loc(i w_n),
+```
+
+with half-bandwidth `W` and the closed-form Hilbert transform
+`g(z) = 2/(z + sqrt(z^2 - W^2))` of the semi-circular density of states.
+
+The module supplies the Matsubara grid (`MatsubaraGrid`), the Bethe lattice
+(`BetheLattice::{density_of_states, hilbert_transform, noninteracting_green,
+noninteracting_hybridization}`), `green_to_matsubara` (with the `1/(i w_n)`
+tail subtracted), the `TabulatedGreen` hybridisation table, an
+`ImpuritySolver` trait, and three solvers: the exact `HubbardAtomSolver`, the
+weak-coupling `SecondOrderSolver` (second-order self-energy, optional
+Hartree), and the CT-INT `CtiDmftSolver`. `solve` runs the loop with linear
+mixing and stops at `max_n |dG_loc| < tolerance`; a loop that exhausts its
+iterations returns `converged = false` with the residual history instead of
+an error.
+
+```rust
+use qmc_rs::impurity::fermionic::dmft::{solve, DmftConfig, SecondOrderSolver};
+
+let config = DmftConfig::new(4.0, 1.0, 2.0, 1.0)?.half_filling().with_grid(256);
+let mut solver = SecondOrderSolver::new(512)?;
+let report = solve(&config, &mut solver)?;
+assert!(report.converged);
+let n = report.occupancy;
+let g_loc = report.local_green_function();
+```
+
+Validated: at `U = 0` the fixed point is exact (`residual = 8.431e-13`,
+`max |G_loc - g_bethe| = 2.329e-13`); in the atomic limit the propagator and
+self-energy match the Hubbard atom (`|G_loc - G_atomic| = 8.26e-14`,
+`|Sigma - Sigma_atomic| = 3.03e-12`, `n = 0.500000000`); the second-order
+self-energy deviates from the exact one by `7.689e-5` at `U = 0.5`,
+`n_tau = 512` and `1.796e-5` at `n_tau = 1024`, and the same factor-four
+reduction appears at `U = 1` (`4.004e-4 -> 9.349e-5`), confirming the
+expected `O(h^2)`; the Hilbert transform matches numerical convolution to
+`7.2e-15`; the Matsubara round trip closes to `1.0e-7` and the sum rules
+`G(0^-) = n`, `G(beta^-) = -n` hold. The converged fixed point is independent
+of the mixing (`4.7e-14` between `alpha = 0.5` and `1`), with a monotone
+residual envelope for `alpha = 0.3, 0.5, 1.0`.
+
+Limitations: Bethe lattice only (no arbitrary density of states), single
+orbital and paramagnetic; `SecondOrderSolver` is a validation tool, reliable
+only for `U/t <~ 1`; `CtiDmftSolver` replaces the high-frequency tail of the
+CT-INT self-energy by the Hartree `U <n>`, and its `beta = 4, U = 2`
+benchmark has average sign `0.0045` — that corner is not usable.
+
+## Dressed second-order impurity solver
+
+`qmc_rs::impurity::fermionic::dressed_second_order` is the second-order
+(GW-like) truncation of the inchworm hierarchy: the self-energy is the
+second-order diagram evaluated with the **dressed** propagator and iterated
+together with the Dyson equation,
+
+```text
+Sigma^(1) = U <n> / 2                        (Hartree, instantaneous)
+Sigma^(2)(tau) = U^2 G(tau)^2 G(-tau),
+G = G0 + G0 (Sigma^(1) + Sigma^(2)) G,
+```
+
+so it is a self-consistent second-order (GW-style) solver rather than a
+converged inchworm — the higher-order vertex diagrams and the
+segment-by-segment advance of the inchworm are missing. The antiperiodic
+imaginary-time Dyson equation is solved by a Neumann series on the midpoint
+grid `tau_j = (j + 1/2) beta / N`, each iteration costing `O(N^2)`. The
+equal-time kernel is the exact diagonal limit `K0[j][j] = <n> - 1/2`, and the
+second-order diagonal is `U^2 <n>(<n>-1)(2<n>-1)/2`. The frequency-space
+product is deliberately avoided: its measured leakage at `N = 64, U = 1` is
+`0.245`.
+
+```rust
+use qmc_rs::impurity::fermionic::dressed_second_order::{
+    equal_time_density, DressedSecondOrderConfig, DressedSecondOrderSolver,
+};
+
+let config = DressedSecondOrderConfig {
+    slices: 512,
+    self_consistent: true,
+    ..DressedSecondOrderConfig::default()
+};
+let solver = DressedSecondOrderSolver::new(hybridization, 0.5, config)?;
+let solution = solver.solve()?;
+let g = solution.green_function();
+let n = equal_time_density(g);
+```
+
+Validated: `U = 0` reproduces the bare propagator pointwise to `5.6e-17`
+(`n = 0.689597569527`); the bare second-order self-energy equals the analytic
+convolution `U^2 G0^2 G0(-tau)` exactly; the dressed iteration moves the
+solution by only `5.1e-5` at `U = 0.05`; a fixed configuration reproduces the
+solution exactly while different `U` differ (`1.3e-2` between `U = 0.5` and
+`0.25`). The cross-solver anchor is honest about the truncation: at
+`beta = 1, U = 0.5` the dressed Green's function differs from CT-INT by
+`max |dG| = 2.584e-2` (`max z = 18.5`, `n = 0.5267` against the CT-INT
+`0.5004(14)`), and `max |dG|` grows with `U` (`1.12e-2`, `2.26e-2`, `4.98e-2`
+at `U = 0.25, 0.5, 1`), consistent with the omitted third-order term; the
+CT-INT references quote their mean sign (`0.7251` at `U = 0.5`) and expansion
+order (`0.214`).
+
+Limitations: second-order truncation only; reliable roughly for
+`U/(pi Delta_bath) <~ 1` and `beta U <~ 10`; strong coupling misses the
+Kondo and atomic regimes; the iteration can fail to converge (the solution
+then reports `converged = false`); no real-frequency output.
+
 ## Constrained-path AFQMC for the Hubbard model
 
 `qmc_rs::fermion::afqmc` projects a population of Slater determinants in
@@ -1270,9 +1588,77 @@ the static Hartree vertex, and tracks the fixed-point residual. It is
 benchmark-exact for the noninteracting resonant level and its finite-band
 Dyson checks, but the NCA/OCA restricted propagators and the full inchworm
 `F_inch` self-consistency (Hubbard bands, Kondo regime) are **not**
-implemented; there is no Monte Carlo or Carlo adapter. The full
-steady-state inchworm, the Kondo regime, and the non-diagonal
-post-measurement roadmap remain open.
+implemented; that skeleton has no Monte Carlo or Carlo adapter. The Kondo
+regime remains open. The real-time CT-INT sampler of the next section covers
+the finite-`U` real-time window, and the
+non-diagonal post-measurement family now has a general bond-operator kernel
+(partial; see the post-measurement section).
+
+## Keldysh real-time CT-INT (Fermi polaron)
+
+`qmc_rs::steady::keldysh` is the real-time complement of the deterministic
+steady-state skeleton above: a continuous-time interaction-expansion (CT-INT) sampler on
+the closed Keldysh contour plus a Matsubara tail, for one spin-degenerate
+level coupled to a finite non-interacting bath,
+
+```text
+s in [0, T_max]          forward branch,  J = +1
+s in (T_max, 2T_max]     backward branch, J = -1
+s in (2T_max, L]         Matsubara tail,  J = -i,  L = 2 T_max + beta
+w(C) = (1/k!) prod_j [-i U J(s_j)] (det D)^2,   D_up = D_dn
+```
+
+so the partition function is exactly `Tr e^{-beta H}` and real-time
+correlators need no analytic continuation. The free contour kernel is
+`G_C(z,z') = -<T_C d d^dag>_0 = sum_k |u_k|^2 e^{-i Lambda_k (z-z')}` with the
+`+f_k` / `-(1-f_k)` branch for `s < s'` / `s > s'`; the estimators are
+`G^<(dt) = i conj(G_C(s0, s0+dt))`, `G^>(dt) = i G_C(s0+dt, s0)` and
+`n = G_C(s0, s0)`, obeying `G^<(0) + G^>(0) = i(2n-1)` and
+`G^<(0) - G^>(0) = i`. The sweep draws the move type uniformly from
+insertion, removal and shift: a fixed `insert, insert, remove, shift` cycle
+made every sweep end on a removal, phase-locking the sampled state to the
+post-removal sector and under-sampling the low orders.
+
+```rust
+use qmc_rs::steady::keldysh::{
+    BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe, KeldyshSampler,
+};
+
+let contour = KeldyshContour::new(2.0, 5.0)?;                        // T_max = 2, beta = 5
+let bath = [BathLevel::new(-1.0, 0.8), BathLevel::new(1.0, 0.8)];
+let model = KeldyshModel::new(-0.3, 0.05, contour, &bath)?;
+let probe = KeldyshProbe::new(0.8, vec![0.0, 0.3, 0.6])?;            // s0 = 0.8
+let config = KeldyshConfig {
+    thermalization: 1_000,
+    measurements: 20_000,
+    bins: 50,
+    max_order: 64,
+};
+let mut sampler = KeldyshSampler::new(&model, 0x5EED_0001);
+let result = sampler.run(&config, &probe)?;
+let occupation = result.occupation().mean().re;
+let lesser = result.lesser();
+```
+
+Validated: at `U = 0` the sampler is exact and reproduces a 256-dimensional
+full diagonalisation in the original orbital basis (`G^<` and `G^>` to
+`1e-9`, `n = 0.631519555`, mean phase `1.000000`, mean order `0`); at
+`U = 0.05` the answer does not depend on the contour length (`T_max = 2` vs
+`4`: `dn = 3.4e-4`, every `G^<` differs by at most `1.6e-3`, mean phase
+`0.748` vs `0.697`); the finite-`U` estimators satisfy the anticommutator
+identity to the quoted statistics; and the occupation agrees with the
+reference at `U = 0.05` (`0.61941` vs `0.61880`, `0.4 sigma`, mean phase
+`0.758`) and at `U = 0.2` (`0.58599` vs `0.58203`, `0.6 sigma`, mean phase
+`0.313`). Same-seed runs are bitwise reproducible.
+
+Limitations: the bath is discrete, so the late-time behaviour is
+quasi-periodic — there is no true `t -> infinity` steady state; the validated
+window is `U <= 0.2` (`beta = 5`), and even there the long-time correlator is
+not quantitative (`G^<(0.6)` real part `-0.3194 +- 0.0014` against `-0.2998`
+at `U = 0.05`, about 7 percent high in magnitude); there is no self-energy,
+no self-consistent bath update, and no analytic continuation; spin
+degeneracy is assumed; each update rebuilds a `k x k` determinant at
+`O(k^3)`; and there is no inchworm or bold resummation.
 
 ## Variational family (L0–L3)
 
@@ -1539,23 +1925,28 @@ cargo run -p qmc-rs --example impurity_wormhole
 
 ## Roadmap — algorithm families not yet included
 
-Current coverage is four solver families (lattice directed-loop, impurity
-wormhole, cavity-QED occupation, longitudinal cluster), all living in the
-sign-free positive-weight world of spins and bosonic occupation; fermionic
-statistics are reserved at the `LocalHilbertSpace` boundary and rejected
-loudly. Everything below is **not implemented and not validated**; it is
-recorded so the validated domain stays unambiguous. None of it blocks the
-production status of the existing solvers.
+This section records **gaps only**. The solvers that exist have their own
+sections above, each with an explicit validated domain: lattice
+worldline/directed-loop/SSE and worms, continuous-time impurity solvers
+(CT-INT, CT-AUX, CT-HYB, wormhole), auxiliary-field and determinant methods
+(DQMC, AFQMC, CDet), Keldysh real-time and steady-state, diagrammatic
+self-energy, variational and neural-quantum-state families. What is listed
+below is **not implemented and not validated**; it is recorded so the
+validated domain stays unambiguous, and none of it blocks the production
+status of the existing solvers.
 
-### Determinantal / fermionic family (the largest hole)
+### Determinantal / fermionic family
 
-- **DQMC** (discrete-time auxiliary field), **CT-INT** (interaction
-  expansion), **CT-AUX** (auxiliary-field continuous time), **CT-HYB**
-  (hybridization expansion — the standard DMFT impurity solver; the existing
-  wormhole handles spin-boson retarded self-interactions, not Anderson
-  impurities), **Hirsch–Fye**. With **average-sign measurement** and
-  parallel tempering in determinant space. This family decides whether
-  correlated-electron physics is reachable at all.
+Implemented: **DQMC** (discrete-time auxiliary field), **CT-INT** (lattice
+and impurity interaction expansion), **CT-AUX** (auxiliary-field continuous
+time, lattice and impurity), **CT-HYB** (hybridization expansion for the
+single-orbital SIAM), **AFQMC** (constrained path) and **CDet** (determinant
+resummation for the Fermi polaron), with **average-sign measurement** and the
+cached interval Q/R machinery in DQMC.
+
+Remaining: **Hirsch–Fye** discrete auxiliary fields, **parallel tempering**
+in determinant space, **multi-orbital CT-HYB/CT-AUX** with a general
+interaction, and finite-temperature AFQMC at production lattice sizes.
 
 ### Bosonic family
 
@@ -1563,10 +1954,12 @@ production status of the existing solvers.
   `qmc_rs::lattice::boson` with a shared CSR graph, an exact small-system
   kernel, and a heat-bath path sampler; validated against ED on two- and
   four-site chains.
-- Remaining: **worldline + worm** for larger lattices and the
-  grand-canonical ensemble, **continuous-space PIMC** (permutation cycles),
-  and **superfluid density / one-body density matrix** worm estimators.
-  (PIGS lives in the variational family and is implemented.)
+- The **continuous-time worldline + worm** for the grand-canonical
+  ensemble, with winding/circulation estimators, is implemented in
+  `qmc_rs::lattice::boson` (see the BosonWorm section above). Remaining:
+  **continuous-space PIMC** (permutation cycles) and a production **superfluid
+  density / one-body density matrix** worm estimator. (PIGS lives in the
+  variational family and is implemented.)
 
 ### Discrete-time SSE and improved estimators
 
@@ -1612,21 +2005,29 @@ production status of the existing solvers.
 
 ### Diagrammatic family
 
-- **DiagMC** (bold/skeleton expansions), **CDet** (Fermi polaron),
-  electron-phonon **CT-INT**.
+Implemented: second- and fourth-order rainbow/crossed self-energy, the
+self-consistent rainbow (Migdal/SCBA) resummation, the minimal full-topology
+DiagMC, and **CDet** (Fermi polaron). Remaining: bold/skeleton **DiagMC**
+with the external-point and equal-time insertions, electron-phonon
+**CT-INT**, and a CDet with an interacting or infinite bath.
 
 ### Non-equilibrium and impurity extensions
 
-- **Keldysh real-time QMC**, **multi-impurity retarded interactions**
-(RKKY), **non-Gaussian/anharmonic baths** — the current `Bath` API supports
-single-mode/power-law/tabulated Gaussian baths.
+Implemented: **Keldysh real-time CT-INT** (finite-`U` window `U <= 0.2`) and
+the deterministic Keldysh Dyson/Hartree skeleton in `steady::inchworm`.
+Remaining: the full steady-state inchworm (NCA/OCA restricted propagators and
+the `F_inch` self-consistency) and the Kondo regime, **multi-impurity
+retarded interactions** (RKKY), and **non-Gaussian/anharmonic baths** — the
+current `Bath` API supports single-mode/power-law/tabulated Gaussian baths.
 
 ### Suggested priority (by reuse)
 
-Discrete SSE + improved estimators → lattice-boson worldline + worm →
-determinantal family (the `ParticleStatistics::Fermion` boundary and its
-rejection logic were designed for exactly this extension) → AFQMC and
-real-time. The variational family lives inside QMC.rs as the
-`variational/` module family (see `research/vmc/DESIGN.md`); its
-wavefunction-gradient machinery is new ground but shares the Carlo.rs
-hosting and RNG-stream conventions.
+Multi-orbital impurity solvers (CT-HYB/CT-AUX with a general interaction) →
+bold/skeleton DiagMC with external-point insertions → the full steady-state
+inchworm and Kondo regime → multi-impurity RKKY baths. Discrete SSE with
+improved estimators, the lattice-boson worldline/worm, the determinantal
+family (DQMC, CT-INT, CT-AUX, CT-HYB, CDet), AFQMC and the first real-time
+solver are implemented and are no longer priorities. The variational family
+lives inside QMC.rs as the `variational/` module family (see
+`research/vmc/DESIGN.md`); its wavefunction-gradient machinery is new ground
+but shares the Carlo.rs hosting and RNG-stream conventions.
