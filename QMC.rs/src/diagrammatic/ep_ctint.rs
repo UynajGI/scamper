@@ -3,8 +3,9 @@
 //!
 //! # Model and units
 //!
-//! A one-dimensional open chain of `sites` sites with `flavors` fermion
-//! flavours per site (`1` = spinless, `2` = spin-1/2, so `n = n_up + n_dn`):
+//! A lattice of `sites` sites with `flavors` fermion flavours per site
+//! (`1` = spinless, `2` = spin-1/2, so `n = n_up + n_dn`). The built-in
+//! constructor [`HolsteinLattice::new`] is a one-dimensional open chain:
 //!
 //! ```text
 //! H = -t sum_<ij> sum_f (c^dag_{i f} c_{j f} + h.c.)
@@ -13,13 +14,19 @@
 //!     + g sum_i (b^dag_i + b_i) n_i ,          n_i = sum_f n_{i f} .
 //! ```
 //!
+//! The hopping term is the nearest-neighbour special case of a general
+//! one-body Hamiltonian `h_ij`, which [`HolsteinLattice::from_matrix`] accepts
+//! directly (see "Custom models" below); the phonons always stay local
+//! Einstein modes of one frequency `omega0`.
+//!
 //! All parameters are taken in the caller's units and are never rescaled, so
 //! every number this module returns is in those units. Imaginary times live on
 //! `[0, beta)`. The open chain has the dispersion `eps_k = eps - 2 t cos(k)`
-//! with `k = pi (m + 1)/(sites + 1)`, `m = 0 .. sites - 1`; the density of the
-//! non-interacting reference is fixed by `eps` alone (the chemical potential is
-//! zero), so `eps = 0` is half filling for `flavors = 1` and quarter filling
-//! per flavour (`n = 1/2` each) for `flavors = 2`.
+//! with `k = pi (m + 1)/(sites + 1)`, `m = 0 .. sites - 1`, while a general
+//! one-body matrix has whatever spectrum it has. The density of the
+//! non-interacting reference is fixed by the diagonal of that matrix alone (the
+//! chemical potential is zero), so `eps = 0` is half filling for `flavors = 1`
+//! and quarter filling per flavour (`n = 1/2` each) for `flavors = 2`.
 //!
 //! The single-particle Green's function uses the standard convention
 //!
@@ -174,6 +181,32 @@
 //! `beta g^2 <n^2>/omega0`, so the method is cheap at weak coupling and gets
 //! expensive (and eventually sign-limited) at strong coupling.
 //!
+//! # Custom models
+//!
+//! [`HolsteinLattice::from_matrix`] takes the fermion one-body Hamiltonian
+//! directly, so the electronic part is not tied to the open chain:
+//!
+//! * `fermion_one_body` is the `M x M` real-symmetric `h_ij` in the site basis
+//!   -- any hopping pattern, any on-site energies, and the chemical potential
+//!   already on its diagonal. Its eigenvalues are the free levels `eps_k` and
+//!   its eigenvectors give the amplitudes of the free Green's function, which
+//!   is all the diagram weights need.
+//! * `flavors`, `omega0`, `g` and `beta` stay scalar: the phonons are local
+//!   Einstein modes of one frequency, and every flavour couples with the same
+//!   `g`.
+//!
+//! The open chain of [`HolsteinLattice::new`] is the special case
+//! `h_ij = eps delta_ij - t delta_<ij>`; it builds that matrix and delegates to
+//! `from_matrix`, so both paths evaluate the same expansion.
+//!
+//! Supported by the matrix path: any finite, real-symmetric (to `1e-12`
+//! relative) one-body matrix, any dimension, and `flavors` in `{1, 2}`. Not
+//! supported: a site-dependent or multi-mode phonon spectrum (one `omega0` per
+//! model, every site alike), a bond-charge or any other nonlocal
+//! electron-phonon coupling (the coupling is `g n_i X_i`, pointwise on the
+//! site), an additional Hubbard `U` (only the phonon-mediated interaction is
+//! resummed), and finite-size extrapolation.
+//!
 //! # Limitations
 //!
 //! - No fast (rank-one) determinant update: every proposal rebuilds and
@@ -192,9 +225,10 @@
 //!   exponentially small; there is no (and cannot be, in general) a
 //!   sign-curing transformation here.
 
-use nalgebra::{DMatrix, SymmetricEigen};
+use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
 
+use crate::capabilities::FreeFermionBasis;
 use crate::diagrammatic::DiagrammaticError;
 
 /// Number of Metropolis move kinds drawn uniformly per proposal.
@@ -278,13 +312,14 @@ pub struct SingleSiteExact {
     pub phonon_number: f64,
 }
 
-/// The Holstein chain, its non-interacting reference and its retarded kernel.
+/// The Holstein model, its non-interacting reference and its retarded kernel.
 #[derive(Debug, Clone)]
 pub struct HolsteinLattice {
     sites: usize,
     flavors: usize,
-    hopping: f64,
-    epsilon: f64,
+    one_body: DMatrix<f64>,
+    hopping: Option<f64>,
+    epsilon: Option<f64>,
     omega: f64,
     coupling: f64,
     beta: f64,
@@ -295,7 +330,11 @@ pub struct HolsteinLattice {
 }
 
 impl HolsteinLattice {
-    /// Build the model and validate every parameter.
+    /// Build the open-chain model and validate every parameter.
+    ///
+    /// This is the open-chain special case of
+    /// [`HolsteinLattice::from_matrix`]: the fermion one-body matrix is the
+    /// tridiagonal `h = eps I - t (|i><i+1| + h.c.)`.
     ///
     /// `sites` must be at least one, `flavors` must be `1` or `2`,
     /// `hopping`, `epsilon` and `coupling` must be finite (`coupling >= 0`),
@@ -315,17 +354,60 @@ impl HolsteinLattice {
                 "must be at least one site",
             ));
         }
-        if flavors == 0 || flavors > 2 {
-            return Err(DiagrammaticError::parameter(
-                "flavors",
-                "must be 1 (spinless) or 2 (spin-1/2)",
-            ));
-        }
         if !hopping.is_finite() {
             return Err(DiagrammaticError::parameter("hopping", "must be finite"));
         }
         if !epsilon.is_finite() {
             return Err(DiagrammaticError::parameter("epsilon", "must be finite"));
+        }
+        let mut one_body = DMatrix::<f64>::zeros(sites, sites);
+        for site in 0..sites {
+            one_body[(site, site)] = epsilon;
+            if site + 1 < sites {
+                one_body[(site, site + 1)] = -hopping;
+                one_body[(site + 1, site)] = -hopping;
+            }
+        }
+        let mut model = Self::from_matrix(one_body, flavors, omega, coupling, beta)?;
+        model.hopping = Some(hopping);
+        model.epsilon = Some(epsilon);
+        Ok(model)
+    }
+
+    /// Build the model from an arbitrary fermion one-body Hamiltonian.
+    ///
+    /// * `fermion_one_body` -- `M x M` real-symmetric `h_ij`, chemical
+    ///   potential included on the diagonal; any hopping pattern and any
+    ///   on-site energies;
+    /// * `flavors` -- `1` (spinless) or `2` (spin-1/2), all flavours sharing
+    ///   the same `h`;
+    /// * `omega` -- Einstein frequency `omega0 > 0`, the same on every site;
+    /// * `coupling` -- `g >= 0`, the local `g n_i X_i` coupling;
+    /// * `beta` -- inverse temperature, `> 0`.
+    ///
+    /// The matrix is symmetrised as `(h + h^T)/2` before diagonalization,
+    /// which is a bitwise no-op for exactly symmetric input, and its levels are
+    /// sorted ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagrammaticError::InvalidParameter`] (`field` set to
+    /// `"fermion_one_body"`) when the matrix is empty, not square, has a
+    /// non-finite entry, or is not symmetric to a relative `1e-12`; and with
+    /// the offending scalar's name when `flavors`, `omega`, `coupling` or
+    /// `beta` is invalid.
+    pub fn from_matrix(
+        fermion_one_body: DMatrix<f64>,
+        flavors: usize,
+        omega: f64,
+        coupling: f64,
+        beta: f64,
+    ) -> Result<Self, DiagrammaticError> {
+        if flavors == 0 || flavors > 2 {
+            return Err(DiagrammaticError::parameter(
+                "flavors",
+                "must be 1 (spinless) or 2 (spin-1/2)",
+            ));
         }
         if !omega.is_finite() || omega <= 0.0 {
             return Err(DiagrammaticError::parameter(
@@ -342,31 +424,25 @@ impl HolsteinLattice {
         if !beta.is_finite() || beta <= 0.0 {
             return Err(DiagrammaticError::parameter("beta", "must be positive"));
         }
-        let mut one_body = DMatrix::<f64>::zeros(sites, sites);
-        for site in 0..sites {
-            one_body[(site, site)] = epsilon;
-            if site + 1 < sites {
-                one_body[(site, site + 1)] = -hopping;
-                one_body[(site + 1, site)] = -hopping;
-            }
-        }
-        let eigen = SymmetricEigen::new(one_body);
-        let occupations = eigen
-            .eigenvalues
+        let basis = FreeFermionBasis::from_one_body(&fermion_one_body)
+            .map_err(|error| DiagrammaticError::parameter("fermion_one_body", error.to_string()))?;
+        let occupations = basis
+            .energies()
             .iter()
             .map(|&energy| fermi(energy, beta))
             .collect();
         let boson_occupation = 1.0 / (beta * omega).exp_m1();
         Ok(Self {
-            sites,
+            sites: basis.dimension(),
             flavors,
-            hopping,
-            epsilon,
+            one_body: basis.one_body().clone(),
+            hopping: None,
+            epsilon: None,
             omega,
             coupling,
             beta,
-            eigenvalues: eigen.eigenvalues.iter().copied().collect(),
-            eigenvectors: eigen.eigenvectors,
+            eigenvalues: basis.energies().to_vec(),
+            eigenvectors: basis.eigenvectors().clone(),
             occupations,
             boson_occupation,
         })
@@ -382,13 +458,19 @@ impl HolsteinLattice {
         self.flavors
     }
 
-    /// Nearest-neighbour hopping `t`.
-    pub fn hopping(&self) -> f64 {
+    /// Fermion one-body Hamiltonian `h` (chemical potential included).
+    pub fn one_body(&self) -> &DMatrix<f64> {
+        &self.one_body
+    }
+
+    /// Nearest-neighbour hopping `t`, or `None` for a matrix-built model.
+    pub fn hopping(&self) -> Option<f64> {
         self.hopping
     }
 
-    /// On-site energy `eps` (also the chemical potential, since `mu = 0`).
-    pub fn epsilon(&self) -> f64 {
+    /// On-site energy `eps` (also the chemical potential, since `mu = 0`), or
+    /// `None` for a matrix-built model (where it is `one_body()[i][i]`).
+    pub fn epsilon(&self) -> Option<f64> {
         self.epsilon
     }
 
@@ -487,16 +569,16 @@ impl HolsteinLattice {
         if self.sites != 1 {
             return None;
         }
+        let epsilon = self.one_body[(0, 0)];
         let shift = self.coupling * self.coupling / self.omega;
         let mut free_weights = Vec::with_capacity(self.flavors + 1);
         let mut weights = Vec::with_capacity(self.flavors + 1);
         for particles in 0..=self.flavors {
             let degeneracy = binomial(self.flavors, particles);
             let squared = (particles * particles) as f64;
-            free_weights.push(degeneracy * (-self.beta * particles as f64 * self.epsilon).exp());
+            free_weights.push(degeneracy * (-self.beta * particles as f64 * epsilon).exp());
             weights.push(
-                degeneracy
-                    * (-self.beta * (particles as f64 * self.epsilon - squared * shift)).exp(),
+                degeneracy * (-self.beta * (particles as f64 * epsilon - squared * shift)).exp(),
             );
         }
         let free: f64 = free_weights.iter().sum();
@@ -518,8 +600,7 @@ impl HolsteinLattice {
             partition_ratio: partition / free,
             density,
             double_occupancy,
-            energy: self.epsilon * density + self.omega * self.boson_occupation
-                - shift * squared_mean,
+            energy: epsilon * density + self.omega * self.boson_occupation - shift * squared_mean,
             phonon_number: self.boson_occupation + shift * squared_mean / self.omega,
         })
     }
@@ -566,7 +647,7 @@ pub struct EpCtintSample {
     pub density: f64,
     /// Double occupancy `(1/sites) sum_i <n_i_up n_i_dn>` (zero for one flavour).
     pub double_occupancy: f64,
-    /// Kinetic energy per site.
+    /// Kinetic energy per site, `(1/sites) sum_{i != j} h_ij <c^dag_j c_i>`.
     pub kinetic_energy: f64,
     /// Phonon number per site.
     pub phonon_number: f64,
@@ -599,7 +680,7 @@ pub struct EpCtintRun {
     pub double_occupancy: f64,
     /// Error of [`EpCtintRun::double_occupancy`].
     pub double_occupancy_error: f64,
-    /// Kinetic energy per site.
+    /// Kinetic energy per site, `(1/sites) sum_{i != j} h_ij <c^dag_j c_i>`.
     pub kinetic_energy: f64,
     /// Error of [`EpCtintRun::kinetic_energy`].
     pub kinetic_energy_error: f64,
@@ -986,14 +1067,27 @@ impl EpCtintSampler {
             }
         }
         density /= sites as f64;
+        let one_body = self.model.one_body();
         let mut kinetic = 0.0;
-        for site in 0..sites.saturating_sub(1) {
+        let mut potential = 0.0;
+        for row in 0..sites {
+            let mut onsite = 0.0;
             for matrix in &density_matrices {
-                kinetic -=
-                    self.model.hopping() * (matrix[(site, site + 1)] + matrix[(site + 1, site)]);
+                onsite += matrix[(row, row)];
+            }
+            potential += one_body[(row, row)] * onsite;
+            for column in row + 1..sites {
+                let amplitude = one_body[(row, column)];
+                if amplitude == 0.0 {
+                    continue;
+                }
+                for matrix in &density_matrices {
+                    kinetic += amplitude * (matrix[(row, column)] + matrix[(column, row)]);
+                }
             }
         }
         kinetic /= sites as f64;
+        potential /= sites as f64;
         let double_occupancy = if self.model.flavors == 2 {
             let mut total = 0.0;
             for site in 0..sites {
@@ -1017,10 +1111,8 @@ impl EpCtintSampler {
         } else {
             0.0
         };
-        let energy = kinetic
-            + self.model.epsilon() * density
-            + self.model.omega() * phonon_number
-            + electron_phonon_energy;
+        let energy =
+            kinetic + potential + self.model.omega() * phonon_number + electron_phonon_energy;
         Some(EpCtintSample {
             sign: self.sign,
             order,
