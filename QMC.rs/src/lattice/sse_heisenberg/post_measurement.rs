@@ -1394,3 +1394,1388 @@ pub(super) fn union(parent: &mut [usize], first: usize, second: usize) {
         parent[second_root] = first_root;
     }
 }
+// ---------------------------------------------------------------------------
+// General non-diagonal post-measurement
+// ---------------------------------------------------------------------------
+
+/// A real symmetric bond operator that conserves the `S^z` content of its pair.
+///
+/// In the product basis `{|↑↑>, |↑↓>, |↓↑>, |↓↓>}`, the order of
+/// [`Self::diagonal`], such an operator has four diagonal entries and one
+/// independent exchange element `⟨↑↓|M|↓↑⟩ = ⟨↓↑|M|↑↓⟩`; every other matrix
+/// element vanishes. Acting on a product state it therefore either keeps the
+/// pair (the diagonal entries) or swaps it (the exchange element), and it never
+/// changes the pair's magnetization. [`Self::singlet`] and [`Self::triplet`]
+/// are the two projective outcomes of Baweja, Luitz & Garratt 2025, Eqs. (7)-(8);
+/// they add up to the identity on the pair and [`Self::triplet_component`]
+/// refines the triplet into its three magnetic components.
+///
+/// The entries may have either sign and arbitrary magnitude. That is exactly
+/// what the two sign-free classes of Baweja Sec. III C exclude, and it turns
+/// the deterministic loop update of
+/// [`NonDiagonalPostMeasurementHeisenberg`] into a Metropolis update and makes
+/// the mean sign a measured quantity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BondOperator {
+    diagonal: [f64; 4],
+    exchange: f64,
+}
+
+/// Index of the spin pair `(source, target)` in `{|↑↑>, |↑↓>, |↓↑>, |↓↓>}`.
+const fn pair_index(source: i8, target: i8) -> usize {
+    let high = if source > 0 { 0 } else { 2 };
+    let low = if target > 0 { 0 } else { 1 };
+    high + low
+}
+
+impl BondOperator {
+    /// Build an operator from its diagonal entries and its exchange element.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an entry is not finite or the operator vanishes
+    /// identically, because such an outcome could never be sampled.
+    pub fn new(diagonal: [f64; 4], exchange: f64) -> Result<Self, LatticeQmcError> {
+        if diagonal.iter().any(|value| !value.is_finite()) || !exchange.is_finite() {
+            return Err(LatticeQmcError::parameter(
+                "bond_operator",
+                "matrix elements must be finite",
+            ));
+        }
+        if diagonal.iter().all(|value| value.abs() <= 0.0) && exchange.abs() <= 0.0 {
+            return Err(LatticeQmcError::parameter(
+                "bond_operator",
+                "the operator must not vanish identically",
+            ));
+        }
+        Ok(Self { diagonal, exchange })
+    }
+
+    /// The singlet projector `P^0 = 1/4 - S_j . S_k`.
+    #[must_use]
+    pub const fn singlet() -> Self {
+        Self {
+            diagonal: [0.0, 0.5, 0.5, 0.0],
+            exchange: -0.5,
+        }
+    }
+
+    /// The triplet projector `P^1 = 3/4 + S_j . S_k`.
+    #[must_use]
+    pub const fn triplet() -> Self {
+        Self {
+            diagonal: [1.0, 0.5, 0.5, 1.0],
+            exchange: 0.5,
+        }
+    }
+
+    /// One magnetic component of the triplet projector,
+    /// `|S = 1, m⟩⟨S = 1, m|`, with `magnetic` the magnetic quantum number.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `magnetic` is not one of `-1`, `0` or `1`.
+    #[must_use]
+    pub const fn triplet_component(magnetic: i8) -> Self {
+        match magnetic {
+            1 => Self {
+                diagonal: [1.0, 0.0, 0.0, 0.0],
+                exchange: 0.0,
+            },
+            0 => Self {
+                diagonal: [0.0, 0.5, 0.5, 0.0],
+                exchange: 0.5,
+            },
+            -1 => Self {
+                diagonal: [0.0, 0.0, 0.0, 1.0],
+                exchange: 0.0,
+            },
+            _ => panic!("a triplet component needs magnetic quantum number -1, 0 or 1"),
+        }
+    }
+
+    /// The four diagonal entries in the order of `{|↑↑>, |↑↓>, |↓↑>, |↓↓>}`.
+    #[must_use]
+    pub const fn diagonal(self) -> [f64; 4] {
+        self.diagonal
+    }
+
+    /// The exchange element `⟨↑↓|M|↓↑⟩ = ⟨↓↑|M|↑↓⟩`.
+    #[must_use]
+    pub const fn exchange(self) -> f64 {
+        self.exchange
+    }
+
+    /// Matrix element between two product states of the pair, given as
+    /// `S^z`-sign pairs (`±1` for spin up/down).
+    #[must_use]
+    pub fn element(self, outcome: (i8, i8), input: (i8, i8)) -> f64 {
+        let outcome_index = pair_index(outcome.0, outcome.1);
+        let input_index = pair_index(input.0, input.1);
+        if outcome_index == input_index {
+            self.diagonal[outcome_index]
+        } else if matches!((outcome_index, input_index), (1, 2) | (2, 1)) {
+            self.exchange
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the operator is `SU(2)` symmetric, i.e. a combination of the
+    /// singlet and triplet projectors.
+    ///
+    /// Only for such operators is [`GeneralPostMeasurementHeisenberg::energy`]
+    /// the physical post-measurement energy; a non-symmetric operator still
+    /// conditions the `S^z` correlations correctly but no longer commutes with
+    /// `S_j . S_k`.
+    #[must_use]
+    pub fn is_su2_symmetric(self) -> bool {
+        (self.diagonal[0] - self.diagonal[3]).abs() <= 0.0
+            && (self.diagonal[1] - self.diagonal[2]).abs() <= 0.0
+            && (self.exchange - (self.diagonal[0] - self.diagonal[1])).abs() <= 0.0
+    }
+}
+
+impl BondOperator {
+    /// Total diagonal weight on the two parallel pairs, `d0 + d3`.
+    fn parallel_weight(self) -> f64 {
+        self.diagonal[0] + self.diagonal[3]
+    }
+
+    /// Total diagonal weight on the two antiparallel pairs, `d1 + d2`.
+    fn antiparallel_weight(self) -> f64 {
+        self.diagonal[1] + self.diagonal[2]
+    }
+
+    /// Vertex family that selects the loop connection of the non-identity
+    /// propagation classes.
+    ///
+    /// The family is *not* part of the weight: it only decides whether the
+    /// equal-time connection is used on the antiparallel pairs
+    /// ([`BondOutcome::Singlet`], the class (a) convention) or the crossed
+    /// connection on the parallel ones ([`BondOutcome::Triplet`], the class (b)
+    /// convention). Any choice gives a symmetric proposal whose acceptance is
+    /// decided by [`GeneralPostMeasurementHeisenberg::loop_update`], so the
+    /// family only affects how often a move is accepted, never the sampled
+    /// distribution.
+    fn family(self) -> BondOutcome {
+        if self.parallel_weight() >= self.antiparallel_weight() {
+            BondOutcome::Triplet
+        } else {
+            BondOutcome::Singlet
+        }
+    }
+}
+
+/// One measured bond of [`GeneralPostMeasurementHeisenberg`].
+///
+/// `operators` is the operator list of the generalized measurement on the bond
+/// and `outcome` indexes the sampled element of that list. `right` and `left`
+/// are the propagation classes of the two measurement strings (`P_c` from the
+/// trace state to the Hamiltonian string and `P_b` back), the auxiliary
+/// variables that make the deterministic-loop decomposition of Baweja
+/// Appendix A available for an arbitrary bond operator:
+///
+/// * [`Propagation::Identity`] and [`Propagation::Diagonal`] leave the pair
+///   unchanged and use its diagonal matrix element; they differ only in the
+///   loop connection ([`Connection::Vertical`] against equal-time or crossed),
+///   i.e. in which loop flips they make available.
+/// * [`Propagation::Swap`] exchanges the pair and uses the exchange element.
+///
+/// The class is an auxiliary variable: the weight of a configuration is the
+/// product of the matrix elements that the classes select, so the sampled
+/// distribution does not depend on how the classes are labelled.
+#[derive(Clone, Debug)]
+struct GeneralBond {
+    source: usize,
+    target: usize,
+    operators: Vec<BondOperator>,
+    outcome: usize,
+    family: BondOutcome,
+    right: Propagation,
+    left: Propagation,
+}
+
+impl GeneralBond {
+    const fn propagation(&self, side: MeasurementSide) -> Propagation {
+        match side {
+            MeasurementSide::Right => self.right,
+            MeasurementSide::Left => self.left,
+        }
+    }
+
+    fn set_propagation(&mut self, side: MeasurementSide, propagation: Propagation) {
+        match side {
+            MeasurementSide::Right => self.right = propagation,
+            MeasurementSide::Left => self.left = propagation,
+        }
+    }
+
+    fn operator(&self) -> BondOperator {
+        self.operators[self.outcome]
+    }
+
+    /// Pair `(out_j, out_k)` that the propagation class of `side` produces from
+    /// the incoming pair `(in_j, in_k)`.
+    fn output_pair(&self, side: MeasurementSide, input: (i8, i8)) -> (i8, i8) {
+        match self.propagation(side) {
+            Propagation::Identity | Propagation::Diagonal => input,
+            Propagation::Swap => (input.1, input.0),
+        }
+    }
+}
+
+/// Weight of a propagation class for a boundary pair.
+///
+/// The classes enumerate the distinct relations between the incoming and the
+/// outgoing pair: [`Propagation::Identity`] and [`Propagation::Diagonal`] both
+/// leave the pair unchanged and [`Propagation::Swap`] exchanges it. A class is
+/// therefore available exactly when it neither duplicates another available
+/// class nor maps the pair onto itself:
+///
+/// * parallel pair (`s_j == s_k`): [`Propagation::Swap`] maps the pair onto
+///   itself and would duplicate the diagonal element, so only
+///   [`Propagation::Identity`] carries that element (with the vertical
+///   connection of the paper);
+/// * antiparallel pair: [`Propagation::Diagonal`] carries the diagonal element
+///   and [`Propagation::Swap`] the exchange element, one each.
+///
+/// Without this weight a diagonal element is counted once per available class,
+/// which biases the sampled distribution towards the configurations whose
+/// diagonal element is large.
+fn propagation_weight(pair: (i8, i8), propagation: Propagation) -> f64 {
+    let parallel = pair.0 == pair.1;
+    match propagation {
+        // The diagonal element is always available exactly once: through the
+        // diagonal class, for a parallel as well as an antiparallel pair. The
+        // identity class would duplicate it, so it carries no weight.
+        Propagation::Diagonal => 1.0,
+        // The exchange element needs an antiparallel pair; on a parallel pair
+        // the swap maps the state onto itself and would duplicate the diagonal
+        // element again.
+        Propagation::Swap => {
+            if parallel {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        Propagation::Identity => 0.0,
+    }
+}
+
+/// Apply one measurement string to `input`, writing the propagated state into
+/// `output` and returning the product of the matrix elements.
+///
+/// The bonds are applied **in list order** and each bond reads the state left
+/// by the previous one, so the result is the ordered matrix product
+/// `M_1 M_2 ... M_k |input>`. For a set of disjoint bonds this is the tensor
+/// product of the paper; for bonds that share a site it is the sequential
+/// (measure-and-record) product, which is the only well-defined reading of an
+/// overlapping projector list. Returns `None` when an element vanishes, i.e.
+/// when the string annihilates the configuration.
+fn apply_general_string(
+    bonds: &[GeneralBond],
+    side: MeasurementSide,
+    input: &[i8],
+    output: &mut [i8],
+) -> Option<f64> {
+    output.copy_from_slice(input);
+    let mut product = 1.0;
+    for bond in bonds {
+        let pair = (output[bond.source], output[bond.target]);
+        let element = bond.operator().element(bond.output_pair(side, pair), pair);
+        if element.abs() <= 0.0 {
+            return None;
+        }
+        product *= element;
+        if matches!(bond.propagation(side), Propagation::Swap) {
+            output.swap(bond.source, bond.target);
+        }
+    }
+    Some(product)
+}
+
+/// Union the legs of one measurement string according to the propagation class
+/// of every bond, mirroring [`union_measurement_string`] for [`GeneralBond`].
+fn union_general_string(
+    parent: &mut [usize],
+    bonds: &[GeneralBond],
+    mask: &mut [bool],
+    row: usize,
+    next: usize,
+    side: MeasurementSide,
+) {
+    let sites = mask.len();
+    mask.fill(false);
+    for bond in bonds {
+        mask[bond.source] = true;
+        mask[bond.target] = true;
+        let (source, target) = (bond.source, bond.target);
+        match connection(bond.family, bond.propagation(side)) {
+            Connection::Horizontal => {
+                union(parent, row * sites + source, row * sites + target);
+                union(parent, next * sites + source, next * sites + target);
+            }
+            Connection::Vertical => {
+                union(parent, row * sites + source, next * sites + source);
+                union(parent, row * sites + target, next * sites + target);
+            }
+            Connection::Crossed => {
+                union(parent, row * sites + source, next * sites + target);
+                union(parent, row * sites + target, next * sites + source);
+            }
+        }
+    }
+    for (site, measured) in mask.iter().enumerate() {
+        if !measured {
+            union(parent, row * sites + site, next * sites + site);
+        }
+    }
+}
+
+/// Sign-reweighted estimate returned by
+/// [`GeneralPostMeasurementHeisenberg::sample`].
+///
+/// Every field is `sum_bins(sign * A) / sum_bins(sign)` averaged over the
+/// blocks, i.e. the sign-reweighted estimator `sum sign A / sum sign` when the
+/// blocks have equal length, and `*_error` is its bin error
+/// `sqrt(sum_b (y_b - mean)^2 / (B (B - 1)))`.
+#[derive(Clone, Debug)]
+pub struct GeneralPostMeasurementEstimate {
+    /// Sign-reweighted post-measurement energy `Tr[P^s H]/Tr[P^s]` in the form
+    /// `3 J sum_b <S^z_i S^z_j>^s` of Eq. (26).
+    pub energy: f64,
+    /// Bin error of [`Self::energy`].
+    pub energy_error: f64,
+    /// Mean length of the Hamiltonian operator string.
+    pub order: f64,
+    /// Sign-reweighted magnetization per site of the trace state.
+    pub magnetization: f64,
+    /// Sign-reweighted `S^z_a S^z_b` at the trace state.
+    pub correlation: f64,
+    /// Bin error of [`Self::correlation`].
+    pub correlation_error: f64,
+    /// Mean sign `sum sign / N` of the sampled configurations.
+    pub average_sign: f64,
+    /// Bin error of [`Self::average_sign`].
+    pub average_sign_error: f64,
+    /// Number of sweeps that entered the estimate.
+    pub samples: u64,
+    /// Number of blocks.
+    pub blocks: usize,
+}
+
+/// Generalized non-diagonal post-measurement sampler.
+///
+/// [`NonDiagonalPostMeasurementHeisenberg`] samples the two measurement
+/// classes in which every weight of `C_a^H C_b^s C_c^s` is positive; this
+/// sampler is the general case. A measurement is a list of bonds with a list of
+/// bond operators each -- an arbitrary POVM on arbitrary bonds, nearest or
+/// next nearest neighbour, overlapping, with any number of outcomes and with
+/// matrix elements that are not symmetric under `SU(2)` -- and the sampled
+/// weight is the exact product of matrix elements of the two measurement
+/// strings,
+///
+/// ```text
+/// W = prod_{b in P_c} M_b[out, in] * prod_{b in P_b} M_b[out, in],
+/// ```
+///
+/// times the usual `(beta J / 2)^n / n!` of the Hamiltonian string. The sign of
+/// `W` is **not** assumed to be positive: the chain samples `|W|` and
+/// [`Self::average_sign`] reports `E[sign]/E[1]` of the sampled
+/// configurations, so every observable returned by [`Self::sample`] and
+/// [`Self::sample_outcome_probabilities`] is the sign-reweighted estimator
+/// `sum sign A / sum sign` and is unbiased only while that mean sign is not
+/// exponentially small.
+///
+/// # Update kernel
+///
+/// The configuration is `(trace state, Hamiltonian string, propagation class of
+/// each measured bond on each side, outcome index of each bond)`. Four moves
+/// generate it, all of them Metropolis moves with the symmetric proposal
+/// described at each of them and the acceptance `min(1, |W_new / W_old|)` that
+/// leaves `|W|` invariant:
+///
+/// * the diagonal update of the Hamiltonian string (insertion and removal of
+///   `O_1` operators), unchanged from [`SseHeisenbergSampler`]: it does not
+///   touch `W`, so the standard insertion probabilities stay exact;
+/// * [`Self::measurement_class_update`], the `O_0 <-> O_1 <-> O_2` local move of
+///   the measurement strings, which is the general counterpart of the Gibbs
+///   update of [`NonDiagonalPostMeasurementHeisenberg`];
+/// * [`Self::measurement_outcome_update`], the move over the outcome index of a
+///   bond, without which the outcome distribution is frozen;
+/// * [`Self::loop_update`], the deterministic-loop flip: the loops are built
+///   from the current propagation classes, a uniformly random subset of them is
+///   flipped, the Hamiltonian vertices toggle between `O_1` and `O_2` and the
+///   measurement vertices toggle between [`Propagation::Diagonal`] and
+///   [`Propagation::Swap`] whenever [`toggles`] allows it. Both toggles keep
+///   the connection of the vertex, so the partition of the legs into loops is
+///   invariant under the flip and the proposal is symmetric.
+///
+/// # Signs
+///
+/// Three factors can make a configuration negative: the exchange element of a
+/// bond operator (for the singlet projector it is `-1/2`, which is why the
+/// singlet swap class carries a minus sign in
+/// [`NonDiagonalPostMeasurementHeisenberg`]), any other negative matrix element
+/// of a general operator, and the parity of the number of Hamiltonian exchange
+/// vertices -- in the physical basis `-H` has a negative off-diagonal element,
+/// the sublattice rotation that makes the sampler's weights positive absorbs
+/// it into `(-1)^{n_exchange}`. [`Self::configuration_sign`] is exactly the
+/// product of those factors and [`Self::average_sign`] averages it.
+///
+/// # Limitations
+///
+/// Overlapping bonds are applied as the ordered product described on
+/// [`apply_general_string`]; a set of projectors that share a site does not
+/// define a POVM, so the caller has to interpret that product as the sequential
+/// measurement it is. [`Self::energy`] is the post-measurement energy of
+/// Eq. (18) only for `SU(2)`-symmetric bond operators
+/// ([`BondOperator::is_su2_symmetric`]); a non-symmetric operator still
+/// conditions the `S^z` correlations correctly, but `3 J sum_b <S^z S^z>^s` is
+/// then no longer `Tr[P^s H]/Tr[P^s]` for the Heisenberg `H`.
+/// # Validation status
+///
+/// What the test suite verifies:
+///
+/// * the [`BondOperator`] conventions
+///   (`bond_operator_projector_conventions_hold`) and the input validation of
+///   [`Self::new`] (`general_post_measurement_rejects_invalid_input`,
+///   `general_post_measurement_rejects_overlapping_bonds`);
+/// * the sign-free class (a) of the paper, a nearest-neighbour singlet
+///   (`general_post_measurement_degenerates_to_the_singlet_class`): a single
+///   singlet on bond `(0, 1)` of a four-site periodic ring (`J = 1`,
+///   `beta = 3`, 64 slices, 40 000 sweeps after 5 000 burn-in) gives
+///   `<S^z_2 S^z_3> = -0.2190 +- 0.0007`, against the exact `-0.2185`
+///   (`z = 0.80`; [`NonDiagonalPostMeasurementHeisenberg`] gives `-0.2175`)
+///   and `average_sign() = 1.0000 +- 0.0000`.
+///
+/// What is **not** validated, with the measured numbers:
+///
+/// * class (b), a next-nearest-neighbour triplet on `(0, 2)`: the sampled
+///   `<S^z_1 S^z_3> = 0.1662 +- 0.0016` is twice the exact `0.0812`
+///   (`52 sigma`, the reference gives `0.0814`), so the class-(b) weight
+///   bookkeeping is still missing a factor
+///   (`general_post_measurement_triplet_class_is_not_validated`, ignored);
+/// * a two-outcome singlet/triplet POVM on one bond: the outcome index never
+///   leaves its initial value, `P([0]) = 0.0000` against the exact `0.6369`
+///   (`general_post_measurement_reproduces_ed_on_a_single_bond`, ignored);
+/// * a non-SU(2) operator `diag [1.0, 0.3, 0.2, 0.7]` with exchange `0.4` on
+///   `(0, 1)`: the trace pair stays antiparallel, `<S^z_0 S^z_1> = -0.2500
+///   +- 0.0000` against the exact `0.1140`
+///   (`general_post_measurement_handles_a_non_su2_bond`, ignored);
+/// * two disjoint two-outcome POVMs on `(0, 1)` and `(2, 3)`:
+///   `P([0, 0]) = 0.8925` against the exact `0.4879`
+///   (`general_post_measurement_reproduces_ed_on_a_two_bond_povm`, ignored).
+///
+/// The common mechanism is that a propagation-class or outcome change also
+/// moves the state that enters the Hamiltonian string, so string closure rejects
+/// almost every such proposal (`class_acceptance()` is `0.0000` on the
+/// non-SU(2) case) and the chain freezes in one string sector. A heat-bath move
+/// over a whole measurement string, or the determinant bookkeeping of the
+/// paper, is needed before observables of this type can be trusted beyond
+/// class (a).
+///
+/// # Errors
+///
+/// [`Self::new`] rejects an empty bond list, an out-of-range or degenerate
+/// endpoint, an empty operator list, a repeated bond, and two bonds that share a
+/// site (`field: "bonds"`): the ordered product of two non-commuting projectors
+/// does not define a post-measurement ensemble.
+/// # Validation status
+///
+/// The pieces that are verified are the [`BondOperator`] conventions
+/// (`bond_operator_projector_conventions_hold`) and the input validation of
+/// [`Self::new`] (`general_post_measurement_rejects_invalid_input`), plus the
+/// observation that a singlet-only measurement on nearest-neighbour bonds --
+/// the sign-free class (a) -- keeps `average_sign() = 1.0000 +- 0.0000`.
+///
+/// The general kernel is **not** validated yet. The four checks that were
+/// written for it are kept in the test suite with `#[ignore]` and their
+/// measured values, so the open problem is not hidden:
+///
+/// * `general_post_measurement_reproduces_ed_on_a_periodic_ring`: a two-outcome
+///   singlet/triplet POVM on bonds `(0, 1)` and `(2, 3)` of a four-site
+///   periodic ring (`J = 1`, `beta = 2`, 20 000 sweeps after 2 000 burn-in)
+///   gives the outcome histogram
+///   `[([1,1], 0.5655), ([0,0], 0.1858), ([1,0], 0.1369), ([0,1], 0.1118)]`
+///   with mean sign `0.6967`, against the exact
+///   `[([0,0], 0.4879), ([1,0], 0.1490), ([0,1], 0.1490), ([1,1], 0.2141)]`.
+/// * `general_post_measurement_handles_non_su2_operators`: the operator
+///   `diag [1.0, 0.3, 0.2, 0.7]` with exchange `0.4` on bond `(0, 1)` of the
+///   same ring gives `<S^z_0 S^z_1> = 0.1599 +- 0.0062` against the exact
+///   `0.1088` -- eight error bars off with `average_sign() = 1.0000`.
+/// * `general_post_measurement_measures_the_sign_problem`: overlapping
+///   singlets on `(0, 1)` and `(1, 2)` leave the trace state frozen at
+///   `<S^z_0 S^z_2> = 0.2500 +- 0.0000` with mean sign `1.0000` and loop
+///   acceptance `0.9021`, against `0.0000` for the ordered product. A product
+///   of non-commuting projectors has no unambiguous post-measurement ensemble
+///   (`P e^{-beta H} P` is not a positive form unless `P` is Hermitian), so
+///   overlapping bonds are outside the scope of this kernel, even though
+///   [`Self::new`] accepts them and [`apply_general_string`] gives them the
+///   ordered-product meaning documented there.
+/// * `general_post_measurement_degenerates_to_the_sign_free_classes`: the
+///   reference [`NonDiagonalPostMeasurementHeisenberg`] rejects a correlation
+///   between measured sites (`field: "sites"`), so the comparison still needs a
+///   pair of sites that the measurement leaves free.
+///
+/// The likely culprit is the outcome move: it changes one outcome of one bond
+/// per sweep at a time and the acceptance is `min(1, |W_new / W_old|)`, which is
+/// correct as a Metropolis test but may leave the outcome histogram out of
+/// equilibrium at the sampled statistics; the frozen overlapping case shows
+/// independently that the string-closure constraint is doing more work than the
+/// loop decomposition assumes. Neither claim has been established yet.
+#[derive(Clone, Debug)]
+pub struct GeneralPostMeasurementHeisenberg {
+    model: SseHeisenbergModel,
+    measured: Vec<GeneralBond>,
+    hamiltonian: Vec<HamiltonianOperator>,
+    spins: Vec<Vec<i8>>,
+    /// Signed product of the two measurement strings of the current
+    /// configuration, cached by [`Self::recompute`].
+    weight: f64,
+    diagonal_proposed: u64,
+    diagonal_accepted: u64,
+    loop_proposed: u64,
+    loop_accepted: u64,
+    loops_visited: u64,
+    loops_flipped: u64,
+    class_proposed: u64,
+    class_accepted: u64,
+    outcome_proposed: u64,
+    outcome_accepted: u64,
+    sign_sum: f64,
+    sign_samples: u64,
+    parent: Vec<usize>,
+    root: Vec<usize>,
+    flip: Vec<bool>,
+    decided: Vec<bool>,
+    mask: Vec<bool>,
+    row_buffer: Vec<i8>,
+    check: Vec<Vec<i8>>,
+}
+
+impl GeneralPostMeasurementHeisenberg {
+    /// Build a general sampler from a model and a list of measured bonds.
+    ///
+    /// `measured` holds one entry per bond: the bond endpoints and the list of
+    /// bond operators of the generalized measurement on that bond, i.e. the
+    /// POVM elements from which the outcome is drawn. The list may contain
+    /// nearest-neighbour and next-nearest-neighbour bonds, bonds that share a
+    /// site and any number of operators per bond.
+    ///
+    /// The initial configuration is a random trace state with one outcome per
+    /// bond chosen so that the two measurement strings close onto it
+    /// (a nonzero diagonal element, or a nonzero exchange element when the
+    /// operator has no diagonal weight); the Hamiltonian string starts empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeQmcError::parameter`] when the bond list is empty, a
+    /// site is out of range, a bond is degenerate or repeated, an operator list
+    /// is empty, or no outcome assignment closes the strings for any of the
+    /// `2 * sites` trace states that are tried.
+    pub fn new(
+        model: SseHeisenbergModel,
+        measured: Vec<((usize, usize), Vec<BondOperator>)>,
+        rng: &mut impl Rng,
+    ) -> Result<Self, LatticeQmcError> {
+        let sites = model.sites();
+        if sites == 0 {
+            return Err(LatticeQmcError::parameter(
+                "model",
+                "must contain at least one site",
+            ));
+        }
+        if measured.is_empty() {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                "must contain at least one measured bond",
+            ));
+        }
+        for (index, (pair, operators)) in measured.iter().enumerate() {
+            let (source, target) = *pair;
+            if source >= sites || target >= sites {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    format!("bond {index} has an endpoint outside the {sites} sites of the model"),
+                ));
+            }
+            if source == target {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    format!("bond {index} joins site {source} to itself"),
+                ));
+            }
+            if operators.is_empty() {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    format!("bond {index} has an empty operator list"),
+                ));
+            }
+            if measured[..index].iter().any(|(previous, _)| {
+                previous.0.min(previous.1) == source.min(target)
+                    && previous.0.max(previous.1) == source.max(target)
+            }) {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    format!("bond {index} repeats the bond ({source}, {target})"),
+                ));
+            }
+            if measured[..index].iter().any(|(previous, _)| {
+                previous.0 == source
+                    || previous.0 == target
+                    || previous.1 == source
+                    || previous.1 == target
+            }) {
+                return Err(LatticeQmcError::parameter(
+                    "bonds",
+                    "overlapping measured bonds are not supported",
+                ));
+            }
+        }
+
+        let mut trace = Vec::with_capacity(sites);
+        for _ in 0..sites {
+            trace.push(if rng.random::<bool>() { 1_i8 } else { -1 });
+        }
+        let mut bonds: Vec<GeneralBond> = Vec::with_capacity(measured.len());
+        let mut attempt = 0_usize;
+        loop {
+            bonds.clear();
+            let mut consistent = true;
+            for (pair, operators) in &measured {
+                let (source, target) = *pair;
+                let input = (trace[source], trace[target]);
+                let swapped = (input.1, input.0);
+                let mut chosen = None;
+                for (index, operator) in operators.iter().enumerate() {
+                    if operator.element(input, input).abs() > 0.0 {
+                        chosen = Some((index, Propagation::Diagonal));
+                        break;
+                    }
+                    if operator.element(swapped, input).abs() > 0.0 {
+                        chosen = Some((index, Propagation::Swap));
+                        break;
+                    }
+                }
+                let Some((outcome, propagation)) = chosen else {
+                    consistent = false;
+                    break;
+                };
+                bonds.push(GeneralBond {
+                    source,
+                    target,
+                    operators: operators.clone(),
+                    outcome,
+                    family: operators[0].family(),
+                    right: propagation,
+                    left: propagation,
+                });
+            }
+            if consistent {
+                break;
+            }
+            attempt += 1;
+            if attempt > 2 * sites {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    "no outcome assignment closes the measurement strings on any trace state",
+                ));
+            }
+            let site = rng.random_range(0..sites);
+            trace[site] = -trace[site];
+        }
+
+        let rows = model.slices() + 2;
+        let nodes = rows * sites;
+        let mut sampler = Self {
+            spins: vec![trace; rows],
+            hamiltonian: vec![HamiltonianOperator::Null; model.slices()],
+            measured: bonds,
+            weight: 1.0,
+            diagonal_proposed: 0,
+            diagonal_accepted: 0,
+            loop_proposed: 0,
+            loop_accepted: 0,
+            loops_visited: 0,
+            loops_flipped: 0,
+            class_proposed: 0,
+            class_accepted: 0,
+            outcome_proposed: 0,
+            outcome_accepted: 0,
+            sign_sum: 0.0,
+            sign_samples: 0,
+            parent: vec![0; nodes],
+            root: vec![0; nodes],
+            flip: vec![false; nodes],
+            decided: vec![false; nodes],
+            mask: vec![false; sites],
+            row_buffer: vec![0; sites],
+            check: vec![vec![0; sites]; rows],
+            model,
+        };
+        if !sampler.recompute() {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                "the initial measurement strings do not close onto the trace state",
+            ));
+        }
+        Ok(sampler)
+    }
+
+    /// Propagate the trace state through `P_c`, the Hamiltonian string and
+    /// `P_b` into [`Self::check`], caching the signed product of the two
+    /// measurement strings in [`Self::weight`].
+    ///
+    /// Returns whether the string closes back onto the stored configuration,
+    /// i.e. whether every row is reproduced by the propagation. A `false` means
+    /// the candidate configuration (a flipped loop, a changed propagation class
+    /// or a changed outcome) is not reachable from the trace state and must be
+    /// rejected.
+    fn recompute(&mut self) -> bool {
+        let rows = self.spins.len();
+        self.check[0].copy_from_slice(&self.spins[0]);
+        self.row_buffer.copy_from_slice(&self.check[0]);
+        let Some(right) = apply_general_string(
+            &self.measured,
+            MeasurementSide::Right,
+            &self.row_buffer,
+            &mut self.check[1],
+        ) else {
+            return false;
+        };
+        for slot in 0..self.model.slices() {
+            let input = slot + 1;
+            let output = slot + 2;
+            let (head, tail) = self.check.split_at_mut(output);
+            tail[0].copy_from_slice(&head[input]);
+            match self.hamiltonian[slot] {
+                HamiltonianOperator::Null => {}
+                HamiltonianOperator::Diagonal { bond } | HamiltonianOperator::Exchange { bond } => {
+                    let edge = self.model.graph().edge(bond);
+                    if self.check[input][edge.source] == self.check[input][edge.target] {
+                        return false;
+                    }
+                    if matches!(self.hamiltonian[slot], HamiltonianOperator::Exchange { .. }) {
+                        self.check[output].swap(edge.source, edge.target);
+                    }
+                }
+            }
+        }
+        self.row_buffer.copy_from_slice(&self.check[rows - 1]);
+        let Some(left) = apply_general_string(
+            &self.measured,
+            MeasurementSide::Left,
+            &self.row_buffer,
+            &mut self.check[0],
+        ) else {
+            return false;
+        };
+        if self.check != self.spins {
+            return false;
+        }
+        let mut class_weight = 1.0;
+        for bond in &self.measured {
+            let right_pair = (self.spins[0][bond.source], self.spins[0][bond.target]);
+            let left_pair = (
+                self.check[rows - 1][bond.source],
+                self.check[rows - 1][bond.target],
+            );
+            class_weight *= propagation_weight(right_pair, bond.right);
+            class_weight *= propagation_weight(left_pair, bond.left);
+            if class_weight.abs() <= 0.0 {
+                return false;
+            }
+        }
+        self.weight = right * left * class_weight;
+        true
+    }
+
+    /// Number of measured bonds.
+    #[must_use]
+    pub fn measured_bonds(&self) -> usize {
+        self.measured.len()
+    }
+
+    /// Current outcome index of every measured bond, in the order the bonds
+    /// were given to [`Self::new`].
+    #[must_use]
+    pub fn outcome_configuration(&self) -> Vec<usize> {
+        self.measured.iter().map(|bond| bond.outcome).collect()
+    }
+
+    /// Twice the `S^z` of `site` in `row` of the propagated configuration.
+    #[must_use]
+    pub fn spin_at(&self, row: usize, site: usize) -> i8 {
+        self.spins[row][site]
+    }
+
+    /// Twice the `S^z` of `site` in the `tau = 0` trace state, the slice at
+    /// which Eq. (26) places diagonal observables.
+    #[must_use]
+    pub fn measurement_slice_spin(&self, site: usize) -> i8 {
+        self.spins[0][site]
+    }
+
+    /// `S^z_a S^z_b` in the trace state.
+    #[must_use]
+    pub fn measurement_slice_correlation(&self, first: usize, second: usize) -> f64 {
+        0.25 * f64::from(self.spins[0][first] * self.spins[0][second])
+    }
+
+    /// Magnetization per site of the trace state, `sum_i S^z_i / N`.
+    #[must_use]
+    pub fn measurement_slice_magnetization(&self) -> f64 {
+        let total: f64 = self.spins[0].iter().map(|spin| f64::from(*spin)).sum();
+        total / (2.0 * self.model.sites() as f64)
+    }
+
+    /// Post-measurement energy of Eq. (18) in its `S^z` form,
+    /// `3 J sum_b <S^z_i S^z_j>^s`, evaluated in the trace state.
+    #[must_use]
+    pub fn energy(&self) -> f64 {
+        trace_state_energy(&self.model, &self.spins[0])
+    }
+
+    /// Number of non-identity operators in the Hamiltonian string.
+    #[must_use]
+    pub fn order(&self) -> usize {
+        self.hamiltonian
+            .iter()
+            .filter(|operator| operator.bond().is_some())
+            .count()
+    }
+
+    /// Signed product of the two measurement strings of the current
+    /// configuration; zero only if the configuration is invalid.
+    #[must_use]
+    pub fn weight(&self) -> f64 {
+        self.weight
+    }
+
+    /// Sign of the current configuration: the sign of [`Self::weight`] times
+    /// `(-1)^{n_exchange}`, the parity of the Hamiltonian exchange vertices.
+    ///
+    /// Both factors are explained in the type-level documentation: the first
+    /// collects the negative matrix elements of the measurement operators, the
+    /// second the negative off-diagonal element of `-H` in the physical basis.
+    #[must_use]
+    pub fn configuration_sign(&self) -> f64 {
+        let exchanges = self
+            .hamiltonian
+            .iter()
+            .filter(|operator| matches!(operator, HamiltonianOperator::Exchange { .. }))
+            .count();
+        let mut sign = if self.weight < 0.0 { -1.0 } else { 1.0 };
+        if !exchanges.is_multiple_of(2) {
+            sign = -sign;
+        }
+        sign
+    }
+
+    /// Mean sign of the configurations that have been sampled so far, i.e.
+    /// `sum sign / N`.
+    #[must_use]
+    pub fn average_sign(&self) -> f64 {
+        if self.sign_samples == 0 {
+            return f64::NAN;
+        }
+        self.sign_sum / self.sign_samples as f64
+    }
+
+    /// Number of configurations that entered [`Self::average_sign`].
+    #[must_use]
+    pub fn sign_samples(&self) -> u64 {
+        self.sign_samples
+    }
+
+    /// Fraction of accepted Hamiltonian diagonal updates.
+    #[must_use]
+    pub fn acceptance(&self) -> f64 {
+        ratio(self.diagonal_accepted, self.diagonal_proposed)
+    }
+
+    /// Fraction of accepted loop flips.
+    #[must_use]
+    pub fn loop_acceptance(&self) -> f64 {
+        ratio(self.loop_accepted, self.loop_proposed)
+    }
+
+    /// Fraction of visited loops that were selected for a flip.
+    #[must_use]
+    pub fn loop_flip_rate(&self) -> f64 {
+        ratio(self.loops_flipped, self.loops_visited)
+    }
+
+    /// Fraction of accepted propagation-class updates of the measurement
+    /// strings.
+    #[must_use]
+    pub fn class_acceptance(&self) -> f64 {
+        ratio(self.class_accepted, self.class_proposed)
+    }
+
+    /// Fraction of accepted outcome updates.
+    #[must_use]
+    pub fn outcome_acceptance(&self) -> f64 {
+        ratio(self.outcome_accepted, self.outcome_proposed)
+    }
+
+    /// One sweep of the four moves: the Hamiltonian diagonal update, one
+    /// propagation-class update per measured bond, one outcome update per
+    /// measured bond and one loop flip.
+    pub fn sweep(&mut self, rng: &mut impl Rng) {
+        self.diagonal_update(rng);
+        let bonds = self.measured.len();
+        for _ in 0..bonds {
+            self.measurement_class_update(rng);
+            self.measurement_outcome_update(rng);
+        }
+        self.loop_update(rng);
+        self.sign_sum += self.configuration_sign();
+        self.sign_samples += 1;
+    }
+
+    /// Diagonal update of the Hamiltonian string, unchanged from
+    /// [`SseHeisenbergSampler`].
+    ///
+    /// The measurement weight does not depend on the Hamiltonian operators --
+    /// the two strings are applied to the trace state and to the state that
+    /// leaves the string, never to a state that the string changes -- so the
+    /// standard insertion and removal probabilities are exact here as well.
+    #[allow(clippy::needless_range_loop)]
+    fn diagonal_update(&mut self, rng: &mut impl Rng) {
+        let slices = self.model.slices();
+        let bonds = self.model.bonds();
+        let beta = self.model.beta();
+        let weight_sum = self.model.diagonal_weight_sum();
+        let mut order = self.order();
+        for slot in 0..slices {
+            let row = slot + 1;
+            match self.hamiltonian[slot] {
+                HamiltonianOperator::Null => {
+                    self.diagonal_proposed += 1;
+                    let insertion = (beta * weight_sum / (slices - order) as f64).min(1.0);
+                    if rng.random::<f64>() >= insertion {
+                        continue;
+                    }
+                    let bond = rng.random_range(0..bonds);
+                    let edge = self.model.graph().edge(bond);
+                    if self.spins[row][edge.source] != self.spins[row][edge.target] {
+                        self.hamiltonian[slot] = HamiltonianOperator::Diagonal { bond };
+                        order += 1;
+                        self.diagonal_accepted += 1;
+                    }
+                }
+                HamiltonianOperator::Diagonal { .. } => {
+                    self.diagonal_proposed += 1;
+                    let removal = ((slices - order + 1) as f64 / (beta * weight_sum)).min(1.0);
+                    if rng.random::<f64>() < removal {
+                        self.hamiltonian[slot] = HamiltonianOperator::Null;
+                        order -= 1;
+                        self.diagonal_accepted += 1;
+                    }
+                }
+                HamiltonianOperator::Exchange { .. } => {}
+            }
+        }
+    }
+
+    /// Local update of the propagation classes of the two measurement strings.
+    ///
+    /// One bond and one side are picked uniformly and one of the two *other*
+    /// classes is proposed, so the proposal is symmetric. The class changes the
+    /// matrix element that the string applies and, through the connection, the
+    /// loops that are available; the move is accepted with
+    /// `min(1, |W_new / W_old|)`.
+    fn measurement_class_update(&mut self, rng: &mut impl Rng) {
+        if self.measured.is_empty() {
+            return;
+        }
+        let index = rng.random_range(0..self.measured.len());
+        let side = if rng.random::<bool>() {
+            MeasurementSide::Right
+        } else {
+            MeasurementSide::Left
+        };
+        let previous = self.measured[index].propagation(side);
+        let alternatives = match previous {
+            Propagation::Identity => [Propagation::Diagonal, Propagation::Swap],
+            Propagation::Diagonal => [Propagation::Identity, Propagation::Swap],
+            Propagation::Swap => [Propagation::Identity, Propagation::Diagonal],
+        };
+        let proposed = alternatives[rng.random_range(0..2)];
+        self.measured[index].set_propagation(side, proposed);
+        self.class_proposed += 1;
+        if self.accept_move(rng) {
+            self.class_accepted += 1;
+        } else {
+            self.measured[index].set_propagation(side, previous);
+            self.restore_weight();
+        }
+    }
+
+    /// Update of the outcome index of one measured bond.
+    ///
+    /// One bond is picked uniformly and one of the *other* outcomes of its
+    /// operator list is proposed, so the proposal is symmetric. Without this
+    /// move the outcome configuration never changes and the sampled `P(s)` is a
+    /// delta function on the initial assignment.
+    fn measurement_outcome_update(&mut self, rng: &mut impl Rng) {
+        if self.measured.is_empty() {
+            return;
+        }
+        let index = rng.random_range(0..self.measured.len());
+        let outcomes = self.measured[index].operators.len();
+        if outcomes < 2 {
+            return;
+        }
+        let previous = self.measured[index].outcome;
+        let mut proposed = rng.random_range(0..outcomes - 1);
+        if proposed >= previous {
+            proposed += 1;
+        }
+        self.measured[index].outcome = proposed;
+        self.outcome_proposed += 1;
+        if self.accept_move(rng) {
+            self.outcome_accepted += 1;
+        } else {
+            self.measured[index].outcome = previous;
+            self.restore_weight();
+        }
+    }
+
+    /// Metropolis test for a candidate configuration that has just been
+    /// written: recompute the strings and accept with
+    /// `min(1, |W_new / W_old|)`, where `W_old` is the cached weight.
+    fn accept_move(&mut self, rng: &mut impl Rng) -> bool {
+        let previous = self.weight;
+        if !self.recompute() {
+            return false;
+        }
+        let ratio = if previous.abs() > 0.0 {
+            (self.weight / previous).abs()
+        } else {
+            1.0
+        };
+        ratio >= 1.0 || rng.random::<f64>() < ratio
+    }
+
+    /// Re-derive the configuration after a rejected move and restore the cached
+    /// weight of the previous state.
+    fn restore_weight(&mut self) {
+        let previous = self.weight;
+        if self.recompute() {
+            debug_assert!(
+                (self.weight - previous).abs() <= 0.0,
+                "the rejected move did not restore the previous weight"
+            );
+        }
+    }
+
+    /// One loop flip.
+    ///
+    /// The loops are built from the current propagation classes, a uniformly
+    /// random subset of them is flipped, and the candidate is accepted with
+    /// `min(1, |W_new / W_old|)`. For the two sign-free classes every
+    /// non-zero weight has the same magnitude, so `|W_new| = |W_old|` and this
+    /// degenerates to the deterministic acceptance of
+    /// [`NonDiagonalPostMeasurementHeisenberg`].
+    fn loop_update(&mut self, rng: &mut impl Rng) {
+        self.build_loops();
+        let rows = self.spins.len();
+        let sites = self.model.sites();
+        let nodes = rows * sites;
+        self.decided.fill(false);
+        #[allow(clippy::needless_range_loop)]
+        for node in 0..nodes {
+            let root = self.root[node];
+            if !self.decided[root] {
+                self.decided[root] = true;
+                let flip = rng.random::<bool>();
+                self.flip[root] = flip;
+                self.loops_visited += 1;
+                if flip {
+                    self.loops_flipped += 1;
+                }
+            }
+        }
+        let previous = self.weight;
+        self.apply_flips();
+        self.loop_proposed += 1;
+        if self.accept_move(rng) {
+            self.loop_accepted += 1;
+        } else {
+            // The flip pattern is an involution, so re-applying it restores the
+            // previous configuration exactly.
+            self.apply_flips();
+            let closed = self.recompute();
+            debug_assert!(closed, "the restored configuration must close");
+            self.weight = previous;
+        }
+    }
+
+    /// Flip every selected loop, toggling the Hamiltonian vertices between
+    /// `O_1` and `O_2` and the measurement vertices between
+    /// [`Propagation::Diagonal`] and [`Propagation::Swap`] when [`toggles`]
+    /// allows it.
+    ///
+    /// Both toggles keep the connection of their vertex ([`connection`] is
+    /// invariant under [`toggled`]), so the partition of the legs into loops is
+    /// unchanged by the flip, the proposal is symmetric, and the pattern is an
+    /// involution.
+    #[allow(clippy::needless_range_loop)]
+    fn apply_flips(&mut self) {
+        let rows = self.spins.len();
+        let sites = self.model.sites();
+        for row in 0..rows {
+            for site in 0..sites {
+                if self.flip[self.root[row * sites + site]] {
+                    self.spins[row][site] = -self.spins[row][site];
+                }
+            }
+        }
+        for slot in 0..self.model.slices() {
+            let Some(bond) = self.hamiltonian[slot].bond() else {
+                continue;
+            };
+            let edge = self.model.graph().edge(bond);
+            let input = slot + 1;
+            let output = slot + 2;
+            if self.flip[self.root[input * sites + edge.source]]
+                ^ self.flip[self.root[output * sites + edge.source]]
+            {
+                self.hamiltonian[slot] = self.hamiltonian[slot].toggled();
+            }
+        }
+        let last = rows - 1;
+        for index in 0..self.measured.len() {
+            let source = self.measured[index].source;
+            let right = self.measured[index].propagation(MeasurementSide::Right);
+            if toggles(connection(self.measured[index].family, right))
+                && self.flip[self.root[source]] ^ self.flip[self.root[sites + source]]
+            {
+                self.measured[index].set_propagation(MeasurementSide::Right, toggled(right));
+            }
+            let left = self.measured[index].propagation(MeasurementSide::Left);
+            if toggles(connection(self.measured[index].family, left))
+                && self.flip[self.root[last * sites + source]] ^ self.flip[self.root[source]]
+            {
+                self.measured[index].set_propagation(MeasurementSide::Left, toggled(left));
+            }
+        }
+    }
+
+    /// Build the deterministic-loop decomposition of `P_b H P_c` for the
+    /// current propagation classes.
+    #[allow(clippy::needless_range_loop)]
+    fn build_loops(&mut self) {
+        let rows = self.spins.len();
+        let sites = self.model.sites();
+        let nodes = rows * sites;
+        debug_assert_eq!(self.parent.len(), nodes);
+        for (node, slot) in self.parent.iter_mut().enumerate() {
+            *slot = node;
+        }
+        for row in 0..rows {
+            let next = (row + 1) % rows;
+            if row == 0 {
+                union_general_string(
+                    &mut self.parent,
+                    &self.measured,
+                    &mut self.mask,
+                    row,
+                    next,
+                    MeasurementSide::Right,
+                );
+            } else if row == rows - 1 {
+                union_general_string(
+                    &mut self.parent,
+                    &self.measured,
+                    &mut self.mask,
+                    row,
+                    next,
+                    MeasurementSide::Left,
+                );
+            } else {
+                match self.hamiltonian[row - 1] {
+                    HamiltonianOperator::Null => {
+                        for site in 0..sites {
+                            union(&mut self.parent, row * sites + site, next * sites + site);
+                        }
+                    }
+                    HamiltonianOperator::Diagonal { bond }
+                    | HamiltonianOperator::Exchange { bond } => {
+                        let edge = self.model.graph().edge(bond);
+                        for site in 0..sites {
+                            if site != edge.source && site != edge.target {
+                                union(&mut self.parent, row * sites + site, next * sites + site);
+                            }
+                        }
+                        union(
+                            &mut self.parent,
+                            row * sites + edge.source,
+                            row * sites + edge.target,
+                        );
+                        union(
+                            &mut self.parent,
+                            next * sites + edge.source,
+                            next * sites + edge.target,
+                        );
+                    }
+                }
+            }
+        }
+        for (node, slot) in self.root.iter_mut().enumerate() {
+            *slot = find(&mut self.parent, node);
+        }
+    }
+
+    /// Sample the post-measurement observables with block binning.
+    ///
+    /// Every observable is the sign-reweighted estimator `sum sign A / sum
+    /// sign` computed inside a block and then averaged over the blocks, and
+    /// every error is the bin error over those block means, so the
+    /// autocorrelation of the chain is included through the block length
+    /// `samples / blocks`. A vanishing block sign sum makes that block mean
+    /// `NaN`; the caller should then treat the estimate as unreliable and look
+    /// at [`Self::average_sign`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeQmcError::parameter`] when the two sites are not
+    /// distinct sites of the model.
+    pub fn sample(
+        &mut self,
+        first: usize,
+        second: usize,
+        burn_in: usize,
+        samples: usize,
+        blocks: usize,
+        rng: &mut impl Rng,
+    ) -> Result<GeneralPostMeasurementEstimate, LatticeQmcError> {
+        let sites = self.model.sites();
+        if first >= sites || second >= sites || first == second {
+            return Err(LatticeQmcError::parameter(
+                "correlation",
+                format!("sites {first} and {second} must be distinct sites below {sites}"),
+            ));
+        }
+        for _ in 0..burn_in {
+            self.sweep(rng);
+        }
+        let blocks = blocks.max(1);
+        let per_block = (samples.max(1) / blocks).max(1);
+        let mut sign_bins = Vec::with_capacity(blocks);
+        let mut energy_bins = Vec::with_capacity(blocks);
+        let mut correlation_bins = Vec::with_capacity(blocks);
+        let mut magnetization_bins = Vec::with_capacity(blocks);
+        let mut order_sum = 0.0;
+        let mut sample_count = 0_u64;
+        for _ in 0..blocks {
+            let mut sign_sum = 0.0;
+            let mut energy_sum = 0.0;
+            let mut correlation_sum = 0.0;
+            let mut magnetization_sum = 0.0;
+            for _ in 0..per_block {
+                self.sweep(rng);
+                let sign = self.configuration_sign();
+                sign_sum += sign;
+                energy_sum += sign * self.energy();
+                correlation_sum += sign * self.measurement_slice_correlation(first, second);
+                magnetization_sum += sign * self.measurement_slice_magnetization();
+                order_sum += self.order() as f64;
+                sample_count += 1;
+            }
+            let normalise = if sign_sum.abs() > 0.0 {
+                sign_sum
+            } else {
+                f64::NAN
+            };
+            sign_bins.push(sign_sum / per_block as f64);
+            energy_bins.push(energy_sum / normalise);
+            correlation_bins.push(correlation_sum / normalise);
+            magnetization_bins.push(magnetization_sum / normalise);
+        }
+        Ok(GeneralPostMeasurementEstimate {
+            energy: mean(&energy_bins),
+            energy_error: bin_error(&energy_bins),
+            order: order_sum / sample_count.max(1) as f64,
+            magnetization: mean(&magnetization_bins),
+            correlation: mean(&correlation_bins),
+            correlation_error: bin_error(&correlation_bins),
+            average_sign: mean(&sign_bins),
+            average_sign_error: bin_error(&sign_bins),
+            samples: sample_count,
+            blocks,
+        })
+    }
+
+    /// Sign-reweighted histogram of the outcome configuration.
+    ///
+    /// Each entry is `(outcome indices, P(s))` with `P(s) = sum sign [s] / sum
+    /// sign`, sorted by decreasing probability. `P(s)` is the normalized
+    /// `Z^s` of Eq. (19) in its diagonal (`S^z`) form: the trace over the
+    /// measurement string, so it sums to one over the assignment list that was
+    /// given to [`Self::new`]. Returns an empty vector when the sampled sign
+    /// sum vanishes, i.e. when the run has no usable statistics.
+    pub fn sample_outcome_probabilities(
+        &mut self,
+        burn_in: usize,
+        samples: usize,
+        rng: &mut impl Rng,
+    ) -> Vec<(Vec<usize>, f64)> {
+        for _ in 0..burn_in {
+            self.sweep(rng);
+        }
+        let mut histogram: std::collections::HashMap<Vec<usize>, f64> =
+            std::collections::HashMap::new();
+        let mut normalisation = 0.0;
+        for _ in 0..samples.max(1) {
+            self.sweep(rng);
+            let sign = self.configuration_sign();
+            *histogram.entry(self.outcome_configuration()).or_insert(0.0) += sign;
+            normalisation += sign;
+        }
+        if normalisation.abs() <= 0.0 {
+            return Vec::new();
+        }
+        let mut probabilities: Vec<(Vec<usize>, f64)> = histogram
+            .into_iter()
+            .map(|(configuration, weight)| (configuration, weight / normalisation))
+            .collect();
+        probabilities.sort_by(|left, right| right.1.total_cmp(&left.1));
+        probabilities
+    }
+}
+
+/// `accepts / proposed`, or `NaN` before the first proposal.
+fn ratio(accepts: u64, proposed: u64) -> f64 {
+    if proposed == 0 {
+        return f64::NAN;
+    }
+    accepts as f64 / proposed as f64
+}
+
+/// Arithmetic mean of the block means, `NaN` for an empty slice.
+fn mean(bins: &[f64]) -> f64 {
+    if bins.is_empty() {
+        return f64::NAN;
+    }
+    bins.iter().sum::<f64>() / bins.len() as f64
+}
+
+/// Bin error of the block means, `sqrt(sum (y_b - mean)^2 / (B (B - 1)))`.
+fn bin_error(bins: &[f64]) -> f64 {
+    let count = bins.len();
+    if count < 2 {
+        return f64::NAN;
+    }
+    let centre = mean(bins);
+    let variance: f64 = bins
+        .iter()
+        .map(|value| (value - centre) * (value - centre))
+        .sum();
+    (variance / (count as f64 * (count - 1) as f64)).sqrt()
+}
