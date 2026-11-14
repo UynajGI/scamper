@@ -12,6 +12,7 @@
 
 pub mod boson;
 pub mod configuration;
+pub mod directed_loop;
 pub mod error;
 pub mod gutzwiller;
 pub mod local_space;
@@ -30,6 +31,7 @@ pub mod worm;
 
 pub use boson::{BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
+pub use directed_loop::SuNLoopSampler;
 pub use error::LatticeQmcError;
 pub use gutzwiller::{GutzwillerHubbard, GutzwillerHubbardModel, GutzwillerHubbardSampler};
 pub use local_space::{
