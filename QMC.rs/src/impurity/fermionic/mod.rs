@@ -17,6 +17,7 @@ pub mod cthyb;
 pub mod ctint;
 pub mod ctint_general;
 pub mod dmft;
+pub mod dressed_second_order;
 pub mod hybridization;
 pub mod mc;
 pub mod siam;
@@ -28,6 +29,10 @@ pub use ctint_general::CtiGeneral;
 pub use dmft::{
     BetheLattice, CtiDmftSolver, DmftConfig, DmftReport, HubbardAtomSolver, ImpuritySolver,
     MatsubaraGrid, SecondOrderSolver, TabulatedGreen,
+};
+pub use dressed_second_order::{
+    equal_time_density, DressedSecondOrderConfig, DressedSecondOrderSolution,
+    DressedSecondOrderSolver,
 };
 pub use hybridization::{ClosureBath, Hybridization, ANALYTIC_BATH_SLICES};
 pub use mc::{CauxSiam, CthybSiam, CtiSiam};

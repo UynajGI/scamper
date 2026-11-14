@@ -76,6 +76,8 @@ mod impurity_ctaux;
 mod impurity_cthyb;
 #[path = "impurity/ctint.rs"]
 mod impurity_ctint;
+#[path = "impurity/dressed_second_order.rs"]
+mod impurity_dressed_second_order;
 #[path = "impurity/ergodicity.rs"]
 mod impurity_ergodicity;
 #[path = "impurity/occupation.rs"]
