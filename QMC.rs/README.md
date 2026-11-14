@@ -620,6 +620,20 @@ attempting an insertion and a deletion in every sweep would make the empty
 configuration absorbing, because the deletion that mirrors an accepted
 insertion is then always accepted.
 
+Custom geometries: `PolaronModel::from_matrices(bath_one_body,
+impurity_one_body, interaction, beta)` accepts any symmetric one-body matrices
+on a common site set (the chemical potential and the impurity level sit on the
+diagonals), so the ring geometry is no longer hard-coded; the parameter
+constructor delegates to it and reproduces the matrix path bit-for-bit in the
+deterministic layer (when `mu != 0` the eigenvalue path differs at most
+`1.5e-15`, because `eig(A - mu I) != eig(A) - mu` in the last bits). A
+dimerised four-site ring (bath hoppings `0.7/0.7/0.25/0.25`, impurity
+`0.4/0.4/0.15/0.15` plus `0.1` on the diagonal, `U = 0.6`, `beta = 1.8`)
+against a direct `16 x 64` ED gives the fourth-order partition ratio
+`0.648182946` vs `0.644683462` (third order `0.627272628`) and `G(0.4)` to
+`1.9e-6`. The shared matrix handling lives in
+`qmc_rs::capabilities::free_fermion`.
+
 Limitations: one impurity only with a finite non-interacting bath (no
 thermodynamic limit, no impurity self-energy insertions); a contact,
 instantaneous interaction (no retardation or finite range); the `U`-series is
@@ -679,6 +693,14 @@ second-order coefficients are `dn/dg^2 = 4.000008` (`beta/omega0 = 4`),
 `dd/dg^2 = 2.500008` (`0.625 beta/omega0`) and `dE/dg^2 = -1.500009`
 (`-<n^2>_0/omega0`) against analytic values, the `8e-6` being the
 finite-difference truncation. Same-seed runs are bitwise reproducible.
+
+Custom geometries: `HolsteinLattice::from_matrix(fermion_one_body, flavors,
+omega, coupling, beta)` takes any symmetric one-body fermion matrix (the phonon
+remains a local Einstein mode, so there is no phonon dispersion); the open-chain
+constructor delegates to it. A periodic four-site ring at `g = 0` reproduces the
+analytic free spectrum (level gaps `<= 1.7e-17`) and its `g^2` coefficient
+matches the closed-chain value (`0.027500` measured vs `0.030000` theoretical
+at `beta = 2`, tolerance `1e-2`).
 
 Limitations: there is no fast update — every proposal rebuilds and factorises
 two `m x m` matrices at `O(m^3)`; the expansion is the weak-coupling `g^2 D`
@@ -1538,7 +1560,7 @@ together with the Dyson equation,
 
 ```text
 Sigma^(1) = U <n>                          (Hartree, instantaneous)
-Sigma^(2)(tau) = U^2 G(tau)^2 G(-tau),
+Sigma^(2)(tau) = U^2 G(tau)^2 G(beta - tau) = -U^2 G(tau)^2 G(-tau),
 G = G0 + G0 (Sigma^(1) + Sigma^(2)) G,
 ```
 
@@ -1549,7 +1571,7 @@ the higher-order vertex content beyond the ring/ladder family. The antiperiodic
 imaginary-time Dyson equation is solved by a Neumann series on the midpoint
 grid `tau_j = (j + 1/2) beta / N`, each iteration costing `O(N^2)`. The
 equal-time kernel is the exact diagonal limit `K0[j][j] = <n> - 1/2`, and the
-second-order diagonal is `U^2 <n>(<n>-1)(2<n>-1)/2`. The frequency-space
+second-order diagonal is `-U^2 <n>(<n>-1)(2<n>-1)/2`. The frequency-space
 product is deliberately avoided: its measured leakage at `N = 64, U = 1` is
 `0.245`.
 
@@ -1569,18 +1591,23 @@ let g = solution.green_function();
 let n = equal_time_density(g);
 ```
 
-Validated: `U = 0` reproduces the bare propagator pointwise to `5.6e-17`
-(`n = 0.689597569527`); the bare second-order self-energy equals the analytic
-convolution `U^2 G0^2 G0(-tau)` exactly; the dressed iteration moves the
-solution by only `2.0e-4` at `U = 0.05`; a fixed configuration reproduces the
-solution exactly while different `U` differ (`1.3e-2` between `U = 0.5` and
-`0.25`). The cross-solver anchor is honest about the truncation: at
-`beta = 1, U = 0.5` the dressed Green's function differs from CT-INT by
-`max |dG| = 7.06e-3` (`max z = 5.7`, `n = 0.500000` against the CT-INT
-`0.5004(14)`), and `max |dG|` grows with `U` (`2.57e-3`, `5.14e-3`, `2.36e-2`
-at `U = 0.25, 0.5, 1`), consistent with the omitted third-order term; the
-CT-INT references quote their mean sign (`0.7251` at `U = 0.5`) and expansion
-order (`0.214`).
+Validated against exact diagonalization of the same finite bath: at `U = 0`
+the bare propagator is reproduced pointwise to `5.6e-17`; the bare second-order
+self-energy equals the analytic convolution `-U^2 G0^2 G0(-tau)` to `1e-12`;
+`U = 0.05` dressed vs bare moves by `2.0e-4`. The truncation error against ED
+on the symmetric SIAM (`eps_d = -U/2`, bath `[(-0.5, 0.6), (0.5, 0.6)]`,
+`beta = 1`, 128 slices, eight `tau` points) is `5.05e-6` (`U = 0.25`),
+`4.15e-5` (`U = 0.5`) and `5.65e-4` (`U = 1`), monotone in `U`; at `U = 0.25`
+the 256-slice relative error is `6.36e-6`, the same figure the independent
+inchworm solver reaches, and the two implementations agree in `Sigma` to
+`1.9e-12`. **The pre-fix numbers were an order of magnitude larger because the
+self-energy carried the wrong sign** (`+U^2 G^2 G(-tau)` instead of
+`-U^2 G^2 G(-tau)`, and `+0.5 U^2` on the kernel diagonal instead of
+`-0.5 U^2`); ED arbitrates with `6.4e-6` against `2.8e-3` for the old sign.
+CT-INT is no longer the pass criterion: at `U = 0.5` its own statistical floor
+is about `2e-3`, larger than the truncation error, so its numbers are
+informational (`max |dG| = 1.98e-3`, `max z = 1.69`, `n = 0.499998`, mean
+sign `0.725`, mean order `0.214`).
 
 Limitations: second-order truncation only; reliable roughly for
 `U/(pi Delta_bath) <~ 1` and `beta U <~ 10`; strong coupling misses the
