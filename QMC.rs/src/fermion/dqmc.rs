@@ -81,7 +81,12 @@ const REBUILD_INTERVAL: usize = 64;
 /// Random field configurations tried before declaring the model singular.
 const INITIAL_ATTEMPTS: usize = 16;
 /// Default slice spacing of the cached suffix checkpoints.
-const DEFAULT_ANCHOR_INTERVAL: usize = 1;
+///
+/// At unit spacing every slice is a checkpoint, so `u` needs no local
+/// multiplications; larger values trade memory for at most
+/// `anchor_interval - 1` slice products per block. The spacing never changes a
+/// Metropolis decision (see the module docs).
+pub const DEFAULT_ANCHOR_INTERVAL: usize = 1;
 const SPIN_UP: usize = 0;
 const SPIN_DOWN: usize = 1;
 

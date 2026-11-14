@@ -13,8 +13,9 @@ pub mod fermionic;
 pub mod spin_boson;
 
 pub use fermionic::{
-    BathLevel, CauxSampler, CauxSiam, CauxSweepReport, CauxVertex, CthybSampler, CthybSiam,
-    CthybSweepReport, CthybUpdateStats, CtiSampler, CtiSiam, CtiSweepReport, SiamModel,
+    BathLevel, CauxSampler, CauxSiam, CauxSweepReport, CauxVertex, ClosureBath, CthybSampler,
+    CthybSiam, CthybSweepReport, CthybUpdateStats, CtiGeneral, CtiSampler, CtiSiam, CtiSweepReport,
+    CtiUpdateStats, Hybridization, SiamModel, ANALYTIC_BATH_SLICES,
 };
 
 /// Impurity-solver construction and runtime errors.

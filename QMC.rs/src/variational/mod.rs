@@ -31,8 +31,8 @@ pub use error::VariationalError;
 pub use estimators::{correlated_energy, local_energy, CorrelatedEnergy, LocalEnergy};
 pub use hamiltonian::{ContinuumHamiltonian, HarmonicTrap, PairPotential};
 pub use kernel::{
-    DmcKernel, DmcStats, PigsKernel, PigsStats, VmcKernel, VmcStats, Walker, DMC_CHECKPOINT_FORMAT,
-    VMC_CHECKPOINT_FORMAT,
+    DmcKernel, DmcStats, GfmcKernel, PigsKernel, PigsStats, VmcKernel, VmcStats, Walker,
+    DMC_CHECKPOINT_FORMAT, GFMC_NAME, VMC_CHECKPOINT_FORMAT,
 };
 pub use optimizer::{
     BlockStats, LinearMethod, Optimizer, ReferenceSample, StochasticReconfiguration,

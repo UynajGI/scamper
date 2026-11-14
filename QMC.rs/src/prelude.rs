@@ -24,7 +24,7 @@ pub use crate::lattice::{
     GutzwillerHubbard, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError,
     PimcTfim, PimcTfimModel, PostMeasurementHeisenberg, RbmTfim, RbmTfimModel, RbmTfimSampler,
     SiteCoupling, SpinLatticeModel, SpinModelBuilder, SpinSpace, SseHeisenberg, SseTfim, TvmcTfim,
-    TvmcTfimSampler,
+    TvmcTfimSampler, WormTfim,
 };
 
 pub use crate::impurity::{
@@ -36,6 +36,6 @@ pub use crate::impurity::{
 pub use crate::steady::{SteadyTwoLevel, TwoLevelModel};
 
 pub use crate::variational::{
-    ContinuumHamiltonian, DmcKernel, GaussianTrap, HarmonicTrap, OddHarmonicTrap, VariationalError,
-    VmcKernel, WaveFunction,
+    ContinuumHamiltonian, DmcKernel, GaussianTrap, GfmcKernel, HarmonicTrap, OddHarmonicTrap,
+    VariationalError, VmcKernel, WaveFunction,
 };

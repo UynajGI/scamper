@@ -26,6 +26,7 @@ pub mod sse_heisenberg;
 pub mod tfim_ct;
 pub mod updates;
 pub mod vertex;
+pub mod worm;
 
 pub use boson::{BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
@@ -54,3 +55,4 @@ pub use sse_heisenberg::{
 pub use tfim_ct::{CtTfim, CtTfimSampler};
 pub use updates::{ContinuousLatticeEngine, LatticeUpdateStats};
 pub use vertex::{Event, Vertex, VertexKind};
+pub use worm::{WormTfim, WormTfimSampler};

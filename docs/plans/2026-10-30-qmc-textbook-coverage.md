@@ -17,6 +17,98 @@
   P2 研究型或依赖前项。
 - **验证锚点**：已有 ED/枚举/解析结果，或可用书中例子快速构造。
 
+## 状态分层（2026-10-31 起）
+
+旧的 `done/partial/missing` 保留为历史快照；从本日起，每个 work package 用三层状态：
+
+| 状态 | 定义 | 必须证据 | 默认路径 |
+|---|---|---|---|
+| `implemented` | 能编译，公式出处/表示/更新已写清，有一个最小 smoke anchor | 2-site/原子极限/解析极限之一；慢速 reference path 可对照 | **否**，必须 experimental feature 或非默认入口 |
+| `validated` | 通过独立 ED/解析/文献锚点；随机算法有符号/细致平衡检查 | 固定模型、参数、seed、容差；fast-vs-reference 或 cross-solver | 可进入默认路径 |
+| `production` | scalable、无每 sweep 堆分配、文档/观测名稳定、已知限制写清 | validated + 性能/规模测试 + 文档 | 对外宣称完成 |
+
+**硬规则**：`implemented` 不等于 `done`；未 validated 的 solver 不得进 prelude/default/characterization 路径，也不得在 README 中写成“已实现算法”。批量验证阶段可以把多个 `implemented` 一起收口，但每个都必须先有 smoke anchor。
+
+## Live work-package ledger（2026-10-31）
+
+这是唯一 live 状态源。主代理在 review 后更新；实现 subagent 只改自己那一行或只在报告中声明状态。
+`yes/partial/no` 分别表示完全满足/部分满足/未满足。
+
+| ID | Family | Work package | implemented | validated | production | 主要锚点 / 备注 |
+|---|---|---|---|---|---|---|
+| F1-W1 | F1 | 真玻色 worm + winding（当前 worldline pair 只覆盖 pair-decomposable 配置） | yes | yes | no | 2×2 torus ED、4×2/2×4 `<W_x²>/<W_y²>` vs twisted ED、4×4 winding 矩；局限：length-2 轴退化、plaquette circulation 遍历性经验性、head/tail 仍 scaffold、spinless |
+| F1-W2 | F1 | Heisenberg 独立 worm | no | no | no | 8×2/4×4 精确枚举 |
+| F1-W3 | F1 | SU(N) loop | no | no | no | SU(N) ED |
+| F1-W4 | F1 | on-the-fly vertex | no | no | no | 大 S/大 cutoff 的 ED 或精确枚举 |
+| F1-W5 | F1 | 零温外推/有限尺寸标定 | no | no | no | 解析临界指数 |
+| F1-W6 | F1 | 长程相互作用 | partial | partial | no | `CsrGraph` 任意边已支持；系统 ED 未覆盖 |
+| F1-W7 | F1 | 并行 union-find loop | no | no | no | 同种子/加速比 |
+| F1-W8 | F1 | TFIM 键展开 worm | yes | yes | no | 固定尾、闭扇区归一化 Green 函数；8×2/4×4 空间-时间精确枚举；adapter `WormTfim`；Heisenberg worm 仍见 F1-W2 |
+| F2-W1 | F2 | IncHworm | no | no | no | SIAM 多阶 ED/文献 |
+| F2-W2 | F2 | DMFT 自洽 | no | no | no | 已落地 `Hybridization` 接缝与 `CtiGeneral`（离散浴/闭包浴/ED 验证）；自洽环本身未实现 |
+| F2-W3 | F2 | 一般相互作用（矩阵/Krylov） | no | no | no | 多轨道 ED |
+| F2-W4 | F2 | 多轨道 CT-HYB | no | no | no | 多轨道 ED |
+| F2-W5 | F2 | CT-INT/CT-AUX 快速秩-1/bordered 更新 | yes | yes | partial | committed `fcd0974`; fast-vs-reference 决策位级一致；7.2×/10×；docs/大规模基准待补 |
+| F2-W6 | F2 | 符号/行列式处理 | partial | partial | no | ED + 平均符号 |
+| F2-W7 | F2 | hybridization 接缝 + 通用 CT-INT | yes | yes | no | `CtiGeneral<H: Hybridization>` + `ClosureBath`；离散浴复现 `CtiSampler`、闭包浴/离散 Lorentzian/原子极限/弱耦合 ED；无 DMFT 自洽环、无 adapter |
+| F3-W1 | F3 | determinant-free FFT | yes | partial | no | momentum kernel + FFBS + Gibbs；kernel vs DQMC 4-site/4×4 <1e-9；noninteracting/FFBS exact；coupled interacting sampler 未 validated（modulus proposal，平均 phase ~0.08）；无 O(N log N) 总量声明 |
+| F3-W2 | F3 | interval Q/R 缓存 + delayed block update | yes | yes | partial | DQMC cached path：interval suffix checkpoints + rolling prefix + delayed block flips；stabilize=false 与 reference 位级一致；cached 4-site ED；release 55.6×/149.5×；adapter 默认 reference，显式 `update_path=cached` 可启用（位级/ED 对照），4×4 β=4 drift 为既有问题 |
+| F3-W3 | F3 | constrained-phase AFQMC | no | no | no | 小体系 ED |
+| F3-W4 | F3 | 零温行列式法 | no | no | no | 小体系 ED |
+| F3-W5 | F3 | 多电子传播子 | partial | partial | no | ED |
+| F3-W6 | F3 | 长程相互作用 | partial | partial | no | ED |
+| F4-W1 | F4 | valence-bond 态 | no | no | no | 小格点 ED |
+| F4-W2 | F4 | tensor-network 态 | no | no | no | 小格点 ED |
+| F4-W3 | F4 | MC power 法 | no | no | no | 谐振子解析 |
+| F4-W4 | F4 | GFMC 完整化 | yes | yes | no | `GfmcKernel` 调度器入口复用已实现的 DMC 分支/种群/forward-walking 内核；精确本征态下 mixed/pure 估计量均为 E0；无独立 GFMC 核/更大体系基准 |
+| F4-W5 | F4 | 激发态 | partial | partial | no | 对称投影第一激发态 |
+| F4-W6 | F4 | Newton/方差优化 | partial | partial | no | 解析极小 |
+| F4-W7 | F4 | reptation 完整化 | partial | partial | no | 端部 reptation 已有 |
+| F4-W8 | F4 | NQS 更大体系/自动微分 | partial | partial | no | 小体系 TFIM |
+| F5-W1 | F5 | 全阶 DiagMC 拓扑采样 | yes | partial | no | word-space topology sampler；g² 精确 1e-12；nested/crossed/sequential；ED g=0.1/0.3；外部点/等时插入未实现，非收敛全阶；CDet 仍缺 |
+| F5-W2 | F5 | CDet | no | no | no | Fermi polaron ED |
+| F5-W3 | F5 | electron-phonon CT-INT | no | no | no | 声子 Fock ED |
+| F5-W4 | F5 | 级数重求和接口 | no | no | no | 合成级数 |
+| F6-W1 | F6 | Keldysh 实时 CT-QMC | no | no | no | 共振能级/解析极限 |
+| F6-W2 | F6 | steady-state inchworm | partial | partial | no | deterministic Keldysh Dyson/Hartree skeleton；U=0 resonant-level 解析、finite-band sum rules、Hartree fixed point；NCA/OCA restricted propagators 与 F_inch 自洽未实现；无 MC/adapter，`steady/inchworm.rs` 文档明确标注 |
+| F6-W3 | F6 | 弱测量 | yes | yes | no | finite-μ 3-term Kraus（单键，uniform μ）；μ→0 热态、μ→∞ projective、4-site finite-μ ED；sign=1；energy 估计子已改为测量切片关联（weak SU(2)），Kraus ED 验证；无 adapter |
+| F6-W4 | F6 | NNN triplet post-measurement | yes | yes | no | 4-site periodic ring β=2/4；triplet on (1,3)，probe (0,2)；`<SzSz>`/`<S·S>`/`<H>`/p=2/3 对 ED；sign=1；仅 sign-free 类；无 Carlo adapter |
+| F6-W5 | F6 | 一般非对角测量/sign | no | no | no | 小体系 ED |
+| F6-W6 | F6 | 量子轨迹/纠缠 | no | no | no | 小体系 ED |
+| F6-W7 | F6 | 修正 singlet post-measurement 能量估计子 bias | yes | yes | no | 已修：`energy()` 改用 trace-state `3J Σ<S^zS^z>`，不再用 `-<n>/β+JN_b/4`；精确恒等式与 SU(2) 求和规则验证；旧值保留为 `beta_derivative_energy()`（`-d ln Z/dβ`） |
+
+**当前 in-flight（不计入完成）**：无。工作区 WIP 已通过 `cargo test --workspace --all-features`、`cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features`，待提交。
+
+**最近已收口**：F1-W8 TFIM worm、F2-W7 hybridization/通用 CT-INT、F3-W2 adapter cached path、F4-W4 GFMC、F6-W7 能量估计子修正、F6-W2 steady-state Dyson/Hartree skeleton、F6-W3 弱测量、F3-W1 determinant-free FFT kernel/FFBS、F6-W4 NNN triplet、F3-W2 DQMC interval Q/R + delayed block、F1-W1 玻色 winding/环流、F5-W1 拓扑 DiagMC、F2-W5 快速更新（`fcd0974`）、CT-HYB 完整 Green（残差 0.012）、F6 NN singlet、F1 worldline pair（链/树）、Holstein g⁴ crossed。旧矩阵中对应行已过时，以本表为准。
+
+## Solver admission template
+
+每个新算法/新 solver 的 task 必须填写：
+
+```text
+- id / family:
+- algorithm / reference (local md path + equation numbers):
+- representation / kernel / estimator:
+- shared capabilities used:
+- slow reference path + smoke anchor:
+- full validation anchors:
+- files owned:
+- feature flag / default path:
+- status: implemented / validated / production
+- known limitations:
+```
+
+实现 subagent 的交付最低要求：代码能编译、公式/单位/符号/归一化写在模块 doc 或报告中、一个 smoke test、一个慢速 reference path（或等价 brute-force/ED 对照）。没有这些只能算 `implemented`，不能进默认路径。
+
+## 并行开发协议
+
+- 一个 subagent 一个 work package；文件所有权写死在 task 里。不要把两个实现 agent 放进同一批文件。
+- 实现 agent 不修改 `README.md`、`VALIDATION.md`、`docs/plans/**`、`prelude.rs`、`lattice/mod.rs`、`tests/suite.rs`；这些由主代理统一收口。
+- 实现 agent 不提交、不使用 `git stash/checkout/reset`；优先独立 `git worktree` 或隔离 `CARGO_TARGET_DIR`，避免共享工作区冲突。
+- 未 validated 的 solver 必须 experimental/非默认；不得改 characterization 默认路径。
+- 验证按 family 批量进行：先跑 smoke anchor，再跑 ED/解析/文献锚点，再跑 fast-vs-reference/cross-solver；通过后主代理提交一个 work package。
+- 状态只由主代理在 ledger 中更新；实现 agent 在报告中声明 `implemented/validated` 证据，不自行宣称 `production`。
+
 ## 矩阵
 
 | § | 算法 | Family/Layer | 目标/现状 | 状态 | 验证锚点 | 优先级 |
@@ -33,8 +125,8 @@
 | 5.2.3 | 连续时间极限 | F1 | CT TFIM worldline | done | ED | — |
 | 5.2.4 | 零场 XY | F1 | lattice directed loop | done | lattice ED | — |
 | 5.2.5 | Loop 更新 | F1 | directed loop | done | ED | — |
-| 5.2.6 | Worm | F1 | directed loop（无独立 worm 测量） | partial | ED/Green 函数 | P1 |
-| 5.3.1 | 玻色子 | F1 | canonical Bose–Hubbard 精确核；连续时间 pair 更新只覆盖 pair-decomposable 配置，N≥2 需 worm，暂撤回 | partial | 2/4 格点 ED | P1 |
+| 5.2.6 | Worm | F1 | TFIM 键展开 worm（固定尾、闭扇区归一化 Green 函数）；Heisenberg directed loop 仍无独立 worm | partial | 8×2/4×4 空间-时间精确枚举 | P1 |
+| 5.3.1 | 玻色子 | F1 | canonical Bose–Hubbard 精确核（含 V）；连续时间 pair 更新只覆盖 pair-decomposable 配置，N≥2 需 worm，暂撤回 | partial | 2/4 格点链、2×2 方格、V≠0 ED | P1 |
 | 5.3.2 | 费米子 | F3 | CT-INT/AUX、DQMC | done | 2/4 格点 ED | — |
 | 5.4 | 符号问题 | F1/F3 | 平均符号测量 | partial | ED | P1 |
 | 6.1 | Feynman 路径积分 | F1/F4 | PIMC、PIGS | done | ED/解析 | — |
@@ -58,6 +150,7 @@
 | 7.4 | 矩阵乘积稳定化 | F3 | QR 重正交的最终乘积（interval Q/R 缓存待补） | done | 大 β ED | — |
 | — | AFQMC（约束路径，现代扩展） | F3 | `fermion::afqmc` 半满 Hubbard；mixed density/double（double 有 trial bias） | done | 2/4/6 格点 ED | — |
 | — | Post-measurement QMC（对角测量，现代扩展） | F6/F1 | `sse_heisenberg::post_measurement` | done（对角测量） | 4 格点 Heisenberg ED | — |
+| — | Post-measurement QMC（非对角总自旋测量，Baweja 2025） | F6/F1 | `sse_heisenberg::NonDiagonalPostMeasurementHeisenberg`：`P_c H P_b` 算子串、NN 单态（sign-free，`average_sign() = +1`） | partial（仅 NN 单态；NNN 三重态与一般结果 sign-problematic） | 4/6 格点 Heisenberg ED | P1 |
 | — | 图展开（Holstein tadpole + sunset、SCBA、rainbow DiagMC，F5 种子） | F5 | `diagrammatic::holstein` | partial（crossed 缺） | 声子 Fock ED | P1 |
 | — | Quantum quasi-MC（Halton 路径积分） | F5/F1 | `diagrammatic::quasi_mc` | done | 解析 Gaussian + 2-bead 稠密网格 | — |
 | 8.1 | 杂质链/作用量 | F2 | SIAM finite bath | done | ED | — |

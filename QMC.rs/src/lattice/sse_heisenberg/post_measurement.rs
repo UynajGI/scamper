@@ -22,6 +22,23 @@
 //! finite-strength (weak) measurement sampler extends the projective vertex
 //! catalog of Eqs. (20)-(22) by the `d = 0` coefficients of Eq. (31); it does
 //! not change any projective weight or update.
+//!
+//! # Energy estimator
+//!
+//! [`NonDiagonalPostMeasurementHeisenberg::energy`] estimates the
+//! post-measurement expectation value of Eq. (18) with `A = H`,
+//! `Tr[P^s e^(-beta H) P^s H] / Z^s`, from the `S^z S^z` correlations of the
+//! trace state. The measurement operators and `H` are SU(2) symmetric, so
+//! `rho^s` keeps the weak SU(2) symmetry of the thermal state and
+//! `<S_j . S_k>^s = 3 <S_j^z S_k^z>^s` (Baweja Sec. III A), hence
+//!
+//! `E^s = 3 J sum_b <S_i^z S_j^z>^s`,
+//!
+//! with every correlator evaluated at the `tau = 0` trace state as prescribed
+//! by Eq. (26). The expansion-order value `-<n>/beta + J N_b/4` does *not*
+//! estimate `E^s`; it estimates `-d ln Z^s / d beta`, and the two differ by
+//! the position of the second projector relative to `H`. See
+//! [`NonDiagonalPostMeasurementHeisenberg::beta_derivative_energy`].
 
 use rand::{Rng, RngExt};
 
@@ -710,16 +727,57 @@ impl NonDiagonalPostMeasurementHeisenberg {
             .count()
     }
 
-    /// Physical Heisenberg energy `-<n>/beta + J N_b/4`.
+    /// Post-measurement energy `Tr[P^s e^(-beta H) P^s H] / Z^s`, i.e.
+    /// Eq. (18) with `A = H`.
     ///
-    /// The relation follows from `d ln Z^s / d beta = -<H>^s` and so is exact
-    /// for the sampled ensemble. It is validated against ED for triplet
-    /// outcomes; for singlet outcomes the sampled operator-order distribution
-    /// is biased and the estimator drifts from the exact post-measurement
-    /// `<H>` (see the limitation documented in [`super::weak_measurement`]).
-    /// Singlet state observables such as
-    /// [`Self::measurement_slice_correlation`] are unaffected.
+    /// The measurement operators and `H` are SU(2) symmetric, so `rho^s`
+    /// inherits the weak SU(2) symmetry of the thermal state and
+    /// `<S_j . S_k>^s = 3 <S_j^z S_k^z>^s` (Baweja Sec. III A). The estimator
+    /// is therefore
+    ///
+    /// `3 J sum_b <S_i^z S_j^z>^s`,
+    ///
+    /// with every `S^z S^z` correlator taken from the trace state `|alpha>`,
+    /// the `tau = 0` measurement slice at which Eq. (26) places diagonal
+    /// observables. Measured bonds contribute exactly their projector
+    /// eigenvalue at that slice (`-3 J/4` for a singlet, `J/4` per bond for a
+    /// triplet), because the singlet pair is always antiparallel and the
+    /// triplet pair is parallel with probability `2/3`.
+    ///
+    /// This is *not* the same quantity as
+    /// [`Self::beta_derivative_energy`]: the two differ whenever the measured
+    /// projectors do not commute with the placement of the energy insertion,
+    /// and only the correlation estimator reproduces Eq. (18).
     pub fn energy(&self) -> f64 {
+        trace_state_energy(&self.model, &self.spins[0])
+    }
+
+    /// `-d ln Z^s / d beta = -<n>/beta + J N_b/4`, the energy conjugate to the
+    /// inverse temperature of the sampled partition function
+    /// `Z^s = Tr[P^s e^(-beta H) P^s]`.
+    ///
+    /// The standard SSE identity `-<n>/beta + J N_b/4 = <H>` holds for the
+    /// *thermal* state because the energy insertion and the density matrix
+    /// share the same trace. For a post-measurement ensemble the derivative of
+    /// the partition function inserts `H` between the two measurement strings,
+    ///
+    /// ```text
+    /// -d ln Z^s / d beta = Tr[P^s H e^(-beta H)] / Z^s,
+    /// <H>^s (Eq. 18)     = Tr[P^s e^(-beta H) P^s H] / Z^s
+    ///                    = Tr[P^s H P^s e^(-beta H)] / Z^s,
+    /// ```
+    ///
+    /// so the two agree only when `P^s` commutes with `H` on the contributing
+    /// subspace. For a single measured bond they differ by an `O(1)` amount:
+    /// on the middle bond of the open four-site chain `P^0 H P^0 = -3J/4 P^0`
+    /// gives `<H>^0 = -3J/4` for every `beta`, while the derivative is
+    /// `-1.2078` at `beta = 2` (exact ED).
+    ///
+    /// The estimator is nevertheless exact for its own quantity, which makes
+    /// it a sharp check of the operator-string weights: the sampled value can
+    /// be compared with a finite difference of the exact partition function
+    /// `Tr[P^s e^(-beta H) P^s]`.
+    pub fn beta_derivative_energy(&self) -> f64 {
         -(self.order() as f64) / self.model.beta() + self.model.energy_shift()
     }
 
@@ -1222,6 +1280,23 @@ pub(super) fn is_nearest_neighbor(
         .neighbors(source)
         .iter()
         .any(|neighbor| neighbor.site == target)
+}
+
+/// `3 J sum_b S_i^z S_j^z` of one propagated state row, the weak-SU(2) form of
+/// the post-measurement energy `Tr[rho^s H]` (Baweja Sec. III A and Eq. (26)).
+///
+/// `row[site]` is twice `S^z`, i.e. `+-1`, so the product `row_i row_j / 4` is
+/// the instantaneous `S_i^z S_j^z` of that state. Both post-measurement
+/// families evaluate this in the `tau = 0` trace state `|alpha>`, which is the
+/// only slice at which Eq. (26) places diagonal observables. No allocation and
+/// one pass over the bonds; `3/4` is factored out of the loop.
+pub(super) fn trace_state_energy(model: &SseHeisenbergModel, row: &[i8]) -> f64 {
+    debug_assert_eq!(row.len(), model.sites());
+    let mut sum = 0.0;
+    for edge in model.graph().edges() {
+        sum += f64::from(row[edge.source] * row[edge.target]);
+    }
+    0.75 * model.coupling() * sum
 }
 
 pub(super) fn union_measurement_string(

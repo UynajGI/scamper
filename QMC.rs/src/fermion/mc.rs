@@ -1,29 +1,123 @@
 //! Carlo.rs adapter for finite-temperature Hubbard DQMC.
+//!
+//! # Parameters
+//!
+//! DQMC shares the Hubbard model parameters (`beta`, `U`, `t`, `mu`, `slices`,
+//! `topology`, ...) with the other fermion adapters and adds three:
+//!
+//! - `stabilize` (bool, default `false`): QR re-orthogonalize the propagator
+//!   products, which low temperatures need once `B_{L-1}..B_0` becomes
+//!   ill-conditioned.
+//! - `update_path` (`reference` / `recompute` / `cached`, default `reference`):
+//!   which propagator-product schedule the sampler maintains. The reference
+//!   path rebuilds both prefix and suffix chains after every accepted flip; the
+//!   cached path keeps the slice matrices plus interval suffix checkpoints and
+//!   applies the product update once per slice block (see [`DqmcSampler`] and
+//!   `tests/fermion/dqmc.rs`).
+//! - `anchor_interval` (`usize`, default [`DEFAULT_ANCHOR_INTERVAL`]): checkpoint
+//!   spacing of the cached suffix products. It is rejected unless
+//!   `update_path = cached`, because silently ignoring a tuning knob is a
+//!   configuration bug rather than a default.
+//!
+//! The reference path stays the default: omitting both parameters leaves the
+//! trajectories, the observable set, and the characterization hashes
+//! unchanged. With `stabilize = false` the cached path performs the same
+//! floating-point operations in the same order, so it reproduces the reference
+//! trajectory bitwise and switching is purely a performance choice; with
+//! `stabilize = true` it is a distinct (but ED-anchored) arithmetic path.
+//!
+//! # Observables
+//!
+//! `DqmcAverageSign`, `DqmcDensitySigned`, `DqmcDoubleOccupancySigned`,
+//! `DqmcEnergySigned`, and `DqmcAcceptance` are always recorded, plus
+//! `DqmcGreenCorrelationSigned` when `green_a`/`green_b` are given. The cached
+//! path adds three diagnostics and never renames an existing column:
+//!
+//! - `DqmcCacheAnchorInterval`: active checkpoint spacing (`anchor_interval`);
+//! - `DqmcCacheAnchorRebuilds`: suffix-checkpoint rebuilds since the previous
+//!   measurement. One sweep refreshes the up and the down checkpoints, so the
+//!   steady value is 2; singular rank-one recoveries add extra rebuilds. The
+//!   counters are reset when the measurement phase starts, so thermalization
+//!   never inflates the first sample;
+//! - `DqmcCacheGreenDrift`: `max |G_cached - G_fresh|` at the most recent
+//!   equal-time Green's function re-factorization, i.e. the accumulated
+//!   Sherman-Morrison rounding error.
+//!
+//! # Sign treatment
+//!
+//! The sampled weight is `|det|`; every physical observable is multiplied by
+//! the sign of `det_up * det_down` and reported with the `DqmcAverageSign`
+//! denominator, as before.
 
-use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
+use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::capabilities::determinant::MatrixError;
+use crate::capabilities::determinant::{DeterminantPath, MatrixError};
 use crate::graph::{CsrGraph, EdgeSpec};
 
 use super::afqmc::AfqmcSampler;
 use super::ctaux::LatticeAuxSampler;
 use super::ctint::CtintLatticeSampler;
-use super::dqmc::DqmcSampler;
+use super::dqmc::{DqmcSampler, DEFAULT_ANCHOR_INTERVAL};
 use super::hubbard::HubbardModel;
+
+/// Adapter-side bookkeeping of the opt-in cached product path.
+///
+/// Present only when the sampler actually runs the cached path, so the
+/// diagnostics are emitted only for the configuration that produces them.
+struct CacheDiagnostics {
+    anchor_interval: usize,
+    /// Checkpoint rebuilds already reported, so each measurement records the
+    /// rebuilds of its own interval instead of a monotonically growing count.
+    anchor_rebuilds: u64,
+}
 
 /// Runnable Hubbard DQMC.
 pub struct DqmcHubbard {
     sampler: DqmcSampler,
     green_probe: Option<(f64, usize, usize)>,
+    cache_diagnostics: Option<CacheDiagnostics>,
 }
 
 impl DqmcHubbard {
     /// Construct from a validated model and a seeded RNG.
+    ///
+    /// The reference product path is used; select the cached path with
+    /// [`DqmcHubbard::with_update_path`] or `update_path = cached`.
     pub fn new(model: HubbardModel, rng: &mut Xoshiro256PlusPlus) -> Result<Self, MatrixError> {
+        Self::with_update_path(
+            model,
+            rng,
+            DeterminantPath::Recompute,
+            DEFAULT_ANCHOR_INTERVAL,
+            false,
+        )
+    }
+
+    /// Construct with an explicit product-cache strategy.
+    ///
+    /// `anchor_interval` is the checkpoint spacing of the cached suffix
+    /// products (at least one) and is ignored by the reference path.
+    /// `stabilize` re-orthogonalizes the products with QR.
+    pub fn with_update_path(
+        model: HubbardModel,
+        rng: &mut Xoshiro256PlusPlus,
+        path: DeterminantPath,
+        anchor_interval: usize,
+        stabilize: bool,
+    ) -> Result<Self, MatrixError> {
+        let sampler = DqmcSampler::with_update_path(model, rng, path, anchor_interval, stabilize)?;
+        let cache_diagnostics = match sampler.update_path() {
+            DeterminantPath::Cached => Some(CacheDiagnostics {
+                anchor_interval: sampler.anchor_interval(),
+                anchor_rebuilds: sampler.counters().anchor_rebuilds,
+            }),
+            DeterminantPath::Recompute => None,
+        };
         Ok(Self {
-            sampler: DqmcSampler::new(model, rng)?,
+            sampler,
             green_probe: None,
+            cache_diagnostics,
         })
     }
 
@@ -55,6 +149,34 @@ impl MonteCarlo for DqmcHubbard {
             ctx.measure("DqmcGreenCorrelationSigned", sign * green);
         }
         ctx.measure("DqmcAcceptance", self.sampler.acceptance());
+        if let Some(diagnostics) = self.cache_diagnostics.as_mut() {
+            let counters = self.sampler.counters();
+            ctx.measure(
+                "DqmcCacheAnchorInterval",
+                diagnostics.anchor_interval as f64,
+            );
+            ctx.measure(
+                "DqmcCacheAnchorRebuilds",
+                counters
+                    .anchor_rebuilds
+                    .saturating_sub(diagnostics.anchor_rebuilds) as f64,
+            );
+            diagnostics.anchor_rebuilds = counters.anchor_rebuilds;
+            ctx.measure("DqmcCacheGreenDrift", counters.last_green_drift);
+        }
+    }
+
+    /// Restart the cached-path diagnostics at the production boundary, so the
+    /// first measured rebuild count covers one measurement sweep instead of the
+    /// whole thermalization phase.
+    fn on_phase_start(&mut self, phase: RunPhase, _ctx: &mut Context<Self::Rng>) {
+        if phase != RunPhase::Measurement {
+            return;
+        }
+        if let Some(diagnostics) = self.cache_diagnostics.as_mut() {
+            self.sampler.reset_counters();
+            diagnostics.anchor_rebuilds = 0;
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -67,18 +189,76 @@ impl FromParams for DqmcHubbard {
         Self::validate_params(params)?;
         let model = hubbard_from_params(params)?;
         let green_probe = green_probe(params, &model)?;
+        let path = dqmc_update_path(params)?;
+        let anchor_interval = dqmc_anchor_interval(params, path)?;
         let stabilize = params.get::<bool>("stabilize").unwrap_or(false);
-        DqmcSampler::with_stabilization(model, rng, stabilize)
-            .map(|sampler| Self {
-                sampler,
-                green_probe,
-            })
-            .map_err(matrix_error)
+        let mut solver = Self::with_update_path(model, rng, path, anchor_interval, stabilize)
+            .map_err(matrix_error)?;
+        solver.green_probe = green_probe;
+        Ok(solver)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
-        hubbard_validate(params)
+        hubbard_validate(params)?;
+        let path = dqmc_update_path(params)?;
+        dqmc_anchor_interval(params, path)?;
+        Ok(())
     }
+}
+
+/// Product-cache path selected by `update_path`, or the reference path when the
+/// parameter is absent.
+fn dqmc_update_path(params: &Params) -> Result<DeterminantPath, CarloError> {
+    let Some(raw) = params.get::<String>("update_path") else {
+        return Ok(DeterminantPath::Recompute);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reference" | "recompute" => Ok(DeterminantPath::Recompute),
+        "cached" => Ok(DeterminantPath::Cached),
+        "" => Err(CarloError::InvalidConfig {
+            field: "update_path".into(),
+            reason: "expected `reference` or `cached`; the parameter is empty".into(),
+        }),
+        other => Err(CarloError::InvalidConfig {
+            field: "update_path".into(),
+            reason: format!("expected `reference` or `cached`, got `{other}`"),
+        }),
+    }
+}
+
+/// Checkpoint spacing of the cached suffix products.
+///
+/// Absent means [`DEFAULT_ANCHOR_INTERVAL`]. Zero, unparsable values, and any
+/// value supplied together with the reference path are rejected: the sampler
+/// would clamp or ignore them, and a silently ignored tuning parameter hides
+/// configuration mistakes.
+fn dqmc_anchor_interval(params: &Params, path: DeterminantPath) -> Result<usize, CarloError> {
+    let Some(raw) = params.get::<String>("anchor_interval") else {
+        return Ok(DEFAULT_ANCHOR_INTERVAL);
+    };
+    let anchor_interval = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| CarloError::InvalidConfig {
+            field: "anchor_interval".into(),
+            reason: format!("expected a positive integer, got `{raw}`"),
+        })?;
+    if anchor_interval == 0 {
+        return Err(CarloError::InvalidConfig {
+            field: "anchor_interval".into(),
+            reason: "must be at least 1".into(),
+        });
+    }
+    if path != DeterminantPath::Cached {
+        return Err(CarloError::InvalidConfig {
+            field: "anchor_interval".into(),
+            reason: format!(
+                "only meaningful with update_path = cached, got update_path = reference \
+                 (drop anchor_interval or set update_path = cached; {anchor_interval} was ignored)"
+            ),
+        });
+    }
+    Ok(anchor_interval)
 }
 
 /// Runnable lattice CT-INT for the Hubbard model.

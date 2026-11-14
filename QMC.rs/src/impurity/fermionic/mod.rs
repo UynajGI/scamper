@@ -4,15 +4,26 @@
 //! model with a finite bath. It shares the Carlo.rs hosting contract with the
 //! spin-boson solvers but has its own model, determinant weights, and
 //! estimators.
+//!
+//! [`hybridization::Hybridization`] is the family-local seam for a bath that
+//! is known only through its non-interacting impurity Green's function — the
+//! form a DMFT self-consistency loop produces. [`ctint_general::CtiGeneral`]
+//! is the CT-INT solver built on that seam; the finite-bath solvers
+//! ([`CtiSiam`], [`CauxSiam`], [`CthybSiam`]) are unchanged and remain the
+//! production paths for an explicit level list.
 
 pub mod ctaux;
 pub mod cthyb;
 pub mod ctint;
+pub mod ctint_general;
+pub mod hybridization;
 pub mod mc;
 pub mod siam;
 
 pub use ctaux::{CauxSampler, CauxSweepReport, CauxVertex};
 pub use cthyb::{CthybSampler, CthybSweepReport, CthybUpdateStats};
-pub use ctint::{CtiSampler, CtiSweepReport};
+pub use ctint::{CtiSampler, CtiSweepReport, CtiUpdateStats};
+pub use ctint_general::CtiGeneral;
+pub use hybridization::{ClosureBath, Hybridization, ANALYTIC_BATH_SLICES};
 pub use mc::{CauxSiam, CthybSiam, CtiSiam};
 pub use siam::{BathLevel, SiamModel};

@@ -115,7 +115,9 @@
 //! * the `mu -> infinity` limit, which reproduces the projective
 //!   nearest-neighbour singlet ensemble;
 //! * the measured-pair orientation statistics and the unmeasured probe
-//!   correlations against an explicit Kraus-operator ED on a four-site chain.
+//!   correlations against an explicit Kraus-operator ED on a four-site chain;
+//! * the post-measurement energy `Tr[W^s e^(-beta H) W^s H] / Z_mu^s` against
+//!   the same Kraus ED, from the measured-slice correlations.
 //!
 //! Not implemented:
 //!
@@ -131,24 +133,15 @@
 //!   outcomes, or of quantities other than `S_j . S_k`;
 //! * a Carlo.rs adapter.
 //!
-//! Known limitation of the energy estimator. [`Self::energy`] uses the standard
-//! relation `<H> = -<n>/beta + J N_b/4`, which follows from
-//! `d ln Z_mu^s / d beta = -(<H>_mu^s)` and therefore holds exactly for the
-//! sampled ensemble. In practice the sampled operator-order distribution of the
-//! *singlet* strings is biased, so `energy()` drifts away from the exact
-//! post-measurement `<H>` as `mu` grows (0 % at `mu = 0`, about 5 % at
-//! `mu = 2`, about 15 % at `mu = 40` for the four-site benchmarks in the test
-//! file), while the state observables (`S^z S^z` at the measurement slice) stay
-//! within 0.5 % of ED. The bias is *pre-existing and not introduced here*: the
-//! committed projective singlet sampler
-//! ([`super::post_measurement::NonDiagonalPostMeasurementHeisenberg`]) returns
-//! the same numbers. It is visible without any ED as a violation of the exact
-//! identity `<H>^0 = -3J/4 + 3 <S_2^z S_3^z>^0` for a single measured
-//! nearest-neighbour bond on the open four-site chain, and by the analytic
-//! `<H>^0 = -3J/4` for the *middle* bond of that chain, where the sampler gives
-//! -1.206 (stable over three seeds and 10^6 sweeps). Triplet outcomes and the
-//! unmeasured limit are unbiased. Treat `energy()` on singlet outcomes as a
-//! diagnostic, not as a validated observable.
+//! # Energy estimator
+//!
+//! [`Self::energy`] estimates the post-measurement energy from the measured
+//! `S^z S^z` correlations of the trace state, using the weak SU(2) symmetry of
+//! `rho_mu^s`: `sum_b J <S_i . S_j> = 3 J sum_b <S_i^z S_j^z>`. The
+//! expansion-order value `-<n>/beta + J N_b/4` is kept as
+//! [`Self::beta_derivative_energy`], which estimates `-d ln Z_mu^s / d beta`
+//! rather than the post-measurement `<H>`; see that method for why the two
+//! differ and for its diagnostic use as a check of the vertex weights.
 
 use rand::{Rng, RngExt};
 
@@ -156,9 +149,9 @@ use crate::lattice::error::LatticeQmcError;
 
 use super::model::SseHeisenbergModel;
 use super::post_measurement::{
-    apply_measurement_string, connection, find, is_nearest_neighbor, toggled, toggles, union,
-    union_measurement_string, BondOutcome, HamiltonianOperator, MeasuredBond, MeasurementSide,
-    Propagation,
+    apply_measurement_string, connection, find, is_nearest_neighbor, toggled, toggles,
+    trace_state_energy, union, union_measurement_string, BondOutcome, HamiltonianOperator,
+    MeasuredBond, MeasurementSide, Propagation,
 };
 
 /// Post-measurement SSE for finite-strength (weak) measurements of
@@ -367,12 +360,45 @@ impl WeakMeasurementHeisenberg {
             .count()
     }
 
-    /// Physical Heisenberg energy `-<n>/beta + J N_b/4`.
+    /// Post-measurement energy `Tr[W^s e^(-beta H) W^s H] / Z_mu^s`, the
+    /// finite-`mu` analogue of Eq. (18) with `A = H`.
     ///
-    /// The Hamiltonian string is expanded only for the single `e^{-beta H}`
-    /// between the two Kraus strings, so this estimator measures `<H>` in the
-    /// post-measurement ensemble `rho_mu^s`, not in the thermal state.
+    /// `W^s` and `H` are SU(2) symmetric, so `rho_mu^s` keeps the weak SU(2)
+    /// symmetry of the thermal state and `<S_j . S_k>_mu^s =
+    /// 3 <S_j^z S_k^z>_mu^s` for every `mu` (Baweja Secs. III A-III B). The
+    /// estimator is therefore
+    ///
+    /// `3 J sum_b <S_i^z S_j^z>_mu^s`,
+    ///
+    /// with every correlator taken from the trace state `|alpha>` between the
+    /// two Kraus strings, where the module documentation places observables at
+    /// every `mu`.
+    ///
+    /// The expansion order of the Hamiltonian string does *not* estimate this
+    /// quantity; see [`Self::beta_derivative_energy`].
     pub fn energy(&self) -> f64 {
+        trace_state_energy(&self.model, &self.spins[0])
+    }
+
+    /// `-d ln Z_mu^s / d beta = -<n>/beta + J N_b/4`, the energy conjugate to
+    /// the inverse temperature of the sampled partition function
+    /// `Z_mu^s = Tr[W^s e^(-beta H) W^s]`.
+    ///
+    /// As in the projective family this is *not* the post-measurement energy
+    /// [`Self::energy`]: the derivative inserts `H` between the two Kraus
+    /// strings, `-d ln Z_mu^s/d beta = Tr[W^s H e^(-beta H) W^s]/Z_mu^s`,
+    /// whereas the post-measurement expectation value keeps the second
+    /// `W^s` next to `H`. The two coincide only at `mu = 0`, where both Kraus
+    /// operators are multiples of the identity, and otherwise differ by an
+    /// `O(1)` amount that grows with `mu` (on the end bond `(0,1)` of the open
+    /// four-site chain at `beta = 2`: `-1.1873` at `mu = 0.5`, `-1.3034` at
+    /// `mu = 2` and `-1.3477` at `mu = 40`, against the exact post-measurement
+    /// energies `-1.1811`, `-1.2403` and `-1.1781`).
+    ///
+    /// The estimator is exact for its own quantity, so it is a sharp check of
+    /// the finite-`mu` vertex weights of Eqs. (31)-(32) against a finite
+    /// difference of the exact partition function from ED.
+    pub fn beta_derivative_energy(&self) -> f64 {
         -(self.order() as f64) / self.model.beta() + self.model.energy_shift()
     }
 

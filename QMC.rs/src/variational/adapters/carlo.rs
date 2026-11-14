@@ -20,7 +20,7 @@
 
 use carlo_rs::{Context, MonteCarlo, RngPhase, RunPhase};
 
-use super::super::kernel::VmcKernel;
+use super::super::kernel::{GfmcKernel, VmcKernel};
 use super::super::wavefunction::{Positions, WaveFunctionParams};
 
 /// Carlo.rs-visible name of the variational Metropolis kernel.
@@ -59,5 +59,37 @@ fn rng_phase(phase: RunPhase) -> RngPhase {
         RunPhase::Thermalization => RngPhase::Thermalization,
         RunPhase::Measurement => RngPhase::Measurement,
         RunPhase::Finished => RngPhase::Finished,
+    }
+}
+
+impl<W: WaveFunctionParams<Config = Positions>> MonteCarlo for GfmcKernel<W> {
+    type Rng = rand_xoshiro::Xoshiro256PlusPlus;
+
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.inner_mut()
+            .step(&mut ctx.rng)
+            .unwrap_or_else(|error| panic!("GFMC projection step failed: {error}"));
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        let stats = *self.stats();
+        ctx.measure("GfmcMixedEnergy", stats.mixed_energy());
+        if stats.n_pure_samples > 0 {
+            ctx.measure("GfmcPureEnergy", stats.pure_energy());
+        }
+        ctx.measure("GfmcPopulation", self.population() as f64);
+        let acceptance = if stats.attempted_moves == 0 {
+            0.0
+        } else {
+            stats.accepted_moves as f64 / stats.attempted_moves as f64
+        };
+        ctx.measure("GfmcAcceptance", acceptance);
+        ctx.measure("GfmcNodeRejections", self.inner().node_rejections() as f64);
+        ctx.measure("GfmcBirths", stats.total_births as f64);
+        ctx.measure("GfmcDeaths", stats.total_deaths as f64);
+    }
+
+    fn name(&self) -> &'static str {
+        super::super::kernel::GFMC_NAME
     }
 }

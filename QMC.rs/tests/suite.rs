@@ -49,6 +49,8 @@ mod lattice_sse;
 mod lattice_sse_heisenberg;
 #[path = "lattice/tfim_ct.rs"]
 mod lattice_tfim_ct;
+#[path = "lattice/worm.rs"]
+mod lattice_worm;
 #[path = "lattice/lattice_zscore.rs"]
 mod lattice_zscore;
 
@@ -119,6 +121,8 @@ mod variational_dmc;
 mod variational_excited;
 #[path = "variational/fixed_node.rs"]
 mod variational_fixed_node;
+#[path = "variational/gfmc.rs"]
+mod variational_gfmc;
 #[path = "variational/machine_precision.rs"]
 mod variational_machine_precision;
 #[path = "variational/optimizer.rs"]

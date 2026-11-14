@@ -38,9 +38,11 @@
 > 量子态（SR 训练，4 格点 TFIM 变分能量与 ED 差 ~1e-5）与 t-VMC 实时演化
 > （2 格点淬火与精确时间演化差 <0.05）；新增 F3 的约束路径 AFQMC，
 > 半满 2/4 格点 Hubbard 基态能量与 ED 差 <0.02；新增 Heisenberg SSE
-> 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。
-> 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。
-> 全部 QMC 测试（166 单元 + 201 集成 + 架构/特征化/observable 套件）通过。
+> 的对角测量 post-measurement 条件化，4 格点 ED 对照通过。随后加入非对角
+> 总自旋测量的 post-measurement SSE（Baweja 2025 的 sign-free NN 单态类，
+> 4/6 格点 ED 对照，平均符号恒为 +1；NNN 三重态与一般结果仍缺）。
+> 新增 F5 的图展开种子（Holstein tadpole + sunset，声子 Fock ED 验证）。新增 F1 的 TFIM 键展开 worm（固定尾、闭扇区归一化 Green 函数，8×2/4×4 空间-时间精确枚举）与 F4 的 `GfmcKernel` 调度器入口（复用已验证的分支/种群/forward-walking 内核，精确本征态下混合/纯估计量均为 E0）。
+> 全部 QMC 测试（167 单元 + 207 集成 + 架构/特征化/observable 套件）通过。
 
 ## 1. 摘要与决策
 
@@ -88,9 +90,9 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 
 | Family | Solver | 状态 |
 |---|---|---|
-| lattice | 连续时间 directed loop（自旋）；连续时间 TFIM worldline；Trotterized TFIM PIMC（Wolff）；TFIM SSE（对角 + 簇）；Heisenberg SSE（确定性 loop）；canonical Bose–Hubbard 路径积分（精确核）；Gutzwiller 投影 VMC（半满 Hubbard） | 已实现 |
+| lattice | 连续时间 directed loop（自旋）；连续时间 TFIM worldline；Trotterized TFIM PIMC（Wolff）；TFIM 键展开 worm（Green 函数）；TFIM SSE（对角 + 簇）；Heisenberg SSE（确定性 loop）；canonical Bose–Hubbard 精确核；Gutzwiller 投影 VMC（半满 Hubbard） | 已实现 |
 | impurity | wormhole（自旋-玻色）、cluster（纵向自旋-玻色）、occupation（cavity QED）、CT-INT（SIAM）、CT-AUX（SIAM）、CT-HYB（SIAM） | 已实现 |
-| variational | VMC、DMC（nodeless + fixed-node；含分支/种群 = GFMC 核心）、PIGS | 已实现 |
+| variational | VMC、DMC（nodeless + fixed-node）、GFMC（同一分支/种群内核的调度器入口）、PIGS | 已实现 |
 | fermion | Hubbard DQMC（HS 场、Green 函数比值更新）；Hubbard CT-INT；Hubbard CT-AUX | 已实现 |
 | steady | 驱动/耗散两能级系统的量子轨迹稳态 Monte Carlo | 已实现 |
 
@@ -98,13 +100,13 @@ QMC.rs 当前已落地五个 family：lattice、impurity、variational、fermion
 
 | 编号 | Family | 代表方法 | 语料依据 | 状态 | 落位方式 |
 |---|---|---|---|---|---|
-| F1 | 晶格 worldline / path-integral | 连续时间 directed loop、连续时间 TFIM worldline、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + CT TFIM worldline + PIMC/Wolff + TFIM/Heisenberg SSE + canonical Bose–Hubbard 精确核路径积分） | 扩展现有 `lattice` family；worm、lattice boson worldline 与大体系核待补 |
+| F1 | 晶格 worldline / path-integral | 连续时间 directed loop、连续时间 TFIM worldline、loop、worm、SSE（离散）、晶格玻色子、PIMC | Evertz 2003；Alet–Wessel–Troyer 2005；Avella–Melko 2013；Sandvik 2019；Prokof'ev 1998/2001；Motoyama 2021；Barker 1979 | 部分实现（directed loop + CT TFIM worldline + PIMC/Wolff + TFIM 键展开 worm + TFIM/Heisenberg SSE + canonical Bose–Hubbard 精确核路径积分（含 V），2×2 方格验证） | 扩展现有 `lattice` family；lattice boson worldline 与大体系核待补。多能级局域空间的 directed-loop 起点平衡尚需独立 worm 形式；连续时间玻色子尝试已验证失败并撤回 |
 | F2 | 量子杂质 | 自旋-玻色 wormhole/cluster/occupation；CT-HYB/IncHworm；CT-INT/CT-AUX impurity；多杂质/推迟相互作用 | Gull 2011；Weber 2022；Otsuki 2013；Winter 2009；Strand 2024；Langheld 2025 | 部分实现（bosonic 三 solver + CT-INT/CT-AUX SIAM + Green 函数 + ED 验证的 CT-HYB + 无限 U 约束段） | bosonic 子族已完成；fermionic 子族已有 CT-INT/CT-AUX、Green 函数、ED 验证的 CT-HYB 与无限 U 约束段；CT-HYB Green 函数与 IncHworm 待补 |
 | F3 | 行列式 / 辅助场（费米晶格） | DQMC、CT-INT、CT-AUX、AFQMC（phaseless）、Hirsch–Fye、determinant-free FFT 变体 | Gubernatis–Kawashima–Werner 2016；Becca–Sorella 2017；Gull 2011；Iazzi–Troyer 2015；Cai 2025；Kong 2025；Weber 2025；Kent 2020 | 共享行列式 + Hirsch–Fye/DQMC + CT-INT/CT-AUX + 约束路径 AFQMC（Carlo adapter、2/4/6 格点半满 ED）已落地；determinant-free FFT 未实现 | `fermion/` family + `capabilities/determinant`；Hirsch–Fye 即现有 DQMC 的离散 HS 场实现 |
-| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；DMC 内核含分支/种群控制与 forward-walking，即 GFMC 核心；PIGS + 端部 reptation；RBM NQS + SR + t-VMC（Carlo adapter）；晶格 Gutzwiller VMC；对称投影第一激发态 DMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
+| F4 | 投影 / 基态 / 变分 | VMC、DMC、fixed-node DMC、GFMC、reptation、PIGS、NQS、t-VMC | Foulkes 2001；Umrigar 1993；Carleo 2010；Carleo–Troyer 2017；Carleo 2016；Casiano-Diaz 2023；Baroni–Moroni 1998 | 部分实现（VMC/DMC + fixed-node；`GfmcKernel` 将同一分支/种群控制与 forward-walking 内核暴露为调度器一等入口；PIGS + 端部 reptation；RBM NQS + SR + t-VMC（Carlo adapter）；晶格 Gutzwiller VMC；对称投影第一激发态 DMC） | 扩展现有 `variational` family（`research/vmc/DESIGN.md` 权威）；激发态待补 |
 | A | 后处理 | MaxEnt 解析延拓（Newton/χ² 选 α） | Gubernatis 2016 §12/附录 O | 部分实现 | `analysis/` |
 | F5 | 图展开 / 微扰展开 | DiagMC、CDet、CT-INT electron-phonon、quantum quasi-MC 微扰展开 | Gull 2011 §II；Maček 2020；Strand 2024（IncHworm 属 F2） | 部分实现（tadpole + sunset、SCBA rainbow、频率空间 rainbow DiagMC；quantum quasi-MC Halton 路径积分） | `diagrammatic/` family 已建立；crossed 图/CDet 待补 |
-| F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态；Heisenberg SSE 对角测量的 post-measurement 条件化） | 新 family `steady/`；Keldysh CT-QMC 与非对角 post-measurement 待补 |
+| F6 | 非平衡 / 稳态 | Keldysh 实时 QMC、steady-state QMC、post-measurement QMC、t-VMC（与 F4 重叠） | Erpenbeck–Gull–Cohen 2023；Baweja 2025；Carleo 2016 | 部分实现（两能级量子轨迹稳态；Heisenberg SSE 对角测量的 post-measurement 条件化；非对角总自旋测量的 NN 单态 sign-free 类 `NonDiagonalPostMeasurementHeisenberg`） | 新 family `steady/`；Keldysh CT-QMC 与 NNN 三重态/一般结果 post-measurement 待补 |
 | C | 横切能力 | 费米子行列式线性代数、虚时间/围道网格、符号记账、improved estimators、统计与误差分析、图拓扑、bath 离散化 | 跨多篇 | 零散存在 | 规则二抽取到 `capabilities/`，或留在首个消费者内部 |
 
 ### 2.3 三种落位方式
@@ -653,10 +655,10 @@ P5 最后
 | 阶段 | Family / 能力 | 代表方法 | 依赖 | 复用点 |
 |---|---|---|---|---|
 | E1 | F1 扩展：离散 SSE + loop improved estimators | SSE、loop 改进估计器 | P2 观测计划 | TFIM SSE 与 Heisenberg 确定性 loop 均已落地（有限 M 算子串、2/4 格点 ED 验证）；Heisenberg 的 loop-improved off-diagonal 键相关已落地并对照 ED；其他 improved estimators 待补 |
-| E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff 与 canonical Bose–Hubbard 精确核路径积分已落地；worldline/worm 待补 |
+| E2 | F1 扩展：晶格玻色子 + worm | Bose–Hubbard worldline、worm、DSQSS | E1 或 P3 | 复用 `graph`、算子目录；新增 boson local space 与 worm 更新。TFIM 的 PIMC/Wolff、键展开 worm 与 canonical Bose–Hubbard 精确核路径积分已落地；boson worldline/worm 待补 |
 | E3 | F3 新 family：行列式能力 + DQMC + AFQMC | DQMC（HS 场、Green 函数比值、符号测量）、约束路径 AFQMC | 无（但建议在 E1/E2 之后） | `fermion/` 已建立；共享行列式、等时 Green 函数比值更新与 2/4 格点半填充 ED 验证已完成；约束路径 AFQMC 与半满 2/4/6 格点 ED 对齐。下一步：掺杂/更大晶格、impurity Green 函数 |
 | E4 | F3 扩展：CT-INT / CT-AUX / CT-HYB | 相互作用展开、辅助场展开、杂化展开、IncHworm | E3 | CT-INT 与 CT-AUX 的 SIAM 版本、晶格 CT-INT 与晶格 CT-AUX 均已落地；CT-HYB 已落地并与单浴/双浴 ED 对齐；IncHworm 待补 |
-| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移、真正的端部 regrowth reptation）；NQS 基态（RBM + SR）与 t-VMC 实时演化已落地 |
+| E5 | F4 扩展：fixed-node DMC / GFMC / reptation / PIGS / NQS / t-VMC | 固定节点、无偏投影、reptation、路径积分基态、神经量子态 | P3 与 `WaveFunction` 签名扩展 | 沿 `research/vmc/DESIGN.md` 的 L3-L5；fixed-node 已落地（sign + 节点拒绝，两费米子谐振阱验证）；`DmcKernel` 已含分支/种群控制与 forward-walking（GFMC 核心）；PIGS 已落地（中心 bead 投影、离散路径方差对照、半路径集体平移、真正的端部 regrowth reptation）；NQS 基态（RBM + SR）与 t-VMC 实时演化已落地；`GfmcKernel` 已把 GFMC 暴露为 Carlo.rs 任务 |
 | E6 | F5/F6 新 family：DiagMC、稳态/实时 QMC | DiagMC、CDet、quantum quasi-MC、steady-state QMC | E3（行列式/图展开基础） | 各自新建顶层模块；只依赖共享叶子 |
 | E7 | 横切能力：sign-problem 机器 | Majorana、fermion bag、phaseless、PT-symmetric 基 | E3/E4 | 规则二满足后抽到 `capabilities/`；否则留在首个消费者 |
 
@@ -695,8 +697,13 @@ F1–F6/层级，标注状态、伪代码可用性、验证锚点与优先级；
 MaxEnt/Bryan）见
 [2026-10-30-qmc-textbook-coverage.md](2026-10-30-qmc-textbook-coverage.md)。
 
-### 9.11 目标完成度审计（2026-10-30）
+### 9.11 目标完成度审计（2026-10-30 快照）
 
+> 快照说明：本节保留 2026-10-30 的审计时点。2026-10-31 起的 live 状态以
+> [教材覆盖矩阵的 work-package ledger](2026-10-30-qmc-textbook-coverage.md)
+> 为准；FFT、CT-HYB Green、TFIM worm、GFMC、弱测量、F6-W7 等已完成项
+> 已在该表收口，本节个别行可能落后于代码。
+>
 > 结论：目标**尚未完成**。F1–F4 的主要算法已落地并有 ED/解析验证；
 > F5 仅有图展开种子与 quantum quasi-MC；F2/F3/F6 仍有明确缺口。
 > 本节把原始目标的每个显式条目映射到代码与测试证据，避免用“测试全绿”
@@ -706,9 +713,10 @@ MaxEnt/Bryan）见
 |---|---|---|---|
 | F1 directed loop | `src/lattice/updates.rs` | `tests/lattice/lattice_continuous.rs`、`lattice_ed.rs` | done |
 | F1 SSE（TFIM/Heisenberg） | `src/lattice/sse/`、`sse_heisenberg/` | `tests/lattice/sse.rs`、`sse_heisenberg.rs`（2/4 格点 ED） | done |
-| F1 loop / worm | directed loop 为闭合 loop；Heisenberg loop-improved off-diagonal 估计器已落地；无独立 worm | 覆盖矩阵 §5.2.6；2/4 格点 ED | partial（worm 缺） |
-| F1 晶格玻色子 / PIMC | `src/lattice/boson/` canonical 精确核；`pimc/` | `tests/lattice/boson_pimc.rs`、`pimc.rs` | partial（worldline/worm 缺；连续时间尝试已撤回） |
-| F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/{sampler,post_measurement}.rs` | Gutzwiller 2/4 格点 ED；Heisenberg `S^z` 关联/结构因子/比热/磁化率 4 格点 ED；post-measurement 4 格点 ED | done（对角测量） |
+| F1 loop / worm | directed loop 为闭合 loop；Heisenberg loop-improved off-diagonal 估计器已落地；TFIM 键展开 worm 已落地 | 覆盖矩阵 §5.2.6；2/4 格点 ED；`tests/lattice/worm.rs` 空间-时间精确枚举 | done（TFIM；Heisenberg 独立 worm 待补） |
+| F1 晶格玻色子 / PIMC | `src/lattice/boson/` canonical 精确核（含 V）；`pimc/` | `tests/lattice/boson_pimc.rs`（2/4 格点链、2×2 方格、V≠0）、`pimc.rs` | partial（worldline/worm 缺；连续时间尝试已撤回） |
+| F1 worm | `src/lattice/worm/`（TFIM 键展开） | `tests/lattice/worm.rs`（8×2/4×4 空间-时间精确枚举、adapter） | done（TFIM worldline；Heisenberg 独立 worm 待补） |
+| F1 其他 | `lattice/gutzwiller/`、`sse_heisenberg/{sampler,post_measurement}.rs` | Gutzwiller 2/4 格点 ED；Heisenberg `S^z` 关联/结构因子/比热/磁化率 4 格点 ED；post-measurement 4 格点 ED（对角）；非对角 NN 单态 4/6 格点 ED | done（对角测量；非对角仅 NN 单态） |
 | F2 自旋-玻色三 solver | `src/impurity/spin_boson/` | `tests/impurity/` 簇/占据/wormhole | done |
 | F2 CT-INT / CT-AUX | `src/impurity/fermionic/{ctint,ctaux}.rs` | ED 密度/双占据/Green | done |
 | F2 CT-HYB | `src/impurity/fermionic/cthyb.rs` | 单/双浴 ED、无限 U、同种子 | done（密度/双占据；Green 缺，阻塞见 §9.9） |
@@ -717,7 +725,7 @@ MaxEnt/Bryan）见
 | F3 晶格 CT-INT / CT-AUX | `src/fermion/{ctint,ctaux}.rs` | `tests/fermion/` 2/4 格点 ED | done |
 | F3 AFQMC | `src/fermion/afqmc.rs` + `AfqmcHubbard` | 2/4/6 格点半满 ED；U=0 精确 | done（mixed double 有 trial bias） |
 | F3 determinant-free FFT | — | 文献在 `docs/ref/Kong...`，未实现 | missing |
-| F4 VMC/DMC/fixed-node/GFMC/PIGS/reptation | `src/variational/` | `tests/variational/`（解析/ED/方差） | done/partial（GFMC 为核心，完整 GFMC 待补） |
+| F4 VMC/DMC/fixed-node/GFMC/PIGS/reptation | `src/variational/` | `tests/variational/`（解析/ED/方差；`gfmc.rs` 调度器路径） | done |
 | F4 NQS / t-VMC | `src/lattice/nqs/`（RBM、SR、复 RBM、adapter） | 2/4 格点 ED；2 格点淬火；轨迹平均 | done（更大体系/更高阶积分待补） |
 | F4 Gutzwiller / correlated sampling | `lattice/gutzwiller/`、`variational/estimators/correlated.rs` | 2/4 格点半满 ED；谐振子方差比 | done |
 | F4 激发态 | `variational/wavefunction/odd.rs`（`OddHarmonicTrap`） | 固定节点 DMC，谐振子 `5ω/2` | partial（对称投影第一激发态） |
@@ -725,7 +733,7 @@ MaxEnt/Bryan）见
 | F5 quantum quasi-MC | `src/diagrammatic/quasi_mc.rs` | 解析 Gaussian、2-bead 稠密网格、伪随机对照 | done |
 | F5 全阶 DiagMC / CDet | `diagrammatic/holstein.rs::rainbow_diagmc_self_energy` | 声子 Fock ED，g=0.1，误差 <0.02 | partial（rainbow 频率空间；g=0.3 的 g⁴ 余项为实部主导，简单 nested/crossed 候选均为纯虚，完整 crossed 图集待推导；CDet 缺） |
 | F6 稳态 QMC | `src/steady/`（两能级量子轨迹） | Lindblad/Bloch 稳态 | done（两能级） |
-| F6 post-measurement | `sse_heisenberg/post_measurement.rs` | 4 格点 Heisenberg ED（对角测量） | partial（非对角缺） |
+| F6 post-measurement | `sse_heisenberg/post_measurement.rs` | 4 格点 Heisenberg ED（对角测量）；4/6 格点 ED（非对角 NN 单态，`average_sign() = +1`） | partial（NN 单态 sign-free 类已落地；NNN 三重态与一般结果缺） |
 | F6 Keldysh | — | — | missing |
 
 **验证证据（本审计时点）**：166 单元 + 193 集成（7 ignored）+ 4 架构 +
@@ -733,9 +741,10 @@ MaxEnt/Bryan）见
 1 doctest 全绿；`cargo fmt --check`、`cargo clippy --all-targets` 干净；
 分支 `feat/qmc-federated-families`，未 push。
 
-**未完成项优先级**（下一轮）：F5 全阶 DiagMC / CDet；F2 IncHworm 与
-CT-HYB Green；F1 worm 与玻色子 worldline；F3 determinant-free FFT；
-F6 Keldysh 与非对角 post-measurement。目标在这些项补齐前不应标记完成。
+**未完成项优先级（下一轮）**：以 coverage ledger 的 `no/partial` 行为准；
+当前主要包括 F1-W2 Heisenberg worm、F2-W1 IncHworm、F2-W2 DMFT、
+F5-W2 CDet、F6-W1 Keldysh、F6-W5 一般非对角测量。目标在这些项补齐前
+不应标记完成。
 
 ## 10. 非目标
 

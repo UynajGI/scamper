@@ -703,10 +703,9 @@ fn run_non_diagonal(
 /// (Baweja Eqs. (8), (9), (18)).
 ///
 /// Returns `(<S_a . S_b>^1, <S_a^z S_b^z>^1, Tr P^1 e^{-beta H} P^1, <H>^1)`.
-/// `<H>^1` is the second independent anchor of the operator-string weights:
-/// the sampled expansion order obeys `<H> = -<n>/beta + J N_b/4`, so comparing
-/// it with `<H>^1` tests the weight of the whole string, not only the
-/// distribution of the trace state.
+/// `<H>^1 = Tr[P^1 e^{-beta H} P^1 H] / Tr[P^1 e^{-beta H} P^1]` is the
+/// post-measurement energy of Eq. (18) with `A = H`, the quantity that
+/// [`NonDiagonalPostMeasurementHeisenberg::energy`] estimates (F6-W7).
 fn exact_projected_triplet(
     model: &SseHeisenbergModel,
     bonds: &[(usize, usize)],
@@ -1598,20 +1597,20 @@ fn weak_measurement_finite_strength_singlet_matches_kraus_ed() {
             "mu {mu}: <Sz0 Sz1> {} vs Kraus ED {expected_measured_z}",
             run.z_measured
         );
-        // The `-<n>/beta + J N_b/4` energy estimator is *not* asserted for
-        // singlet outcomes: it carries a systematic bias that is already
-        // present in the committed projective singleton class and that grows
-        // with `mu` (thermal `mu = 0` is unbiased, `mu = 40` reads -1.35
-        // against the exact -1.18). The exact ensemble obeys the analytic
-        // identity `<H> = -3J/4 + 3 <Sz2 Sz3>` for a single measured
-        // nearest-neighbour bond on the open four-site chain, and the sampled
-        // correlations satisfy it while the sampled operator order does not,
-        // so the bias lives in the operator-string order distribution rather
-        // than in the state distribution. The test
-        // `weak_measurement_energy_identity_is_exact_for_the_kraus_ensemble`
-        // pins the exact side; the sampled value is printed here as a
-        // diagnostic until the order distribution of the shared singlet string
-        // is fixed.
+        // F6-W7: `energy()` is the post-measurement expectation value of
+        // Eq. (18) with `A = H`, estimated from the measurement-slice
+        // correlations via `3 J sum_b <S_i^z S_j^z>_mu^s` (weak SU(2)
+        // symmetry), so it is now asserted against the Kraus ED. The
+        // expansion-order value `-<n>/beta + J N_b/4` measures
+        // `-d ln Z_mu^s / d beta` instead and is *not* this observable; see
+        // `singlet_post_measurement_energy_is_the_exact_post_measurement_value`
+        // for the projective case and `Self::beta_derivative_energy` for the
+        // derivation.
+        assert!(
+            (run.energy - expected_energy).abs() < 0.03,
+            "mu {mu}: <H>_mu^0 {} vs Kraus ED {expected_energy}",
+            run.energy
+        );
         assert!(
             (run.parallel_fraction - expected_parallel).abs() < 0.02,
             "mu {mu}: parallel fraction {} vs Kraus ED {expected_parallel}",
@@ -1794,7 +1793,7 @@ fn weak_measurement_rejects_invalid_input() {
 #[test]
 fn weak_measurement_energy_identity_is_exact_for_the_kraus_ensemble() {
     // Independent analytic anchor for the Kraus ensemble `rho_mu^s`, and the
-    // reference side of the `energy()` bias documented in
+    // exact reference side of the `energy()` assertion in
     // `weak_measurement_finite_strength_singlet_matches_kraus_ed`.
     //
     // With `P = P^0_(01)` on an open four-site chain,
@@ -1831,4 +1830,387 @@ fn weak_measurement_energy_identity_is_exact_for_the_kraus_ensemble() {
         (energy + 0.75).abs() < 1e-5,
         "mu = 40: the middle-bond singlet ensemble must have <H> = -3J/4, got {energy}"
     );
+}
+
+// ── F6-W7: post-measurement energy estimator ─────────────────────────────
+
+/// Exact post-measurement `<H>^s` of Eq. (18) with `A = H`, and the
+/// finite-difference `-d ln Z^s / d beta` of the same partition function, for
+/// singlet projectors on `bonds` of `graph`.
+///
+/// `<H>^s = Tr[P^s e^(-beta H) P^s H] / Z^s` is the post-measurement energy
+/// that `NonDiagonalPostMeasurementHeisenberg::energy` must reproduce. The
+/// second number is what the expansion-order identity `-<n>/beta + J N_b/4`
+/// reproduces instead: the derivative of
+/// `Z^s = Tr[P^s e^(-beta H) P^s]` inserts `H` between the two projectors,
+/// whereas `<H>^s` keeps the right projector next to `H`:
+///
+/// ```text
+/// -d ln Z^s/d beta = Tr[P^s H e^(-beta H)] / Z^s
+/// <H>^s            = Tr[P^s H P^s e^(-beta H)] / Z^s
+/// ```
+///
+/// The two agree at `beta = 0` and whenever `P^s` commutes with `H` on the
+/// contributing subspace, and differ by an `O(1)` amount otherwise.
+fn exact_projected_energies(
+    graph: &CsrGraph,
+    coupling: f64,
+    beta: f64,
+    bonds: &[(usize, usize)],
+) -> (f64, f64) {
+    let sites = graph.site_count();
+    let dimension = 1 << sites;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        for edge in graph.edges() {
+            let source = spin_of(basis, edge.source) as f64 * 0.5;
+            let target = spin_of(basis, edge.target) as f64 * 0.5;
+            hamiltonian[(basis, basis)] += coupling * source * target;
+            if source != target {
+                let flipped = basis ^ (1 << edge.source) ^ (1 << edge.target);
+                hamiltonian[(flipped, basis)] += coupling * 0.5;
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian.clone());
+    let mut projector = DMatrix::<f64>::identity(dimension, dimension);
+    for &(source, target) in bonds {
+        let mut singlet = DMatrix::<f64>::identity(dimension, dimension) * 0.25;
+        singlet -= spin_dot(sites, source, target);
+        projector *= singlet;
+    }
+    // `P e^{-beta H} P = L L^T` with `L = P V exp(-beta E / 2)`.
+    let density = |beta: f64| {
+        let mut root = &projector * eigen.eigenvectors.clone();
+        for column in 0..dimension {
+            let factor = (-beta * eigen.eigenvalues[column] / 2.0).exp();
+            for row in 0..dimension {
+                root[(row, column)] *= factor;
+            }
+        }
+        &root * root.transpose()
+    };
+    let weighted = density(beta);
+    let weight = weighted.trace();
+    let energy = (&weighted * &hamiltonian).trace() / weight;
+    let step = 1e-4;
+    let log_plus = (density(beta + step).trace() / weight).ln();
+    let log_minus = (density(beta - step).trace() / weight).ln();
+    let derivative = -(log_plus - log_minus) / (2.0 * step);
+    (energy, derivative)
+}
+
+/// Exact post-measurement `<S_a^z S_b^z>^s` of the same ensemble.
+fn exact_projected_correlation(
+    graph: &CsrGraph,
+    coupling: f64,
+    beta: f64,
+    bonds: &[(usize, usize)],
+    site_a: usize,
+    site_b: usize,
+) -> f64 {
+    let model = SseHeisenbergModel::new(graph.clone(), coupling, beta, 32).expect("model");
+    exact_projected(&model, bonds, site_a, site_b).1
+}
+
+/// Averages of one post-measurement run, block-resolved.
+#[derive(Debug)]
+struct ProjectiveRun {
+    /// Post-measurement energy `Tr[P^s e^(-beta H) P^s H] / Z^s`.
+    energy: f64,
+    /// Block means of [`Self::energy`] (equal-length imaginary-time blocks).
+    energy_blocks: Vec<f64>,
+    /// `-d ln Z^s/d beta = -<n>/beta + J N_b/4`.
+    beta_derivative: f64,
+    /// `<n>`, the mean Hamiltonian expansion order.
+    order: f64,
+    /// `S_a^z S_b^z` at the measurement slice for the probe pair.
+    probe_correlation: f64,
+    /// Mean sign of the sampled configurations (exactly `+1` for both
+    /// sign-free classes).
+    sign: f64,
+    loop_acceptance: f64,
+    flip_rate: f64,
+}
+
+/// Run [`NonDiagonalPostMeasurementHeisenberg`] once, block-averaging every
+/// estimator over the same sweeps.
+fn run_projective(
+    model: SseHeisenbergModel,
+    bonds: Vec<((usize, usize), BondOutcome)>,
+    probe: (usize, usize),
+    seed: u64,
+    burn_in: usize,
+    samples: usize,
+    blocks: usize,
+) -> ProjectiveRun {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler =
+        NonDiagonalPostMeasurementHeisenberg::new(model, bonds, &mut rng).expect("sampler");
+    for _ in 0..burn_in {
+        sampler.sweep(&mut rng);
+    }
+    assert!(blocks > 0 && samples.is_multiple_of(blocks));
+    let block_length = samples / blocks;
+    let mut energy = 0.0;
+    let mut beta_derivative = 0.0;
+    let mut order = 0.0;
+    let mut probe_correlation = 0.0;
+    let mut energy_blocks = Vec::with_capacity(blocks);
+    for _block in 0..blocks {
+        let mut block_energy = 0.0;
+        for _ in 0..block_length {
+            sampler.sweep(&mut rng);
+            block_energy += sampler.energy();
+            beta_derivative += sampler.beta_derivative_energy();
+            order += sampler.order() as f64;
+            probe_correlation += sampler.measurement_slice_correlation(probe.0, probe.1);
+        }
+        block_energy /= block_length as f64;
+        energy += block_energy;
+        energy_blocks.push(block_energy);
+    }
+    let scale = samples as f64;
+    ProjectiveRun {
+        energy: energy / blocks as f64,
+        energy_blocks,
+        beta_derivative: beta_derivative / scale,
+        order: order / scale,
+        probe_correlation: probe_correlation / scale,
+        sign: sampler.average_sign(),
+        loop_acceptance: sampler.loop_acceptance(),
+        flip_rate: sampler.loop_flip_rate(),
+    }
+}
+
+#[test]
+fn singlet_post_measurement_energy_is_the_exact_post_measurement_value() {
+    // F6-W7. A singlet outcome on the *middle* bond of the open four-site chain
+    // annihilates every other bond operator,
+    //
+    //   P^0_(12) (S_1 . S_2) P^0_(12) = -3/4 P^0_(12),
+    //   P^0_(12) (S_0 . S_1) P^0_(12) = 0  (because P S_1 P = 0),
+    //   P^0_(12) (S_2 . S_3) P^0_(12) = 0,
+    //
+    // so `P^0 H P^0 = -3J/4 P^0` and the post-measurement energy of Eq. (18)
+    // with `A = H` is exactly `<H>^0 = -3J/4 = -0.75` for every beta. The
+    // exact ED values below are -0.750000 at both betas.
+    //
+    // The expansion-order identity `-<n>/beta + J N_b/4` does *not* give this
+    // number, and it is not supposed to: it is the beta derivative of
+    // `Z^0 = Tr[P^0 e^(-beta H) P^0]`, which differs from `<H>^0` by the
+    // position of the right projector relative to the energy insertion. Its
+    // exact values are -1.207770 (beta = 2) and -1.437689 (beta = 4), and the
+    // sampled values reproduce them to 4e-3, which is the operator-string
+    // weight check that this test also pins down. Using it as the energy is
+    // the F6-W7 bug: it reads -1.204 instead of -0.75 at beta = 2, i.e. 60 %
+    // too low, stably over every seed and every block.
+    //
+    // Tolerances: the eight block means of `energy()` (10_000 sweeps each)
+    // scatter by about 0.01 around -0.75, so the 0.01 window on the run
+    // average is a three-sigma window for the 80_000-sample runs below and the
+    // 0.035 window on a single block is more than three sigma. The sampled
+    // `-d ln Z^0/d beta` is compared with the exact ED finite difference in a
+    // 0.02 window (sampled scatter 8e-3). The seeds are fixed, so the test is
+    // deterministic; three seeds per beta cover the stochastic error.
+    for (beta, seeds, exact_derivative) in [
+        (2.0_f64, [211_u64, 213, 217], -1.207_770),
+        (4.0, [223, 227, 229], -1.437_689),
+    ] {
+        let graph = CsrGraph::chain(4, false).expect("chain");
+        let model = SseHeisenbergModel::new(graph.clone(), 1.0, beta, 128).expect("model");
+        let bonds = vec![((1, 2), BondOutcome::Singlet)];
+        let (exact_energy, ed_derivative) = exact_projected_energies(&graph, 1.0, beta, &[(1, 2)]);
+        assert!(
+            (exact_energy + 0.75).abs() < 1e-9,
+            "ED must give <H>^0 = -3J/4, got {exact_energy}"
+        );
+        assert!(
+            (ed_derivative - exact_derivative).abs() < 1e-5,
+            "ED beta-derivative {ed_derivative} does not match {exact_derivative}"
+        );
+        let mut energies = Vec::new();
+        for seed in seeds {
+            let run = run_projective(model.clone(), bonds.clone(), (0, 3), seed, 2_000, 80_000, 8);
+            let worst_block = run
+                .energy_blocks
+                .iter()
+                .map(|block| (block - exact_energy).abs())
+                .fold(0.0_f64, f64::max);
+            println!(
+                "middle singlet, beta {beta}, seed {seed}: <H>^0 = {:.5} (ED {exact_energy:.5}), \
+                 block means {:?}, order energy {:.5} (ED beta-derivative {ed_derivative:.5}), \
+                 <n> {:.4}, sign {}, loop acceptance {:.4}, flip rate {:.4}",
+                run.energy,
+                run.energy_blocks
+                    .iter()
+                    .map(|value| (value * 1000.0).round() / 1000.0)
+                    .collect::<Vec<_>>(),
+                run.beta_derivative,
+                run.order,
+                run.sign,
+                run.loop_acceptance,
+                run.flip_rate
+            );
+            assert!(
+                (run.energy - exact_energy).abs() < 0.01,
+                "beta {beta}, seed {seed}: post-measurement <H>^0 {} vs exact {exact_energy}",
+                run.energy
+            );
+            assert!(
+                worst_block < 0.035,
+                "beta {beta}, seed {seed}: block means {:?} of <H>^0 must sit near \
+                 {exact_energy}",
+                run.energy_blocks
+            );
+            // The expansion-order value is a different observable, and the gap
+            // is large: no reweighting of the order distribution could turn it
+            // into the post-measurement energy.
+            assert!(
+                (run.beta_derivative - ed_derivative).abs() < 0.02,
+                "beta {beta}, seed {seed}: -d ln Z^0/d beta {} vs ED {ed_derivative}",
+                run.beta_derivative
+            );
+            assert!(
+                (run.beta_derivative - run.energy).abs() > 0.4,
+                "beta {beta}, seed {seed}: the order estimator {} and <H>^0 {} measure \
+                 different quantities",
+                run.beta_derivative,
+                run.energy
+            );
+            assert_eq!(
+                run.sign, 1.0,
+                "beta {beta}, seed {seed}: the singlet class is sign free"
+            );
+            assert!(
+                run.loop_acceptance > 0.99,
+                "beta {beta}, seed {seed}: loop updates must be valid, got {}",
+                run.loop_acceptance
+            );
+            assert!(
+                (0.3..0.7).contains(&run.flip_rate),
+                "beta {beta}, seed {seed}: loop flip rate should be near 1/2, got {}",
+                run.flip_rate
+            );
+            energies.push(run.energy);
+        }
+        let spread = energies
+            .iter()
+            .map(|value| (value - energies[0]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            spread < 0.02,
+            "beta {beta}: the three seeds scatter by {spread}, {energies:?}"
+        );
+    }
+}
+
+#[test]
+fn singlet_post_measurement_energy_obeys_the_su2_sum_rule() {
+    // F6-W7: for one measured nearest-neighbour singlet bond on the open
+    // four-site chain the exact post-measurement energy is
+    // `<H>^0 = -3J/4 + 3 <S_2^z S_3^z>^0` (the measured bond contributes its
+    // projector eigenvalue, the bond touching the singlet vanishes because
+    // `P S_1 P = 0`, and the remaining bond is a weak-SU(2) probe). The
+    // identity therefore ties `energy()` to the *already validated*
+    // measurement-slice correlation, which stayed within 0.5 % of ED while the
+    // committed order estimator drifted by up to 15 %: it is the direct
+    // demonstration that the state distribution was always right and the
+    // estimator was the problem.
+    //
+    // The 2-site dimer (`P H P = -3J/4 P` on its only bond) and the 3-site
+    // chain are the "connected graph, no free pair" and "connected graph with
+    // one free pair" cases; both are anchored on ED, not on an analytic
+    // assertion.
+    for beta in [2.0_f64, 4.0] {
+        // End-bond singlet on the open 4-chain.
+        let graph = CsrGraph::chain(4, false).expect("chain");
+        let model = SseHeisenbergModel::new(graph.clone(), 1.0, beta, 128).expect("model");
+        let bonds = vec![((0, 1), BondOutcome::Singlet)];
+        let (exact_energy, _) = exact_projected_energies(&graph, 1.0, beta, &[(0, 1)]);
+        let exact_probe = exact_projected_correlation(&graph, 1.0, beta, &[(0, 1)], 2, 3);
+        let run = run_projective(model, bonds, (2, 3), 227, 2_000, 80_000, 8);
+        let identity = -0.75 + 3.0 * run.probe_correlation;
+        println!(
+            "end singlet, beta {beta}: <H>^0 = {:.5} (ED {exact_energy:.5}), \
+             -3/4 + 3 <Sz2 Sz3> = {identity:.5} (ED {:.5}), <Sz2 Sz3> = {:.5} \
+             (ED {exact_probe:.5})",
+            run.energy,
+            -0.75 + 3.0 * exact_probe,
+            run.probe_correlation
+        );
+        assert!(
+            (run.energy - exact_energy).abs() < 0.01,
+            "beta {beta}: post-measurement <H>^0 {} vs ED {exact_energy}",
+            run.energy
+        );
+        assert!(
+            (run.energy - identity).abs() < 0.01,
+            "beta {beta}: <H>^0 {} violates -3J/4 + 3 <Sz2 Sz3> = {identity}",
+            run.energy
+        );
+
+        // Two-site dimer: the only bond is the measured one.
+        let dimer = CsrGraph::chain(2, false).expect("chain");
+        let model = SseHeisenbergModel::new(dimer.clone(), 1.0, beta, 64).expect("model");
+        let (exact_energy, _) = exact_projected_energies(&dimer, 1.0, beta, &[(0, 1)]);
+        assert!(
+            (exact_energy + 0.75).abs() < 1e-9,
+            "dimer ED must give -3J/4, got {exact_energy}"
+        );
+        let run = run_projective(
+            model,
+            vec![((0, 1), BondOutcome::Singlet)],
+            (0, 1),
+            229,
+            1_000,
+            20_000,
+            8,
+        );
+        println!(
+            "dimer, beta {beta}: <H>^0 = {:.5} (ED {exact_energy:.5})",
+            run.energy
+        );
+        assert!(
+            (run.energy - exact_energy).abs() < 0.01,
+            "beta {beta}: dimer <H>^0 {} vs ED {exact_energy}",
+            run.energy
+        );
+
+        // Three-site chain, singlet on the terminal bond (1, 2): one free spin
+        // and one bond that touches the singlet, i.e. the smallest connected
+        // graph with a nontrivial probe.
+        let chain = CsrGraph::chain(3, false).expect("chain");
+        let model = SseHeisenbergModel::new(chain.clone(), 1.0, beta, 96).expect("model");
+        let (exact_energy, _) = exact_projected_energies(&chain, 1.0, beta, &[(1, 2)]);
+        let exact_probe = exact_projected_correlation(&chain, 1.0, beta, &[(1, 2)], 0, 2);
+        let run = run_projective(
+            model,
+            vec![((1, 2), BondOutcome::Singlet)],
+            (0, 2),
+            233,
+            1_000,
+            80_000,
+            8,
+        );
+        let identity = -0.75 + 3.0 * run.probe_correlation;
+        println!(
+            "3-chain end singlet, beta {beta}: <H>^0 = {:.5} (ED {exact_energy:.5}), \
+             -3/4 + 3 <Sz0 Sz2> = {identity:.5} (ED {:.5})",
+            run.energy,
+            -0.75 + 3.0 * exact_probe
+        );
+        assert!(
+            (run.energy - exact_energy).abs() < 0.01,
+            "beta {beta}: 3-chain <H>^0 {} vs ED {exact_energy}",
+            run.energy
+        );
+        assert!(
+            (run.energy - identity).abs() < 0.01,
+            "beta {beta}: 3-chain <H>^0 {} violates -3J/4 + 3 <Sz0 Sz2> = {identity}",
+            run.energy
+        );
+        assert_eq!(run.sign, 1.0);
+        assert!(run.loop_acceptance > 0.99);
+    }
 }

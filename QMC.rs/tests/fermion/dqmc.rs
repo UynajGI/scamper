@@ -1,10 +1,10 @@
 //! DQMC validation against exact diagonalization of the two-site Hubbard
 //! model at half filling.
 
-use carlo_rs::{FromParams, Params, RayonBackend, Results, RunConfig, Scheduler};
+use carlo_rs::{CarloError, FromParams, Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::capabilities::determinant::DeterminantPath;
-use qmc_rs::fermion::dqmc::DqmcSampler;
+use qmc_rs::fermion::dqmc::{DqmcSampler, DEFAULT_ANCHOR_INTERVAL};
 use qmc_rs::fermion::{DqmcHubbard, HubbardModel};
 use qmc_rs::graph::CsrGraph;
 use rand::SeedableRng;
@@ -646,6 +646,331 @@ fn dqmc_product_cache_timing() {
         assert!(
             cached_time < reference_time,
             "cached path is slower: {cached_time:.3}s vs {reference_time:.3}s"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter wiring of the opt-in cached path (F3-W2 productionization)
+// ---------------------------------------------------------------------------
+//
+// The adapter keeps the reference path as the default. These tests pin that
+// default, the opt-in selection, the cached-only observables, the bitwise
+// agreement of the two paths through the scheduler, an independent ED anchor,
+// reproducibility, a small lattice smoke run, and the rejection of invalid
+// cache parameters.
+
+/// Shared columns of both product paths, in a stable order.
+const SHARED_DQMC_COLUMNS: [&str; 5] = [
+    "DqmcAverageSign",
+    "DqmcDensitySigned",
+    "DqmcDoubleOccupancySigned",
+    "DqmcEnergySigned",
+    "DqmcAcceptance",
+];
+
+fn square_params(width: usize, beta: f64, interaction: f64, slices: usize) -> Params {
+    let mut params = Params::new();
+    params.set("beta", beta);
+    params.set("U", interaction);
+    params.set("t", 1.0);
+    params.set("mu", 0.0);
+    params.set("slices", slices);
+    params.set("topology", "square");
+    params.set("Lx", width);
+    params.set("Ly", width);
+    params.set("pbc", true);
+    params
+}
+
+fn with_cached_path(base: &Params, anchor_interval: usize) -> Params {
+    let mut params = base.clone();
+    params.set("update_path", "cached");
+    params.set("anchor_interval", anchor_interval);
+    params
+}
+
+/// Without an explicit parameter the adapter must still build the reference
+/// path, and the cached path must be reachable only through `update_path`.
+#[test]
+fn adapter_selects_the_product_path_only_by_explicit_parameters() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1234);
+    let default = DqmcHubbard::from_params(&params(2.0, 1.0, 8), &mut rng).expect("default");
+    assert_eq!(default.sampler().update_path(), DeterminantPath::Recompute);
+    assert_eq!(
+        default.sampler().anchor_interval(),
+        DEFAULT_ANCHOR_INTERVAL,
+        "the reference default must not consume a cache spacing"
+    );
+
+    let cached = DqmcHubbard::from_params(&with_cached_path(&params(2.0, 1.0, 8), 3), &mut rng)
+        .expect("cached");
+    assert_eq!(cached.sampler().update_path(), DeterminantPath::Cached);
+    assert_eq!(cached.sampler().anchor_interval(), 3);
+
+    // The spacing is optional and defaults to the sampler's own default.
+    let mut bare = params(2.0, 1.0, 8);
+    bare.set("update_path", "cached");
+    let bare = DqmcHubbard::from_params(&bare, &mut rng).expect("bare cached");
+    assert_eq!(bare.sampler().update_path(), DeterminantPath::Cached);
+    assert_eq!(bare.sampler().anchor_interval(), DEFAULT_ANCHOR_INTERVAL);
+
+    // `recompute` is accepted as an explicit alias of the reference path.
+    let mut explicit = params(2.0, 1.0, 8);
+    explicit.set("update_path", "Recompute");
+    let explicit = DqmcHubbard::from_params(&explicit, &mut rng).expect("explicit reference");
+    assert_eq!(explicit.sampler().update_path(), DeterminantPath::Recompute);
+
+    // The two knobs compose: the cached path also honours `stabilize`.
+    let mut stabilized = with_cached_path(&params(2.0, 1.0, 8), 2);
+    stabilized.set("stabilize", true);
+    let stabilized = DqmcHubbard::from_params(&stabilized, &mut rng).expect("stabilized cached");
+    assert_eq!(stabilized.sampler().update_path(), DeterminantPath::Cached);
+    assert!(stabilized.sampler().is_stabilized());
+}
+
+/// Same seed, same model, both scheduler runs: `stabilize = false` makes the
+/// cached path bitwise identical to the reference path, so every shared
+/// observable must agree to the last bit.
+#[test]
+fn cached_adapter_reproduces_the_reference_observables_bitwise() {
+    let base = params_for_sites(4, 2.0, 1.0, 8);
+    let cached_params = with_cached_path(&base, 2);
+    let reference = run(&base, 0xCAFE, 300);
+    let cached = run(&cached_params, 0xCAFE, 300);
+    for name in SHARED_DQMC_COLUMNS {
+        let left = reference.get(name).expect("reference column");
+        let right = cached.get(name).expect("cached column");
+        assert_eq!(
+            left.mean.to_bits(),
+            right.mean.to_bits(),
+            "{name}: cached mean {} vs reference {}",
+            right.mean,
+            left.mean
+        );
+        assert_eq!(
+            left.stderr.to_bits(),
+            right.stderr.to_bits(),
+            "{name}: cached stderr differs"
+        );
+    }
+    let acceptance = cached.get("DqmcAcceptance").expect("acceptance").mean;
+    assert!(acceptance > 0.2, "acceptance {acceptance}");
+
+    // Cache diagnostics exist only for the cached path.
+    assert!(
+        reference.get("DqmcCacheAnchorInterval").is_none(),
+        "the reference path must not emit cache columns"
+    );
+    assert!(reference.get("DqmcCacheAnchorRebuilds").is_none());
+    assert!(reference.get("DqmcCacheGreenDrift").is_none());
+    let interval = cached
+        .get("DqmcCacheAnchorInterval")
+        .expect("anchor interval")
+        .mean;
+    assert_eq!(interval, 2.0, "reported anchor interval {interval}");
+    let rebuilds = cached
+        .get("DqmcCacheAnchorRebuilds")
+        .expect("anchor rebuilds")
+        .mean;
+    // Two rebuilds per sweep (up and down); the counters start at the
+    // measurement boundary, so thermalization does not inflate the first sample.
+    assert!(
+        (2.0..=4.0).contains(&rebuilds),
+        "expected two checkpoint rebuilds per sweep, got {rebuilds}"
+    );
+    let drift = cached.get("DqmcCacheGreenDrift").expect("green drift").mean;
+    assert!(
+        (0.0..1e-4).contains(&drift),
+        "4-site Green's function drift {drift:e} is out of range"
+    );
+    println!(
+        "cached adapter == reference adapter bitwise, 4-site chain beta = 2, U = 1, \
+         seed 0xCAFE: acceptance {acceptance:.4}, anchor rebuilds/measurement {rebuilds:.2}, \
+         mean Green's function drift {drift:e}"
+    );
+}
+
+/// Independent physics anchor for the *adapter*: four-site half-filled Hubbard
+/// chain against exact diagonalization, selected through `update_path=cached`.
+#[test]
+fn cached_adapter_four_site_chain_matches_ed() {
+    let sites = 4;
+    let (beta, interaction) = (2.0, 1.0);
+    let (exact_density, exact_double, exact_energy) =
+        exact_hubbard(sites, beta, 1.0, interaction, 0.0);
+    let run_params = with_cached_path(&params_for_sites(sites, beta, interaction, 16), 4);
+    let results = run(&run_params, 0x9E37, 800);
+    let density = signed(&results, "DqmcDensitySigned");
+    let double = signed(&results, "DqmcDoubleOccupancySigned");
+    let energy = signed(&results, "DqmcEnergySigned");
+    assert!(
+        (density - exact_density).abs() < 0.05,
+        "density {density} vs exact {exact_density}"
+    );
+    assert!(
+        (double - exact_double).abs() < 0.05,
+        "double {double} vs exact {exact_double}"
+    );
+    assert!(
+        (energy - exact_energy).abs() < 0.08,
+        "energy {energy} vs exact {exact_energy}"
+    );
+    let sign = results.get("DqmcAverageSign").expect("sign").mean;
+    assert!(sign.abs() > 0.5, "average sign {sign}");
+    let rebuilds = results
+        .get("DqmcCacheAnchorRebuilds")
+        .expect("anchor rebuilds")
+        .mean;
+    assert!(
+        (2.0..=4.0).contains(&rebuilds),
+        "expected two checkpoint rebuilds per sweep, got {rebuilds}"
+    );
+    println!(
+        "cached adapter, 4-site chain beta = {beta}, U = {interaction}: density \
+         {density:.4} (exact {exact_density:.4}), double {double:.4} (exact {exact_double:.4}), \
+         energy {energy:.4} (exact {exact_energy:.4}), sign {sign:.4}, \
+         anchor rebuilds/measurement {rebuilds:.2}"
+    );
+}
+
+/// Bad cache parameters must be configuration errors on both the public
+/// validation hook and the full construction path, never a panic and never a
+/// silent fallback to the reference path.
+#[test]
+fn invalid_cache_parameters_are_rejected() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+    let mut bad = params(2.0, 1.0, 8);
+    for value in ["banana", "", "0", "reference-path"] {
+        bad.set("update_path", value);
+        let error = DqmcHubbard::from_params(&bad, &mut rng)
+            .err()
+            .expect("unknown update_path was accepted");
+        match error {
+            CarloError::InvalidConfig { field, .. } => assert_eq!(field, "update_path"),
+            other => panic!("expected InvalidConfig for `{value}`, got {other:?}"),
+        }
+        assert!(
+            DqmcHubbard::validate_params(&bad).is_err(),
+            "validate_params accepted update_path `{value}`"
+        );
+    }
+
+    let mut zero = params(2.0, 1.0, 8);
+    zero.set("update_path", "cached");
+    zero.set("anchor_interval", 0);
+    assert!(DqmcHubbard::from_params(&zero, &mut rng).is_err());
+    assert!(DqmcHubbard::validate_params(&zero).is_err());
+
+    let mut unparsable = zero.clone();
+    unparsable.set("anchor_interval", "every-other");
+    assert!(DqmcHubbard::from_params(&unparsable, &mut rng).is_err());
+
+    // A spacing without the cached path would be silently ignored; reject it.
+    let mut orphan = params(2.0, 1.0, 8);
+    orphan.set("anchor_interval", 4);
+    let error = DqmcHubbard::from_params(&orphan, &mut rng)
+        .err()
+        .expect("an orphan anchor_interval was accepted");
+    match error {
+        CarloError::InvalidConfig { field, .. } => assert_eq!(field, "anchor_interval"),
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+    assert!(DqmcHubbard::validate_params(&orphan).is_err());
+
+    // The same spacing is accepted once the cached path is selected.
+    assert!(DqmcHubbard::from_params(&with_cached_path(&params(2.0, 1.0, 8), 4), &mut rng).is_ok());
+}
+
+/// The cached adapter must be bitwise reproducible, including its diagnostics.
+#[test]
+fn cached_adapter_is_bitwise_reproducible() {
+    let run_params = with_cached_path(&params(2.0, 1.0, 8), 2);
+    let config = RunConfig {
+        thermalization_sweeps: 100,
+        measurement_sweeps: 200,
+        binsize: 25,
+        base_seed: 91,
+        ..Default::default()
+    };
+    let first =
+        Scheduler::new(RayonBackend::new(1), config.clone()).run_one::<DqmcHubbard>(&run_params);
+    let second = Scheduler::new(RayonBackend::new(1), config).run_one::<DqmcHubbard>(&run_params);
+    for name in SHARED_DQMC_COLUMNS.into_iter().chain([
+        "DqmcCacheAnchorInterval",
+        "DqmcCacheAnchorRebuilds",
+        "DqmcCacheGreenDrift",
+    ]) {
+        let left = first.get(name).expect("first");
+        let right = second.get(name).expect("second");
+        assert_eq!(
+            left.mean.to_bits(),
+            right.mean.to_bits(),
+            "{name}: mean is not bitwise reproducible"
+        );
+        assert_eq!(
+            left.stderr.to_bits(),
+            right.stderr.to_bits(),
+            "{name}: stderr is not bitwise reproducible"
+        );
+    }
+}
+
+/// Smoke run of the cached adapter on a `2x2` and a `4x4` torus: the wiring
+/// must reach the cached kernel, produce finite observables, and keep moving.
+#[test]
+fn cached_adapter_lattice_smoke() {
+    for width in [2usize, 4] {
+        let run_params = with_cached_path(&square_params(width, 4.0, 1.0, 24), 4);
+        let config = RunConfig {
+            thermalization_sweeps: 60,
+            measurement_sweeps: 40,
+            binsize: 10,
+            base_seed: 0x5A17 + width as u64,
+            ..Default::default()
+        };
+        let results =
+            Scheduler::new(RayonBackend::new(1), config).run_one::<DqmcHubbard>(&run_params);
+        let sign = results.get("DqmcAverageSign").expect("sign").mean;
+        let density = signed(&results, "DqmcDensitySigned");
+        let energy = signed(&results, "DqmcEnergySigned");
+        let acceptance = results.get("DqmcAcceptance").expect("acceptance").mean;
+        assert!(
+            sign.abs() <= 1.0 + 1e-12,
+            "{width}x{width}: sign {sign} left [-1, 1]"
+        );
+        assert!(
+            (0.0..=2.0).contains(&density),
+            "{width}x{width}: density {density} left [0, 2]"
+        );
+        assert!(
+            energy.is_finite(),
+            "{width}x{width}: energy {energy} is not finite"
+        );
+        assert!(
+            acceptance > 0.0 && acceptance < 1.0,
+            "{width}x{width}: acceptance {acceptance} did not move"
+        );
+        let rebuilds = results
+            .get("DqmcCacheAnchorRebuilds")
+            .expect("anchor rebuilds")
+            .mean;
+        assert!(
+            (2.0..=4.0).contains(&rebuilds),
+            "{width}x{width}: expected two checkpoint rebuilds per sweep, got {rebuilds}"
+        );
+        let drift = results
+            .get("DqmcCacheGreenDrift")
+            .expect("green drift")
+            .mean;
+        assert!(
+            drift.is_finite() && drift >= 0.0,
+            "{width}x{width}: drift {drift:e} is not a finite magnitude"
+        );
+        println!(
+            "{width}x{width} cached adapter, beta = 4, U = 1: sign {sign:.4}, \
+             density {density:.4}, energy {energy:.4}, acceptance {acceptance:.3}, \
+             anchor rebuilds/measurement {rebuilds:.2}, drift {drift:e}"
         );
     }
 }
