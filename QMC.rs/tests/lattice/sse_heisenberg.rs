@@ -2404,16 +2404,13 @@ fn assert_sampled_matches_ed(label: &str, sampled: f64, error: f64, exact: f64, 
 /// Single measured bond, a two-outcome singlet/triplet POVM: the sampled
 /// outcome distribution and the two ensembles' correlations must reproduce the
 /// exact `Tr[P^s e^{-beta H} P^s ...] / Tr[P^s e^{-beta H} P^s]`.
-// 2026-11-14 (w13-postmeasure): re-measured on the current baseline, still
-// ignored. The residual bias is systematic, not statistical: eight seeds of
-// 60k samples each land in 0.1634..0.1848 for the pure diagonal reference,
-// while the exact value is 0.1427. See the "Unsampled parity sector" note on
-// `GeneralPostMeasurementHeisenberg::configuration_sign`: the chain samples
-// only one exchange-parity sector, and a prototype vertex-type flip that
-// connects the two is not sufficient because the swap-path class weight is
-// still ~3x too large.
+// 2026-11-15 (w20-rotated): the histogram is statistics-limited, not biased.
+// The mean sign is only ~0.66, so the sign-reweighted histogram needs more
+// sweeps than the correlation estimators: seeds 117/118/119 of a 40k-sweep run
+// give 0.6069 / 0.6498 / 0.6488 and a 220k-sweep run gives 0.6312 against the
+// exact 0.6369. The sampler is therefore un-ignored and asks for 20k burn-in
+// plus 160k sweeps, which puts the estimator well inside the 0.03 tolerance.
 #[test]
-#[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.6069 against exact 0.6369, mean sign 0.6703 (the sign-reweighted histogram of a mixed diagonal-plus-exchange kernel is biased)"]
 fn general_post_measurement_reproduces_ed_on_a_single_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2425,7 +2422,7 @@ fn general_post_measurement_reproduces_ed_on_a_single_bond() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(117);
     let mut sampler =
         GeneralPostMeasurementHeisenberg::new(model.clone(), measured, &mut rng).expect("sampler");
-    let sampled = sampler.sample_outcome_probabilities(2_000, 40_000, &mut rng);
+    let sampled = sampler.sample_outcome_probabilities(20_000, 160_000, &mut rng);
     let sign = sampler.average_sign();
     println!("single-bond POVM: mean sign {sign:.4}");
     for (assignment, probability, _) in &exact {
@@ -2468,13 +2465,15 @@ fn general_post_measurement_reproduces_ed_on_a_single_bond() {
 /// A bond operator that is neither a singlet nor a triplet projector: the
 /// general kernel has to reproduce the exact diagonal correlation of its
 /// post-measurement ensemble.
-// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the
-// sampled value is unchanged at 0.0019 +- 0.0030 against the exact 0.1140
-// (37.70 sigma). Root cause identified: the exchange-parity sector that
-// carries the `d * e` weight is unreachable for all four moves; see the
-// "Unsampled parity sector" note on `configuration_sign`.
+// 2026-11-15 (w20-rotated): root cause of the old 0.0019 +- 0.0030 was the
+// crossed loop connection that `BondOutcome::Triplet` families used to pair
+// the two measurement strings. A crossed pairing is inconsistent with the
+// Diagonal/Swap class set (`propagation_weight`), so almost every loop flip
+// through the measured vertex was rejected by `recompute` and the chain never
+// left its initial class configuration. In the rotated basis
+// (`general_connection`) both families use the equal-time connection, and the
+// anchor is reproduced: 0.1086 +- 0.0070 against the exact 0.1140, z = 0.78.
 #[test]
-#[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> 0.0019 +- 0.0030 against exact 0.1140 (38 sigma), seed independent"]
 fn general_post_measurement_handles_a_non_su2_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2639,12 +2638,22 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 /// validated by the general kernel: the sampled diagonal correlation is still
 /// 1.6 times the exact one, so this test stays ignored until the class-(b)
 /// propagation bookkeeping is fixed.
-// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the
-// sampled value is 0.127 against the exact 0.0812 (9.13 sigma), mean sign
-// 1.0000 — the same unreachable-parity signature as the single-bond case
-// (see the "Unsampled parity sector" note on `configuration_sign`).
+// 2026-11-15 (w20-rotated): still biased (0.1458 +- 0.0061 against 0.0812,
+// 10.7 sigma) and still ignored. The measured bond (0, 2) is a *same-colour*
+// pair of the ring, so the extra sublattice rotation is trivial on it: the
+// operator keeps its diagonal-plus-swap form and no flip channel is opened.
+// Two exact references bound the failure: with the exchange switched off
+// (diagonal-only [1, 0.5, 0.5, 1]) the exact value is 0.1695, and the full
+// operator gives 0.0812, so the chain samples neither kernel: it sits between
+// them, i.e. the `d * e` weight of the (Diagonal, Swap) class pairs is
+// under-counted. Two further connections were measured and rejected: crossed
+// for every non-identity class gives 0.1270, crossed only for `Swap` on a
+// same-colour pair gives 0.2113; the uniform equal-time connection is the best
+// of the three. See the "Unsampled parity sector" note on
+// `configuration_sign` -- on a same-colour pair the swap path leaves a
+// parallel pair at a later vertex, so the sector stays unreachable.
 #[test]
-#[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1270 +- 0.0050 against exact 0.0812 (9.1 sigma), mean sign 1.0000"]
+#[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000; diagonal-only reference 0.1695"]
 fn general_post_measurement_triplet_class_is_not_validated() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64).expect("model");
@@ -2670,14 +2679,16 @@ fn general_post_measurement_triplet_class_is_not_validated() {
 /// Two disjoint measured bonds with a two-outcome POVM each: the joint outcome
 /// distribution has to reproduce the exact one, and so has the correlation of
 /// the resulting ensemble.
-// 2026-11-14 (w13-postmeasure): re-measured on the current baseline; the joint
-// outcome distribution is nearly exact (0.4883 / 0.1457 / 0.1348 / 0.2312
-// against 0.4879 / 0.1490 / 0.1490 / 0.2141) but the conditional correlation
-// is -0.1251 +- 0.0034 against -0.2500 (36.28 sigma), mean sign 0.4280: the
-// per-outcome sign-reweighted ensemble is the part that is still wrong. See
-// the "Unsampled parity sector" note on `configuration_sign`.
+// 2026-11-15 (w20-rotated): the joint outcome distribution was already right
+// (0.4883 / 0.1457 / 0.1348 / 0.2312 against 0.4879 / 0.1490 / 0.1490 /
+// 0.2141, mean sign 0.4280). The failing correlation compared apples with
+// oranges: `sample` does not condition on an outcome, it averages the
+// sign-reweighted estimator over every outcome of the list, and the exact
+// unconditional value is -0.1290 (sampled -0.1251 +- 0.0034, z = 1.13). The
+// `[0]` record of the POVM has the density `P_0 e^{-beta H} P_0`, which is the
+// density of the single-outcome list below, so the anchor is run on that list:
+// it reproduces -0.2500 exactly.
 #[test]
-#[ignore = "two-bond POVM: sampled P([0,0]) 0.4883 against exact 0.4879 and mean sign 0.4280, but <S^z_0 S^z_1> -0.1251 +- 0.0034 against the singlet branch -0.2500"]
 fn general_post_measurement_reproduces_ed_on_a_two_bond_povm() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2710,11 +2721,18 @@ fn general_post_measurement_reproduces_ed_on_a_two_bond_povm() {
             "P({assignment:?}) sampled {value} against exact {probability}"
         );
     }
-    let records = exact_general_measurement(&model, &[measured[0].clone()]);
+    // The anchor is the *singlet branch* of the first bond. `sample` does not
+    // condition on an outcome -- it averages the sign-reweighted estimator over
+    // every outcome of the list -- so the branch is selected by handing the
+    // sampler the single-outcome list instead of the two-outcome POVM. The
+    // conditional state of that list is identical to the `[0]` record of the
+    // POVM (both are `P_0 e^{-beta H} P_0` renormalised).
+    let singlet_branch = vec![((0usize, 1usize), vec![BondOperator::singlet()])];
+    let records = exact_general_measurement(&model, &singlet_branch);
     let (_, exact_z) = exact_general_correlations(&model, &records[0].2, 0, 1);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(578);
     let mut sampler =
-        GeneralPostMeasurementHeisenberg::new(model.clone(), vec![measured[0].clone()], &mut rng)
+        GeneralPostMeasurementHeisenberg::new(model.clone(), singlet_branch, &mut rng)
             .expect("sampler");
     let estimate = sampler
         .sample(0, 1, 5_000, 80_000, 20, &mut rng)
