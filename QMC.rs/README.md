@@ -441,6 +441,71 @@ autocorrelation time dominates the error budget and the naive
 — quote multi-chain errors. Each proposal pays an `O(nN)` re-propagation of
 the operator string, and `head_visits` at `tau != 0` is not validated.
 
+## SU(N) directed-loop sampler (F1-W3)
+
+`qmc_rs::lattice::directed_loop` samples the SU(N) symmetric exchange
+Hamiltonian `H = J sum_<ij> P_ij` with `P_ij = sum_{a,b} |a_i b_j><b_i a_j|`
+on a bipartite lattice, in the continuous-time operator-string representation:
+a configuration is an ordered list of bond operators between two trace states
+with weight `(beta J)^n / n!`, and the loop move relabels colours along a
+closed path of the configuration, which is weight-neutral because the weight
+does not depend on the labels. Two expansions coexist:
+
+- **permutation expansion** (any `N`): `Z = sum_{bond lists} (-1)^n (beta J)^n/n! N^c`,
+  where `c` counts the closed colour-permutation cycles. The sampler samples
+  `|W|` — the ferromagnetic ensemble at `J -> -J` — and reweights by `(-1)^n`,
+  reporting `average_sign()` as the degradation measure.
+- **sublattice-rotation expansion** (`N = 2` only): with
+  `P_ij = 2 S_i.S_j + 1/2` and a pi rotation of one sublattice,
+  `H = -2J sum_b (H_1b + H_2b) + J N_b`, `H_1b = 1/4 - S^z_i S^z_j`,
+  `H_2b = (S^+_i S^-_j + S^-_i S^+_j)/2`, so every weight is positive and
+  `average_sign == 1`.
+
+Updates are insert, delete, paired insert, paired delete and the loop move;
+the vertex constraints are enforced by re-propagating and rolling back when
+the string fails to close, so no hand-written vertex table is needed. A sweep
+makes `8 <n> + 16` proposals by default.
+
+```rust
+use qmc_rs::lattice::directed_loop::SuNLoopSampler;
+use qmc_rs::graph::CsrGraph;
+
+let ring = CsrGraph::ring(4)?;
+let mut sampler = SuNLoopSampler::new(ring, 3, 1.0, 1.0)?;   // 4 sites, N = 3, J = 1, beta = 1
+let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x5EED_0030);
+for _ in 0..300 { sampler.sweep(&mut rng); }
+sampler.reset_measurements();
+for _ in 0..12_000 { sampler.sweep(&mut rng); }
+println!("{} {}", sampler.energy(), sampler.average_sign());
+```
+
+Validated against a dense ED of `H = J sum_b P_b` in the colour basis
+(`dim 81` for `N = 3`, `dim 256` for `N = 4`) on a four-site periodic ring:
+`N = 2, beta = 2`: `E = -1.86658 +- 0.03097` vs `-1.887006` (`z = 0.66`) and
+four bond correlators at `z <= 0.83`; `N = 2, beta = 4`:
+`E = -1.99822 +- 0.02343` vs `-1.997986` (`z = 0.01`); `N = 3, beta = 1`:
+`E = -1.41182 +- 0.08167` vs `-1.489009` (`z = 0.95`); `N = 4, beta = 1`:
+`E = -1.82271 +- 0.04870` vs `-1.851480` (`z = 0.59`). The mean sign matches
+the exact `Z_AFM / Z_FM`: `0.10064 +- 0.00344` vs `0.101227` (`N = 3`) and
+`0.17763 +- 0.00286` vs `0.179027` (`N = 4`). The sum rule
+`sum_b <P_b> = <H>` holds at `z < 1.5`, `<P_ii> = 1` exactly, and same-seed
+runs are bitwise reproducible in both expansions.
+
+Limitations: energies use the unnormalised `H = J sum P` convention (the
+`H = (J/N) sum P` variant differs by an overall factor `1/N` and leaves
+`<P_ij>` unchanged). The `N >= 3` sign problem is structural rather than an
+implementation gap: curing it needs a product basis with
+`M_kk M_ll <= 0` for every `k != l`, which no unitary `M` admits for
+`N >= 3`, so the cost grows as `sign^-2` — on the same ring `average_sign`
+falls from `0.101` (`beta = 1`) to `0.0144` (`beta = 2`) and `2.7e-4`
+(`beta = 4`) for `N = 3`, and from `0.179` to `0.0523` and `0.0290` for
+`N = 4`. `N = 2` requires a bipartite graph (the rotation needs a pi
+rotation); `N >= 3` on frustrated graphs is accepted but unvalidated.
+Single-bond correlators are ratios of two signed sums and can leave
+`[-1, 1]` when the sign is small, so bond averages are quoted instead. No
+field, chemical potential, general spin `S`, bond-dependent `J`, worm sector
+or improved estimator.
+
 ## Diagrammatic self-energy (single-site Holstein)
 
 `qmc_rs::diagrammatic` starts the F5 diagrammatic family with the
@@ -562,6 +627,66 @@ asymptotic — truncated at order 8 deterministically, and bounded by
 `max_order` plus the sign problem in the sampler; the ring needs `sites >= 3`
 for a genuine two-directional hopping; imaginary time only (no real-frequency
 continuation).
+
+## Electron-phonon CT-INT (Holstein, phonons integrated out)
+
+`qmc_rs::diagrammatic::ep_ctint` adds the retarded, density-density branch of
+the diagrammatic family: the Holstein coupling is integrated out analytically,
+so a configuration is a set of phonon lines joining two density vertices
+instead of a bosonic vertex expansion. On a one-dimensional open chain,
+
+```text
+H = -t sum_<ij>f (c^dag_if c_jf + h.c.) + eps sum_i n_if
+    + omega0 sum_i b^dag_i b_i + g sum_i (b^dag_i + b_i) n_i,
+D(tau) = g^2 cosh[(tau - beta/2) omega0] / sinh(beta omega0 / 2),
+Z/Z0 = sum_m (1/m!) prod_a int_{0 < tau < tau' < beta} D(tau' - tau) det M_up det M_dn,
+sgn(C) = sgn det M_up * sgn det M_dn.
+```
+
+`D(tau)` is the Gull 2011 Eq. (131) kernel with `W''(omega) = pi g^2 delta(omega - omega0)`,
+and the resulting diagrammatic structure is the Assaad-Lang retarded-interaction
+CT-INT of Eqs. (143)-(148): one phonon line is one propagator connecting two
+density endpoints. Expanding the `(b^dag + b) n` vertices directly instead
+would require the bosonic trace of a time-ordered `X` string, which is a
+Hafnian-type pairing sum rather than a determinant — so the phonon-integrated
+route is the one that reuses the fermionic determinant kernel.
+
+```rust
+use qmc_rs::diagrammatic::ep_ctint::{EpCtintSampler, HolsteinLattice};
+
+let model = HolsteinLattice::new(1, 2, 1.0, 0.0, 1.0, 0.3, 4.0)?;
+let mut sampler = EpCtintSampler::new(&model, 20);
+let run = sampler.run(2_000, 20_000, 0x5EED_0010);
+println!("{} {} {}", run.density, run.energy, run.average_sign);
+```
+
+`EpCtintSampler::new(model, proposals_per_sweep)` exposes `.sweep()`,
+`.run(warmup, sweeps, rng)`, `.measure(rng)`, `.sign()` and `.acceptance()`,
+returning an `EpCtintRun` with `density`, `double_occupancy`,
+`kinetic_energy`, `phonon_number`, `electron_phonon_energy`, `energy` and
+their blocking errors. `SingleSiteExact` gives the closed-form one-site
+answer used by the tests.
+
+Validated: at `g = 0` the empty configuration dominates and the answer is
+exact to machine precision rather than by sampling (`1.131404255723` and
+`-1.462030825391` against the closed form, `< 1e-12`); three single-site
+parameter sets match `Z/Z_ph = sum_n C(2,n) exp[-beta (n eps - g^2 n^2/omega0)]`
+with `|z| <= 0.73` over density, double occupancy, energy and phonon number;
+a 12-state phonon Fock diagonalisation reproduces that closed form to
+`8.6e-11` (the 6-state truncation errs by `4e-5`); the two-site, two-flavour
+run matches Fock ED on five observables with `|z| <= 1.26`; and the
+second-order coefficients are `dn/dg^2 = 4.000008` (`beta/omega0 = 4`),
+`dd/dg^2 = 2.500008` (`0.625 beta/omega0`) and `dE/dg^2 = -1.500009`
+(`-<n^2>_0/omega0`) against analytic values, the `8e-6` being the
+finite-difference truncation. Same-seed runs are bitwise reproducible.
+
+Limitations: there is no fast update — every proposal rebuilds and factorises
+two `m x m` matrices at `O(m^3)`; the expansion is the weak-coupling `g^2 D`
+series, with mean order `~ beta g^2 <n^2> / omega0`; one or two flavours only;
+pure Holstein coupling (no Hubbard `U`, no bond charge, no long range); a
+single Einstein mode (a general `W''` only replaces the kernel `D`); and no
+sign-curing transformation — `average_sign` was `1.000000` at every measured
+point and is reported only as a diagnostic, not as a claim of sign freedom.
 
 ## Quantum quasi-Monte Carlo path integral
 
@@ -882,6 +1007,64 @@ sigma_z1⟩(t)` at `t = 0.1, 0.3, 0.5, 0.8` matches exact time evolution
 within `0.05`, and the adapter's trajectory average matches the exact time
 average. The integrator is first-order Euler; higher-order integrators and
 larger systems are the next steps.
+
+## Resonant valence-bond trial wavefunction (VMC)
+
+`qmc_rs::variational::wavefunction::valence_bond` adds the first
+strongly-correlated lattice wavefunction to the variational family. The state
+is a superposition over perfect matchings (dimer coverings) `C`,
+
+```text
+|C> = prod_(a,b) in C (|up_a dn_b> - |dn_a up_b>) / sqrt(2),
+|psi> = sum_C f_C |C>,          f_C = exp(theta (L(C) - L_max)),
+<s|psi> = 2^(-N/4) sum_{C compatible with s} f_C (-1)^{k_C(s)},
+E_L(s) = sum_b J [ s_i s_j / 4 + psi(s^ij) / (2 psi(s)) ],
+```
+
+where `L(C)` counts long (non-nearest-neighbour) dimers, `k_C(s)` counts down
+heads, and `theta` is the single variational parameter (`|theta| <= 20`).
+The relative sign between coverings is physical: orienting every dimer `i < j`
+puts the equal-weight four-site superposition in the `E = 0` excited state,
+while the Marshall-consistent even-site -> odd-site (A -> B) orientation makes
+the equal-weight nearest-neighbour RVB the exact four-site ground state.
+Coverings are enumerated exactly by depth-first search (`MAX_COVERINGS = 200_000`,
+`N <= 16`), so amplitudes and gradients are deterministic sums.
+
+```rust
+use qmc_rs::variational::wavefunction::{RvbSampler, RvbWavefunction};
+
+let state = RvbWavefunction::ring(4)?;                    // nearest-neighbour RVB
+let weighted = RvbWavefunction::ring_with_long_bonds(6, -2.0)?;
+let mut sampler = RvbSampler::new(&weighted, 16, 0x5EED);
+println!("{} {}", state.energy(), sampler.energy());
+```
+
+`RvbWavefunction::ring(n)` takes no parameters, `ring_with_long_bonds(n, theta)`
+and `from_bonds(n, &[(i, j)])` build the weighted and arbitrary-bond variants,
+and `RvbSampler` implements the `WaveFunction` / `WaveFunctionParams` seam so
+the `BlockStats -> StochasticReconfiguration` pipeline works unchanged.
+
+Validated: the two-site energy and correlation are exact; the four-site ring
+gives `E = -2.000000000000` against ED `-2.000000000000` with
+`|<RVB|ED>|^2 = 1` and `Z = 3.000000000000001`; the six-site ring gives
+`E = -2.700000000000` against ED `-2.802775637732` (3.67 percent above,
+`|<RVB|ED>|^2 = 0.9715`, per-bond deviation `0.0171`); normalisation agrees
+with an independent covering-overlap algorithm to `1.5e-16` for `N = 2, 4, 6, 8`;
+the variational bound holds at every tested `theta`; and the sampler
+reproduces the six-site energy (`-2.699219 +- 0.002269`, `z = 0.34`) and two
+configuration probabilities (`z = -0.11` and `-0.50`) with bitwise same-seed
+reproducibility. Stochastic reconfiguration drives the four-site state from
+`theta = +0.5` (`E = -0.577530811545`) to `theta = -10.405071`
+(`E = -2.000000000000`) in 60 steps.
+
+Limitations: exact covering enumeration costs `(N-1)!!` and caps the state at
+`N <= 16` (practical `N <~ 10-12`); only the `S^z = 0` sector with real
+amplitudes — no complex phases and no frustrated non-bipartite graphs; the RVB
+state is not the exact ground state away from two and four sites (3.67 percent
+gap on the six-site ring), and `theta` is deliberately not tuned to close that
+gap; VMC only, with no DMC/GFMC projection and no checkpointing;
+`HeisenbergGraph` lives in this module until a lattice Hamiltonian layer is
+promoted.
 
 ## Bose–Hubbard path-integral QMC (canonical and grand-canonical)
 
@@ -1660,6 +1843,60 @@ no self-consistent bath update, and no analytic continuation; spin
 degeneracy is assumed; each update rebuilds a `k x k` determinant at
 `O(k^3)`; and there is no inchworm or bold resummation.
 
+## Quantum trajectories and entanglement entropy (F6)
+
+`qmc_rs::steady::trajectory` samples the Lindblad master equation
+
+```text
+d rho/dt = -i [H, rho] + sum_k (L_k rho L_k^dag - {L_k^dag L_k, rho}/2)
+```
+
+by unravelling it into pure-state quantum jumps. `H_eff = H - (i/2) sum_k L_k^dag L_k`
+propagates the no-jump branch, whose norm loss `s = ||exp(-i H_eff dt) psi||^2`
+is the exact one-step jump probability, and a jump applies `L_k` with weight
+`||L_k psi||^2`. Two jump placements exist — `JumpScheme::EndOfStep` and
+`JumpScheme::Midpoint` (the default), which applies half a step, places the
+jump at the midpoint and propagates the remaining half. The step is validated
+so that `dt ||sum_k L_k^dag L_k||_2 <= 0.5`, which keeps `s > 0` and allows at
+most one jump per step.
+
+```rust
+use qmc_rs::steady::trajectory::{
+    bipartite_entropy, JumpScheme, LindbladModel, TrajectorySampler,
+};
+
+let model = LindbladModel::from_pauli_vector([0.0, 0.0, 1.0], 0.7)?;   // H = sigma_z/2
+let sampler = TrajectorySampler::new(&model, 0.05, JumpScheme::Midpoint)?;
+let run = sampler.run(&state, 1_000, 20_000, 0x5EED_0020);
+```
+
+`von_neumann_entropy`, `purity` and `bipartite_entropy` are exported alongside
+`LindbladModel`, `TrajectorySampler` and `JumpScheme`.
+
+Validated: the ensemble matches dense Liouvillian exponentials — spontaneous
+emission (`16 x 16`) at `t = 1, 2, 4` to `4.3e-4` in populations and
+`<sigma_z>` (`z <= 1.27`); a driven, damped two-level system to `7.6e-4`
+(`z <= 2.15`); and a three-site, two-fermion chain (`64 x 64`) on eight
+observables to `7.2e-4` (`z <= 1.74`), with the averaged density matrix at
+`||rho - rho_exact||_F / ||rho_exact||_F = 1.766e-3`; the two-time correlator
+`<sigma_z(t) sigma_z(0)>` agrees at `z = 1.03`; a Bell pair gives
+`S_vN = ln 2` to `1e-12`, a product state gives `0` and a maximally mixed
+qubit gives `2 ln 2`; and in the Hamiltonian limit all 16 seeds have zero
+jumps, `S_vN < 1e-12` and `max ||psi - exp(-i H t) psi_0|| = 3.22e-15`.
+
+Limitations: dense `n ~ 16` systems only, with no many-body representation;
+the jump placement makes the integrator globally first order in `dt` (measured
+bias ratio `4.00` under a `4x` step reduction, `EndOfStep` first order with an
+eight times larger constant), so `dt` must be small enough that the `O(dt)`
+bias sits below the statistical error; there is no generic fermionic sign
+mechanism beyond the Jordan-Wigner signs already carried by the occupation
+basis; the API is single-trajectory with ensemble parallelism left to the
+caller; and there is no steady-state claim — the ensemble converges to the
+master-equation solution of the chosen initial state, and single-trajectory
+time averages are deliberately not used as steady-state estimators. The
+steady-state reference of this family remains the deterministic Keldysh
+inchworm skeleton above.
+
 ## Variational family (L0–L3)
 
 Continuum variational QMC lives in the `variational/` module family
@@ -1972,6 +2209,9 @@ interaction, and finite-temperature AFQMC at production lattice sizes.
 
 ### Variational family (inside QMC.rs, `variational/` module family) (L0 implemented 2026-08-19)
 
+- Implemented: Slater determinants, Jastrow/Slater–Jastrow and backflow trial
+  states, the RVB covering superposition (`valence_bond`, F4-W1), NQS with
+  stochastic reconfiguration, and t-VMC. Still open: Pfaffian trial states.
 - **VMC** (Jastrow / Slater–Jastrow / backflow / Pfaffian trial states) with
   the **optimization machinery** — stochastic reconfiguration, natural
   gradient, linear method — that is half the method; **NQS** (neural quantum
@@ -2007,18 +2247,22 @@ interaction, and finite-temperature AFQMC at production lattice sizes.
 
 Implemented: second- and fourth-order rainbow/crossed self-energy, the
 self-consistent rainbow (Migdal/SCBA) resummation, the minimal full-topology
-DiagMC, and **CDet** (Fermi polaron). Remaining: bold/skeleton **DiagMC**
-with the external-point and equal-time insertions, electron-phonon
-**CT-INT**, and a CDet with an interacting or infinite bath.
+DiagMC, **CDet** (Fermi polaron), and electron-phonon **CT-INT** (Holstein
+with the phonons integrated out). Remaining: bold/skeleton **DiagMC** with the
+external-point and equal-time insertions, and a CDet with an interacting or
+infinite bath.
 
 ### Non-equilibrium and impurity extensions
 
-Implemented: **Keldysh real-time CT-INT** (finite-`U` window `U <= 0.2`) and
-the deterministic Keldysh Dyson/Hartree skeleton in `steady::inchworm`.
-Remaining: the full steady-state inchworm (NCA/OCA restricted propagators and
-the `F_inch` self-consistency) and the Kondo regime, **multi-impurity
-retarded interactions** (RKKY), and **non-Gaussian/anharmonic baths** — the
-current `Bath` API supports single-mode/power-law/tabulated Gaussian baths.
+Implemented: **Keldysh real-time CT-INT** (finite-`U` window `U <= 0.2`),
+the deterministic Keldysh Dyson/Hartree skeleton in `steady::inchworm`, and
+**quantum trajectories with entanglement entropy** (`steady::trajectory`,
+pure-state unravelling; the ensemble solves the master equation of the chosen
+initial state, with no steady-state claim). Remaining: the full steady-state
+inchworm (NCA/OCA restricted propagators and the `F_inch` self-consistency)
+and the Kondo regime, **multi-impurity retarded interactions** (RKKY), and
+**non-Gaussian/anharmonic baths** — the current `Bath` API supports
+single-mode/power-law/tabulated Gaussian baths.
 
 ### Suggested priority (by reuse)
 
