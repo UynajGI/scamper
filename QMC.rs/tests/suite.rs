@@ -144,3 +144,5 @@ mod variational_pigs;
 mod variational_software;
 #[path = "variational/statistical.rs"]
 mod variational_statistical;
+#[path = "variational/valence_bond.rs"]
+mod variational_valence_bond;
