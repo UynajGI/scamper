@@ -2239,6 +2239,15 @@ impl GeneralPostMeasurementHeisenberg {
         for (bond, propagation) in self.measured.iter_mut().zip(derived) {
             bond.left = propagation;
         }
+        // `check` holds the configuration propagated through the right string
+        // and the Hamiltonian string.  Every row above the trace slice is
+        // *derived* from that propagation rather than sampled independently, so
+        // keep `spins` in sync with it: `diagonal_update` and the estimators
+        // read `spins`, and a stale row makes them look at a pair that no
+        // vertex in the string actually sees.
+        for (spin, propagated) in self.spins.iter_mut().zip(self.check.iter()).skip(1) {
+            spin.copy_from_slice(propagated);
+        }
         self.weight = right * left * class_weight;
         true
     }

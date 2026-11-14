@@ -2405,7 +2405,7 @@ fn assert_sampled_matches_ed(label: &str, sampled: f64, error: f64, exact: f64, 
 /// outcome distribution and the two ensembles' correlations must reproduce the
 /// exact `Tr[P^s e^{-beta H} P^s ...] / Tr[P^s e^{-beta H} P^s]`.
 #[test]
-#[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.2260 against exact 0.6369, mean sign 1.0000"]
+#[ignore = "single bond, two-outcome POVM: sampled P([0]) 0.6069 against exact 0.6369, mean sign 0.6703 (the sign-reweighted histogram of a mixed diagonal-plus-exchange kernel is biased)"]
 fn general_post_measurement_reproduces_ed_on_a_single_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2461,7 +2461,7 @@ fn general_post_measurement_reproduces_ed_on_a_single_bond() {
 /// general kernel has to reproduce the exact diagonal correlation of its
 /// post-measurement ensemble.
 #[test]
-#[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> -0.0161 +- 0.0028 against exact 0.1140 (46 sigma), seed independent"]
+#[ignore = "non-SU(2) bond: sampled <S^z_0 S^z_1> 0.0019 +- 0.0030 against exact 0.1140 (38 sigma), seed independent"]
 fn general_post_measurement_handles_a_non_su2_bond() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
@@ -2537,12 +2537,97 @@ fn general_post_measurement_degenerates_to_the_singlet_class() {
     );
 }
 
-/// The next-nearest-neighbour triplet class (b) of the paper is **not**
-/// validated by the general kernel: the sampled diagonal correlation is twice
-/// the exact one, so this test stays ignored until the class-(b) propagation
-/// bookkeeping is fixed.
+/// A trivial kernel on the measured bond leaves the thermal state in place, so
+/// the sampled energy and the `S^z` correlation have to reproduce the exact
+/// thermal values.  This is the cheapest possible check on the general kernel:
+/// it only holds when the propagated rows stay in sync with the rows that the
+/// Hamiltonian diagonal update and the estimators read.
 #[test]
-#[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1426 +- 0.0047 against exact 0.0812 (13 sigma), mean sign 1.0000"]
+fn general_post_measurement_reproduces_the_thermal_ensemble_for_a_trivial_kernel() {
+    let graph = CsrGraph::chain(4, true).expect("a four-site ring");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
+    let measured = vec![(
+        (0usize, 1usize),
+        vec![BondOperator::new([1.0, 1.0, 1.0, 1.0], 0.0).expect("identity")],
+    )];
+    let records = exact_general_measurement(&model, &measured);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4242);
+    let mut sampler =
+        GeneralPostMeasurementHeisenberg::new(model.clone(), measured, &mut rng).expect("sampler");
+    let estimate = sampler
+        .sample(0, 1, 5_000, 40_000, 20, &mut rng)
+        .expect("estimate");
+    let exact_energy = exact_general_energy(&model, &records[0].2);
+    let (_, exact_correlation) = exact_general_correlations(&model, &records[0].2, 0, 1);
+    let sign = sampler.average_sign();
+    println!(
+        "trivial kernel: E {:.4} +- {:.4} against {exact_energy:.4}, <S^z_0 S^z_1> {:.4} +- {:.4} against {exact_correlation:.4}, mean sign {sign:.4}",
+        estimate.energy, estimate.energy_error, estimate.correlation, estimate.correlation_error
+    );
+    assert_sampled_matches_ed(
+        "trivial kernel energy",
+        estimate.energy,
+        estimate.energy_error,
+        exact_energy,
+        0.05,
+    );
+    assert_sampled_matches_ed(
+        "trivial kernel <S^z_0 S^z_1>",
+        estimate.correlation,
+        estimate.correlation_error,
+        exact_correlation,
+        0.02,
+    );
+    assert!(
+        (sign - 1.0).abs() < 1e-9,
+        "a sign-free measurement must have mean sign one, got {sign}"
+    );
+}
+
+/// A purely diagonal bond operator (no exchange element) has a sign-free
+/// measurement weight and the sampler must reproduce the exact `S^z`
+/// correlation of its non-selective post-measurement ensemble.  The energy is
+/// deliberately not compared: the estimator is the `S^z` form of Eq. (26),
+/// which equals `Tr[H rho]` only for an `SU(2)`-symmetric ensemble.
+#[test]
+fn general_post_measurement_reproduces_the_diagonal_kernel() {
+    let graph = CsrGraph::chain(4, true).expect("a four-site ring");
+    let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
+    let measured = vec![(
+        (0usize, 1usize),
+        vec![BondOperator::new([1.0, 0.5, 0.5, 0.25], 0.0).expect("diagonal")],
+    )];
+    let records = exact_general_measurement(&model, &measured);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4243);
+    let mut sampler =
+        GeneralPostMeasurementHeisenberg::new(model.clone(), measured, &mut rng).expect("sampler");
+    let estimate = sampler
+        .sample(0, 1, 5_000, 40_000, 20, &mut rng)
+        .expect("estimate");
+    let (_, exact_correlation) = exact_general_correlations(&model, &records[0].2, 0, 1);
+    let sign = sampler.average_sign();
+    println!(
+        "diagonal kernel: <S^z_0 S^z_1> {:.4} +- {:.4} against {exact_correlation:.4}, mean sign {sign:.4}",
+        estimate.correlation, estimate.correlation_error
+    );
+    assert_sampled_matches_ed(
+        "diagonal kernel <S^z_0 S^z_1>",
+        estimate.correlation,
+        estimate.correlation_error,
+        exact_correlation,
+        0.02,
+    );
+    assert!(
+        (sign - 1.0).abs() < 1e-9,
+        "a sign-free measurement must have mean sign one, got {sign}"
+    );
+}
+/// The next-nearest-neighbour triplet class (b) of the paper is **not**
+/// validated by the general kernel: the sampled diagonal correlation is still
+/// 1.6 times the exact one, so this test stays ignored until the class-(b)
+/// propagation bookkeeping is fixed.
+#[test]
+#[ignore = "class (b): sampled <S^z_1 S^z_3> 0.1270 +- 0.0050 against exact 0.0812 (9.1 sigma), mean sign 1.0000"]
 fn general_post_measurement_triplet_class_is_not_validated() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64).expect("model");
@@ -2566,9 +2651,10 @@ fn general_post_measurement_triplet_class_is_not_validated() {
 }
 
 /// Two disjoint measured bonds with a two-outcome POVM each: the joint outcome
-/// distribution has to reproduce the exact one.
+/// distribution has to reproduce the exact one, and so has the correlation of
+/// the resulting ensemble.
 #[test]
-#[ignore = "two-bond POVM: sampled P([0, 0]) 0.6896 against exact 0.4879, mean sign 0.3338"]
+#[ignore = "two-bond POVM: sampled P([0,0]) 0.4883 against exact 0.4879 and mean sign 0.4280, but <S^z_0 S^z_1> -0.1251 +- 0.0034 against the singlet branch -0.2500"]
 fn general_post_measurement_reproduces_ed_on_a_two_bond_povm() {
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 64).expect("model");
