@@ -68,6 +68,8 @@ mod cross_solver;
 mod cross_solver_cluster;
 #[path = "impurity/cross_solver_numerical.rs"]
 mod cross_solver_numerical;
+#[path = "impurity/dmft.rs"]
+mod dmft;
 #[path = "impurity/ctaux.rs"]
 mod impurity_ctaux;
 #[path = "impurity/cthyb.rs"]
