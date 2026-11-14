@@ -37,14 +37,14 @@
 | ID | Family | Work package | implemented | validated | production | 主要锚点 / 备注 |
 |---|---|---|---|---|---|---|
 | F1-W1 | F1 | 真玻色 worm + winding（当前 worldline pair 只覆盖 pair-decomposable 配置） | yes | yes | no | 2×2 torus ED、4×2/2×4 `<W_x²>/<W_y²>` vs twisted ED、4×4 winding 矩；局限：length-2 轴退化、plaquette circulation 遍历性经验性、head/tail 仍 scaffold、spinless |
-| F1-W2 | F1 | Heisenberg 独立 worm | no | no | no | 8×2/4×4 精确枚举 |
+| F1-W2 | F1 | Heisenberg 独立 worm | yes | yes | no | `lattice/worm/heisenberg.rs`：亚晶格旋转后的正权重连续时间 SSE 算符串 + worm/插入-删除/类型翻转/回翻/双 exchange 配对；估计量改为“每构型内 gap 平均再对构型平均”（旧 per-gap 累计等价于 (n+1) 加权，曾把关联拉向 Néel 37%，已定位并修正）；4 格点环 β=2/4 全关联矩阵 4 链最差 `z=1.15`/`0.89`、dimer `0.89`/`0.50`、求和规则 `1.47`/`1.11`、能量对 ED、同 seed 逐位复现；局限：二部+最近邻+J>0，误差由自相关主导（须报多链标准误），未做 spin-flip 单位接受率更新 |
 | F1-W3 | F1 | SU(N) loop | no | no | no | SU(N) ED |
 | F1-W4 | F1 | on-the-fly vertex | no | no | no | 大 S/大 cutoff 的 ED 或精确枚举 |
 | F1-W5 | F1 | 零温外推/有限尺寸标定 | no | no | no | 解析临界指数 |
 | F1-W6 | F1 | 长程相互作用 | partial | partial | no | `CsrGraph` 任意边已支持；系统 ED 未覆盖 |
 | F1-W7 | F1 | 并行 union-find loop | no | no | no | 同种子/加速比 |
 | F1-W8 | F1 | TFIM 键展开 worm | yes | yes | no | 固定尾、闭扇区归一化 Green 函数；8×2/4×4 空间-时间精确枚举；adapter `WormTfim`；Heisenberg worm 仍见 F1-W2 |
-| F2-W1 | F2 | IncHworm | no | no | no | SIAM 多阶 ED/文献 |
+| F2-W1 | F2 | IncHworm | partial | partial | no | **只到自洽二阶（GW 型）截断，非可收敛全阶 inchworm**：`impurity/fermionic/dressed_second_order.rs`（τ 空间 Σ⁽²⁾ + Hartree + Neumann Dyson，命名刻意不叫 inchworm）；U=0 逐点 `5.6e-17`、Σ⁽²⁾ 解析逐点 `0.0`、交叉锚点 β=1/U=0.5 `max|ΔG|=2.6e-2`（截断偏置，随 U→0 单调消失）；βU≳1 参考侧符号崩塌无法交叉验证；高阶顶点图与逐段精确化未实现 |
 | F2-W2 | F2 | DMFT 自洽 | yes | yes | no | `impurity/fermionic/dmft.rs`：`BetheLattice`（半圆 DOS + 无相消 Hilbert 变换）、`MatsubaraGrid`/`TabulatedGreen`（impl `Hybridization`）、`ImpuritySolver` trait、`SecondOrderSolver`/`HubbardAtomSolver`/`CtiDmftSolver`；U=0 `|G_loc-g_bethe|=2.3e-13`、原子极限 `8.3e-14`、小 U 二阶 `1.8e-5`(U=0.5)/`9.3e-5`(U=1)、mixing 0.3/0.5/1.0 均收敛且逐位可复现；CT-INT 环半填充 sign∝e^{−cβU}（βU≥4 仅接线验证，不作定量）；局限：只有 Bethe 半圆 DOS |
 | F2-W3 | F2 | 一般相互作用（矩阵/Krylov） | no | no | no | 多轨道 ED |
 | F2-W4 | F2 | 多轨道 CT-HYB | no | no | no | 多轨道 ED |
@@ -77,7 +77,7 @@
 | F6-W6 | F6 | 量子轨迹/纠缠 | no | no | no | 小体系 ED |
 | F6-W7 | F6 | 修正 singlet post-measurement 能量估计子 bias | yes | yes | no | 已修：`energy()` 改用 trace-state `3J Σ<S^zS^z>`，不再用 `-<n>/β+JN_b/4`；精确恒等式与 SU(2) 求和规则验证；旧值保留为 `beta_derivative_energy()`（`-d ln Z/dβ`） |
 
-**当前 in-flight（不计入完成）**：F1-W2（`wt/w1-heisenberg`）、F2-W1（`wt/w6-inchworm`）、F5-W2（`wt/w5-cdet`）、F6-W1（`wt/w2-keldysh`）、F6-W5（`wt/w3-postmeasure`）在独立 worktree 中开发，主代理合并后统一更新本表。基线提交 `56c6aed` + F2-W2 `4dac4f3`。
+**当前 in-flight（不计入完成）**：F5-W2（`wt/w5-cdet`）、F6-W1（`wt/w2-keldysh`）仍在独立 worktree 开发；F6-W5 的第二次尝试（边界态传播 + Gibbs）在 `wt/w3-postmeasure` 上进行，当前已合并的是 partial 版本。已合并：F2-W2（merge `f300de0`）、F2-W1 截断版（merge `50b5215`）、F6-W5 partial（merge `23ad89c`）、F1-W2（merge 本轮）。基线提交 `56c6aed`。
 
 **最近已收口**：F1-W8 TFIM worm、F2-W7 hybridization/通用 CT-INT、F3-W2 adapter cached path、F4-W4 GFMC、F6-W7 能量估计子修正、F6-W2 steady-state Dyson/Hartree skeleton、F6-W3 弱测量、F3-W1 determinant-free FFT kernel/FFBS、F6-W4 NNN triplet、F3-W2 DQMC interval Q/R + delayed block、F1-W1 玻色 winding/环流、F5-W1 拓扑 DiagMC、F2-W5 快速更新（`fcd0974`）、CT-HYB 完整 Green（残差 0.012）、F6 NN singlet、F1 worldline pair（链/树）、Holstein g⁴ crossed。旧矩阵中对应行已过时，以本表为准。
 
