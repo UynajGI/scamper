@@ -45,7 +45,7 @@
 | F1-W7 | F1 | 并行 union-find loop | no | no | no | 同种子/加速比 |
 | F1-W8 | F1 | TFIM 键展开 worm | yes | yes | no | 固定尾、闭扇区归一化 Green 函数；8×2/4×4 空间-时间精确枚举；adapter `WormTfim`；Heisenberg worm 仍见 F1-W2 |
 | F2-W1 | F2 | IncHworm | no | no | no | SIAM 多阶 ED/文献 |
-| F2-W2 | F2 | DMFT 自洽 | no | no | no | 已落地 `Hybridization` 接缝与 `CtiGeneral`（离散浴/闭包浴/ED 验证）；自洽环本身未实现 |
+| F2-W2 | F2 | DMFT 自洽 | yes | yes | no | `impurity/fermionic/dmft.rs`：`BetheLattice`（半圆 DOS + 无相消 Hilbert 变换）、`MatsubaraGrid`/`TabulatedGreen`（impl `Hybridization`）、`ImpuritySolver` trait、`SecondOrderSolver`/`HubbardAtomSolver`/`CtiDmftSolver`；U=0 `|G_loc-g_bethe|=2.3e-13`、原子极限 `8.3e-14`、小 U 二阶 `1.8e-5`(U=0.5)/`9.3e-5`(U=1)、mixing 0.3/0.5/1.0 均收敛且逐位可复现；CT-INT 环半填充 sign∝e^{−cβU}（βU≥4 仅接线验证，不作定量）；局限：只有 Bethe 半圆 DOS |
 | F2-W3 | F2 | 一般相互作用（矩阵/Krylov） | no | no | no | 多轨道 ED |
 | F2-W4 | F2 | 多轨道 CT-HYB | no | no | no | 多轨道 ED |
 | F2-W5 | F2 | CT-INT/CT-AUX 快速秩-1/bordered 更新 | yes | yes | partial | committed `fcd0974`; fast-vs-reference 决策位级一致；7.2×/10×；docs/大规模基准待补 |
@@ -77,7 +77,7 @@
 | F6-W6 | F6 | 量子轨迹/纠缠 | no | no | no | 小体系 ED |
 | F6-W7 | F6 | 修正 singlet post-measurement 能量估计子 bias | yes | yes | no | 已修：`energy()` 改用 trace-state `3J Σ<S^zS^z>`，不再用 `-<n>/β+JN_b/4`；精确恒等式与 SU(2) 求和规则验证；旧值保留为 `beta_derivative_energy()`（`-d ln Z/dβ`） |
 
-**当前 in-flight（不计入完成）**：无。工作区 WIP 已通过 `cargo test --workspace --all-features`、`cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features`，待提交。
+**当前 in-flight（不计入完成）**：F1-W2（`wt/w1-heisenberg`）、F2-W1（`wt/w6-inchworm`）、F5-W2（`wt/w5-cdet`）、F6-W1（`wt/w2-keldysh`）、F6-W5（`wt/w3-postmeasure`）在独立 worktree 中开发，主代理合并后统一更新本表。基线提交 `56c6aed` + F2-W2 `4dac4f3`。
 
 **最近已收口**：F1-W8 TFIM worm、F2-W7 hybridization/通用 CT-INT、F3-W2 adapter cached path、F4-W4 GFMC、F6-W7 能量估计子修正、F6-W2 steady-state Dyson/Hartree skeleton、F6-W3 弱测量、F3-W1 determinant-free FFT kernel/FFBS、F6-W4 NNN triplet、F3-W2 DQMC interval Q/R + delayed block、F1-W1 玻色 winding/环流、F5-W1 拓扑 DiagMC、F2-W5 快速更新（`fcd0974`）、CT-HYB 完整 Green（残差 0.012）、F6 NN singlet、F1 worldline pair（链/树）、Holstein g⁴ crossed。旧矩阵中对应行已过时，以本表为准。
 
