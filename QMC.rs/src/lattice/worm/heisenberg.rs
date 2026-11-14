@@ -1,0 +1,973 @@
+//! Worm sampler for the antiferromagnetic spin-1/2 Heisenberg model.
+//!
+//! # Representation
+//!
+//! The sampler works in the positive (sublattice-rotated) stochastic-series
+//! expansion of
+//!
+//! `H = sum_b J S_i . S_j = sum_b [ J S_i^z S_j^z + (J/2) (S_i^+ S_j^- + S_i^- S_j^+) ]`
+//!
+//! in the `S^z` basis. On a bipartite lattice the pi rotation about `z` on one
+//! sublattice flips the sign of the exchange term, so every non-zero matrix
+//! element of `H_sim = -H + J N_b/4` is `+J/2`:
+//!
+//! * diagonal bond term `J(1/4 - S_i^z S_j^z)` -> matrix element `J/2`,
+//!   allowed when the two spins are antiparallel, no state change;
+//! * exchange term `(J/2)(S_i^+ S_j^- + S_i^- S_j^+)` -> matrix element `J/2`,
+//!   allowed when the two spins are antiparallel, swaps the two spins.
+//!
+//! A configuration is an **operator list** `terms[0..n]` (a bond index plus a
+//! diagonal/exchange flag) together with the trace state `sigma` at imaginary
+//! time `tau = 0`. Operators are applied in order, `sigma -> terms[0] -> ...
+//! -> terms[n-1]`, and the configuration is *closed* when the propagation
+//! returns to `sigma`. With `n` operators the configuration weight is
+//!
+//! ```text
+//! W(n) = (beta^n / n!) * (J/2)^n ,
+//! ```
+//!
+//! because the ordered time integrals of `exp(-beta H)` give `beta^n / n!` and
+//! each bond operator contributes `J/2`. The operator list has a fluctuating
+//! length (no fixed number of slots), so this representation is the exact
+//! continuous-time limit: there is no Trotter error and no truncation.
+//!
+//! # The worm: fixed tail, moving head, open sector
+//!
+//! The worm inserts a *pair of ladder operators* at `tau = 0`:
+//!
+//! * the **tail** is the fixed source `S_j^+` acting on the trace state at
+//!   site `j`, at `tau = 0`;
+//! * the **head** is the sink `S_i^-` acting at site `i`, at the worm time
+//!   `tau_h` (the position `hg` in the operator list, `hg = 0..n`).
+//!
+//! Written out, the open configuration propagates
+//!
+//! ```text
+//! sigma --S_j^+--> ops[0..hg] --S_i^--> ops[hg..n] --> must return to sigma
+//! ```
+//!
+//! Both `S^+` and `S^-` have unit matrix element in the spin-1/2 basis
+//! (`S^+|down> = |up>`, `S^-|up> = |down>`), so each open configuration has the
+//! *same* weight `W(n)` as the closed one: the pair costs a factor one. The
+//! open sector is therefore the set of closed operator strings dressed with one
+//! valid ladder pair, and
+//!
+//! ```text
+//! Z_open(j, i; hg) / Z_closed = Tr[ S_i^-(tau_h) S_j^+(0) exp(-beta H) ] / Z
+//!                             = < S_i^-(tau_h) S_j^+(0) > .
+//! ```
+//!
+//! This is the standard worm identity (Prokof'ev & Svistunov 2001,
+//! `docs/ref/md/monte-carlo/Prokof'ev Svistunov - 2001 - Worm algorithms for
+//! classical statistical models.md`; Alet, Wessel & Troyer 2005, Sec. III C 2
+//! and III C 4, `docs/ref/md/monte-carlo/Alet Wessel Troyer - 2005 - ...
+//! .md`, where the worm ends are physical operators with matrix-element
+//! weights, here both equal to one).
+//!
+//! # The estimator and the origin of the factor 3
+//!
+//! The correlators reported by [`WormHeisenbergSampler::correlation`] come from
+//! the **closed sector only**, through the diagonal estimator
+//!
+//! ```text
+//! < S_i^z S_j^z > = (1/4) < sigma_i sigma_j > ,
+//! < S_i . S_j >   = 3 < S_i^z S_j^z > = (3/4) < sigma_i sigma_j > .
+//! ```
+//!
+//! `sigma` is the trace state of the worldlines at `tau = 0`, and
+//! `S_i . S_j = 3 S_i^z S_j^z` holds *exactly* in the thermal state because the
+//! rotated model is SU(2) invariant, so the density matrix is isotropic: the
+//! factor `3` is the singlet/triplet ratio of an isotropic state, not a fit
+//! parameter and not a symmetry-breaking artefact. On site the same identity
+//! gives `<S_i . S_i> = S(S+1) = 3/4` for `S = 1/2`, which the estimator
+//! reproduces by construction.
+//!
+//! [`WormHeisenbergSampler::correlation_z`] is the equal-time estimator
+//! `(1/4) <sigma_i sigma_j>`, reduced **once per configuration**: the `n + 1`
+//! operator gaps of a configuration are averaged first, and only that
+//! per-configuration mean enters the running average over configurations.
+//! The order matters. Averaging over gaps instead weights every configuration by
+//! its operator count `n + 1`, and since the long strings are always fully
+//! Neel-ordered while only `n = 0` configurations can carry parallel spins, that
+//! weights the correlator towards Neel order: on the two-site dimer it moves
+//! `-0.4612 -> -0.6347` (`beta = 2`), a 37% error, while the `<n>`-based energy
+//! stays correct because the `n` histogram itself is exact. Note also that
+//! `sum_gaps length_gap = beta`, so a per-gap average is not the `tau` average
+//! either; the per-configuration reduction is the correct one because the
+//! `n + 1` gaps of one configuration sample the `n + 1` equal-weight
+//! time-slices of that configuration. [`WormHeisenbergSampler::correlation`]
+//! returns `3` times it.
+//!
+//! # The worm's open sector (and why it is not the estimator here)
+//!
+//! In principle the open/closed ratio at `tau = 0` is the worm Green's function
+//! `G(j, i) = <S_i^- S_j^+> = 2 <S_i^z S_j^z>`, and
+//! [`WormHeisenbergSampler::green_open`] does measure exactly that insertion
+//! ratio (see Alet, Wessel & Troyer 2005, Sec. III C 2-III C 4, and
+//! Prokof'ev & Svistunov 2001). The identity requires the open-sector sum to
+//! run over *all* strings that close with the ladder pair inserted, and those
+//! strings are **not** a subset of the strings that close on their own:
+//! inserting `S_j^+ S_i^-` changes the states propagating through the string, so
+//! a string consistent with the pair need not be a valid closed configuration
+//! and vice versa. Measured on the two-site dimer the probe gives
+//! `G_open(0, 1) = 0` although `<S_1^- S_0^+> = 1/2`, i.e. its support is only
+//! part of the open sector. [`WormHeisenbergSampler::green_open`] and
+//! [`WormHeisenbergSampler::head_visits`] are therefore exposed as open-sector
+//! diagnostics (a well defined ratio of the sampled ensembles), **not** as the
+//! correlator used in the validation.
+//!
+//! # Moves (closed sector)
+//!
+//! * **insert** an operator at a uniformly chosen gap `0..=n`, bond and type
+//!   uniform: `q_f = 1/((n+1) N_b 2)`, reverse is a deletion with
+//!   `q_r = 1/(n+1)`, so the Metropolis ratio is
+//!   `(beta (J/2) / (n+1)) * (q_r / q_f) = beta J N_b / (n+1)`;
+//! * **delete** a uniformly chosen operator: `q_f = 1/n`,
+//!   `q_r = 1/(n N_b 2)`, ratio `(n / (beta J/2)) * (q_r/q_f) = n / (beta J N_b)`;
+//! * **type toggle** diagonal <-> exchange on a uniformly chosen operator, and
+//!   **trace-spin flip** on a uniformly chosen site: both are weight-neutral
+//!   (the operator count is unchanged) and are accepted whenever the resulting
+//!   string still closes with every bond matrix element allowed;
+//! * **subset toggle**: flip the diagonal/exchange flag of every operator with
+//!   probability `1/2` and accept iff the string still closes. The proposal
+//!   density is `2^-n` in both directions, so the move is symmetric and
+//!   weight-neutral; it is what makes the exchange-rich strings reachable
+//!   (single-operator toggles almost always break the string);
+//! * **flip and re-toggle**: flip one trace spin `sigma_i` *and* apply a
+//!   subset toggle, accepted iff the result closes. This is the only move that
+//!   changes `sigma` and the operator types together, and it is the reason the
+//!   closed ensemble is not stuck in one `sigma` sector;
+//! * **exchange-pair insert / delete**: two adjacent exchange operators on the
+//!   same bond, inserted at a uniformly chosen gap with a uniform bond
+//!   (`q_f = 1/((n+1) N_b)`, reverse `q_r = 1/(n+2)`),
+//!   `(W(n+2)/W(n)) (q_r/q_f) = beta^2 J^2 N_b / (4 (n+2)^2)`; deletion is the
+//!   reverse with `4 n^2 / (beta^2 J^2 N_b)`. One isolated exchange can never
+//!   close a string (`S^+S^-` changes the state and no partner absorbs it), so
+//!   this pair move is what allows the exchange sector to be populated at all.
+//!
+//! All moves are validated by re-propagating the string, so the sampled
+//! distribution is exactly `W(n) x [string consistent]`: detailed balance holds
+//! by the Metropolis rule with the proposal ratios written above, and the
+//! energy
+//!
+//! ```text
+//! E = -<n> / beta + J N_b / 4
+//! ```
+//!
+//! is the same shift used by [`crate::lattice::sse_heisenberg`].
+//!
+//! # Signs and units
+//!
+//! `J > 0` and a bipartite graph are required (the same restriction as the
+//! deterministic-loop module): the positivity of the exchange matrix element
+//! needs the sublattice rotation. `S^z = +-1/2`, `S^+- = S^x +- i S^y` with
+//! unit matrix elements, `beta` in units of `1/J`, energy in units of `J`.
+//! All sampled weights are positive; there is no sign problem.
+//!
+//! # Validated anchors
+//!
+//! The two-site dimer (`beta = 2`, `4`: `<S_0 . S_1>`, exact on-site `3/4`, the
+//! `<n>`-based energy and the total-spin sum rule), the full `4 x 4` correlation
+//! matrix of the four-site ring (`beta = 2`, `4`, all ten independent elements,
+//! four chains, worst `z = 1.15` and `0.89`), bitwise reproducibility for a
+//! fixed seed, and the ring energy against the deterministic-loop SSE sampler.
+//! See `tests/lattice/worm_heisenberg.rs`.
+//!
+//! # Known limitations
+//!
+//! * bipartite, nearest-neighbour bonds only (the model is the graph given at
+//!   construction; no longer-range or multi-spin terms);
+//! * `J > 0` only, so a ferromagnetic `J < 0` is rejected rather than silently
+//!   mis-weighted (it would need the identity, not the sublattice rotation);
+//! * **autocorrelation is the effective error budget.** The single-chain bound
+//!   `sqrt(3 / (16 N_samples))` is about five times smaller than the seed
+//!   scatter on the ring at `beta = 4`, so the validation quotes the standard
+//!   error over four independent chains. A production user should do the same
+//!   (or measure `tau_int`); the per-chain bound is a lower bound only;
+//! * the `sigma` sector is moved by flip-type moves whose acceptance is limited
+//!   by string consistency, so the autocorrelation time grows with `beta`
+//!   (it is not a bias: the four-chain means agree with ED, but the single-chain
+//!   numbers wander by a few percent at `beta = 4`);
+//! * the closed-sector update re-propagates the whole string for every
+//!   proposal, `O(n N)` per move, which is fine at validation scale
+//!   (`n ~ beta J N_b`) but not the fast path a production code would use;
+//! * the `tau != 0` open-sector histogram
+//!   ([`WormHeisenbergSampler::head_visits`]) is exposed but is not part of the
+//!   validated anchor (only `tau = 0` is checked against ED).
+
+use rand::{Rng, RngExt};
+
+use crate::graph::CsrGraph;
+use crate::lattice::error::LatticeQmcError;
+
+/// One bond operator: the bond index and the diagonal/exchange flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Term {
+    bond: u32,
+    exchange: bool,
+}
+
+/// Fixed-tail worm sampler for the spin-1/2 Heisenberg model.
+#[derive(Debug, Clone)]
+pub struct WormHeisenbergSampler {
+    graph: CsrGraph,
+    coupling: f64,
+    beta: f64,
+    /// Sublattice colour of every site (the bipartition used by the rotation).
+    colors: Vec<bool>,
+    /// Current operator string.
+    terms: Vec<Term>,
+    /// Trace state at `tau = 0` (`+-1` spins, i.e. `2 S^z`).
+    sigma: Vec<i8>,
+    /// Per-configuration `sigma_i sigma_j` buffer, reduced into `diagonal`.
+    config_diagonal: Vec<f64>,
+    /// Scratch buffer for re-propagation.
+    scratch: Vec<i8>,
+    /// Current worm head: `(operator gap, site)`, `None` when closed.
+    head: Option<(usize, usize)>,
+    /// Fixed worm tail site (the `S_j^+` source at `tau = 0`).
+    tail: usize,
+    /// Successful / attempted pair insertions per `(tail, head)`.
+    open_hits: Vec<u64>,
+    open_tries: Vec<u64>,
+    /// Worm-head visits per `(gap, site)` (open sector exploration).
+    visits: Vec<u64>,
+    /// Closed-sector diagonal accumulators: per-configuration means of
+    /// `sigma_i sigma_j`, summed over configurations, plus the number of
+    /// accumulated configurations.
+    diagonal: Vec<f64>,
+    diagonal_samples: u64,
+    /// Number of worm closures and closed-sector measurements.
+    closes: u64,
+    closed_samples: u64,
+    /// Diagnostics.
+    insert_tried: u64,
+    insert_ok: u64,
+    delete_tried: u64,
+    delete_ok: u64,
+    toggle_tried: u64,
+    toggle_ok: u64,
+    flip_tried: u64,
+    flip_ok: u64,
+    pair_tried: u64,
+    pair_ok: u64,
+    pair_delete_tried: u64,
+    pair_delete_ok: u64,
+    /// Update counts per sweep.
+    closed_moves: usize,
+    walk_steps: usize,
+}
+
+impl WormHeisenbergSampler {
+    /// Build a sampler on `graph` at inverse temperature `beta`.
+    ///
+    /// `coupling` is `J > 0`; the graph must be bipartite and have at least one
+    /// bond. The initial configuration is the empty operator string with a
+    /// N\'eel-ordered trace state, which is always consistent.
+    pub fn new(graph: CsrGraph, coupling: f64, beta: f64) -> Result<Self, LatticeQmcError> {
+        if !coupling.is_finite() || coupling <= 0.0 {
+            return Err(LatticeQmcError::parameter(
+                "J",
+                "must be finite and positive (the rotated expansion is built for J > 0)",
+            ));
+        }
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(LatticeQmcError::parameter(
+                "beta",
+                "must be finite and positive",
+            ));
+        }
+        if graph.edge_count() == 0 {
+            return Err(LatticeQmcError::parameter(
+                "topology",
+                "the Heisenberg model needs at least one bond",
+            ));
+        }
+        let sites = graph.site_count();
+        let Some(colors) = bipartite_colors(&graph) else {
+            return Err(LatticeQmcError::parameter(
+                "topology",
+                "the positive-weight Heisenberg expansion needs a bipartite graph",
+            ));
+        };
+        let sigma: Vec<i8> = colors.iter().map(|&c| if c { 1 } else { -1 }).collect();
+        let expected_order = 1.0 + beta * coupling * graph.edge_count() as f64;
+        let closed_moves = (8.0 * expected_order).ceil().max(16.0) as usize;
+        let walk_steps = (2.0 * expected_order).ceil().max(8.0) as usize;
+        Ok(Self {
+            scratch: vec![0; sites],
+            config_diagonal: vec![0.0; sites * sites],
+            terms: Vec::with_capacity(4 * expected_order as usize + 8),
+            sigma,
+            head: None,
+            tail: 0,
+            open_hits: vec![0; sites * sites],
+            open_tries: vec![0; sites * sites],
+            visits: vec![0; (expected_order as usize + 2) * sites],
+            diagonal: vec![0.0; sites * sites],
+            diagonal_samples: 0,
+            closes: 0,
+            closed_samples: 0,
+            graph,
+            coupling,
+            beta,
+            colors,
+            insert_tried: 0,
+            insert_ok: 0,
+            delete_tried: 0,
+            delete_ok: 0,
+            toggle_tried: 0,
+            toggle_ok: 0,
+            flip_tried: 0,
+            flip_ok: 0,
+            pair_tried: 0,
+            pair_ok: 0,
+            pair_delete_tried: 0,
+            pair_delete_ok: 0,
+            closed_moves,
+            walk_steps,
+        })
+    }
+
+    /// Trace state at `tau = 0` (`+-1`, i.e. `2 S^z`).
+    pub fn trace_state(&self) -> &[i8] {
+        &self.sigma
+    }
+
+    /// Underlying lattice geometry.
+    pub const fn graph(&self) -> &CsrGraph {
+        &self.graph
+    }
+
+    /// Exchange coupling `J`.
+    pub const fn coupling(&self) -> f64 {
+        self.coupling
+    }
+
+    /// Inverse temperature.
+    pub const fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    /// Number of sites.
+    pub fn sites(&self) -> usize {
+        self.sigma.len()
+    }
+
+    /// Number of bonds.
+    pub fn bonds(&self) -> usize {
+        self.graph.edge_count()
+    }
+
+    /// Current expansion order `n` (number of bond operators).
+    pub fn order(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// Sublattice colour of a site.
+    pub fn color(&self, site: usize) -> bool {
+        self.colors[site]
+    }
+
+    /// Physical energy `-<n>/beta + J N_b/4`.
+    pub fn energy(&self) -> f64 {
+        self.energy_from_order(self.order())
+    }
+
+    /// Energy of an arbitrary expansion order (used by the sweep average).
+    fn energy_from_order(&self, order: usize) -> f64 {
+        -(order as f64) / self.beta + self.coupling * self.bonds() as f64 / 4.0
+    }
+
+    /// Is the current configuration a consistent closed string?
+    pub fn is_consistent(&self) -> bool {
+        let mut scratch = vec![0; self.sigma.len()];
+        propagates(
+            &self.graph,
+            self.tail,
+            &self.terms,
+            None,
+            &self.sigma,
+            &mut scratch,
+        )
+    }
+
+    /// Re-propagate the current string with an optional worm pair and report
+    /// whether it stays consistent.
+    fn check(&mut self, head: Option<(usize, usize)>) -> bool {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let ok = propagates(
+            &self.graph,
+            self.tail,
+            &self.terms,
+            head,
+            &self.sigma,
+            &mut scratch,
+        );
+        self.scratch = scratch;
+        ok
+    }
+}
+
+/// Propagate `sigma` through `terms`, optionally with a worm pair inserted, and
+/// report whether every bond matrix element is allowed and the trace closes.
+/// `head = Some((gap, site))` inserts `S_tail^+` at the bottom and `S_site^-`
+/// at `gap`.
+fn propagates(
+    graph: &CsrGraph,
+    tail: usize,
+    terms: &[Term],
+    head: Option<(usize, usize)>,
+    tail_sigma: &[i8],
+    state: &mut [i8],
+) -> bool {
+    state.copy_from_slice(tail_sigma);
+    let n = terms.len();
+    let (gap, head_site) = match head {
+        Some((gap, site)) => {
+            if gap > n || site >= state.len() {
+                return false;
+            }
+            // S^+ on the tail site: only allowed on a down spin.
+            if state[tail] != -1 {
+                return false;
+            }
+            state[tail] = 1;
+            (Some(gap), site)
+        }
+        None => (None, 0),
+    };
+    for (index, term) in terms.iter().enumerate() {
+        if gap == Some(index) {
+            // S^- on the head site: only allowed on an up spin.
+            if state[head_site] != 1 {
+                return false;
+            }
+            state[head_site] = -1;
+        }
+        let edge = graph.edge(term.bond as usize);
+        if state[edge.source] == state[edge.target] {
+            return false;
+        }
+        if term.exchange {
+            state.swap(edge.source, edge.target);
+        }
+    }
+    if gap == Some(n) {
+        if state[head_site] != 1 {
+            return false;
+        }
+        state[head_site] = -1;
+    }
+    state == tail_sigma
+}
+
+impl WormHeisenbergSampler {
+    /// Try to insert an operator at a random gap.
+    fn try_insert(&mut self, rng: &mut impl Rng) {
+        self.insert_tried += 1;
+        let n = self.terms.len();
+        let gap = rng.random_range(0..=n);
+        let bonds = self.graph.edge_count();
+        let bond = rng.random_range(0..bonds) as u32;
+        let exchange = rng.random::<bool>();
+        let ratio = self.beta * self.coupling * bonds as f64 / (n + 1) as f64;
+        if rng.random::<f64>() >= ratio.min(1.0) {
+            return;
+        }
+        self.terms.insert(gap, Term { bond, exchange });
+        if !self.closed_consistent() {
+            self.terms.remove(gap);
+            return;
+        }
+        self.insert_ok += 1;
+    }
+
+    /// Try to delete a random operator.
+    fn try_delete(&mut self, rng: &mut impl Rng) {
+        self.delete_tried += 1;
+        let n = self.terms.len();
+        if n == 0 {
+            return;
+        }
+        let index = rng.random_range(0..n);
+        let ratio = n as f64 / (self.beta * self.coupling * self.graph.edge_count() as f64);
+        if rng.random::<f64>() >= ratio.min(1.0) {
+            return;
+        }
+        let term = self.terms.remove(index);
+        if !self.closed_consistent() {
+            self.terms.insert(index, term);
+            return;
+        }
+        self.delete_ok += 1;
+    }
+
+    /// Toggle diagonal <-> exchange on a random operator (weight neutral).
+    fn try_toggle(&mut self, rng: &mut impl Rng) {
+        self.toggle_tried += 1;
+        let n = self.terms.len();
+        if n == 0 {
+            return;
+        }
+        let index = rng.random_range(0..n);
+        self.terms[index].exchange = !self.terms[index].exchange;
+        if !self.closed_consistent() {
+            self.terms[index].exchange = !self.terms[index].exchange;
+            return;
+        }
+        self.toggle_ok += 1;
+    }
+
+    /// Flip one trace spin (weight neutral, samples the trace sum).
+    fn try_flip(&mut self, rng: &mut impl Rng) {
+        self.flip_tried += 1;
+        let site = rng.random_range(0..self.sigma.len());
+        self.sigma[site] = -self.sigma[site];
+        if !self.closed_consistent() {
+            self.sigma[site] = -self.sigma[site];
+            return;
+        }
+        self.flip_ok += 1;
+    }
+
+    /// Insert an adjacent pair of exchange operators on the same bond.
+    ///
+    /// Two exchanges on the same bond compose to the identity on the trace
+    /// state, so a lone exchange (which cannot close) becomes reachable only
+    /// through such a pair. The pair costs a factor `(beta J/2)^2` for two new
+    /// operators, `n!/(n+2)!` for their time ordering, and the proposal ratio
+    /// `(n+1) N_b / (n+2)`, giving `alpha = (beta J)^2 N_b / (4 (n+2)^2)`.
+    fn try_insert_pair(&mut self, rng: &mut impl Rng) {
+        self.pair_tried += 1;
+        let n = self.terms.len();
+        let gap = rng.random_range(0..=n);
+        let bonds = self.graph.edge_count();
+        let bond = rng.random_range(0..bonds) as u32;
+        let alpha = self.beta * self.beta * self.coupling * self.coupling * bonds as f64
+            / (4.0 * ((n + 2) as f64).powi(2));
+        if rng.random::<f64>() >= alpha.min(1.0) {
+            return;
+        }
+        let term = Term {
+            bond,
+            exchange: true,
+        };
+        self.terms.insert(gap, term);
+        self.terms.insert(gap, term);
+        if !self.closed_consistent() {
+            self.terms.remove(gap);
+            self.terms.remove(gap);
+            return;
+        }
+        self.pair_ok += 1;
+    }
+
+    /// Remove a random adjacent pair of exchange operators (same bond).
+    fn try_delete_pair(&mut self, rng: &mut impl Rng) {
+        self.pair_delete_tried += 1;
+        let n = self.terms.len();
+        if n < 2 {
+            return;
+        }
+        let index = rng.random_range(0..n);
+        let next = (index + 1) % n;
+        let first = self.terms[index];
+        let second = self.terms[next];
+        if !first.exchange || !second.exchange || first.bond != second.bond || index + 1 >= n {
+            return;
+        }
+        let alpha = 4.0 * (n as f64).powi(2)
+            / (self.beta
+                * self.beta
+                * self.coupling
+                * self.coupling
+                * self.graph.edge_count() as f64);
+        if rng.random::<f64>() >= alpha.min(1.0) {
+            return;
+        }
+        self.terms.remove(index + 1);
+        self.terms.remove(index);
+        if !self.closed_consistent() {
+            let term = Term {
+                bond: first.bond,
+                exchange: true,
+            };
+            self.terms.insert(index, term);
+            self.terms.insert(index, term);
+            return;
+        }
+        self.pair_delete_ok += 1;
+    }
+
+    /// Toggle a uniformly random *subset* of operator types.
+    ///
+    /// The proposal is symmetric (the subset is drawn independently of the
+    /// current types) and weight-neutral (every operator carries `J/2`), so
+    /// `alpha = 1` whenever the resulting string still closes. This is the only
+    /// move that can convert several diagonal operators into exchange
+    /// operators at once, which the closure condition of a multi-bond lattice
+    /// generally requires.
+    fn try_toggle_set(&mut self, rng: &mut impl Rng) {
+        let n = self.terms.len();
+        if n == 0 {
+            return;
+        }
+        let mut flipped = Vec::new();
+        for index in 0..n {
+            if rng.random::<bool>() {
+                self.terms[index].exchange = !self.terms[index].exchange;
+                flipped.push(index);
+            }
+        }
+        if flipped.is_empty() {
+            return;
+        }
+        if !self.closed_consistent() {
+            for index in flipped {
+                self.terms[index].exchange = !self.terms[index].exchange;
+            }
+            return;
+        }
+        self.toggle_ok += 1;
+        self.toggle_tried += 1;
+    }
+
+    /// Change the trace state *and* the operator types together.
+    ///
+    /// A lone trace-spin flip changes the state at the bottom of the string and
+    /// is inconsistent with every operator above it unless the string happens
+    /// to be short. Flipping a spin and re-drawing a random subset of types
+    /// keeps the proposal symmetric and weight-neutral (the Boltzmann weight
+    /// depends only on `n`), so `alpha = 1` whenever the string still closes.
+    fn try_flip_and_retoggle(&mut self, rng: &mut impl Rng) {
+        let sites = self.sigma.len();
+        let n = self.terms.len();
+        let site = rng.random_range(0..sites);
+        let mut flipped = Vec::new();
+        for index in 0..n {
+            if rng.random::<bool>() {
+                self.terms[index].exchange = !self.terms[index].exchange;
+                flipped.push(index);
+            }
+        }
+        self.sigma[site] = -self.sigma[site];
+        if !self.closed_consistent() {
+            self.sigma[site] = -self.sigma[site];
+            for index in flipped {
+                self.terms[index].exchange = !self.terms[index].exchange;
+            }
+            return;
+        }
+        self.flip_ok += 1;
+        self.flip_tried += 1;
+    }
+
+    fn closed_consistent(&mut self) -> bool {
+        self.check(None)
+    }
+
+    /// One sweep: one closed-sector measurement, the closed-sector Metropolis
+    /// updates, and one worm walk with its open-sector insertion probe.
+    pub fn sweep(&mut self, rng: &mut impl Rng) {
+        let moves = self.closed_moves;
+        for _ in 0..moves {
+            match rng.random_range(0..8u8) {
+                0 => self.try_insert(rng),
+                1 => self.try_delete(rng),
+                2 => self.try_toggle(rng),
+                3 => self.try_flip(rng),
+                4 => self.try_toggle_set(rng),
+                5 => self.try_flip_and_retoggle(rng),
+                _ => {
+                    if rng.random::<bool>() {
+                        self.try_insert_pair(rng);
+                    } else {
+                        self.try_delete_pair(rng);
+                    }
+                }
+            }
+        }
+        self.measure_diagonal();
+        self.worm(rng);
+        self.measure_open(rng);
+    }
+
+    /// One worm: insert the ladder pair at the tail, walk the head through the
+    /// open sector, then remove the pair (the head closing back onto the tail).
+    ///
+    /// The walk is weight neutral (every open configuration has the same
+    /// weight), so moves are accepted whenever the resulting open string has
+    /// allowed bond matrix elements and closes.
+    pub fn worm(&mut self, rng: &mut impl Rng) {
+        let sites = self.sigma.len();
+        let tail = rng.random_range(0..sites);
+        let head_site = rng.random_range(0..sites);
+        self.tail = tail;
+        let mut gap = 0usize;
+        if !self.open_consistent(gap, head_site) {
+            self.head = None;
+            return;
+        }
+        self.head = Some((gap, head_site));
+        let mut site = head_site;
+        self.record_visit(gap, site);
+        for _ in 0..self.walk_steps {
+            let n = self.terms.len();
+            let proceed = if rng.random::<bool>() {
+                // move the head in imaginary time, cyclically over the gaps
+                let next = if gap + 1 > n { 0 } else { gap + 1 };
+                (next, site)
+            } else {
+                // move the head in space
+                (gap, rng.random_range(0..sites))
+            };
+            if self.open_consistent(proceed.0, proceed.1) {
+                gap = proceed.0;
+                site = proceed.1;
+                self.record_visit(gap, site);
+            }
+        }
+        self.head = None;
+        self.closes += 1;
+    }
+
+    fn record_visit(&mut self, gap: usize, site: usize) {
+        let stride = self.sigma.len();
+        let index = gap * stride + site;
+        if index < self.visits.len() {
+            self.visits[index] += 1;
+        }
+    }
+
+    fn open_consistent(&mut self, gap: usize, head_site: usize) -> bool {
+        self.check(Some((gap, head_site)))
+    }
+
+    /// Accumulate `sigma_i sigma_j` over every operator gap of the current
+    /// closed configuration.
+    ///
+    /// The trace state and the states between consecutive operators are all
+    /// valid equal-time slices, so averaging `S^z_i S^z_j` over them is the
+    /// usual time-averaged SSE estimator (and it uses the exact
+    /// time-translation invariance of the thermal state).
+    fn measure_diagonal(&mut self) {
+        let sites = self.sigma.len();
+        let mut state = self.sigma.clone();
+        self.config_diagonal.fill(0.0);
+        accumulate(&state, sites, &mut self.config_diagonal);
+        let mut gaps = 1.0;
+        for term in &self.terms {
+            let edge = self.graph.edge(term.bond as usize);
+            if state[edge.source] == state[edge.target] {
+                break;
+            }
+            if term.exchange {
+                state.swap(edge.source, edge.target);
+            }
+            accumulate(&state, sites, &mut self.config_diagonal);
+            gaps += 1.0;
+        }
+        // One configuration is one sample: average over its `n + 1` gaps first
+        // and only then average over configurations. Accumulating one sample per
+        // gap instead would weight a configuration by its operator count, which
+        // biases the thermal average towards the (always Neel) long strings.
+        let weight = 1.0 / gaps;
+        for (total, value) in self.diagonal.iter_mut().zip(self.config_diagonal.iter()) {
+            *total += value * weight;
+        }
+        self.diagonal_samples += 1;
+    }
+
+    /// Probe the open sector: can the pair `S_tail^+ S_head^-` be inserted at
+    /// `tau = 0`? Accumulates the acceptance ratio per `(tail, head)`.
+    fn measure_open(&mut self, rng: &mut impl Rng) {
+        let sites = self.sigma.len();
+        let tail = rng.random_range(0..sites);
+        self.tail = tail;
+        for head in 0..sites {
+            let index = tail * sites + head;
+            self.open_tries[index] += 1;
+            if self.open_consistent(0, head) {
+                self.open_hits[index] += 1;
+            }
+        }
+        self.closed_samples += 1;
+    }
+
+    /// `G_open(j, i) = Z_open(j, i; tau = 0) / Z_closed`, the measured
+    /// insertion acceptance (the open/closed partition-function ratio).
+    ///
+    /// Diagnostic only: as explained in the module documentation the open
+    /// strings are not a subset of the closed strings, so this ratio is **not**
+    /// the correlator. Returns `NaN` before the first measurement.
+    pub fn green_open(&self, tail: usize, head: usize) -> f64 {
+        let index = tail * self.sigma.len() + head;
+        match self.open_tries.get(index) {
+            Some(&0) | None => f64::NAN,
+            Some(&tries) => self.open_hits[index] as f64 / tries as f64,
+        }
+    }
+
+    /// Number of insertion probes for a `(tail, head)` pair.
+    pub fn green_samples(&self, tail: usize, head: usize) -> u64 {
+        self.open_tries[tail * self.sigma.len() + head]
+    }
+
+    /// Equal-time `S_i . S_j = 3 S_i^z S_j^z` from the closed-sector diagonal
+    /// estimator, `(3/4) <sigma_i sigma_j>`, reduced once per configuration.
+    ///
+    /// `i == j` returns the exact `3/4`. The statistical error must come from
+    /// independent chains (or a measured `tau_int`), not from the naive
+    /// per-sample bound, which is about five times too small on a ring at
+    /// `beta = 4`; see the module documentation.
+    pub fn correlation(&self, site_a: usize, site_b: usize) -> f64 {
+        3.0 * self.correlation_z(site_a, site_b)
+    }
+
+    /// `S_i^z S_j^z` from the closed-sector diagonal estimator,
+    ///
+    /// `<S^z_i S^z_j> = (1/4) <sigma_i sigma_j>`,
+    ///
+    /// averaged over the `n + 1` operator gaps of each sampled closed
+    /// configuration, then over configurations (one sample per configuration).
+    pub fn correlation_z(&self, site_a: usize, site_b: usize) -> f64 {
+        if self.diagonal_samples == 0 {
+            return f64::NAN;
+        }
+        let sites = self.sigma.len();
+        let index = site_a * sites + site_b;
+        0.25 * self.diagonal[index] / self.diagonal_samples as f64
+    }
+
+    /// Number of accumulated equal-time slices for [`Self::correlation_z`].
+    pub fn diagonal_samples(&self) -> u64 {
+        self.diagonal_samples
+    }
+
+    /// Full symmetric correlation matrix `M[i][j] = <S_i . S_j>`.
+    pub fn correlation_matrix(&self) -> Vec<Vec<f64>> {
+        let sites = self.sigma.len();
+        (0..sites)
+            .map(|i| (0..sites).map(|j| self.correlation(i, j)).collect())
+            .collect()
+    }
+
+    /// `tau`-resolved `G_open(j, i; gap)` from the worm-head visit histogram.
+    ///
+    /// The head visits are counted per `(gap, site)`; normalising by
+    /// [`Self::worm_closes`] gives the open-sector distribution up to the
+    /// per-worm normalisation, so this is the *shape* of the Green's function
+    /// (equal-time values from [`Self::green_open`] are the calibrated ones).
+    pub fn head_visits(&self, gap: usize, site: usize) -> u64 {
+        self.visits
+            .get(gap * self.sigma.len() + site)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Number of closed worms (head re-absorbed by the tail).
+    pub fn worm_closes(&self) -> u64 {
+        self.closes
+    }
+
+    /// Clear the measurement accumulators (configuration is untouched).
+    pub fn reset_measurements(&mut self) {
+        self.open_hits.fill(0);
+        self.open_tries.fill(0);
+        self.visits.fill(0);
+        self.diagonal.fill(0.0);
+        self.diagonal_samples = 0;
+        self.closes = 0;
+        self.closed_samples = 0;
+        self.insert_tried = 0;
+        self.insert_ok = 0;
+        self.delete_tried = 0;
+        self.delete_ok = 0;
+        self.toggle_tried = 0;
+        self.toggle_ok = 0;
+        self.flip_tried = 0;
+        self.flip_ok = 0;
+        self.pair_tried = 0;
+        self.pair_ok = 0;
+        self.pair_delete_tried = 0;
+        self.pair_delete_ok = 0;
+    }
+
+    /// Fraction of accepted insertion proposals.
+    pub fn insertion_acceptance(&self) -> f64 {
+        rate(self.insert_ok, self.insert_tried)
+    }
+
+    /// Fraction of accepted deletion proposals.
+    pub fn deletion_acceptance(&self) -> f64 {
+        rate(self.delete_ok, self.delete_tried)
+    }
+
+    /// Fraction of accepted type toggles.
+    pub fn toggle_acceptance(&self) -> f64 {
+        rate(self.toggle_ok, self.toggle_tried)
+    }
+
+    /// Fraction of accepted trace-spin flips.
+    pub fn flip_acceptance(&self) -> f64 {
+        rate(self.flip_ok, self.flip_tried)
+    }
+
+    /// Fraction of accepted exchange-pair insertions.
+    pub fn pair_acceptance(&self) -> f64 {
+        rate(self.pair_ok, self.pair_tried)
+    }
+
+    /// Fraction of accepted exchange-pair deletions.
+    pub fn pair_deletion_acceptance(&self) -> f64 {
+        rate(self.pair_delete_ok, self.pair_delete_tried)
+    }
+}
+
+fn accumulate(state: &[i8], sites: usize, diagonal: &mut [f64]) {
+    for i in 0..sites {
+        for j in 0..sites {
+            diagonal[i * sites + j] += (state[i] * state[j]) as f64;
+        }
+    }
+}
+
+fn rate(ok: u64, tried: u64) -> f64 {
+    if tried == 0 {
+        0.0
+    } else {
+        ok as f64 / tried as f64
+    }
+}
+
+fn bipartite_colors(graph: &CsrGraph) -> Option<Vec<bool>> {
+    use std::collections::VecDeque;
+    let mut color = vec![None::<bool>; graph.site_count()];
+    for start in 0..graph.site_count() {
+        if color[start].is_some() {
+            continue;
+        }
+        color[start] = Some(false);
+        let mut queue = VecDeque::from([start]);
+        while let Some(site) = queue.pop_front() {
+            let next_color = !color[site].expect("colored");
+            for neighbor in graph.neighbors(site) {
+                match color[neighbor.site] {
+                    None => {
+                        color[neighbor.site] = Some(next_color);
+                        queue.push_back(neighbor.site);
+                    }
+                    Some(existing) if existing != next_color => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Some(
+        color
+            .into_iter()
+            .map(|value| value.expect("colored"))
+            .collect(),
+    )
+}

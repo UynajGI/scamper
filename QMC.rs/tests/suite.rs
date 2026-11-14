@@ -53,6 +53,8 @@ mod lattice_tfim_ct;
 mod lattice_worm;
 #[path = "lattice/lattice_zscore.rs"]
 mod lattice_zscore;
+#[path = "lattice/worm_heisenberg.rs"]
+mod worm_heisenberg;
 
 // ── Impurity — spin-boson wormhole QMC ───────────────────────────────────
 

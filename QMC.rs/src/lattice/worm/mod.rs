@@ -6,8 +6,10 @@
 //! correlation `G(r, tau)` directly from the head-tail statistics, while the
 //! closed sector supplies its exact normalization.
 
+pub mod heisenberg;
 pub mod mc;
 pub mod sampler;
 
+pub use heisenberg::WormHeisenbergSampler;
 pub use mc::WormTfim;
 pub use sampler::WormTfimSampler;
