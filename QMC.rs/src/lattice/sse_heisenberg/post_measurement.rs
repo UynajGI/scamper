@@ -40,6 +40,51 @@
 //! the position of the second projector relative to `H`. See
 //! [`NonDiagonalPostMeasurementHeisenberg::beta_derivative_energy`].
 
+//! # Scope and limitations
+//!
+//! `GeneralPostMeasurementHeisenberg` samples the configuration weight
+//! `W = M(alpha, c) M(alpha, psi) * prod_b propagation_weight(pair, class)`
+//! exactly, but every update kernel of its `sweep` toggles an even number of
+//! Hamiltonian vertices (the diagonal update only inserts and removes
+//! `Diagonal` vertices, and a loop flip toggles one vertex per loop leg pair),
+//! so the parity of the exchange count is conserved by the Markov chain. For a
+//! mixed diagonal-plus-exchange bond operator the two parities carry different
+//! weights (`d * e` for the exchange paths against `d * d` for the diagonal
+//! ones), so a general `BondOperator` is sampled from a biased subset.
+//!
+//! Measured on a four-site ring at `beta = 2` with 64 slices and the operator
+//! `diag[1.0, 0.3, 0.2, 0.7]`, `e = 0.4`:
+//! `<S^z_0 S^z_1> = 0.0019 +- 0.0030` against the exact `0.1140` (37.7 sigma).
+//! The string layer is not the defect: the expansion order and the diagonal
+//! acceptance agree with `SseHeisenbergSampler` to 0.1% at
+//! `beta = 0.5, 2, 3` (0.713/0.718, 5.136/5.142, 8.496/8.504), at
+//! `beta = 1e-6` the same bond reproduces `0.1340 +- 0.0019` against the exact
+//! `0.1340`, and switching the loop update off leaves the `beta = 2` value at
+//! `0.0094 +- 0.0068`. The bias grows with the mean expansion order (0.1061
+//! +- 0.0019 against 0.1309 at `beta = 0.5`), i.e. with the parity barrier.
+//!
+//! A vertex-type flip (one occupied slot, `Diagonal` <-> `Exchange`,
+//! Metropolis on `|W_new / W_old|`) does connect the parities: the mixed
+//! anchor moves to `0.0990 +- 0.0156` (0.96 sigma). It also turns the sign
+//! `(-1)^(n_exchange)` into a fluctuating quantity, because the
+//! antiferromagnetic diagonal matrix element is `-J/4`, i.e. the physical
+//! weight is `W_phys = (-1)^(n_diag) |W|`: the mean sign drops to 0.32
+//! (identity), 0.37 (diagonal) and 0.04 (singlet class), and the
+//! sign-reweighted anchors leave their tolerances (`E = -1.9381 +- 0.0903`
+//! against `-1.5477`). That move is therefore not enabled here.
+//!
+//! Sampling both parities with positive weight needs the sublattice-rotated
+//! basis `U = prod_{j in B} sigma_j^x`, where every matrix element of `H` is
+//! positive (`+J/4` diagonal, `+J/2` exchange). On an A-B measured bond the
+//! rotated kernel `M_rot(s, s') = M(flip_B s, flip_B s')` maps `|up up>` onto
+//! `|down down>`, i.e. it changes the magnetization of the pair, so it is
+//! neither diagonal nor an exchange and needs a third propagation class (a
+//! magnetization flip) in `GeneralBond`, `apply_general_string` and
+//! `union_general_string`, i.e. a rewrite of the update layer rather than a
+//! change of the operator class. Until that is done the four anchors of a
+//! general mixed kernel stay `#[ignore]`d; the identity, diagonal and singlet
+//! classes and `NonDiagonalPostMeasurementHeisenberg` are unaffected.
+
 use rand::{Rng, RngExt};
 
 use crate::lattice::error::LatticeQmcError;
@@ -2394,6 +2439,40 @@ impl GeneralPostMeasurementHeisenberg {
     /// proposal is not symmetric because the loop decomposition changes with
     /// the vertex types. Both the class rewrite and the vertex-type move are
     /// reverted; the four anchors above stay `#[ignore]`d.
+    ///
+    /// # w16-postmeasure: the string layer is not the defect
+    ///
+    /// Three further measurements narrow the residual bias down to the
+    /// unreachable parity sector; none of them changes the numbers above.
+    ///
+    /// * The Hamiltonian-string measure of this sampler agrees with the
+    ///   validated `SseHeisenbergSampler` to 0.1%: with the trivial kernel on
+    ///   a four-site ring (64 slices, same seed, 20k sweeps) the mean order is
+    ///   0.713 against 0.718 at `beta = 0.5`, 5.136 against 5.142 at
+    ///   `beta = 2` and 8.496 against 8.504 at `beta = 3`, and the diagonal
+    ///   acceptance agrees to 0.02% (0.0181/0.0179, 0.0976/0.0979,
+    ///   0.1599/0.1600). `diagonal_update`, the loop machinery and the
+    ///   propagation in `recompute` therefore sample the right string measure.
+    /// * With the string switched off (`beta = 1e-6`) the measurement layer
+    ///   alone is exact: `BondOperator::new([1.0, 0.3, 0.2, 0.7], 0.4)` on one
+    ///   bond gives `<S^z_0 S^z_1> = 0.1340 +- 0.0019` against the exact
+    ///   0.1340, while the same run gives 0.1061 (exact 0.1309) at
+    ///   `beta = 0.5` and 0.0005 (exact 0.1140) at `beta = 2`. The bias grows
+    ///   with the mean operator-string length, so it is the *coupling* of the
+    ///   class variables to the string that is wrong, not the class weight.
+    /// * Enforcing the Kronecker delta of `M` on the sites without a measured
+    ///   bond inside `recompute` (the trace state and the state that leaves
+    ///   the string have to agree there) leaves all nine tests bit-identical:
+    ///   the four moves already preserve that invariant. Disabling only
+    ///   `loop_update` does not remove the bias either (0.0094 +- 0.0068 at
+    ///   `beta = 2`), so the loop proposal is not the culprit.
+    ///
+    /// Only the parity sector is left. Because that sector carries the factor
+    /// `(-1)^{n_{exchange}}`, a sector-connecting move would turn the mixed
+    /// anchors into a sign problem; the clean route is to sample in the
+    /// sublattice-rotated basis, where every weight is positive and the
+    /// exchange element of a measured bond flips sign, and to add the
+    /// vertex-type flip there.
     #[must_use]
     pub fn configuration_sign(&self) -> f64 {
         let exchanges = self
