@@ -2258,6 +2258,49 @@ Both variants are validated on a synthetic two-peak spectrum: the selected
 non-negative, and the first moment is recovered within the default-model
 tolerance.
 
+## Building your own model
+
+The solvers above are not tied to the benchmark geometries used in this
+document: each one takes its model as an argument. The relevant entry points,
+grouped by what the model is made of:
+
+| The model is ... | Supply | Consumed by |
+|---|---|---|
+| a graph plus one coupling | `CsrGraph::from_edges(n, specs)` with `EdgeSpec::new(i, j)` (or `EdgeSpec::typed(i, j, kind, weight)` for bond classes) | Heisenberg worm and SSE, SU(N) directed loop, TFIM worldline/worm, Bose–Hubbard PIMC |
+| a graph plus `t`, `U`, `mu` | `HubbardModel::new(graph, t, U, mu, beta, slices)` | DQMC, lattice CT-INT/CT-AUX, AFQMC |
+| arbitrary bond operators | `GeneralPostMeasurementHeisenberg::new(vec![((i, j), vec![BondOperator])], model, slices, ...)` | post-measurement SSE |
+| symmetric one-body matrices | `PolaronModel::from_matrices(bath, impurity, U, beta)`, `HolsteinLattice::from_matrix(one_body, flavors, omega, g, beta)`, `KeldyshModel::from_matrices(bath, couplings, eps, U, contour)` | CDet, electron–phonon CT-INT, Keldysh CT-INT |
+| a bath of levels | `SiamModel::new(eps_d, U, beta, vec![BathLevel])` | CT-INT/CT-AUX/CT-HYB SIAM solvers |
+| a hybridization function | any `impl Hybridization` (`TabulatedGreen`, `ClosureBath`, or your own) | dressed second-order, inchworm, DMFT |
+| a lattice density of states | `impl LatticeModel` (`BetheLattice`, `BoxLattice`, or your own `hilbert_transform`) | DMFT (`DmftConfig<L>` is generic) |
+| a Lindbladian | `LindbladModel::new(H, vec![jump_operators], dt)` | quantum trajectories |
+| a set of bonds | `RvbWavefunction::from_bonds(n, &[(i, j)])` | RVB VMC |
+
+Conventions that matter when supplying a model:
+
+- `CsrGraph` is symmetric and unweighted; an edge is unique (`from_edges`
+  rejects duplicates and out-of-range endpoints). `EdgeSpec::weight` is a
+  multiplicative bond scale, and `kind` is a user-defined bond class that the
+  algorithms do not reinterpret — neither is a geometry hint.
+- The matrix constructors expect real symmetric matrices; the chemical
+  potential and the impurity level sit on the diagonal. Asymmetry,
+  non-finite entries and dimension mismatches are rejected as
+  `InvalidParameter`, so a silent transpose cannot pass.
+- `Hybridization` and `LatticeModel` are traits: a DMFT loop can be run on a
+  lattice that is not the Bethe lattice, and the impurity solver is generic
+  over its input.
+- The post-measurement kernel is the most general operator interface: any list
+  of non-overlapping bonds, each carrying real symmetric `BondOperator`s
+  (four diagonal entries plus an exchange). Its limitations are stated in that
+  section — the general mixed kernel is validated for mixed-sublattice bonds,
+  and the same-colour NNN triplet is still open.
+
+What is still hard-wired, and why: multi-orbital impurity problems (the
+hybridization expansion is single-orbital), phonon dispersion (the e-ph kernel
+is one local Einstein mode), long-range Coulomb (contact `U` only), and
+real-frequency output (all impurity solvers are imaginary-time; analytic
+continuation is a separate module).
+
 ## Coupling conventions
 
 An explicit `lambda`, `lambda_xy`, `lambda_x`, `lambda_y`, or `lambda_z`
