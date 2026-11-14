@@ -123,6 +123,8 @@ mod steady_two_level;
 
 #[path = "steady/keldysh.rs"]
 mod steady_keldysh;
+#[path = "steady/trajectory.rs"]
+mod steady_trajectory;
 
 // ── Variational — continuum VMC (L0) ─────────────────────────────────────
 

@@ -12,6 +12,12 @@
 //! imaginary-time configuration, and it shares no kernel with the
 //! imaginary-time families.
 //!
+//! The trajectory solver is generalised by [`trajectory`]: a dense
+//! finite-dimensional Lindblad integrator with arbitrary jump operators, a
+//! second-order jump-placement scheme and entanglement-entropy observables.
+//! It is validated against the exact master equation (dense Liouvillian
+//! propagation) rather than only against closed-form single-channel decay.
+//!
 //! The second entry is a deterministic steady-state inchworm (IQMC) prototype
 //! for the single-orbital Anderson model on the Keldysh contour, formulated
 //! directly in the steady state (time-difference representation). It provides
@@ -28,12 +34,16 @@ use std::fmt;
 pub mod inchworm;
 pub mod keldysh;
 pub mod mc;
+pub mod trajectory;
 pub mod two_level;
 
 pub use keldysh::{
     BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe, KeldyshSampler,
 };
 pub use mc::SteadyTwoLevel;
+pub use trajectory::{
+    bipartite_entropy, purity, von_neumann_entropy, JumpScheme, LindbladModel, TrajectorySampler,
+};
 pub use two_level::{QuantumJumpSampler, TwoLevelModel};
 
 /// Errors raised by the steady-state family.
