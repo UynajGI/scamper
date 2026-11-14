@@ -2353,6 +2353,47 @@ impl GeneralPostMeasurementHeisenberg {
     /// eight seeds), so the class weight of the swap paths is still off by the
     /// ~3x that the earlier path histogram showed (`0.3269` sampled against
     /// `0.1098` exact). Do not re-add the flip without fixing that weight.
+    ///
+    /// # Wave-15 re-measurement (vertex-type move, reverted)
+    ///
+    /// A `hamiltonian_type_update` (uniform over the occupied slots,
+    /// `Diagonal` <-> `Exchange`, Metropolis on `|W_new / W_old|`, one attempt
+    /// per sweep) was added and measured on 5k burn-in + 60k samples
+    /// (four-site ring, 64 slices, bonds and seeds as in the tests):
+    ///
+    /// | anchor | exact | without the move | with the move |
+    /// | --- | --- | --- | --- |
+    /// | identity, `<S^z_0 S^z_1>` | `-0.1290` | `-0.1340 +- 0.0040` (1.3s) | `-0.0985 +- 0.0097` (3.2s) |
+    /// | diagonal, `<S^z_0 S^z_1>` | `-0.0479` | `-0.0392 +- 0.0076` (1.1s) | `-0.0051 +- 0.0086` (5.0s) |
+    /// | non-SU(2), `<S^z_0 S^z_1>` | `0.1140` | `0.0019 +- 0.0030` (37.7s) | `0.0808 +- 0.0072` (4.6s) |
+    /// | NNN triplet, `<S^z_1 S^z_3>` | `0.0812` | `0.1270 +- 0.0050` (9.1s) | `0.1396 +- 0.0030` (19.2s) |
+    ///
+    /// ("s" = sigma.) The move does mix the parities of the sign-free kernels
+    /// (mean sign drops to `0.31` / `0.30` / `0.24`) but their anchors then miss
+    /// by `3.2` and `5.0` sigma, and it does not touch the parity of the NNN
+    /// triplet at all: the exchange-count histogram over 4k sweeps is
+    /// `[781, 488, 1034, 614, 630, 201, 163, 54, 18]` for the identity kernel
+    /// but `[454, 0, 1117, 0, 1453, 0, 715, 0, 208]` for the triplet at
+    /// `beta = 3` -- every odd entry is zero. A single swapped vertex leaves a
+    /// *parallel* pair at a later vertex (the two swapped spins are exchanged
+    /// between two sites of the same bipartite ring), so `recompute` rejects the
+    /// candidate; the parity sector is not connected by one-vertex flips.
+    ///
+    /// The sign factor itself is not the defect: dropping
+    /// `(-1)^{n_exchange}` (keeping only the sign of `W`) gives `-0.1426 +-
+    /// 0.0030` (4.6s) for the identity kernel, `-0.0738 +- 0.0047` (5.5s) for
+    /// the diagonal one and `-0.0763 +- 0.0032` (60.4s) for the non-SU(2) one
+    /// at mean sign `1.0`, i.e. every anchor gets worse. The physical-basis sign
+    /// `(-1)^{n_exchange}` is therefore the right one.
+    ///
+    /// Since `W = M(beta, alpha) M(alpha, psi)` is already the exact weight of
+    /// the configuration (verified on 200000/200000 configurations), the
+    /// two-sided class rewrite alone cannot change the stationary distribution:
+    /// the remaining defect is the connectivity of the two parity sectors
+    /// together with the `|W|` Metropolis acceptance of the loop move, whose
+    /// proposal is not symmetric because the loop decomposition changes with
+    /// the vertex types. Both the class rewrite and the vertex-type move are
+    /// reverted; the four anchors above stay `#[ignore]`d.
     #[must_use]
     pub fn configuration_sign(&self) -> f64 {
         let exchanges = self
