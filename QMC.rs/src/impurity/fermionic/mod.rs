@@ -28,8 +28,8 @@ pub use cthyb::{CthybSampler, CthybSweepReport, CthybUpdateStats};
 pub use ctint::{CtiSampler, CtiSweepReport, CtiUpdateStats};
 pub use ctint_general::CtiGeneral;
 pub use dmft::{
-    BetheLattice, CtiDmftSolver, DmftConfig, DmftReport, HubbardAtomSolver, ImpuritySolver,
-    MatsubaraGrid, SecondOrderSolver, TabulatedGreen,
+    BetheLattice, BoxLattice, CtiDmftSolver, DmftConfig, DmftReport, HubbardAtomSolver,
+    ImpuritySolver, LatticeModel, MatsubaraGrid, SecondOrderSolver, TabulatedGreen,
 };
 pub use dressed_second_order::{
     equal_time_density, DressedSecondOrderConfig, DressedSecondOrderSolution,

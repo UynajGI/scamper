@@ -208,9 +208,10 @@
 //! * **Trivial sign problem.** As in Eq. (51), `(-U)^k` is not
 //!   sign-problem-free for repulsive `U` on the Matsubara tail; it is absorbed
 //!   into the same phase diagnostic.
-//! * **Truncated bath.** The bath is a finite set of levels, so the correlators
-//!   are quasi-periodic; there is no decaying steady state and no continuum
-//!   spectral function. This is deliberate: it makes an exact diagonalisation
+//! * **Truncated bath.** The bath is a finite set of orbitals with an
+//!   arbitrary one-body matrix, so the correlators are quasi-periodic; there is
+//!   no decaying steady state and no continuum spectral function. This is
+//!   deliberate: it makes an exact diagonalisation
 //!   possible, which is the only reason the non-perturbative check exists.
 //! * **Measured accuracy against the exact reference.** The `U = 0` sector is
 //!   exact: `G^<`, `G^>` and `n` agree with the diagonalisation to `1e-9` and
@@ -245,7 +246,38 @@
 //!   diagonalisation at `U > 0` (the `k = 0` term cannot distinguish it); that
 //!   calibration is documented in the integration tests rather than hidden.
 
-use nalgebra::Complex;
+//!
+//! # 8. Custom models
+//!
+//! The bath is *not* restricted to a star of independent levels.
+//! [`KeldyshModel::from_matrices`] accepts any real symmetric bath one-body
+//! matrix `h` (so bath orbitals may hop among themselves) together with one
+//! hybridisation per bath orbital, and diagonalises the resulting
+//! `(L + 1) x (L + 1)` non-interacting problem exactly; the kernel, the
+//! determinants and the estimators only ever see that diagonalisation.
+//! [`BathLevel`] and [`KeldyshModel::new`] remain the ergonomic star-shaped
+//! shorthand and are a strict special case of the matrix path.
+//!
+//! Supported:
+//!
+//! * one interacting impurity orbital with a local `U n_up n_dn`;
+//! * an arbitrary non-interacting, spin-degenerate bath: any real symmetric
+//!   `h` and any `V_k`, including bath-bath hopping;
+//! * any contour the sampler accepts, and [`exact_reference`] for up to five
+//!   bath orbitals (`orbitals() <= 6`), which is the anchor for custom baths.
+//!
+//! Deliberately **not** supported, and not reachable by passing a bigger
+//! matrix:
+//!
+//! * several interacting impurities or a cluster/non-local interaction: the
+//!   determinant structure of Sec. 3 is single-impurity, so a second
+//!   interacting orbital needs a different kernel, not a wider bath;
+//! * spin-dependent bath one-body terms, a magnetic field or a spin-dependent
+//!   impurity level (the kernel is spin independent, so `D_up = D_dn`);
+//! * interactions inside the bath (it is free by construction), and
+//!   particle-non-conserving or superconducting terms.
+
+use nalgebra::{Complex, DMatrix};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -444,23 +476,34 @@ impl SpectralLevel {
 
 /// The single-orbital Anderson model on a closed Keldysh contour.
 ///
-/// `H = eps_0 n + U n_up n_dn + sum_a eps_a n_a + sum_{a,sigma} V_a
-///      (d^dag_sigma d_{a sigma} + h.c.)`
+/// `H = eps_0 n + U n_up n_dn + sum_{a,b,sigma} h_ab c^dag_{a sigma} c_{b sigma}
+///      + sum_{a,sigma} V_a (d^dag_sigma c_{a sigma} + h.c.)`
 ///
-/// with a spin-degenerate bath. The non-interacting part is diagonalised once at
-/// construction, which yields the closed-form contour kernel used by the
-/// sampler.
+/// with a spin-degenerate, *non-interacting* bath of arbitrary one-body
+/// structure `h`: the bath orbitals may hop among themselves. The
+/// non-interacting part is diagonalised once at construction, which yields the
+/// closed-form contour kernel used by the sampler.
+///
+/// Only the impurity carries the interaction. See the "Custom models" section
+/// of the module documentation for what that deliberately excludes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeldyshModel {
     epsilon_0: f64,
     interaction: f64,
     contour: KeldyshContour,
-    bath: Vec<BathLevel>,
+    bath_one_body: DMatrix<f64>,
+    couplings: Vec<f64>,
     levels: Vec<SpectralLevel>,
 }
 
 impl KeldyshModel {
-    /// Builds the model and diagonalises its non-interacting part.
+    /// Builds a star-shaped model from a list of bath levels.
+    ///
+    /// The bath one-body matrix is `diag(eps_1, ..., eps_L)` and the couplings
+    /// are `V_1, ..., V_L`, so this is [`KeldyshModel::from_matrices`] in the
+    /// special case of a bath whose orbitals neither hop nor hybridise with
+    /// each other. The result is numerically identical to passing that diagonal
+    /// matrix and those couplings to [`KeldyshModel::from_matrices`].
     ///
     /// # Errors
     ///
@@ -471,6 +514,53 @@ impl KeldyshModel {
         interaction: f64,
         contour: KeldyshContour,
         bath: &[BathLevel],
+    ) -> Result<Self, SteadyError> {
+        if bath.is_empty() {
+            return Err(SteadyError::parameter(
+                "bath",
+                "at least one bath level is required",
+            ));
+        }
+        let mut bath_one_body = DMatrix::zeros(bath.len(), bath.len());
+        let mut couplings = Vec::with_capacity(bath.len());
+        for (index, level) in bath.iter().enumerate() {
+            bath_one_body[(index, index)] = level.energy();
+            couplings.push(level.coupling());
+        }
+        Self::from_matrices(bath_one_body, couplings, epsilon_0, interaction, contour)
+    }
+
+    /// Builds the model from an arbitrary real symmetric bath one-body matrix.
+    ///
+    /// `bath_one_body` is the `L x L` one-body matrix `h` of the `L` bath
+    /// orbitals *in the bath's own single-particle basis*, so it may contain
+    /// arbitrary bath-bath hopping; `couplings[k]` is the hybridisation `V_k`
+    /// between the impurity and bath orbital `k`; `epsilon_0` and `interaction`
+    /// are the impurity level and the Hubbard `U`. In full,
+    ///
+    /// ```text
+    /// H = eps_0 n + U n_up n_dn + sum_{ab sigma} h_ab c^dag_{a sigma} c_{b sigma}
+    ///     + sum_{k sigma} V_k (d^dag_sigma c_{k sigma} + h.c.),
+    /// ```
+    ///
+    /// so the bath is a genuine non-interacting lattice rather than a set of
+    /// independent levels. The matrix must be symmetric (it is real, so
+    /// symmetric and Hermitian coincide); the upper triangle is authoritative
+    /// and is mirrored onto the lower one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SteadyError::InvalidParameter`] when `epsilon_0` or
+    /// `interaction` is not finite, when `bath_one_body` is not square, empty or
+    /// not finite, when it is not symmetric to a relative `1e-12`, or when
+    /// `couplings` does not hold exactly one finite entry per bath orbital.
+    #[allow(clippy::needless_range_loop)]
+    pub fn from_matrices(
+        bath_one_body: DMatrix<f64>,
+        couplings: Vec<f64>,
+        epsilon_0: f64,
+        interaction: f64,
+        contour: KeldyshContour,
     ) -> Result<Self, SteadyError> {
         if !epsilon_0.is_finite() {
             return Err(SteadyError::parameter(
@@ -484,28 +574,76 @@ impl KeldyshModel {
                 "the interaction must be finite",
             ));
         }
-        if bath.is_empty() {
+        let size = bath_one_body.nrows();
+        if bath_one_body.ncols() != size {
             return Err(SteadyError::parameter(
-                "bath",
-                "at least one bath level is required",
+                "bath_one_body",
+                format!(
+                    "the bath one-body matrix must be square, got {} x {}",
+                    size,
+                    bath_one_body.ncols()
+                ),
             ));
         }
-        for level in bath {
-            if !level.energy.is_finite() || !level.coupling.is_finite() {
-                return Err(SteadyError::parameter(
-                    "bath",
-                    "bath energies and couplings must be finite",
-                ));
+        if size == 0 {
+            return Err(SteadyError::parameter(
+                "bath",
+                "at least one bath orbital is required",
+            ));
+        }
+        for row in 0..size {
+            for column in 0..size {
+                if !bath_one_body[(row, column)].is_finite() {
+                    return Err(SteadyError::parameter(
+                        "bath_one_body",
+                        format!("entry ({row}, {column}) is not finite"),
+                    ));
+                }
             }
         }
-        let orbitals = bath.len() + 1;
+        for row in 0..size {
+            for column in (row + 1)..size {
+                let upper = bath_one_body[(row, column)];
+                let lower = bath_one_body[(column, row)];
+                let scale = upper.abs().max(lower.abs()).max(1.0);
+                if (upper - lower).abs() > 1e-12 * scale {
+                    return Err(SteadyError::parameter(
+                        "bath_one_body",
+                        format!(
+                            "the bath one-body matrix must be symmetric: entries \
+                             ({row}, {column}) = {upper} and \
+                             ({column}, {row}) = {lower} differ"
+                        ),
+                    ));
+                }
+            }
+        }
+        if couplings.len() != size {
+            return Err(SteadyError::parameter(
+                "couplings",
+                format!(
+                    "expected {size} couplings, one per bath orbital, got {}",
+                    couplings.len()
+                ),
+            ));
+        }
+        if let Some(index) = couplings.iter().position(|value| !value.is_finite()) {
+            return Err(SteadyError::parameter(
+                "couplings",
+                format!("coupling {index} is not finite"),
+            ));
+        }
+        let orbitals = size + 1;
         let mut single_particle = vec![0.0; orbitals * orbitals];
         single_particle[0] = epsilon_0;
-        for (index, level) in bath.iter().enumerate() {
-            let orbital = index + 1;
-            single_particle[orbital * orbitals + orbital] = level.energy;
-            single_particle[orbital] = level.coupling;
-            single_particle[orbital * orbitals] = level.coupling;
+        for row in 0..size {
+            for column in row..size {
+                let value = bath_one_body[(row, column)];
+                single_particle[(row + 1) * orbitals + (column + 1)] = value;
+                single_particle[(column + 1) * orbitals + (row + 1)] = value;
+            }
+            single_particle[row + 1] = couplings[row];
+            single_particle[(row + 1) * orbitals] = couplings[row];
         }
         let (energies, vectors) = symmetric_eigen(&single_particle, orbitals);
         let levels = (0..orbitals)
@@ -522,7 +660,8 @@ impl KeldyshModel {
             epsilon_0,
             interaction,
             contour,
-            bath: bath.to_vec(),
+            bath_one_body,
+            couplings,
             levels,
         })
     }
@@ -545,16 +684,22 @@ impl KeldyshModel {
         self.contour
     }
 
-    /// The bath levels as given.
+    /// The bath one-body matrix `h`, `L x L`, in the bath's own basis.
     #[must_use]
-    pub fn bath(&self) -> &[BathLevel] {
-        &self.bath
+    pub fn bath_one_body(&self) -> &DMatrix<f64> {
+        &self.bath_one_body
+    }
+
+    /// Impurity-bath hybridisation `V_k` for bath orbital `k`.
+    #[must_use]
+    pub fn couplings(&self) -> &[f64] {
+        &self.couplings
     }
 
     /// Number of single-particle orbitals, `1 + L`.
     #[must_use]
     pub fn orbitals(&self) -> usize {
-        self.bath.len() + 1
+        self.couplings.len() + 1
     }
 
     /// Eigenmodes of the non-interacting problem.
@@ -1503,11 +1648,19 @@ fn hop(source: usize, target: usize, origin: usize) -> Option<(usize, f64)> {
 }
 
 /// Dense many-body Hamiltonian in the original orbital basis.
+///
+/// Built from `model.bath_one_body()` and `model.couplings()` alone, i.e.
+/// independently of the diagonalisation the sampler uses, so it anchors the
+/// custom-bath path as well as the star-shaped one. The summation order of the
+/// diagonal and of the impurity-bath terms is the historical one, which keeps
+/// the star-shaped result bit-for-bit what it always was.
 #[allow(clippy::needless_range_loop)]
 fn reference_hamiltonian(model: &KeldyshModel, interaction: f64) -> Vec<f64> {
     let orbitals = model.orbitals();
     let dimension = 1_usize << (2 * orbitals);
     let mut matrix = vec![0.0; dimension * dimension];
+    let one_body = model.bath_one_body();
+    let bath = one_body.nrows();
     for state in 0..dimension {
         let mut diagonal = 0.0;
         if (state >> orbital_bit(0, 0)) & 1 == 1 {
@@ -1516,10 +1669,11 @@ fn reference_hamiltonian(model: &KeldyshModel, interaction: f64) -> Vec<f64> {
         if (state >> orbital_bit(0, 1)) & 1 == 1 {
             diagonal += model.epsilon_0();
         }
-        for (index, level) in model.bath().iter().enumerate() {
+        for index in 0..bath {
+            let energy = one_body[(index, index)];
             for spin in 0..2 {
                 if (state >> orbital_bit(index + 1, spin)) & 1 == 1 {
-                    diagonal += level.energy();
+                    diagonal += energy;
                 }
             }
         }
@@ -1528,13 +1682,32 @@ fn reference_hamiltonian(model: &KeldyshModel, interaction: f64) -> Vec<f64> {
             diagonal += interaction;
         }
         matrix[state * dimension + state] += diagonal;
-        for (index, level) in model.bath().iter().enumerate() {
+        for index in 0..bath {
+            let coupling = model.couplings()[index];
             for spin in 0..2 {
                 let impurity = orbital_bit(0, spin);
-                let bath = orbital_bit(index + 1, spin);
-                for (target, origin) in [(impurity, bath), (bath, impurity)] {
+                let bath_bit = orbital_bit(index + 1, spin);
+                for (target, origin) in [(impurity, bath_bit), (bath_bit, impurity)] {
                     if let Some((final_state, sign)) = hop(state, target, origin) {
-                        matrix[final_state * dimension + state] += level.coupling() * sign;
+                        matrix[final_state * dimension + state] += coupling * sign;
+                    }
+                }
+            }
+        }
+        for origin_orbital in 0..bath {
+            for target_orbital in 0..bath {
+                if origin_orbital == target_orbital {
+                    continue;
+                }
+                let amplitude = one_body[(target_orbital, origin_orbital)];
+                if amplitude == 0.0 {
+                    continue;
+                }
+                for spin in 0..2 {
+                    let origin = orbital_bit(origin_orbital + 1, spin);
+                    let target = orbital_bit(target_orbital + 1, spin);
+                    if let Some((final_state, sign)) = hop(state, target, origin) {
+                        matrix[final_state * dimension + state] += amplitude * sign;
                     }
                 }
             }

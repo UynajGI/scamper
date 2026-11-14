@@ -23,6 +23,12 @@
 //!    bit-for-bit reproducibility.
 //! 7. [`physical_trends_in_u`] checks the qualitative response to `U`.
 //! 8. [`config_validation`] checks that bad parameters are rejected.
+//! 9. [`box_lattice_hilbert_transform_matches_numerical_convolution`],
+//!    [`box_lattice_u0_fixed_point_matches_analytic_green_function`] and
+//!    [`custom_lattice_model_plugs_into_the_loop`] exercise the plug-in band
+//!    interface: a second [`LatticeModel`] (`BoxLattice`), the trait's default
+//!    hybridisation closures, and a `solve` pass on a lattice defined in this
+//!    file.
 //!
 //! The CT-INT path ([`ctint_drives_the_loop`]) is a real Monte Carlo run
 //! through the same loop; it is `#[ignore]`d because it is slow, and is meant
@@ -37,10 +43,11 @@ use nalgebra::Complex;
 
 use qmc_rs::impurity::fermionic::dmft::{
     green_at_tau, green_on_time_grid, green_to_matsubara, occupancy, solve, BetheLattice,
-    CtiDmftSolver, DmftConfig, HubbardAtomSolver, ImpuritySolver, MatsubaraGrid, SecondOrderSolver,
-    TabulatedGreen,
+    BoxLattice, CtiDmftSolver, DmftConfig, HubbardAtomSolver, ImpuritySolver, LatticeModel,
+    MatsubaraGrid, SecondOrderSolver, TabulatedGreen,
 };
 use qmc_rs::impurity::fermionic::Hybridization;
+use qmc_rs::impurity::ImpurityError;
 
 const BETA: f64 = 8.0;
 const N_MAX: usize = 128;
@@ -793,4 +800,230 @@ fn ctint_drives_the_loop() {
         assert_eq!(report, again, "CT-INT loop is not reproducible");
         assert_eq!(sign, sign_again);
     }
+}
+
+/// Simpson's rule for a smooth complex integrand on `[a, b]`.
+fn simpson_complex(
+    a: f64,
+    b: f64,
+    intervals: usize,
+    integrand: impl Fn(f64) -> Complex<f64>,
+) -> Complex<f64> {
+    let intervals = intervals - intervals % 2;
+    let h = (b - a) / intervals as f64;
+    let mut total = integrand(a) + integrand(b);
+    for step in 1..intervals {
+        let weight = if step % 2 == 0 { 2.0 } else { 4.0 };
+        total += integrand(a + step as f64 * h) * weight;
+    }
+    total * (h / 3.0)
+}
+
+/// Independent numerical evaluation of
+/// `int_{-W}^{W} d eps D(eps) / (z - eps)` for the box lattice, sharing no code
+/// with [`BoxLattice::hilbert_transform`].
+fn box_hilbert_numerical(lattice: &BoxLattice, z: Complex<f64>, intervals: usize) -> Complex<f64> {
+    let w = lattice.half_bandwidth();
+    simpson_complex(-w, w, intervals, |eps| {
+        let density = lattice.density_of_states(eps);
+        Complex::new(density, 0.0) / (z - Complex::new(eps, 0.0))
+    })
+}
+
+#[test]
+fn box_lattice_hilbert_transform_matches_numerical_convolution() {
+    let w = 1.5;
+    let lattice = BoxLattice::new(w).expect("valid box");
+    assert_eq!(lattice.half_bandwidth(), w);
+    assert_eq!(lattice.bandwidth(), 2.0 * w);
+
+    println!("box DOS peak = {:.15}", lattice.density_of_states(0.0));
+    let normalisation = simpson_complex(-w, w, 2_000, |eps| {
+        Complex::new(lattice.density_of_states(eps), 0.0)
+    });
+    assert!(
+        (normalisation.re - 1.0).abs() < 1e-12,
+        "box density of states integrates to {:.6e}",
+        normalisation.re
+    );
+    // The band is closed, so the edges carry the constant weight too; the
+    // Simpson rule above is then exact for a constant integrand.
+    assert!((lattice.density_of_states(w) - 0.5 / w).abs() < 1e-15);
+    assert!((lattice.density_of_states(-w) - 0.5 / w).abs() < 1e-15);
+    assert_eq!(lattice.density_of_states(1.5 * w), 0.0);
+    assert!((lattice.density_of_states(0.4 * w) - 0.5 / w).abs() < 1e-15);
+
+    let mut worst: f64 = 0.0;
+    for &omega in &[0.25, 0.75, 2.0, 5.0] {
+        for &mu in &[-0.5, 0.3] {
+            let z = Complex::new(mu, omega);
+            let analytic = lattice.hilbert_transform(z);
+            let numerical = box_hilbert_numerical(&lattice, z, 20_000);
+            worst = worst.max((analytic - numerical).norm());
+        }
+    }
+    println!("box Hilbert worst |analytic - numerical| = {worst:.6e}");
+    assert!(
+        worst < 1e-12,
+        "box Hilbert transform differs from the numerical integral by {worst:.3e}"
+    );
+}
+
+#[test]
+fn box_lattice_u0_fixed_point_matches_analytic_green_function() {
+    let w = 1.5;
+    let lattice = BoxLattice::new(w).expect("valid box");
+    let mu = 0.3;
+    let mut solver = SecondOrderSolver::new(1_024).expect("solver");
+    let config = DmftConfig::from_lattice(lattice, BETA, 0.0, mu)
+        .expect("config")
+        .with_grid(N_MAX);
+    let report = solve(&config, &mut solver).expect("dmft loop");
+
+    assert!(report.converged, "the U = 0 box loop must converge");
+    assert_eq!(report.lattice, lattice);
+    let sigma = max_abs(&report.self_energy);
+    assert!(sigma < 1e-12, "U = 0 self-energy |Sigma| = {sigma:.3e}");
+
+    let local = report.local_green_function();
+    let grid = grid();
+    let mut worst: f64 = 0.0;
+    for (n, value) in local.iter().enumerate() {
+        let z = Complex::new(mu, grid.omega(n));
+        let integral = box_hilbert_numerical(&lattice, z, 20_000);
+        worst = worst.max((value - integral).norm());
+    }
+    println!("box U=0 fixed point worst |G_loc - integral| = {worst:.6e}");
+    assert!(
+        worst < 1e-12,
+        "box U = 0 fixed point differs from int d eps D(eps)/(z - eps) by {worst:.3e}"
+    );
+
+    let density = report.occupancy;
+    assert!(
+        density.is_finite() && (0.0..2.0).contains(&density),
+        "occupancy {density}"
+    );
+    let double = report.double_occupancy.expect("U = 0 factorises");
+    assert!(
+        (double - density * density).abs() < 1e-12,
+        "double occupancy {double:.12} vs n^2 {:.12}",
+        density * density
+    );
+}
+
+/// Atomic-limit band: `D(eps) = delta(eps)`, `H(z) = 1 / z`.
+///
+/// Both hybridisation closures fall back to the [`LatticeModel`] defaults,
+/// which return identically zero for this band, so the test also pins the
+/// default implementations rather than only the `BetheLattice` override.
+#[derive(Debug, Clone, PartialEq)]
+struct AtomicLimit;
+
+impl LatticeModel for AtomicLimit {
+    fn half_bandwidth(&self) -> f64 {
+        0.0
+    }
+
+    fn density_of_states(&self, eps: f64) -> f64 {
+        if eps == 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    }
+
+    fn hilbert_transform(&self, z: Complex<f64>) -> Complex<f64> {
+        Complex::new(1.0, 0.0) / z
+    }
+}
+
+/// Impurity solver with a self-energy fixed in advance.
+///
+/// Independence of the bath makes every DMFT pass a distinct image, so the
+/// iteration cap — not convergence — decides when the loop stops; that is what
+/// lets the test count passes.
+#[derive(Debug, Clone)]
+struct ConstantSigma {
+    values: Vec<Complex<f64>>,
+}
+
+impl ImpuritySolver for ConstantSigma {
+    fn self_energy(
+        &mut self,
+        _grid: &MatsubaraGrid,
+        _interaction: f64,
+        _chemical_potential: f64,
+        _bath_green: &[Complex<f64>],
+    ) -> Result<Vec<Complex<f64>>, ImpurityError> {
+        Ok(self.values.clone())
+    }
+
+    fn double_occupancy(&self) -> Option<f64> {
+        None
+    }
+}
+
+#[test]
+fn custom_lattice_model_plugs_into_the_loop() {
+    let mut solver = ConstantSigma {
+        values: (0..N_MAX)
+            .map(|n| Complex::new(-0.05, -0.2) / Complex::new((n + 1) as f64, 0.0))
+            .collect(),
+    };
+    let config = DmftConfig::from_lattice(AtomicLimit, BETA, 2.0, 0.4)
+        .expect("config")
+        .with_grid(N_MAX)
+        .with_max_iterations(3)
+        .with_tolerance(1e-18)
+        .expect("tolerance");
+    let report = solve(&config, &mut solver).expect("dmft loop");
+
+    assert_eq!(
+        report.lattice, AtomicLimit,
+        "the report must carry the custom lattice"
+    );
+    assert_eq!(
+        report.iterations(),
+        3,
+        "the loop must run exactly the three allowed passes"
+    );
+    assert!(
+        !report.converged,
+        "three passes cannot converge for a bath-independent solver"
+    );
+    assert_eq!(
+        report.residuals.len(),
+        2,
+        "one residual per pass after the first"
+    );
+    assert!(report.final_residual().is_finite());
+
+    println!(
+        "custom lattice: iterations {} residuals {} |Delta| {:.3e} |Sigma| {:.6e} n {:.9}",
+        report.iterations(),
+        report.residuals.len(),
+        max_abs(&report.hybridization),
+        max_abs(&report.self_energy),
+        report.occupancy
+    );
+    let hybridization = max_abs(&report.hybridization);
+    assert!(
+        hybridization < 1e-12,
+        "the default closure must give the atomic-limit Delta = 0, got |Delta| = {hybridization:.3e}"
+    );
+    let sigma = max_abs(&report.self_energy);
+    assert!(
+        sigma.is_finite() && sigma > 0.0,
+        "the self-energy must reach the report, |Sigma| = {sigma:.3e}"
+    );
+    assert!(
+        report.occupancy.is_finite() && (0.0..2.0).contains(&report.occupancy),
+        "occupancy {}",
+        report.occupancy
+    );
+    assert!(
+        report.double_occupancy.is_none(),
+        "a bath-independent solver reports no two-particle channel"
+    );
 }

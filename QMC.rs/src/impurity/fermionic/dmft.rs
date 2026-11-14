@@ -81,6 +81,38 @@
 //!   built from its *own* converged `G0`, up to the `n_tau` quadrature error
 //!   of the solver.
 //!
+//! # Custom models
+//!
+//! The band structure is a plug-in point, not a hard-wired Bethe lattice.
+//! [`LatticeModel`] asks for `half_bandwidth`, `density_of_states`,
+//! `hilbert_transform` and the two hybridisation maps, with defaults that
+//! encode the generic mean-field relations; [`DmftConfig::from_lattice`] and
+//! [`solve`] are generic over it, and [`BoxLattice`] (constant density of
+//! states on `[-W, W]`) is the second implementation. [`DmftConfig::new`] and
+//! the default type parameter keep the Bethe-lattice call sites unchanged.
+//!
+//! Supported:
+//!
+//! * any single band whose `D(eps)` is a normalised density on `[-W, W]` with
+//!   a Hilbert transform that carries the `1 / z` tail;
+//! * a band-specific closure through the `hybridization` defaults or an
+//!   override (`BetheLattice` keeps `Delta = t^2 G_loc`);
+//! * any [`ImpuritySolver`] — the band and the impurity solver are independent
+//!   axes.
+//!
+//! Deliberately not supported:
+//!
+//! * multi-orbital or cluster DMFT: the solver interface is one `G0 -> Sigma`
+//!   map on one Matsubara grid, i.e. a single-site, single-band
+//!   approximation by construction;
+//! * magnetic order and superconductivity: no spin-resolved or anomalous
+//!   components are propagated and the configuration has no symmetry-broken
+//!   seed;
+//! * a momentum-dependent self-energy, or a band that needs the full
+//!   dispersion inside the loop: the interface reduces the lattice to
+//!   `D(eps)` / `H(z)` (a numerical Hilbert transform is fine, a
+//!   `k`-resolved self-consistency is not).
+//!
 //! # Units
 //!
 //! Energies are measured in the same units as `beta`'s inverse; the caller
@@ -88,8 +120,11 @@
 //!
 //! # Limitations
 //!
-//! * Only the paramagnetic single-orbital Bethe lattice is wired in: no
-//!   multi-orbital, superconducting, or real-lattice (DOS-table) bath.
+//! * Only single-band, paramagnetic DMFT: the interaction is a local
+//!   `U n_up n_dn` on one orbital, with no magnetic order and no
+//!   superconducting (anomalous) channel. The band itself is arbitrary —
+//!   see "Custom models" above, where a DOS table is one more
+//!   [`LatticeModel`].
 //! * [`SecondOrderSolver`] truncates the self-energy at second order in `U`
 //!   and is a validation tool, not a production solver: it is quantitatively
 //!   meaningful only for small `U` (roughly `U / t <~ 1` at half filling) and
@@ -172,6 +207,85 @@ impl MatsubaraGrid {
     }
 }
 
+/// The lattice a single-band DMFT calculation is built on.
+///
+/// [`solve`] needs the band structure only through the Hilbert transform
+/// `H(z) = int d(eps) D(eps) / (z - eps)`: the `U = 0` start is
+/// `Delta = z - 1 / H(z)`, and the self-consistency closes with
+/// `Delta = Z - 1 / H(Z)` at `Z = z - Sigma`. Implementing this trait is the
+/// supported way to run the loop on a band that is not [`BetheLattice`];
+/// [`BoxLattice`] is the second implementation shipped here, and the tests
+/// exercise a third (the atomic limit `D(eps) = delta(eps)`).
+///
+/// # Contract
+///
+/// * `density_of_states` is a normalised band density on `[-W, W]`,
+///   `W = bandwidth()`, and zero outside.
+/// * `hilbert_transform` is that density's Hilbert transform on the principal
+///   branch (`Im z >= 0`), including the `1 / z` high-frequency tail; it is the
+///   local Green's function of the non-interacting lattice.
+/// * the two hybridisation methods are the DMFT mean-field relations. Their
+///   defaults are the generic forms; override them when the lattice has a
+///   closed algebraic relation (`BetheLattice` keeps `Delta = t^2 G_loc`).
+///
+/// The trait is not object safe by design: [`solve`] is generic over `L`, so
+/// the report carries the concrete lattice instead of a `dyn` handle.
+pub trait LatticeModel: Clone + std::fmt::Debug + PartialEq {
+    /// Characteristic energy scale of the band.
+    ///
+    /// The scale is lattice-specific — the Bethe hopping `t` for
+    /// [`BetheLattice`], the band edge `W` for [`BoxLattice`] — because the
+    /// two historical conventions differ by a factor of two. What the loop
+    /// consumes is [`LatticeModel::density_of_states`] and
+    /// [`LatticeModel::hilbert_transform`], so the `(half_bandwidth,
+    /// bandwidth)` pair is a description of the model, not a normalisation
+    /// contract.
+    fn half_bandwidth(&self) -> f64;
+
+    /// Twice [`LatticeModel::half_bandwidth`], by default.
+    fn bandwidth(&self) -> f64 {
+        2.0 * self.half_bandwidth()
+    }
+
+    /// Density of states `D(eps)`, zero outside the band.
+    fn density_of_states(&self, eps: f64) -> f64;
+
+    /// Hilbert transform `H(z) = int d(eps) D(eps) / (z - eps)`.
+    fn hilbert_transform(&self, z: Complex<f64>) -> Complex<f64>;
+
+    /// `U = 0` hybridisation `Delta(i omega_n) = z - 1 / H(z)` at
+    /// `z = i omega_n + mu`.
+    ///
+    /// This is the exact non-interacting fixed point of the loop for any band,
+    /// because there `G_loc = H` and `Delta = z - G_loc^-1`.
+    fn noninteracting_hybridization(&self, grid: &MatsubaraGrid, mu: f64) -> Vec<Complex<f64>> {
+        (0..grid.n_max())
+            .map(|n| {
+                let z = Complex::new(mu, grid.omega(n));
+                z - Complex::new(1.0, 0.0) / self.hilbert_transform(z)
+            })
+            .collect()
+    }
+
+    /// Hybridisation that closes one iteration, `Delta = Z - 1 / H(Z)` at
+    /// `Z = z - Sigma`.
+    ///
+    /// `_local` is the local Green's function `G_loc = 1 / (Z - Delta)` the
+    /// closure produced; the generic form does not need it, but an
+    /// implementation with a closed relation does (`BetheLattice` returns
+    /// `t^2 G_loc`, which has the same fixed point and keeps its historical
+    /// trajectory).
+    fn hybridization_from_local(
+        &self,
+        z: Complex<f64>,
+        self_energy: Complex<f64>,
+        _local: Complex<f64>,
+    ) -> Complex<f64> {
+        let zeta = z - self_energy;
+        zeta - Complex::new(1.0, 0.0) / self.hilbert_transform(zeta)
+    }
+}
+
 /// Semi-elliptic nearest-neighbour Bethe lattice.
 ///
 /// `half_bandwidth` is the nearest-neighbour hopping `t` and, at the same time,
@@ -248,6 +362,147 @@ impl BetheLattice {
             .into_iter()
             .map(|value| value * hopping_squared)
             .collect()
+    }
+}
+
+impl LatticeModel for BetheLattice {
+    fn half_bandwidth(&self) -> f64 {
+        BetheLattice::half_bandwidth(self)
+    }
+
+    fn density_of_states(&self, eps: f64) -> f64 {
+        BetheLattice::density_of_states(self, eps)
+    }
+
+    fn hilbert_transform(&self, z: Complex<f64>) -> Complex<f64> {
+        BetheLattice::hilbert_transform(self, z)
+    }
+
+    fn noninteracting_hybridization(&self, grid: &MatsubaraGrid, mu: f64) -> Vec<Complex<f64>> {
+        BetheLattice::noninteracting_hybridization(self, grid, mu)
+    }
+
+    fn hybridization_from_local(
+        &self,
+        _z: Complex<f64>,
+        _self_energy: Complex<f64>,
+        local: Complex<f64>,
+    ) -> Complex<f64> {
+        // The Bethe lattice closes algebraically, `Delta = t^2 G_loc`, and this
+        // is the relation the historical loop used; keeping it here makes the
+        // trajectory bit-for-bit the same as before the trait existed.
+        let hopping = BetheLattice::half_bandwidth(self);
+        local * (hopping * hopping)
+    }
+}
+
+/// Uniform ("box") band: a constant density of states on `[-W, W]`.
+///
+/// `D(eps) = 1 / (2 W)` for `|eps| <= W` and zero outside, whose Hilbert
+/// transform is
+///
+/// ```text
+/// H(z) = [ln(z + W) - ln(z - W)] / (2 W)
+///      = artanh(W / z) / W
+///      = 1 / z + W^2 / (3 z^3) + O(z^-5).
+/// ```
+///
+/// Unlike the Bethe lattice the box has no closed `Delta = t^2 G_loc` relation,
+/// so it runs on the trait's default mean-field closures: it is the second,
+/// independent consumer of [`LatticeModel`].
+///
+/// A note on conventions, because the two are easy to mix up: the box occupies
+/// `[-W, W]`, hence its variance is `W^2 / 3`, and the transform above is the
+/// one that density implies. A square-root form such as
+/// `(2 / W^2) (z - sqrt(z^2 - W^2))` is the semi-elliptic (Bethe) transform
+/// instead: its `1 / z + W^2 / (4 z^3)` expansion has variance `W^2 / 4` and it
+/// is *not* the Hilbert transform of a flat band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxLattice {
+    half_bandwidth: f64,
+}
+
+impl BoxLattice {
+    /// Build a box band with half bandwidth `W` (band edges `+/- W`).
+    ///
+    /// # Errors
+    ///
+    /// `W` must be positive and finite.
+    pub fn new(half_bandwidth: f64) -> Result<Self, ImpurityError> {
+        if !half_bandwidth.is_finite() || half_bandwidth <= 0.0 {
+            return Err(ImpurityError::parameter(
+                "half_bandwidth",
+                "the box half bandwidth must be positive and finite",
+            ));
+        }
+        Ok(Self { half_bandwidth })
+    }
+
+    /// Half bandwidth `W`.
+    pub fn half_bandwidth(&self) -> f64 {
+        self.half_bandwidth
+    }
+
+    /// Full bandwidth `2 W`.
+    pub fn bandwidth(&self) -> f64 {
+        2.0 * self.half_bandwidth
+    }
+
+    /// Constant density of states `1 / (2 W)` on the closed band `[-W, W]`,
+    /// zero outside it.
+    pub fn density_of_states(&self, eps: f64) -> f64 {
+        if eps.abs() > self.half_bandwidth {
+            0.0
+        } else {
+            0.5 / self.half_bandwidth
+        }
+    }
+
+    /// Hilbert transform `H(z) = [ln(z + W) - ln(z - W)] / (2 W)`.
+    ///
+    /// Both logarithms live on the principal branch, so for `Im z > 0` the
+    /// difference is analytic there and real on the real axis outside the band,
+    /// where the two branch jumps cancel.
+    pub fn hilbert_transform(&self, z: Complex<f64>) -> Complex<f64> {
+        let w = self.half_bandwidth;
+        let upper = z + Complex::new(w, 0.0);
+        let lower = z - Complex::new(w, 0.0);
+        (upper.ln() - lower.ln()) / Complex::new(2.0 * w, 0.0)
+    }
+
+    /// Non-interacting local Green's function `g(i omega_n + mu) = H(i omega_n + mu)`.
+    pub fn noninteracting_green(&self, grid: &MatsubaraGrid, mu: f64) -> Vec<Complex<f64>> {
+        (0..grid.n_max())
+            .map(|n| self.hilbert_transform(Complex::new(mu, grid.omega(n))))
+            .collect()
+    }
+
+    /// `U = 0` hybridisation `z - 1 / H(z)`.
+    pub fn noninteracting_hybridization(&self, grid: &MatsubaraGrid, mu: f64) -> Vec<Complex<f64>> {
+        (0..grid.n_max())
+            .map(|n| {
+                let z = Complex::new(mu, grid.omega(n));
+                z - Complex::new(1.0, 0.0) / self.hilbert_transform(z)
+            })
+            .collect()
+    }
+}
+
+impl LatticeModel for BoxLattice {
+    fn half_bandwidth(&self) -> f64 {
+        BoxLattice::half_bandwidth(self)
+    }
+
+    fn density_of_states(&self, eps: f64) -> f64 {
+        BoxLattice::density_of_states(self, eps)
+    }
+
+    fn hilbert_transform(&self, z: Complex<f64>) -> Complex<f64> {
+        BoxLattice::hilbert_transform(self, z)
+    }
+
+    fn noninteracting_hybridization(&self, grid: &MatsubaraGrid, mu: f64) -> Vec<Complex<f64>> {
+        BoxLattice::noninteracting_hybridization(self, grid, mu)
     }
 }
 
@@ -1053,13 +1308,15 @@ impl ImpuritySolver for CtiDmftSolver {
 
 /// Everything the DMFT loop needs except the impurity solver.
 ///
-/// Built with [`DmftConfig::new`] and refined with the chained setters; the
-/// defaults (`n_max = 128`, mixing `0.5`, tolerance `1e-10`, at most `500`
-/// iterations) are chosen for the Bethe lattice at `beta / t` of order ten with
-/// the deterministic solvers in this module.
+/// Built with [`DmftConfig::new`] for the [`BetheLattice`] or with
+/// [`DmftConfig::from_lattice`] for any other [`LatticeModel`], then refined
+/// with the chained setters; the defaults (`n_max = 128`, mixing `0.5`,
+/// tolerance `1e-10`, at most `500` iterations) are chosen for the Bethe
+/// lattice at `beta / t` of order ten with the deterministic solvers in this
+/// module.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DmftConfig {
-    lattice: BetheLattice,
+pub struct DmftConfig<L: LatticeModel = BetheLattice> {
+    lattice: L,
     beta: f64,
     interaction: f64,
     chemical_potential: f64,
@@ -1070,7 +1327,7 @@ pub struct DmftConfig {
     initial_hybridization: Option<Vec<Complex<f64>>>,
 }
 
-impl DmftConfig {
+impl DmftConfig<BetheLattice> {
     /// Build a configuration for the Bethe lattice.
     ///
     /// # Errors
@@ -1080,6 +1337,24 @@ impl DmftConfig {
     pub fn new(
         beta: f64,
         half_bandwidth: f64,
+        interaction: f64,
+        chemical_potential: f64,
+    ) -> Result<Self, ImpurityError> {
+        let lattice = BetheLattice::new(half_bandwidth)?;
+        Self::from_lattice(lattice, beta, interaction, chemical_potential)
+    }
+}
+
+impl<L: LatticeModel> DmftConfig<L> {
+    /// Build a configuration for an arbitrary [`LatticeModel`].
+    ///
+    /// # Errors
+    ///
+    /// `beta` must be positive and finite, `interaction` must be non-negative
+    /// and finite, and `chemical_potential` must be finite.
+    pub fn from_lattice(
+        lattice: L,
+        beta: f64,
         interaction: f64,
         chemical_potential: f64,
     ) -> Result<Self, ImpurityError> {
@@ -1096,7 +1371,7 @@ impl DmftConfig {
             ));
         }
         Ok(Self {
-            lattice: BetheLattice::new(half_bandwidth)?,
+            lattice,
             beta: MatsubaraGrid::new(beta, 1)?.beta(),
             interaction,
             chemical_potential,
@@ -1163,7 +1438,7 @@ impl DmftConfig {
     }
 
     /// Start the loop from a given hybridization instead of the `U = 0` fixed
-    /// point (`Delta = t^2 g_bethe`).
+    /// point (`Delta = z - 1 / H(z)`).
     ///
     /// Passing the zero vector is the "atomic" start: no bath at all, which is
     /// the conventional warm start and makes the first iterations visible in
@@ -1202,8 +1477,8 @@ impl DmftConfig {
     }
 
     /// Lattice definition.
-    pub fn lattice(&self) -> BetheLattice {
-        self.lattice
+    pub fn lattice(&self) -> &L {
+        &self.lattice
     }
 
     /// Inverse temperature.
@@ -1253,11 +1528,11 @@ impl DmftConfig {
 
 /// Converged (or capped) DMFT solution and its iteration history.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DmftReport {
+pub struct DmftReport<L: LatticeModel = BetheLattice> {
     /// Frequency grid the solution lives on.
     pub grid: MatsubaraGrid,
     /// Lattice definition.
-    pub lattice: BetheLattice,
+    pub lattice: L,
     /// Interaction strength.
     pub interaction: f64,
     /// Chemical potential.
@@ -1266,7 +1541,8 @@ pub struct DmftReport {
     pub solver: &'static str,
     /// Impurity self-energy `Sigma(i omega_n)`.
     pub self_energy: Vec<Complex<f64>>,
-    /// Hybridization function `Delta(i omega_n) = t^2 G_loc`.
+    /// Hybridization function `Delta(i omega_n)` (for the Bethe lattice
+    /// `t^2 G_loc`; in general `Z - 1 / H(Z)`).
     pub hybridization: Vec<Complex<f64>>,
     /// `max_n |G_loc(i omega_n) - G_loc^previous(i omega_n)|` after each
     /// iteration. The first pass has no predecessor, so this holds
@@ -1290,7 +1566,7 @@ pub struct DmftReport {
     pub double_occupancy: Option<f64>,
 }
 
-impl DmftReport {
+impl<L: LatticeModel> DmftReport<L> {
     /// Number of loop passes performed (one more than `residuals.len()`).
     pub fn iterations(&self) -> usize {
         self.iterations
@@ -1325,14 +1601,15 @@ impl DmftReport {
 /// Run the DMFT self-consistency loop.
 ///
 /// The starting point is the non-interacting fixed point (`Sigma = 0`,
-/// `Delta = t^2 g_bethe`), or whatever
+/// `Delta = z - 1 / H(z)`; for the Bethe lattice `t^2 g_bethe`), or whatever
 /// [`DmftConfig::with_initial_hybridization`] supplies. Each iteration then
 ///
 /// 1. forms the cavity Green's function `G0 = 1/(i omega_n + mu - Delta)`,
 /// 2. calls the solver for a new self-energy,
 /// 3. mixes it linearly into the running `Sigma`,
 /// 4. updates `G_loc = 1/(i omega_n + mu - Delta - Sigma)` and closes the loop
-///    with `Delta = t^2 G_loc`,
+///    with [`LatticeModel::hybridization_from_local`] (`Delta = t^2 G_loc` for
+///    the Bethe lattice, `Delta = Z - 1 / H(Z)` by default),
 /// 5. records `max_n |Delta Sigma(i omega_n)|` and stops below the tolerance.
 ///
 /// # Errors
@@ -1341,15 +1618,14 @@ impl DmftReport {
 /// inconsistent. A loop that exhausts `max_iterations` is *not* an error: the
 /// report carries `converged = false` and the residual history so the caller
 /// can judge it.
-pub fn solve<S: ImpuritySolver>(
-    config: &DmftConfig,
+pub fn solve<S: ImpuritySolver, L: LatticeModel>(
+    config: &DmftConfig<L>,
     solver: &mut S,
-) -> Result<DmftReport, ImpurityError> {
+) -> Result<DmftReport<L>, ImpurityError> {
     let grid = config.grid()?;
     let n_max = grid.n_max();
     let mu = config.chemical_potential;
     let interaction = config.interaction;
-    let hopping_squared = config.lattice.half_bandwidth().powi(2);
     let mut hybridization = match &config.initial_hybridization {
         Some(initial) => initial.clone(),
         None => config.lattice.noninteracting_hybridization(&grid, mu),
@@ -1382,8 +1658,11 @@ pub fn solve<S: ImpuritySolver>(
                 Complex::new(1.0, 0.0) / (z - hybridization[n] - self_energy[n])
             })
             .collect();
-        for (slot, &value) in hybridization.iter_mut().zip(local.iter()) {
-            *slot = value * hopping_squared;
+        for (n, slot) in hybridization.iter_mut().enumerate() {
+            let z = Complex::new(mu, grid.omega(n));
+            *slot = config
+                .lattice
+                .hybridization_from_local(z, self_energy[n], local[n]);
         }
         iterations += 1;
         // The residual is the distance between two images of the
@@ -1404,7 +1683,7 @@ pub fn solve<S: ImpuritySolver>(
     }
     let report = DmftReport {
         grid,
-        lattice: config.lattice,
+        lattice: config.lattice.clone(),
         interaction,
         chemical_potential: mu,
         solver: std::any::type_name::<S>(),
