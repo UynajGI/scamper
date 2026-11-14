@@ -57,7 +57,7 @@
 | F3-W4 | F3 | 零温行列式法 | no | no | no | 小体系 ED |
 | F3-W5 | F3 | 多电子传播子 | partial | partial | no | ED |
 | F3-W6 | F3 | 长程相互作用 | partial | partial | no | ED |
-| F4-W1 | F4 | valence-bond 态 | no | no | no | 小格点 ED |
+| F4-W1 | F4 | valence-bond（RVB）试探波函数 | yes | yes | no | `variational/wavefunction/valence_bond.rs`（1464 行）：二聚体覆盖 C 上的共振价键态 `|ψ>=Σ_C f_C|C>`，`f_C=exp(θ(L(C)−L_max))`（θ 单参数，`ring(n)`/`ring_with_long_bonds`/`from_bonds` 三种构造）；振幅 `⟨s|ψ>=2^{−N/4}Σ_{C相容} f_C(−1)^{k_C}`，**偶数格点→奇数格点（A→B）取向**是规范关键（一律 i<j 会让 4 环落在 E=0 激发态，等权 A→B 叠加即 ED 基态）；精确 DFS 枚举全部 perfect matching（上限 200k、N≤16）。数字：2 格点 E=−0.750000000000（精确）、4 环 E=−2.000000000000 vs ED −2.000000000000（\|⟨RVB\|ED⟩\|²=1）、6 环 E=−2.700000000000 vs ED −2.802775637732（gap 0.1028=3.67%，\|⟨RVB\|ED⟩\|²=0.9715）；归一化 2–8 格点 vs 覆盖重叠独立算法 rel ≤1.5e-16；变分界任意 θ 下 E≥E0；MC（seed 0x5eed，16 walkers×800 sweeps）ring(6) E=−2.699219±0.002269（z=0.34）、p(010101) z=−0.11、p(110100) z=−0.50；SR 60 步把 θ 从 +0.5 推到 −10.405071、E −0.577530811545→−2.000000000000。局限：覆盖枚举指数成本（实用 N≲10–12）、仅 S^z=0 扇区与实振幅、RVB 非精确基态（6 环 3.67% gap）、仅 VMC 无投影 |
 | F4-W2 | F4 | tensor-network 态 | no | no | no | 小格点 ED |
 | F4-W3 | F4 | MC power 法 | no | no | no | 谐振子解析 |
 | F4-W4 | F4 | GFMC 完整化 | yes | yes | no | `GfmcKernel` 调度器入口复用已实现的 DMC 分支/种群/forward-walking 内核；精确本征态下 mixed/pure 估计量均为 E0；无独立 GFMC 核/更大体系基准 |
