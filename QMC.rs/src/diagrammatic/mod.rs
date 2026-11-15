@@ -32,10 +32,12 @@ pub mod cdet;
 pub mod diagmc;
 pub mod ep_ctint;
 pub mod holstein;
+pub mod mc;
 pub mod quasi_mc;
 
 pub use ep_ctint::{EpCtintRun, EpCtintSampler, HolsteinLattice, PhononLine};
 pub use holstein::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};
+pub use mc::{CdetPolaron, EpCtintHolstein};
 pub use quasi_mc::PathIntegralModel;
 
 use std::fmt;
