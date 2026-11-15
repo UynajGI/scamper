@@ -1227,6 +1227,7 @@ dependencies = [
  "argmin",
  "argmin-math",
  "carlo-rs",
+ "criterion",
  "nalgebra",
  "rand 0.10.2",
  "rand_xoshiro 0.8.0",

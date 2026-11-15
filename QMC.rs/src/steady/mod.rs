@@ -40,7 +40,7 @@ pub mod two_level;
 pub use keldysh::{
     BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe, KeldyshSampler,
 };
-pub use mc::SteadyTwoLevel;
+pub use mc::{KeldyshRealTime, LindbladTrajectory, SteadyTwoLevel};
 pub use trajectory::{
     bipartite_entropy, purity, von_neumann_entropy, JumpScheme, LindbladModel, TrajectorySampler,
 };
