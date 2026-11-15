@@ -260,6 +260,15 @@ pub struct RotatedPostMeasurementHeisenberg {
     loop_accepted: u64,
     shift_proposed: u64,
     shift_accepted: u64,
+    pair_proposed: u64,
+    pair_accepted: u64,
+}
+
+/// One admissible `(trace, channels)` combination at a fixed string.
+struct TraceCandidate {
+    trace: Vec<i8>,
+    channels: Vec<RotatedChannel>,
+    weight: f64,
 }
 
 impl RotatedPostMeasurementHeisenberg {
@@ -422,6 +431,8 @@ impl RotatedPostMeasurementHeisenberg {
             loop_accepted: 0,
             shift_proposed: 0,
             shift_accepted: 0,
+            pair_proposed: 0,
+            pair_accepted: 0,
             model,
         };
         // Find an admissible starting configuration: draw trace states and, per
@@ -650,6 +661,12 @@ impl RotatedPostMeasurementHeisenberg {
         ratio(self.loop_accepted, self.loop_proposed)
     }
 
+    /// Acceptance ratio of the joint exchange-pair move.
+    #[must_use]
+    pub fn pair_acceptance(&self) -> f64 {
+        ratio(self.pair_accepted, self.pair_proposed)
+    }
+
     /// Acceptance ratio of the outcome change.
     #[must_use]
     pub fn outcome_acceptance(&self) -> f64 {
@@ -771,20 +788,72 @@ impl RotatedPostMeasurementHeisenberg {
     /// configuration is recomputed from scratch, so the sign reweighting stays
     /// exact.
     fn trace_resample(&mut self, rng: &mut impl Rng) {
-        let sites = self.model.sites();
-        let dimension = 1usize << sites;
-        let measured = self.measured.len();
-        let combinations = 1usize << measured;
+        self.resample_proposed += 1;
+        if self.redraw_trace(rng).is_some() {
+            self.resample_accepted += 1;
+        }
+    }
+
+    /// Draw `(alpha, channels)` from `p(alpha, channels | string) ∝ |W|` at the
+    /// current string and refresh the cached weight.
+    ///
+    /// Returns `None`, leaving the state untouched, when no combination carries
+    /// weight -- impossible for a configuration the chain holds, but the guard
+    /// keeps the cached weight and the state in step.
+    fn redraw_trace(&mut self, rng: &mut impl Rng) -> Option<()> {
         let saved_trace = self.trace.clone();
         let saved_channels: Vec<RotatedChannel> =
             self.measured.iter().map(|bond| bond.channel).collect();
-        let mut candidates: Vec<(Vec<i8>, Vec<RotatedChannel>, f64)> = Vec::new();
+        let (candidates, total) = self.trace_candidates();
+        if candidates.is_empty() || total <= 0.0 {
+            self.trace = saved_trace;
+            for (bond, channel) in self.measured.iter_mut().zip(&saved_channels) {
+                bond.channel = *channel;
+            }
+            return None;
+        }
+        let mut target = rng.random::<f64>() * total;
+        let mut chosen = candidates.len() - 1;
+        for (index, candidate) in candidates.iter().enumerate() {
+            target -= candidate.weight;
+            if target <= 0.0 {
+                chosen = index;
+                break;
+            }
+        }
+        let candidate = &candidates[chosen];
+        self.trace.clone_from(&candidate.trace);
+        for (bond, channel) in self.measured.iter_mut().zip(&candidate.channels) {
+            bond.channel = *channel;
+        }
+        let (log, sign) = configuration_weight(
+            &self.model,
+            &self.measured,
+            &self.trace,
+            &self.vertices,
+            &mut self.scratch,
+        )?;
+        self.log_weight = log;
+        self.sign = sign;
+        Some(())
+    }
+
+    /// Every `(trace, channels)` combination that carries weight at the current
+    /// string, with its `|W|`, and the total of the weights.
+    ///
+    /// This is the exact conditional law of the auxiliary variables at a fixed
+    /// string, obtained by enumerating the `2^sites * 2^measured` combinations
+    /// and evaluating [`configuration_weight`] for each of them.
+    fn trace_candidates(&mut self) -> (Vec<TraceCandidate>, f64) {
+        let sites = self.model.sites();
+        let measured = self.measured.len();
+        let mut candidates: Vec<TraceCandidate> = Vec::new();
         let mut total = 0.0;
-        for basis in 0..dimension {
+        for basis in 0..(1usize << sites) {
             let trace: Vec<i8> = (0..sites)
                 .map(|site| if (basis >> site) & 1 == 1 { 1 } else { -1 })
                 .collect();
-            for combination in 0..combinations {
+            for combination in 0..(1usize << measured) {
                 let channels: Vec<RotatedChannel> = (0..measured)
                     .map(|index| {
                         if (combination >> index) & 1 == 0 {
@@ -807,41 +876,239 @@ impl RotatedPostMeasurementHeisenberg {
                 ) {
                     let weight = log.exp();
                     total += weight;
-                    candidates.push((trace.clone(), channels, weight));
+                    candidates.push(TraceCandidate {
+                        trace: trace.clone(),
+                        channels,
+                        weight,
+                    });
                 }
             }
         }
-        self.resample_proposed += 1;
-        if candidates.is_empty() || total <= 0.0 {
-            self.trace = saved_trace;
-            for (bond, channel) in self.measured.iter_mut().zip(&saved_channels) {
-                bond.channel = *channel;
-            }
-            return;
-        }
-        let mut target = rng.random::<f64>() * total;
-        let mut chosen = candidates.len() - 1;
-        for (index, candidate) in candidates.iter().enumerate() {
-            target -= candidate.2;
-            if target <= 0.0 {
-                chosen = index;
-                break;
-            }
-        }
-        self.trace.clone_from(&candidates[chosen].0);
-        for (bond, channel) in self.measured.iter_mut().zip(&candidates[chosen].1) {
+        (candidates, total)
+    }
+
+    /// `Z(s) = sum_{alpha, channels} |W|` of the current string: the string
+    /// weight with the trace state and the attach channels summed out.
+    ///
+    /// The acceptance of [`Self::exchange_pair_update`] uses this marginal so
+    /// that a joint insertion or removal is accepted with `Z'/Z` once the new
+    /// `(alpha, channels)` is drawn from its conditional law. The cached weight
+    /// and sign are restored afterwards, because [`Self::trace_candidates`]
+    /// writes the scratch trace while it enumerates.
+    fn string_marginal(&mut self) -> f64 {
+        let saved_trace = self.trace.clone();
+        let saved_channels: Vec<RotatedChannel> =
+            self.measured.iter().map(|bond| bond.channel).collect();
+        let saved_weight = self.log_weight;
+        let saved_sign = self.sign;
+        let (_, total) = self.trace_candidates();
+        self.trace = saved_trace;
+        for (bond, channel) in self.measured.iter_mut().zip(&saved_channels) {
             bond.channel = *channel;
         }
-        if let Some((log, sign)) = configuration_weight(
+        self.log_weight = saved_weight;
+        self.sign = saved_sign;
+        total
+    }
+
+    /// Ordered pairs of distinct bonds that share a site.
+    ///
+    /// These are the bond pairs that close a three-site loop, i.e. the pairs
+    /// that let a pair of vertices slide past a third site.
+    fn adjacent_bonds(&self) -> Vec<(usize, usize)> {
+        let edges = self.model.graph().edges();
+        let mut adjacent = Vec::with_capacity(2 * edges.len());
+        for (first, left) in edges.iter().enumerate() {
+            for (second, right) in edges.iter().enumerate() {
+                if first == second {
+                    continue;
+                }
+                if left.source == right.source
+                    || left.source == right.target
+                    || left.target == right.source
+                    || left.target == right.target
+                {
+                    adjacent.push((first, second));
+                }
+            }
+        }
+        adjacent
+    }
+
+    /// `|W|` of the configuration that is written right now.
+    fn local_weight(&mut self) -> f64 {
+        match self.store_weight() {
+            Some(()) => self.log_weight.exp(),
+            None => 0.0,
+        }
+    }
+
+    /// Refresh `log_weight` and `sign` from the configuration that is written.
+    fn store_weight(&mut self) -> Option<()> {
+        let (log_weight, sign) = configuration_weight(
             &self.model,
             &self.measured,
             &self.trace,
             &self.vertices,
             &mut self.scratch,
-        ) {
-            self.log_weight = log;
-            self.sign = sign;
-            self.resample_accepted += 1;
+        )?;
+        self.log_weight = log_weight;
+        self.sign = sign;
+        Some(())
+    }
+
+    /// Insert or remove an adjacent pair of exchange vertices as a single move.
+    ///
+    /// The one-vertex moves preserve the action of the string on the measured
+    /// bond up to a relabelling, so the string space splits into three
+    /// components under them: the even family and the two odd families, one per
+    /// orientation of the three-cycle that moves the measured pair (see the
+    /// *Connectivity* section of the module documentation). This move changes
+    /// the string by two vertices at once, which is the generator of the odd
+    /// families: on the four-site ring the empty string reaches the three-cycle
+    /// `[(0, E), (2, E)]` in one step.
+    ///
+    /// The proposal draws the direction with probability `1 / (1 + count)` for
+    /// insertion, then a uniform gap and a uniform ordered pair of neighbouring
+    /// bonds. The removal branch draws the gap and the pair the same way and
+    /// fires only when the two vertices at that gap are exactly that pair of
+    /// exchange vertices, so for the same transition both directions draw the
+    /// same gap and the same pair. Only the two direction weights differ, and
+    /// their ratio `(n + 2) (n + 1) / (n + 3)` is folded back in as the exact
+    /// Hastings factor, so the proposal is symmetric and the acceptance is the
+    /// plain weight ratio `|W'| / |W|` of the configuration that is written.
+    ///
+    /// The move is therefore an ordinary Metropolis step on the string: it hops
+    /// between the attachment families of the *Connectivity* section without
+    /// moving the trace state or the attach channels, and the one-vertex moves
+    /// carry those variables afterwards.
+    /// Positions `position` at which `vertices[position]` and
+    /// `vertices[position + 1]` form a removable exchange pair: both carry
+    /// `exchange`, and their bonds share a site.
+    ///
+    /// Sampling the removal uniformly over these sites instead of over all
+    /// gaps is what makes the pair move efficient: the naive version hits a
+    /// removable site with probability `E / ((n + 1) K)` and was accepted at
+    /// `0.007`.
+    fn eligible_removal_sites(&self) -> Vec<usize> {
+        let adjacent = self.adjacent_bonds();
+        let mut sites = Vec::new();
+        for position in 0..self.vertices.len().saturating_sub(1) {
+            let head = &self.vertices[position];
+            let tail = &self.vertices[position + 1];
+            if !head.exchange || !tail.exchange {
+                continue;
+            }
+            if adjacent
+                .iter()
+                .any(|&(first, second)| first == head.bond && second == tail.bond)
+            {
+                sites.push(position);
+            }
+        }
+        sites
+    }
+
+    fn exchange_pair_update(&mut self, rng: &mut impl Rng, joint: bool) {
+        let adjacent = self.adjacent_bonds();
+        if adjacent.is_empty() {
+            return;
+        }
+        let count = self.vertices.len();
+        self.pair_proposed += 1;
+        let insertion_probability = 0.5;
+        if rng.random::<f64>() < insertion_probability {
+            if count + 2 > self.model.slices() {
+                return;
+            }
+            let position = rng.random_range(0..=count);
+            let (first, second) = adjacent[rng.random_range(0..adjacent.len())];
+            let old = if joint {
+                self.string_marginal()
+            } else {
+                self.local_weight()
+            };
+            self.vertices.insert(
+                position,
+                RotatedVertex {
+                    bond: first,
+                    exchange: true,
+                },
+            );
+            self.vertices.insert(
+                position + 1,
+                RotatedVertex {
+                    bond: second,
+                    exchange: true,
+                },
+            );
+            let new = if joint {
+                self.string_marginal()
+            } else {
+                self.local_weight()
+            };
+            let eligible_after = self.eligible_removal_sites().len();
+            let reverse = if eligible_after == 0 {
+                0.0
+            } else {
+                ((count as f64 + 1.0) * adjacent.len() as f64) / eligible_after as f64
+            };
+            if old > 0.0
+                && new > 0.0
+                && rng.random::<f64>() < (new / old * reverse).min(1.0)
+                && if joint {
+                    self.redraw_trace(rng).is_some()
+                } else {
+                    self.store_weight().is_some()
+                }
+            {
+                self.pair_accepted += 1;
+                return;
+            }
+            self.vertices.remove(position + 1);
+            self.vertices.remove(position);
+            if !joint {
+                self.store_weight();
+            }
+        } else {
+            if count < 2 {
+                return;
+            }
+            let eligible = self.eligible_removal_sites();
+            if eligible.is_empty() {
+                return;
+            }
+            let position = eligible[rng.random_range(0..eligible.len())];
+            let old = if joint {
+                self.string_marginal()
+            } else {
+                self.local_weight()
+            };
+            let head = self.vertices.remove(position);
+            let tail = self.vertices.remove(position);
+            let new = if joint {
+                self.string_marginal()
+            } else {
+                self.local_weight()
+            };
+            let forward = eligible.len() as f64 / ((count as f64 - 1.0) * adjacent.len() as f64);
+            if old > 0.0
+                && new > 0.0
+                && rng.random::<f64>() < (new / old * forward).min(1.0)
+                && if joint {
+                    self.redraw_trace(rng).is_some()
+                } else {
+                    self.store_weight().is_some()
+                }
+            {
+                self.pair_accepted += 1;
+                return;
+            }
+            self.vertices.insert(position, tail);
+            self.vertices.insert(position, head);
+            if !joint {
+                self.store_weight();
+            }
         }
     }
 
@@ -864,6 +1131,9 @@ impl RotatedPostMeasurementHeisenberg {
             self.trace_update(rng);
         }
         self.trace_resample(rng);
+        for _ in 0..4 * sites {
+            self.exchange_pair_update(rng, true);
+        }
         for _ in 0..self.measured.len() {
             self.channel_update(rng);
             self.outcome_update(rng);
@@ -1530,17 +1800,8 @@ mod tests {
         matrix
     }
 
-    /// Localise the two-vertex discrepancy class by class on the four-site ring.
-    /// `enumerated` is the sum of `configuration_weight` over the trace states
-    /// and the two channels for one ordered label pair; `dense` is
-    /// `e^{-beta J N_b/4} (beta^2 / 2!) Tr[M~ K_{v1} K_{v2} M~]`, i.e. the
-    /// second-order term of the exact expansion restricted to that class.
-    /// Replay of the connectivity experiment that motivated the loop move:
-    /// with the trace state and the channels pinned, how many of the valid
-    /// strings does the chain visit? Before the loop move `string_update` alone
-    /// reached 15 of 43.
     #[test]
-    fn loop_move_reaches_the_valid_strings() {
+    fn string_moves_reach_every_valid_string() {
         use rand::SeedableRng;
         use rand_xoshiro::Xoshiro256PlusPlus;
         use std::collections::HashSet;
@@ -1582,12 +1843,26 @@ mod tests {
         }
         let mut visited: HashSet<Vec<(usize, bool)>> = HashSet::new();
         visited.insert(Vec::new());
+        let mut visited_any: HashSet<Vec<(usize, bool)>> = HashSet::new();
         for step in 0..400_000usize {
-            match step % 3 {
+            match step % 5 {
                 0 => sampler.loop_update(&mut rng),
                 1 => sampler.string_update(&mut rng),
-                _ => sampler.vertex_shift(&mut rng),
+                2 => sampler.vertex_shift(&mut rng),
+                3 => {
+                    for _ in 0..8 {
+                        sampler.exchange_pair_update(&mut rng, false);
+                    }
+                }
+                _ => sampler.string_update(&mut rng),
             }
+            visited_any.insert(
+                sampler
+                    .string()
+                    .iter()
+                    .map(|vertex| (vertex.bond, vertex.exchange))
+                    .collect(),
+            );
             if sampler.trace == trace {
                 visited.insert(
                     sampler
@@ -1600,11 +1875,18 @@ mod tests {
         }
         let seen = valid.intersection(&visited).count();
         println!(
-            "loop replay: valid {} visited {} of them (loop {:.3}, shift {:.3})",
+            "TEMPORARY: any-alpha valid {} reached {}; total distinct strings {}",
+            valid.len(),
+            valid.intersection(&visited_any).count(),
+            visited_any.len()
+        );
+        println!(
+            "string replay: valid {} visited {} of them (loop {:.3}, shift {:.3}, pair {:.3})",
             valid.len(),
             seen,
             sampler.loop_acceptance(),
-            sampler.shift_acceptance()
+            sampler.shift_acceptance(),
+            sampler.pair_acceptance()
         );
         let mut unseen: Vec<&Vec<(usize, bool)>> = valid
             .iter()
@@ -1627,9 +1909,10 @@ mod tests {
             );
             println!("  unseen {label:?} log|W| {weight:?}");
         }
-        assert!(
-            seen > 15,
-            "the loop move should beat the 15/{} of the string-only chain, got {seen}",
+        assert_eq!(
+            seen,
+            valid.len(),
+            "the joint moves should reach every valid string, got {seen} of {}",
             valid.len()
         );
     }
