@@ -696,19 +696,23 @@ impl CthybSampler {
         self.weight().1
     }
 
-    /// Hybridization kernel `Delta(t) = -sum_p V_p^2 G0_p(t)` of Gull et al.
-    /// (2011), Eq. (91), with the antiperiodic branch
-    /// `Delta(t + beta) = -Delta(t)`:
+    /// Hybridization kernel `M(t) = Delta(-t) = -sum_p V_p^2 G_p(-t)` of
+    /// Gull et al. (2011), Eq. (91), evaluated at the *mirrored* time
+    /// difference, with the antiperiodic branch `M(t + beta) = -M(t)`:
     ///
     /// ```text
-    /// Delta(t) =  sum_p V_p^2 (1 - n_p) exp(-eps_p t)   0 < t < beta
-    /// Delta(t) = -sum_p V_p^2      n_p  exp(-eps_p t)  -beta < t < 0
+    /// M(t) =  sum_p V_p^2 (1 - n_p) exp(-eps_p (beta - t))   0 < t < beta
+    /// M(t) = -sum_p V_p^2 (1 - n_p) exp(+eps_p t)           -beta < t < 0
     /// ```
     ///
-    /// For a bath level exactly at the chemical potential the two branches have
-    /// equal magnitude, so a particle-hole symmetric bath cannot distinguish
-    /// `n_p` from `1 - n_p`; away from it the sign matters and `1 - n_p` is
-    /// the branch that reproduces exact diagonalization.
+    /// Since `1 - n_p = n_p exp(beta eps_p)`, the positive sheet is also
+    /// `sum_p V_p^2 n_p exp(+eps_p t)`, i.e. the *hole* (advanced) propagator.
+    /// `Delta(t)` and `Delta(-t)` coincide for a particle-hole symmetric bath
+    /// (`eps_p = 0`), which is why the distinction is easy to miss; it is
+    /// pinned against exact diagonalization at `U = 0` and `U = 2` by
+    /// `QMC.rs/tests/impurity_delta_audit.rs`.  Evaluating `-Delta(+t)`
+    /// instead biases the density low by `O(V^2)` (3.3 % at `V = 0.4`,
+    /// `beta eps_b ~ 0.9`, independently of `U`).
     fn hybridization(&self, delta: f64) -> f64 {
         let beta = self.model.beta();
         let wraps = (delta / beta).floor();
@@ -721,7 +725,7 @@ impl CthybSampler {
                 level.coupling
                     * level.coupling
                     * (1.0 - fermi(level.energy, beta))
-                    * (-level.energy * time).exp()
+                    * (-level.energy * (beta - time)).exp()
             })
             .sum();
         if (wraps as i64).rem_euclid(2) == 0 {
