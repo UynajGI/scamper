@@ -363,16 +363,20 @@ impl MultiOrbitalSiam {
         &self.one_body_weights[orbital]
     }
 
-    /// Hybridization function `Delta_m(delta)` of one orbital.
+    /// Hybridization kernel `M_m(delta) = Delta_m(-delta)` of one orbital.
     ///
-    /// The time difference is reduced to `[0, beta)` and the antiperiodic
-    /// continuation `Delta(tau + beta) = -Delta(tau)` is applied.
+    /// The time difference is reduced to `[0, beta)`, the kernel is evaluated
+    /// at the mirrored argument (`sum_p V_p^2 (1 - n_p) exp(-eps_p (beta - t))`,
+    /// the hole branch) and the antiperiodic continuation
+    /// `M(tau + beta) = -M(tau)` is applied.  See [`super::cthyb`] for why the
+    /// mirror rather than `-Delta(+delta)` is the branch selected by exact
+    /// diagonalization.
     pub fn hybridization(&self, orbital: usize, delta: f64) -> f64 {
         let (time, sign) = reduce_time(delta, self.beta);
         let value = self.bath[orbital]
             .iter()
             .zip(&self.amplitudes[orbital])
-            .map(|(level, amplitude)| amplitude * (-level.energy * time).exp())
+            .map(|(level, amplitude)| amplitude * (-level.energy * (self.beta - time)).exp())
             .sum::<f64>();
         sign * value
     }

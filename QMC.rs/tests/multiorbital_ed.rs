@@ -69,7 +69,7 @@ fn hybridization_reference(model: &MultiOrbitalSiam, orbital: usize, delta: f64)
         .map(|level| {
             level.coupling.powi(2)
                 * (1.0 - fermi_function(level.energy, beta))
-                * (-level.energy * time).exp()
+                * (-level.energy * (beta - time)).exp()
         })
         .sum::<f64>();
     sign * value

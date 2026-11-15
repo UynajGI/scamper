@@ -41,10 +41,14 @@
 //!
 //! i.e. the sign that enters `G0^-1`.  For a finite bath that sign gives
 //! `Delta(tau > 0) = sum_k V_k^2 exp(-eps_k tau) (n_k - 1)` and
-//! `Delta(0^-) = sum_k V_k^2 n_k`.  Note that the CT-HYB module
-//! ([`super::cthyb`]) writes the *negative* of this object, because its
-//! expansion contracts bath operators instead of using the action kernel; the
-//! two differ by an overall sign for all `tau`, not by a branch choice.
+//! `Delta(0^-) = sum_k V_k^2 n_k`.  The CT-HYB modules ([`super::cthyb`],
+//! [`super::multiorbital`]) build their determinant from the *mirrored*
+//! argument, `M(tau) = -Delta(-tau) = sum_k V_k^2 G_k(-tau)`, which on
+//! `0 < tau < beta` reads `sum_k V_k^2 (1 - n_k) exp(-eps_k (beta - tau))`.
+//! This is **not** the negative of `Delta(tau)`: the two differ by a branch of
+//! the antiperiodic continuation (a mirror), not by an overall sign, and only
+//! the mirror reproduces exact diagonalization for a finite bath away from
+//! particle-hole symmetry (see `QMC.rs/tests/impurity_delta_audit.rs`).
 //!
 //! # DMFT hand-off
 //!
