@@ -25,6 +25,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 approx = "0.5"
+criterion = { version = "0.5", features = ["html_reports"] }
 
 [features]
 default = []
@@ -33,3 +34,23 @@ mpi = ["carlo-rs/mpi"]
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "sse_heisenberg_sweep"
+harness = false
+
+[[bench]]
+name = "worm_heisenberg_sweep"
+harness = false
+
+[[bench]]
+name = "su_n_loop_sweep"
+harness = false
+
+[[bench]]
+name = "rotated_measurement_sweep"
+harness = false
+
+[[bench]]
+name = "ctint_siam_sweep"
+harness = false
