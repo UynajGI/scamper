@@ -2668,6 +2668,26 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 // decomposition `O_0/O_1/O_2` with unit weights and one class per orientation,
 // which `NonDiagonalPostMeasurementHeisenberg` already reproduces (0.0814) on
 // this very geometry.
+//
+// Measured on the `O_0/O_1` split, where both diagonal classes carry half of
+// the diagonal element (so the sum over the classes is exact, one class per
+// orientation). The split is *correct* in the small-`beta` limit, where the
+// Hamiltonian string is empty and the crossed family is reachable by
+// construction: `<S^z_0 S^z_2>` 0.0817 +- 0.0035 against exact 0.0833 (z = 0.46)
+// at `beta = 0.05`, and 0.0857 +- 0.0044 (z = 0.55) when both classes of the
+// bond are proposed together. It is *not* sufficient at `beta >= 1`: 0.1175 +-
+// 0.0047 (z = 7.3) at `beta = 1`, and 0.1497 +- 0.0081 (z = 8.2) at `beta = 3`
+// against the same exact 0.0833 -- as far off as the plain diagonal sampler
+// (0.1458 +- 0.0061, z = 10.7). The class histogram explains why. The exact
+// contraction sums four relation classes
+// `(gamma, psi) in {alpha, swap(alpha)}^2`, each carrying `d * e = 1/4` on an
+// antiparallel pair; only `(alpha, alpha)` and `(swap(alpha), swap(alpha))` are
+// ever sampled. The two *mixed* classes `(swap(alpha), alpha)` and
+// `(alpha, swap(alpha))` are exactly zero in the histogram, because a
+// single-sided class proposal is rejected by the closure check. Those families
+// need a Hamiltonian string whose net effect flips the measured pair, which the
+// sparse `beta = 3` string almost never contains. So the remaining repair has
+// to move the class and the string together, not the class alone.
 #[test]
 #[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000, diagonal-only reference 0.1695; the weight is exact but the (psi != gamma) attachment family is never sampled"]
 fn general_post_measurement_triplet_class_is_not_validated() {
