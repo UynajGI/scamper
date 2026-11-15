@@ -237,6 +237,10 @@ pub struct WormHeisenbergSampler {
     /// accumulated configurations.
     diagonal: Vec<f64>,
     diagonal_samples: u64,
+    /// Sum and count of the closed-sector expansion order (one sample per
+    /// configuration, the same sample as `diagonal_samples`).
+    order_sum: f64,
+    order_samples: u64,
     /// Number of worm closures and closed-sector measurements.
     closes: u64,
     closed_samples: u64,
@@ -306,6 +310,8 @@ impl WormHeisenbergSampler {
             visits: vec![0; (expected_order as usize + 2) * sites],
             diagonal: vec![0.0; sites * sites],
             diagonal_samples: 0,
+            order_sum: 0.0,
+            order_samples: 0,
             closes: 0,
             closed_samples: 0,
             graph,
@@ -777,6 +783,8 @@ impl WormHeisenbergSampler {
             *total += value * weight;
         }
         self.diagonal_samples += 1;
+        self.order_sum += self.terms.len() as f64;
+        self.order_samples += 1;
     }
 
     /// Probe the open sector: can the pair `S_tail^+ S_head^-` be inserted at
@@ -845,6 +853,18 @@ impl WormHeisenbergSampler {
         self.diagonal_samples
     }
 
+    /// Mean expansion order `<n>` over the sampled closed configurations.
+    ///
+    /// Accumulated alongside [`Self::correlation_z`] (one sample per
+    /// configuration), so it is the average the energy uses:
+    /// `E = -<n>/beta + J N_b/4`. Returns `NaN` before the first measurement.
+    pub fn mean_order(&self) -> f64 {
+        if self.order_samples == 0 {
+            return f64::NAN;
+        }
+        self.order_sum / self.order_samples as f64
+    }
+
     /// Full symmetric correlation matrix `M[i][j] = <S_i . S_j>`.
     pub fn correlation_matrix(&self) -> Vec<Vec<f64>> {
         let sites = self.sigma.len();
@@ -878,6 +898,8 @@ impl WormHeisenbergSampler {
         self.visits.fill(0);
         self.diagonal.fill(0.0);
         self.diagonal_samples = 0;
+        self.order_sum = 0.0;
+        self.order_samples = 0;
         self.closes = 0;
         self.closed_samples = 0;
         self.insert_tried = 0;

@@ -26,7 +26,7 @@ pub mod rotated_measurement;
 pub mod sampler;
 pub mod weak_measurement;
 
-pub use mc::SseHeisenberg;
+pub use mc::{RotatedMeasurement, SseHeisenberg};
 pub use model::SseHeisenbergModel;
 pub use post_measurement::{
     BondOutcome, FrozenPostMeasurementHeisenberg, NonDiagonalPostMeasurementHeisenberg,

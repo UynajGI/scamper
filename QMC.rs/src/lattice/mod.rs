@@ -31,7 +31,7 @@ pub mod worm;
 
 pub use boson::{BoseEnsemble, BoseHubbardModel, BosonGrandPimc, BosonPimc, BosonPimcSampler};
 pub use configuration::{LatticeConfiguration, WorldlineIndex};
-pub use directed_loop::SuNLoopSampler;
+pub use directed_loop::{SuNLoop, SuNLoopSampler};
 pub use error::LatticeQmcError;
 pub use gutzwiller::{GutzwillerHubbard, GutzwillerHubbardModel, GutzwillerHubbardSampler};
 pub use local_space::{
@@ -51,10 +51,10 @@ pub use pimc::{PimcObservables, PimcTfim, PimcTfimModel};
 pub use scattering::{ScatteringChoice, ScatteringDiagnostics, ScatteringPolicy, ScatteringTable};
 pub use sse::{SseTfim, SseTfimModel, SseTfimSampler};
 pub use sse_heisenberg::{
-    FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg, SseHeisenberg, SseHeisenbergModel,
-    SseHeisenbergSampler,
+    FrozenPostMeasurementHeisenberg, PostMeasurementHeisenberg, RotatedMeasurement, SseHeisenberg,
+    SseHeisenbergModel, SseHeisenbergSampler,
 };
 pub use tfim_ct::{CtTfim, CtTfimSampler};
 pub use updates::{ContinuousLatticeEngine, LatticeUpdateStats};
 pub use vertex::{Event, Vertex, VertexKind};
-pub use worm::{WormTfim, WormTfimSampler};
+pub use worm::{WormHeisenberg, WormTfim, WormTfimSampler};
