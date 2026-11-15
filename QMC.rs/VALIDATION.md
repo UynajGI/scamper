@@ -1,14 +1,14 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-15 (HEAD `a4c692c` plus the MPS and multi-orbital wave). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-16 (HEAD `88ed2b0` plus the hybridization-kernel audit). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 758 passed, 0 failed, 13 ignored | ~320s (slowest binary 329s) |
+| Default (`cargo test --all-features`) | 760 passed, 0 failed, 13 ignored | ~330s (slowest binary 329s) |
 | Ignored (`--ignored`) | 13 | not re-run in this round (~3 min) |
-| **Total** | **771** | |
+| **Total** | **773** | |
 
 ## Incremental validation (2026-10-31)
 
