@@ -1002,40 +1002,28 @@ order by order up to five vertices (`ratio 1.000000`, relative `1e-14`).
 
 | anchor (four-site ring, `J = 1`, 64 slices) | sampled | exact | `z` |
 | --- | --- | --- | --- |
-| NNN triplet `(0, 2)`, `beta = 3`, seed 920 | `0.0633 +- 0.0079` | `0.0812` | 2.3 |
-| NNN triplet `(0, 2)`, `beta = 3`, seed 921 | `0.0556 +- 0.0070` | `0.0812` | 3.6 |
-| identity kernel `E` | `-1.4361 +- 0.0325` | `-1.5477` | 3.4 |
-| identity kernel `<S_0^z S_1^z>` | `-0.1249 +- 0.0044` | `-0.1290` | 0.9 |
-| diagonal kernel `<S_0^z S_1^z>` | `-0.0504 +- 0.0065` | `-0.0479` | 0.4 |
-| singlet `<S_2^z S_3^z>` | `-0.2204 +- 0.0022` | `-0.2185` | 0.9 |
-| non-SU(2) `<S_0^z S_1^z>` | `0.0973 +- 0.0037` | `0.1140` | 4.5 |
-| single-bond POVM `P([0])` | `0.6099` | `0.6369` | tolerance `0.03` |
+| NNN triplet `(0, 2)`, `beta = 3`, seed 920 | `0.0761 +- 0.0037` | `0.0812` | 1.4 |
+| NNN triplet `(0, 2)`, `beta = 3`, seed 921 | `0.0797 +- 0.0030` | `0.0812` | 0.5 |
+| identity kernel `E` | `-1.4108 +- 0.0410` | `-1.5477` | 3.3 |
+| identity kernel `<S_0^z S_1^z>` | `-0.1296 +- 0.0049` | `-0.1290` | 0.1 |
+| diagonal kernel `<S_0^z S_1^z>` | `-0.0419 +- 0.0048` | `-0.0479` | 1.2 |
+| singlet `<S_2^z S_3^z>` | `-0.2120 +- 0.0033` | `-0.2185` | 2.0 |
+| non-SU(2) `<S_0^z S_1^z>` | `0.0960 +- 0.0048` | `0.1140` | 3.8 |
+| single-bond POVM `P([0])` | `0.6183` | `0.6369` | tolerance `0.03` |
 | two-bond POVM | `[0.4965, 0.1476, 0.1529, 0.2030]` | `[0.4879, 0.1490, 0.1490, 0.2141]` | tolerance `0.03` |
-| short-`beta` limit `(0.05)` | `0.0827 +- 0.0011` | `0.0833` | 0.7 |
+| short-`beta` limit `(0.05)` | `0.0850 +- 0.0010` | `0.0833` | 1.6 |
 
 The sampler is **experimental**. A replay of the configuration space at
-`slices = 3`, `beta = 3` visits 29 of the 43 configurations with non-zero
-weight: the 14 missing ones are strings whose exchange vertices sit on
-opposite edges, i.e. exactly the odd-permutation family, and they need the
-measured pair in the trace and the string to move *together*. That residual
-shows up as `<n> = 8.41 +- 0.02` against `8.5703` (`-1.9 %`), which is the
-`3.4 sigma` of the identity-kernel energy and the `4.5 sigma` of the non-SU(2)
-correlation. Loop moves took `<n>` from `5.45` to `8.41` and the NNN anchor
-from `10.7 sigma` (weight-basis sampler) to `|z| < 4`.
-
-A joint exchange-pair move (`exchange_pair_update`, kept on the unmerged
-branch `wt/w25-joint`, commit `71d82f0`) closes the reachability hole
-(43/43) and drops the NNN anchor to `z = 0.72 / 0.17`, but it also moves the
-single-bond POVM anchor to `0.6018` against `0.6369` (tolerance `0.03`). An
-independent `16 x 16` diagonalisation reproduces the exact `0.6369129109`, and
-a two-site check verified the estimator and the attachments, so the residual
-is not the weight: the rotated-basis chain has a **string-length slow mode**
-(even after `420k` sweeps the order per `100k`-sweep block jumps between `3`
-and `10`, and the running mean stays at `0.599-0.611` instead of drifting to
-`0.6369`). Closing it needs either an efficient removal branch (sample only
-the eligible positions with the exact Hastings factor) or a dedicated cluster
-move for the string length; until then the shipped sampler stays at `29/43`
-and the ledger keeps F6-W5 at `validated = partial`.
+`slices = 3`, `beta = 3` now visits **all 43** configurations with non-zero
+weight; the joint exchange-pair move samples removals uniformly over
+*eligible* sites with the exact Hastings factor `E / ((n - 1) K)`, which takes
+the sweep-level acceptance from `0.007` to `0.039` and the replay from `29/43`
+to `43/43`. That closes the string-length bottleneck: `<n> = 8.61` (seed 920)
+and `8.62` (seed 921) against `8.5703`, and the NNN anchor drops to
+`z = 1.4 / 0.5`. The two weakest anchors left are the identity-kernel energy
+(`z = 3.3`, driven by the sub-percent `<n>` surplus) and the non-SU(2)
+correlation (`z = 3.8`, mean sign `0.59`). The sampler is bipartite-only and
+has no `Carlo` adapter yet.
 
 ### Weak measurements
 
