@@ -107,8 +107,8 @@
 //! [`RotatedPostMeasurementHeisenberg::vertex_shift`] the same replay visits 29
 //! of the 43 configurations, `<n>` rises from `5.45` to `8.34 +- 0.02`
 //! (exact `8.57`), `E` from `-0.82` to `-1.78 +- 0.02` (exact `-1.86`) and the
-//! anchor lands at `0.0590 +- 0.0077` (`seed 920`) and `0.0711 +- 0.0070`
-//! (`seed 921`), i.e. `z = 2.9` and `z = 1.4` against `0.0812`.
+//! anchor lands at `0.0633 +- 0.0079` (`seed 920`) and `0.0556 +- 0.0070`
+//! (`seed 921`), i.e. `z = 2.3` and `z = 3.6` against `0.0812`.
 //!
 //! The weight itself is exact well past the three-vertex truncation: at
 //! `beta = 2` and `beta = 3` the exhaustive enumeration of every string up to
@@ -116,9 +116,9 @@
 //! for `n = 0..5`, relative `1e-14`), so the deficit is purely the restriction of
 //! the chain and not the measure.
 //!
-//! The residual `2.7 %` deficit in `<n>` (and the corresponding `3.5 sigma` in
-//! `E` for one seed) belongs to the 14 configurations the replay still does not
-//! reach; they are strings whose vertices sit on bonds that the surrounding
+//! The residual `1.9 %` deficit in `<n>` (`8.41` against `8.5703`; and the
+//! corresponding `3.4 sigma` in `E` for the identity kernel) belongs to the 14
+//! configurations the replay still does not reach; they are strings whose vertices sit on bonds that the surrounding
 //! state makes parallel, so no single toggle of the connectivity described above
 //! can pass through them. A full cure needs the `O_0/O_1` style decomposition of
 //! the left attachment (which makes those slots reachable by *creation*) and is

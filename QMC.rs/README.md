@@ -956,6 +956,75 @@ reweighting is mandatory and the sampled mean sign can be far below one
 biased and stays `#[ignore]`d with its measured value until one of the two
 routes above is implemented.
 
+### Rotated-basis gauge sampler (experimental)
+
+`RotatedPostMeasurementHeisenberg` closes the parity obstruction described
+above by changing the gauge instead of adding another move. With
+`chi(s) = (-1)^(#down spins on sublattice B)` the operator
+
+```text
+K = -chi H chi + J N_b / 4 = sum_b (J/2) [ D_b + X_b ]
+```
+
+has non-negative matrix elements, so every vertex of the string carries the
+same positive weight `J/2` and the two attachment families of the exact
+contraction are reachable. This is *not* the `sigma^x` rotation of the model
+frame: on an antiparallel pair `sigma^x` leaves the off-diagonal element of `H`
+at `-J/2`, so `-H_rot` is not elementwise positive. `chi` is diagonal, keeps
+the `S^z` basis, and requires gauging the measurement as well,
+`M~[out, in] = chi(out) M[out, in] chi(in)`: diagonal entries are unchanged,
+the exchange element is negated on a mixed (A-B) bond and unchanged on a
+same-colour bond, and no `|up up> <-> |down down>` channel ever appears.
+
+```rust
+use qmc_rs::lattice::sse_heisenberg::{BondOperator, RotatedPostMeasurementHeisenberg};
+use qmc_rs::prelude::*;
+
+let graph = CsrGraph::chain(4, true)?;
+let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64)?;
+let measured = vec![((0usize, 2usize), vec![BondOperator::triplet()])];
+let mut post = RotatedPostMeasurementHeisenberg::new(model, measured, &mut rng)?;
+// <S_1^z S_3^z> after measuring the next-nearest-neighbour bond (0, 2).
+let estimate = post.sample(1, 3, 5_000, 40_000, 20, &mut rng)?;
+let z_correlation = estimate.correlation;
+```
+
+A configuration is the trace state `alpha`, one channel per measured bond
+(`Diagonal` attaches `phi = alpha`, `Exchange` attaches `phi = swap(alpha)`),
+one outcome per bond and an ordered vertex list; the left channel is derived
+from `alpha` and `psi`. Moves are insert/remove vertex, relabel vertex, flip a
+trace spin, toggle a channel, change an outcome, relocate a vertex across
+slices, and a loop update whose connection rule depends on the bonds alone
+(toggling a random subset of a loop between the two channels is weight-neutral
+up to the measured attachments). The weight is exact well past the three-vertex
+truncation: exhaustive enumeration at `beta = 2, 3` reproduces the dense series
+order by order up to five vertices (`ratio 1.000000`, relative `1e-14`).
+
+| anchor (four-site ring, `J = 1`, 64 slices) | sampled | exact | `z` |
+| --- | --- | --- | --- |
+| NNN triplet `(0, 2)`, `beta = 3`, seed 920 | `0.0633 +- 0.0079` | `0.0812` | 2.3 |
+| NNN triplet `(0, 2)`, `beta = 3`, seed 921 | `0.0556 +- 0.0070` | `0.0812` | 3.6 |
+| identity kernel `E` | `-1.4361 +- 0.0325` | `-1.5477` | 3.4 |
+| identity kernel `<S_0^z S_1^z>` | `-0.1249 +- 0.0044` | `-0.1290` | 0.9 |
+| diagonal kernel `<S_0^z S_1^z>` | `-0.0504 +- 0.0065` | `-0.0479` | 0.4 |
+| singlet `<S_2^z S_3^z>` | `-0.2204 +- 0.0022` | `-0.2185` | 0.9 |
+| non-SU(2) `<S_0^z S_1^z>` | `0.0973 +- 0.0037` | `0.1140` | 4.5 |
+| single-bond POVM `P([0])` | `0.6099` | `0.6369` | tolerance `0.03` |
+| two-bond POVM | `[0.4965, 0.1476, 0.1529, 0.2030]` | `[0.4879, 0.1490, 0.1490, 0.2141]` | tolerance `0.03` |
+| short-`beta` limit `(0.05)` | `0.0827 +- 0.0011` | `0.0833` | 0.7 |
+
+The sampler is **experimental**. A replay of the configuration space at
+`slices = 3`, `beta = 3` visits 29 of the 43 configurations with non-zero
+weight: the 14 missing ones are strings whose exchange vertices sit on
+opposite edges, i.e. exactly the odd-permutation family, and they need the
+measured pair in the trace and the string to move *together*. That residual
+shows up as `<n> = 8.41 +- 0.02` against `8.5703` (`-1.9 %`), which is the
+`3.4 sigma` of the identity-kernel energy and the `4.5 sigma` of the non-SU(2)
+correlation. Loop moves took `<n>` from `5.45` to `8.41` and the NNN anchor
+from `10.7 sigma` (weight-basis sampler) to `|z| < 4`; closing the last 14
+configurations needs a joint trace-plus-string move (`O_0 / O_1` style), which
+is documented as the remaining limitation.
+
 ### Weak measurements
 
 `WeakMeasurementHeisenberg` replaces the projective bond projectors by the
