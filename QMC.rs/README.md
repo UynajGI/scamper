@@ -1211,6 +1211,69 @@ gap; VMC only, with no DMC/GFMC projection and no checkpointing;
 `HeisenbergGraph` lives in this module until a lattice Hamiltonian layer is
 promoted.
 
+## MPS trial wavefunction (tensor network, F4-W2)
+
+`variational::wavefunction::tensor_network::MpsWavefunction` is an open-boundary
+matrix-product-state ansatz for spin-1/2 Heisenberg graphs. Tensors are stored as
+`(d_left, 2, d_right)` row-major arrays with physical index `0 = down`, `1 = up`;
+bond dimensions are `min(D, 2^cut, 2^(N-cut))`, so small `D` truncates exactly where
+the entanglement does.
+
+```rust
+use qmc_rs::variational::wavefunction::MpsWavefunction;
+
+let mut mps = MpsWavefunction::random(n_sites, bond_dim, &mut rng);
+let (e_local, grad) = mps.energy_and_gradient(&graph, &config);   // O(N D^2)
+let sample = mps.sample_config(&mut rng);                          // |psi|^2, i.i.d.
+```
+
+- **Amplitude** `psi(s) = A_1^{s_1} A_2^{s_2} ... A_N^{s_N}` by a left-to-right sweep,
+  `O(N D^2)`.
+- **Local energy** `E_L(s) = sum_b J_b [ 1/4 s_i s_j + 1/2 psi(s^{ij})/psi(s) ]`, the same
+  bond convention as the valence-bond ansatz; a node (`psi(s) = 0`) returns a
+  `VariationalError` instead of silently returning 0.
+- **Gradient** `d ln|psi| / dA_i[l,sigma,r] = delta(sigma, s_i) L_i[l] R_{i+1}[r] / psi(s)`
+  from left/right environments, `O(N D^2)` per configuration with no heap allocation in
+  the hot path (`MAX_BOND_DIM = 64`).
+- **Sampling** is the exact sequential decomposition `p(s_1..s_N) = prod p(s_i | s_<i)`
+  computed from the Gram recursion `G_i = sum_sigma A_sigma^dag G_{i+1} A_sigma`; draws are
+  independent, so binning needs no autocorrelation correction.
+- **Exact diagnostics** for `N <= 16`: `norm_squared`, `probabilities`, `exact_energy`,
+  `exact_energy_and_variance` by enumerating all `2^N` configurations.
+- It implements `WaveFunction` + `WaveFunctionParams`, so the existing
+  `StochasticReconfiguration` and `VmcKernel` drive it unchanged; `MpsSampler`/`MpsWalker`
+  wrap the sequential sampler for the walker loop.
+
+### Validated numbers
+
+| System | `D` | `E_MPS` | `E_ED` | gap |
+|---|---|---|---|---|
+| 4-site ring, `J = 1` | 4 | `-2.0000000000` | `-2.0000000000` | `4.4e-16` (variance `<= 1e-20`, fidelity 1) |
+| 6-site chain (OBC) | 8 | `-2.493577133888` | `-2.493577133888` | `<= 1e-12` |
+| 6-site chain (OBC) | 4 | `-2.492498384780` | `-2.493577133888` | `1.079e-3` |
+| 4-site ring | 2 | `-1.650000000000` | `-2` | `3.5e-1` (Schmidt rank is 4, see below) |
+
+- **`D = 2` cannot be exact on the 4-site ring**: the exact ground state has a Schmidt
+  rank of **4** across the `2|2` cut, with singular values `0.8660254, 0.2886751 x3`
+  (analytic: `-(A+B)/sqrt3 + (C+D+E+F)/(2 sqrt3)` reshaped gives `a+b, a-b, b, b` with
+  `a = 1/sqrt3`, `b = 1/(2 sqrt3)`). The measured spectrum matches; the `D = 2` gap of
+  `0.35` is the truncated-subspace gap, not an implementation error, and SR only closes
+  part of it (`-1.674012`).
+- **Gradient**: analytic environment derivative vs central differences (`h = 1e-6`) on
+  20 random parameter sets — worst relative error `1.407e-7`.
+- **VMC**: 200k samples (2000 walkers x 100 sweeps) reproduce the ansatz's own
+  deterministic energy at `z = 0.27` (`D = 2`, 4-ring) and `z = 0.52` (`D = 4`,
+  6-chain); the exact-state cases give `|E - ED| = 4.4e-16` and `2.2e-12`. Sampled
+  histograms vs exact `|psi|^2` agree to `4.75e-4` (1e6 draws, 4-ring) and
+  `1.15e-3` (200k draws, 6-chain), `max|z| < 1.8`.
+- **SR** drives `D = 2` on the 4-site ring from `-0.169749` to `-1.674012`, always
+  staying above the ED bound.
+
+Limitations: open boundary only (a periodic graph is treated as a graph-level ring, not
+a tensor-level PBC MPO); no `SU(2)` or `S^z` symmetry protection; real amplitudes only;
+`from_amplitudes` is successive-SVD truncation, not a variational DMRG sweep;
+`local_energy` errors at nodes instead of returning 0.
+
 ## Bose–Hubbard path-integral QMC (canonical and grand-canonical)
 
 `qmc_rs::lattice::boson` implements the Bose–Hubbard model on the shared CSR
@@ -1723,6 +1786,56 @@ than the full hybridization expansion; the double-occupancy estimator is
 validated only for the half-filled single-orbital model; the segment advance
 is deterministic (no worm sampling of the undetermined region); imaginary
 time only.
+
+## Multi-orbital CT-HYB (density–density interactions, F2-W4)
+
+`impurity::fermionic::multiorbital` extends the segment picture of
+[`cthyb`](src/impurity/fermionic/cthyb.rs) to several orbitals with a
+density–density interaction,
+
+```text
+H_int = sum_m U_m n_{m,up} n_{m,down} + sum_{m<m'} U_{mm'} n_m n_{m'},
+```
+
+which commutes with the occupancy, so each flavour keeps its segment list and
+the local weight is the product of (i) the intra-orbital pairs on the same
+flavour and (ii) the inter-orbital overlap length between every pair of
+orbitals. The hybridization matrix `Delta_m(tau)` is diagonal in the orbital
+index, each orbital carrying its own `Vec<BathLevel>`.
+
+```rust
+use qmc_rs::impurity::fermionic::{BathLevel, MultiOrbitalCthyb, MultiOrbitalSiam};
+
+let model = MultiOrbitalSiam::new(
+    vec![-0.5, -0.25],                                  // epsilon per orbital
+    vec![vec![1.5, 1.0], vec![1.0, 1.2]],               // U_mm and U_mm'
+    vec![vec![BathLevel::new(0.30, 0.45).unwrap(),
+              BathLevel::new(-0.50, 0.30).unwrap()],
+         vec![BathLevel::new(0.15, 0.40).unwrap()]],
+    2.0,                                                // beta
+).unwrap();
+let mut solver = MultiOrbitalCthyb::new(model, 128).unwrap();
+```
+
+Two-orbital benchmark (`beta = 2`, `epsilon = [-0.5, -0.25]`,
+`U_m = [1.5, 1.2]`, `U' = 1.0`, bath `[(0.30, 0.45), (-0.50, 0.30)]` and
+`[(0.15, 0.40)]`) against exact diagonalisation of the 10 spin-orbitals
+(`2^10 = 1024` states): `n_0 = 0.68651(416)` vs `0.68997`, `D_0 = 0.05142(109)`
+vs `0.04913`, `n_1 = 0.51235(451)` vs `0.50311`, `D_1 = 0.02899` vs `0.02907`,
+`<n_0 n_1> = 0.23717(283)` vs `0.23424`, average sign `1.000000`.
+
+The solver is exact in three independent ways at the fixed point of the
+expansion: the atomic limit reproduces the Fock trace to `2e-16`, hand-built
+configuration weights to `1e-12`, the non-interacting `G_0` to `1e-10`, and
+one orbital degenerates to `SiamModel` to `1e-12`.
+
+**Known limitation (shared with the single-orbital solver).** At `U = 0` the
+sampled density sits 1.1–1.4 % below the exact value at these parameters
+(`z` up to `-3.5`); the same shift appears in `cthyb` at `U = 1e-8`, so it is
+inherited from the hybridization kernel `Delta(tau)` rather than from the
+multi-orbital generalisation. `impurity::fermionic::hybridization` documents
+the convention; an audit is recorded in the coverage ledger (F2-W4).
+
 
 ## Constrained-path AFQMC for the Hubbard model
 
