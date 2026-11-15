@@ -982,6 +982,33 @@ impl RotatedPostMeasurementHeisenberg {
     /// between the attachment families of the *Connectivity* section without
     /// moving the trace state or the attach channels, and the one-vertex moves
     /// carry those variables afterwards.
+    /// Positions `position` at which `vertices[position]` and
+    /// `vertices[position + 1]` form a removable exchange pair: both carry
+    /// `exchange`, and their bonds share a site.
+    ///
+    /// Sampling the removal uniformly over these sites instead of over all
+    /// gaps is what makes the pair move efficient: the naive version hits a
+    /// removable site with probability `E / ((n + 1) K)` and was accepted at
+    /// `0.007`.
+    fn eligible_removal_sites(&self) -> Vec<usize> {
+        let adjacent = self.adjacent_bonds();
+        let mut sites = Vec::new();
+        for position in 0..self.vertices.len().saturating_sub(1) {
+            let head = &self.vertices[position];
+            let tail = &self.vertices[position + 1];
+            if !head.exchange || !tail.exchange {
+                continue;
+            }
+            if adjacent
+                .iter()
+                .any(|&(first, second)| first == head.bond && second == tail.bond)
+            {
+                sites.push(position);
+            }
+        }
+        sites
+    }
+
     fn exchange_pair_update(&mut self, rng: &mut impl Rng, joint: bool) {
         let adjacent = self.adjacent_bonds();
         if adjacent.is_empty() {
@@ -989,7 +1016,7 @@ impl RotatedPostMeasurementHeisenberg {
         }
         let count = self.vertices.len();
         self.pair_proposed += 1;
-        let insertion_probability = 1.0 / (1.0 + count as f64);
+        let insertion_probability = 0.5;
         if rng.random::<f64>() < insertion_probability {
             if count + 2 > self.model.slices() {
                 return;
@@ -1020,10 +1047,15 @@ impl RotatedPostMeasurementHeisenberg {
             } else {
                 self.local_weight()
             };
-            let reverse = 1.0 - 1.0 / (3.0 + count as f64);
+            let eligible_after = self.eligible_removal_sites().len();
+            let reverse = if eligible_after == 0 {
+                0.0
+            } else {
+                ((count as f64 + 1.0) * adjacent.len() as f64) / eligible_after as f64
+            };
             if old > 0.0
                 && new > 0.0
-                && rng.random::<f64>() < (new / old * (reverse / insertion_probability)).min(1.0)
+                && rng.random::<f64>() < (new / old * reverse).min(1.0)
                 && if joint {
                     self.redraw_trace(rng).is_some()
                 } else {
@@ -1042,15 +1074,11 @@ impl RotatedPostMeasurementHeisenberg {
             if count < 2 {
                 return;
             }
-            let position = rng.random_range(0..count - 1);
-            let (first, second) = adjacent[rng.random_range(0..adjacent.len())];
-            if !self.vertices[position].exchange
-                || !self.vertices[position + 1].exchange
-                || self.vertices[position].bond != first
-                || self.vertices[position + 1].bond != second
-            {
+            let eligible = self.eligible_removal_sites();
+            if eligible.is_empty() {
                 return;
             }
+            let position = eligible[rng.random_range(0..eligible.len())];
             let old = if joint {
                 self.string_marginal()
             } else {
@@ -1063,7 +1091,7 @@ impl RotatedPostMeasurementHeisenberg {
             } else {
                 self.local_weight()
             };
-            let forward = (count as f64 + 1.0) / ((count * (count - 1)) as f64);
+            let forward = eligible.len() as f64 / ((count as f64 - 1.0) * adjacent.len() as f64);
             if old > 0.0
                 && new > 0.0
                 && rng.random::<f64>() < (new / old * forward).min(1.0)
