@@ -94,22 +94,28 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```
+//! use qmc_rs::impurity::fermionic::{BathLevel, MultiOrbitalCthyb, MultiOrbitalSiam};
+//! use rand::SeedableRng;
+//! use rand_xoshiro::Xoshiro256PlusPlus;
+//!
 //! let model = MultiOrbitalSiam::new(
 //!     vec![-0.4, -0.2],
 //!     vec![vec![1.5, 1.0], vec![1.0, 1.5]],
 //!     vec![
-//!         vec![BathLevel::new(0.3, 0.4)?],
-//!         vec![BathLevel::new(-0.1, 0.3)?],
+//!         vec![BathLevel::new(0.3, 0.4).unwrap()],
+//!         vec![BathLevel::new(-0.1, 0.3).unwrap()],
 //!     ],
 //!     2.0,
-//! )?;
-//! let mut solver = MultiOrbitalCthyb::new(model, 200)?;
-//! let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(7);
-//! for _ in 0..1000 {
-//!     solver.sweep(&mut rng);
+//! )
+//! .unwrap();
+//! let mut solver = MultiOrbitalCthyb::new(model, 32).unwrap();
+//! let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+//! for _ in 0..200 {
+//!     let _ = solver.sweep(&mut rng);
 //! }
 //! let density = solver.density(0);
+//! assert!((0.0..=2.0).contains(&density));
 //! ```
 
 use nalgebra::{DMatrix, SymmetricEigen};
