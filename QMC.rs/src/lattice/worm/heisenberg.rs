@@ -1,35 +1,57 @@
-//! Worm sampler for the antiferromagnetic spin-1/2 Heisenberg model.
+//! Worm sampler for the spin-1/2 Heisenberg model with per-bond couplings.
 //!
-//! # Representation
+//! # Model and weight
 //!
-//! The sampler works in the positive (sublattice-rotated) stochastic-series
-//! expansion of
+//! `H = sum_b J_b S_i . S_j` on the bonds of an arbitrary [`CsrGraph`], with
+//! one coupling `J_b >= 0` per bond (aligned with [`CsrGraph::edges`]). A
+//! uniform model is the special case `J_b = J`, and next-nearest-neighbour,
+//! diagonal and power-law-decaying bonds `J_ij = 1/|i-j|^alpha` are all the
+//! same model on a different bond table; the graph's `weight` field is
+//! **not** used, the couplings are the only source of the bond strength.
 //!
-//! `H = sum_b J S_i . S_j = sum_b [ J S_i^z S_j^z + (J/2) (S_i^+ S_j^- + S_i^- S_j^+) ]`
+//! In the `S^z` basis,
 //!
-//! in the `S^z` basis. On a bipartite lattice the pi rotation about `z` on one
-//! sublattice flips the sign of the exchange term, so every non-zero matrix
-//! element of `H_sim = -H + J N_b/4` is `+J/2`:
+//! ```text
+//! H_b = J_b S_i^z S_j^z + (J_b/2) (S_i^+ S_j^- + S_i^- S_j^+) .
+//! ```
 //!
-//! * diagonal bond term `J(1/4 - S_i^z S_j^z)` -> matrix element `J/2`,
-//!   allowed when the two spins are antiparallel, no state change;
-//! * exchange term `(J/2)(S_i^+ S_j^- + S_i^- S_j^+)` -> matrix element `J/2`,
-//!   allowed when the two spins are antiparallel, swaps the two spins.
+//! A gauge colouring `c_i in {0,1}` (see [`WormHeisenbergSampler::color`])
+//! rotates the spins of one colour by pi about `z`. On a bond whose endpoints
+//! carry different colours the exchange term flips sign, so for those bonds
+//! `H_sim = -H + sum_b J_b/4` has the non-negative matrix elements
+//!
+//! * diagonal `J_b (1/4 - S_i^z S_j^z)` -> `+J_b/2` when the two spins are
+//!   antiparallel, `0` when they are parallel, no state change;
+//! * exchange `(J_b/2)(S_i^+ S_j^- + S_i^- S_j^+)` -> `+J_b/2`, antiparallel,
+//!   swaps the two spins.
+//!
+//! A bond whose endpoints share a colour (necessarily present when the graph is
+//! not bipartite, i.e. when the model is frustrated) cannot be rotated away:
+//! its exchange matrix element keeps the opposite sign to its diagonal one, so
+//! the expansion stops being a sum of positive terms. Such a bond table is
+//! **rejected at construction** with a `topology` parameter error instead of
+//! being sampled with a silently wrong measure (see *Known limitations*).
+//! [`WormHeisenbergSampler::average_sign`] is therefore identically `1`, and
+//! the sampler is sign-free, as the uniform constructor was before per-bond
+//! couplings existed.
 //!
 //! A configuration is an **operator list** `terms[0..n]` (a bond index plus a
 //! diagonal/exchange flag) together with the trace state `sigma` at imaginary
 //! time `tau = 0`. Operators are applied in order, `sigma -> terms[0] -> ...
 //! -> terms[n-1]`, and the configuration is *closed* when the propagation
-//! returns to `sigma`. With `n` operators the configuration weight is
+//! returns to `sigma` and every bond is antiparallel where its operator acts.
+//! With `n_b` operators on bond `b` the weight is
 //!
 //! ```text
-//! W(n) = (beta^n / n!) * (J/2)^n ,
+//! W(sigma, terms) = (beta^n / n!) * prod_b (J_b/2)^(n_b) ,
 //! ```
 //!
 //! because the ordered time integrals of `exp(-beta H)` give `beta^n / n!` and
-//! each bond operator contributes `J/2`. The operator list has a fluctuating
-//! length (no fixed number of slots), so this representation is the exact
-//! continuous-time limit: there is no Trotter error and no truncation.
+//! each bond operator on bond `b` contributes `J_b/2`. The operator list has a
+//! fluctuating length (no fixed number of slots), so this representation is the
+//! exact continuous-time limit: there is no Trotter error and no truncation.
+//! The weight does not depend on the diagonal/exchange labels (both carry the
+//! same `J_b/2`), which is what makes the type moves weight-neutral.
 //!
 //! # The worm: fixed tail, moving head, open sector
 //!
@@ -48,7 +70,7 @@
 //!
 //! Both `S^+` and `S^-` have unit matrix element in the spin-1/2 basis
 //! (`S^+|down> = |up>`, `S^-|up> = |down>`), so each open configuration has the
-//! *same* weight `W(n)` as the closed one: the pair costs a factor one. The
+//! *same* weight `|W(n)|` as the closed one: the pair costs a factor one. The
 //! open sector is therefore the set of closed operator strings dressed with one
 //! valid ladder pair, and
 //!
@@ -76,11 +98,11 @@
 //!
 //! `sigma` is the trace state of the worldlines at `tau = 0`, and
 //! `S_i . S_j = 3 S_i^z S_j^z` holds *exactly* in the thermal state because the
-//! rotated model is SU(2) invariant, so the density matrix is isotropic: the
-//! factor `3` is the singlet/triplet ratio of an isotropic state, not a fit
-//! parameter and not a symmetry-breaking artefact. On site the same identity
-//! gives `<S_i . S_i> = S(S+1) = 3/4` for `S = 1/2`, which the estimator
-//! reproduces by construction.
+//! model is SU(2) invariant (`H` is a sum of isotropic exchange terms), so the
+//! density matrix is isotropic: the factor `3` is the singlet/triplet ratio of
+//! an isotropic state, not a fit parameter and not a symmetry-breaking
+//! artefact. On site the same identity gives `<S_i . S_i> = S(S+1) = 3/4` for
+//! `S = 1/2`, which the estimator reproduces by construction.
 //!
 //! [`WormHeisenbergSampler::correlation_z`] is the equal-time estimator
 //! `(1/4) <sigma_i sigma_j>`, reduced **once per configuration**: the `n + 1`
@@ -118,16 +140,25 @@
 //!
 //! # Moves (closed sector)
 //!
-//! * **insert** an operator at a uniformly chosen gap `0..=n`, bond and type
-//!   uniform: `q_f = 1/((n+1) N_b 2)`, reverse is a deletion with
-//!   `q_r = 1/(n+1)`, so the Metropolis ratio is
-//!   `(beta (J/2) / (n+1)) * (q_r / q_f) = beta J N_b / (n+1)`;
+//! All Metropolis ratios are written for the weight `W` above. There is no
+//! sign to track: [`WormHeisenbergSampler::with_couplings`] refuses a bond table
+//! whose positive-weight expansion does not exist (a frustrated bond), so every
+//! accepted model samples `W` itself.
+//!
+//! * **insert** an operator at a uniformly chosen gap `0..=n`, bond uniform
+//!   over the `N_b` bonds and type uniform: `q_f = 1/((n+1) N_b 2)`, reverse is
+//!   a deletion with `q_r = 1/(n+1)`, so the ratio is
+//!   `(beta J_b/2) (n+1) N_b 2 / (n+1) = beta J_b N_b / (n+1)`, with `J_b` the
+//!   coupling of the **drawn** bond (a zero-coupling bond is simply never
+//!   inserted);
 //! * **delete** a uniformly chosen operator: `q_f = 1/n`,
-//!   `q_r = 1/(n N_b 2)`, ratio `(n / (beta J/2)) * (q_r/q_f) = n / (beta J N_b)`;
+//!   `q_r = 1/(n N_b 2)`, ratio `n / (beta J_b N_b)` with `J_b` the coupling of
+//!   that operator's bond;
 //! * **type toggle** diagonal <-> exchange on a uniformly chosen operator, and
 //!   **trace-spin flip** on a uniformly chosen site: both are weight-neutral
-//!   (the operator count is unchanged) and are accepted whenever the resulting
-//!   string still closes with every bond matrix element allowed;
+//!   (the operator count is unchanged and both types carry the same `J_b/2`),
+//!   and are accepted whenever the resulting string still closes with every
+//!   bond matrix element allowed (the type label is not part of the weight);
 //! * **subset toggle**: flip the diagonal/exchange flag of every operator with
 //!   probability `1/2` and accept iff the string still closes. The proposal
 //!   density is `2^-n` in both directions, so the move is symmetric and
@@ -140,60 +171,89 @@
 //! * **exchange-pair insert / delete**: two adjacent exchange operators on the
 //!   same bond, inserted at a uniformly chosen gap with a uniform bond
 //!   (`q_f = 1/((n+1) N_b)`, reverse `q_r = 1/(n+2)`),
-//!   `(W(n+2)/W(n)) (q_r/q_f) = beta^2 J^2 N_b / (4 (n+2)^2)`; deletion is the
-//!   reverse with `4 n^2 / (beta^2 J^2 N_b)`. One isolated exchange can never
+//!   `(W(n+2)/W(n)) (q_r/q_f) = (beta J_b)^2 N_b / (4 (n+2)^2)`; deletion is the
+//!   reverse with `4 n^2 / ((beta J_b)^2 N_b)`. One isolated exchange can never
 //!   close a string (`S^+S^-` changes the state and no partner absorbs it), so
 //!   this pair move is what allows the exchange sector to be populated at all.
 //!
 //! All moves are validated by re-propagating the string, so the sampled
-//! distribution is exactly `W(n) x [string consistent]`: detailed balance holds
+//! distribution is exactly `|W| x [string consistent]`: detailed balance holds
 //! by the Metropolis rule with the proposal ratios written above, and the
 //! energy
 //!
 //! ```text
-//! E = -<n> / beta + J N_b / 4
+//! E = -<n> / beta + (1/4) sum_b J_b
 //! ```
 //!
-//! is the same shift used by [`crate::lattice::sse_heisenberg`].
+//! is the same shift used by [`crate::lattice::sse_heisenberg`], generalised
+//! from `J N_b/4` to one `J_b/4` per bond.
 //!
-//! # Signs and units
+//! # Signs, units and the gauge colouring
 //!
-//! `J > 0` and a bipartite graph are required (the same restriction as the
-//! deterministic-loop module): the positivity of the exchange matrix element
-//! needs the sublattice rotation. `S^z = +-1/2`, `S^+- = S^x +- i S^y` with
-//! unit matrix elements, `beta` in units of `1/J`, energy in units of `J`.
-//! All sampled weights are positive; there is no sign problem.
+//! `J_b >= 0` is required: a ferromagnetic `J_b < 0` would need the unrotated
+//! identity and is rejected with a `couplings` parameter error rather than
+//! silently taken in absolute value. `J_b = 0` is allowed and simply removes
+//! the bond from the model, which is how "only next-nearest neighbours" is
+//! expressed on a ring topology.
+//!
+//! The colouring is a BFS parity colouring of the bonds with `J_b > 0`. It
+//! exists iff every bond joins the two colours, i.e. iff the bond table is
+//! bipartite; a bond whose endpoints share a colour is *frustrated* and the
+//! construction is refused with a `topology` error that names those bonds.
+//!
+//! `S^z = +-1/2`, `S^+- = S^x +- i S^y` with unit matrix elements, `beta` in
+//! units of `1/J`, energy in units of `J`.
 //!
 //! # Validated anchors
 //!
-//! The two-site dimer (`beta = 2`, `4`: `<S_0 . S_1>`, exact on-site `3/4`, the
-//! `<n>`-based energy and the total-spin sum rule), the full `4 x 4` correlation
-//! matrix of the four-site ring (`beta = 2`, `4`, all ten independent elements,
-//! four chains, worst `z = 1.15` and `0.89`), bitwise reproducibility for a
-//! fixed seed, and the ring energy against the deterministic-loop SSE sampler.
-//! See `tests/lattice/worm_heisenberg.rs`.
+//! The two-site dimer (analytic `-3J/4` and finite-`beta` ED), the four-site
+//! ring with only next-nearest couplings (`J1 = 0`, `J2 = 1`; two decoupled
+//! dimers, an analytic check with the full `4 x 4` correlation matrix), a
+//! six-site ring with alternating couplings, and a bipartite long-range graph
+//! `K_{3,3}` whose couplings decay like `J_ij = 1/|i-j|^alpha` (`alpha = 1, 2`:
+//! every bond joins the two sublattices, so the table stays sign-free while the
+//! couplings span a factor of sixteen). Every case is compared with a dense
+//! `2^N` ED thermal trace in the test file, together with the finite-`beta`
+//! identity `-<n>/beta + sum_b J_b/4 = <H> = sum_b J_b <S_i.S_j>`, bitwise
+//! reproducibility, the delegation `new == with_couplings(uniform)` bit for
+//! bit, the rejection of malformed couplings and the rejection of a frustrated
+//! bond table. See `tests/worm_long_range.rs`; the uniform anchors live in
+//! `tests/lattice/worm_heisenberg.rs` and are unchanged.
 //!
 //! # Known limitations
 //!
-//! * bipartite, nearest-neighbour bonds only (the model is the graph given at
-//!   construction; no longer-range or multi-spin terms);
-//! * `J > 0` only, so a ferromagnetic `J < 0` is rejected rather than silently
-//!   mis-weighted (it would need the identity, not the sublattice rotation);
+//! * the model is the bond table given at construction (arbitrary topology and
+//!   range, but single-bond two-spin terms only: no multi-spin or
+//!   ring-exchange terms);
+//! * `J_b >= 0` only, and the bond table must be **bipartite**: a frustrated
+//!   bond (both endpoints in the same gauge colour) is refused with a
+//!   `topology` error. Its exchange matrix element keeps the opposite sign to
+//!   the diagonal one, and a reweighting is not enough here: the closed-string
+//!   ensemble this move set samples departs from the exact `|W|` ensemble as
+//!   soon as one bond is frustrated. Measured on the triangle at
+//!   `beta = 1, J = 1`: the sampler gives `<n> = 1.318 +- 0.004` against
+//!   `1.404` from an exact enumeration of the same operator strings, while the
+//!   bipartite three-site chain agrees (`0.931 +- 0.003` against `0.928`). A
+//!   sign-tracked estimator would therefore be built on the wrong measure, so
+//!   frustrated tables wait for a work package that fixes the move set first;
+//! * **the Hamiltonian is the one whose `J_b` are given, independently of the
+//!   graph's `weight` field** — a caller that encodes couplings in
+//!   `EdgeSpec::weight` must pass them to `with_couplings` as well;
 //! * **autocorrelation is the effective error budget.** The single-chain bound
 //!   `sqrt(3 / (16 N_samples))` is about five times smaller than the seed
 //!   scatter on the ring at `beta = 4`, so the validation quotes the standard
-//!   error over four independent chains. A production user should do the same
-//!   (or measure `tau_int`); the per-chain bound is a lower bound only;
+//!   error over independent chains. A production user should do the same (or
+//!   measure `tau_int`); the per-chain bound is a lower bound only;
 //! * the `sigma` sector is moved by flip-type moves whose acceptance is limited
 //!   by string consistency, so the autocorrelation time grows with `beta`
 //!   (it is not a bias: the four-chain means agree with ED, but the single-chain
 //!   numbers wander by a few percent at `beta = 4`);
 //! * the closed-sector update re-propagates the whole string for every
 //!   proposal, `O(n N)` per move, which is fine at validation scale
-//!   (`n ~ beta J N_b`) but not the fast path a production code would use;
+//!   (`n ~ beta sum_b J_b`) but not the fast path a production code would use;
 //! * the `tau != 0` open-sector histogram
 //!   ([`WormHeisenbergSampler::head_visits`]) is exposed but is not part of the
-//!   validated anchor (only `tau = 0` is checked against ED).
+//!   validated anchor (only `tau = 0` is checked).
 
 use rand::{Rng, RngExt};
 
@@ -211,10 +271,16 @@ struct Term {
 #[derive(Debug, Clone)]
 pub struct WormHeisenbergSampler {
     graph: CsrGraph,
-    coupling: f64,
+    /// Per-bond coupling `J_b`, aligned with [`CsrGraph::edges`].
+    couplings: Vec<f64>,
+    /// The common coupling when every bond carries the same `J_b` (the
+    /// [`Self::new`] path), `None` for a genuinely per-edge sampler.
+    uniform_coupling: Option<f64>,
     beta: f64,
-    /// Sublattice colour of every site (the bipartition used by the rotation).
+    /// Gauge colour of every site (the rotation used by the expansion).
     colors: Vec<bool>,
+    /// Constant energy shift `(1/4) sum_b J_b`.
+    energy_shift: f64,
     /// Current operator string.
     terms: Vec<Term>,
     /// Trace state at `tau = 0` (`+-1` spins, i.e. `2 S^z`).
@@ -263,11 +329,12 @@ pub struct WormHeisenbergSampler {
 }
 
 impl WormHeisenbergSampler {
-    /// Build a sampler on `graph` at inverse temperature `beta`.
+    /// Build a sampler with one uniform coupling `J` on every bond.
     ///
-    /// `coupling` is `J > 0`; the graph must be bipartite and have at least one
-    /// bond. The initial configuration is the empty operator string with a
-    /// N\'eel-ordered trace state, which is always consistent.
+    /// `coupling` is `J > 0`; the graph must have at least one bond. This is
+    /// exactly `with_couplings(graph, vec![J; bonds], beta)` — the delegation is
+    /// bitwise (same draws, same arithmetic), so every previous result is
+    /// reproduced unchanged.
     pub fn new(graph: CsrGraph, coupling: f64, beta: f64) -> Result<Self, LatticeQmcError> {
         if !coupling.is_finite() || coupling <= 0.0 {
             return Err(LatticeQmcError::parameter(
@@ -275,27 +342,73 @@ impl WormHeisenbergSampler {
                 "must be finite and positive (the rotated expansion is built for J > 0)",
             ));
         }
+        let bonds = graph.edge_count();
+        Self::with_couplings(graph, vec![coupling; bonds], beta)
+    }
+
+    /// Build a sampler with one coupling `J_b >= 0` per bond.
+    ///
+    /// `couplings` is aligned with [`CsrGraph::edges`] (the graph's own edge
+    /// order, which is sorted by `(source, target, kind)`), so a power-law
+    /// `J_ij = 1/|i-j|^alpha` is
+    /// `graph.edges().iter().map(|e| 1.0 / (e.target - e.source) as f64 .powf(alpha))`.
+    /// A zero coupling removes the bond from the model, which is how "only
+    /// next-nearest neighbours on a ring" is expressed without changing the
+    /// topology. Negative couplings are rejected (they need the unrotated
+    /// identity, not the rotated one) rather than silently taken in absolute
+    /// value. A bond table with a *frustrated* bond (both endpoints in the same
+    /// gauge colour, so whose positive-weight expansion does not exist) is
+    /// refused with a `topology` error that names the offending bonds.
+    pub fn with_couplings(
+        graph: CsrGraph,
+        couplings: Vec<f64>,
+        beta: f64,
+    ) -> Result<Self, LatticeQmcError> {
         if !beta.is_finite() || beta <= 0.0 {
             return Err(LatticeQmcError::parameter(
                 "beta",
                 "must be finite and positive",
             ));
         }
-        if graph.edge_count() == 0 {
+        let bonds = graph.edge_count();
+        if bonds == 0 {
             return Err(LatticeQmcError::parameter(
                 "topology",
                 "the Heisenberg model needs at least one bond",
             ));
         }
-        let sites = graph.site_count();
-        let Some(colors) = bipartite_colors(&graph) else {
+        if couplings.len() != bonds {
             return Err(LatticeQmcError::parameter(
-                "topology",
-                "the positive-weight Heisenberg expansion needs a bipartite graph",
+                "couplings",
+                format!(
+                    "must have one entry per bond: expected {bonds}, got {}",
+                    couplings.len()
+                ),
             ));
-        };
+        }
+        for (bond, &coupling) in couplings.iter().enumerate() {
+            if !coupling.is_finite() || coupling < 0.0 {
+                return Err(LatticeQmcError::parameter(
+                    "couplings",
+                    format!(
+                        "bond {bond} has coupling {coupling}: the rotated expansion needs \
+                         finite non-negative couplings (a ferromagnetic J < 0 would need the \
+                         unrotated identity and is rejected, not taken in absolute value)"
+                    ),
+                ));
+            }
+        }
+        let sites = graph.site_count();
+        let colors = bipartite_colors(&graph, &couplings)?;
         let sigma: Vec<i8> = colors.iter().map(|&c| if c { 1 } else { -1 }).collect();
-        let expected_order = 1.0 + beta * coupling * graph.edge_count() as f64;
+        let total_coupling: f64 = couplings.iter().sum();
+        let uniform_coupling = if couplings.windows(2).all(|pair| pair[0] == pair[1]) {
+            Some(couplings[0])
+        } else {
+            None
+        };
+        let energy_shift = 0.25 * total_coupling;
+        let expected_order = 1.0 + beta * total_coupling;
         let closed_moves = (8.0 * expected_order).ceil().max(16.0) as usize;
         let walk_steps = (2.0 * expected_order).ceil().max(8.0) as usize;
         Ok(Self {
@@ -315,9 +428,11 @@ impl WormHeisenbergSampler {
             closes: 0,
             closed_samples: 0,
             graph,
-            coupling,
+            couplings,
+            uniform_coupling,
             beta,
             colors,
+            energy_shift,
             insert_tried: 0,
             insert_ok: 0,
             delete_tried: 0,
@@ -345,9 +460,28 @@ impl WormHeisenbergSampler {
         &self.graph
     }
 
-    /// Exchange coupling `J`.
-    pub const fn coupling(&self) -> f64 {
-        self.coupling
+    /// Uniform coupling `J` when every bond carries the same value (the
+    /// [`Self::new`] path), `NaN` for a genuinely per-edge sampler.
+    ///
+    /// Use [`Self::couplings`] or [`Self::coupling_for`] for the per-bond
+    /// values.
+    pub fn coupling(&self) -> f64 {
+        self.uniform_coupling.unwrap_or(f64::NAN)
+    }
+
+    /// Per-bond couplings `J_b`, aligned with [`CsrGraph::edges`].
+    pub fn couplings(&self) -> &[f64] {
+        &self.couplings
+    }
+
+    /// Coupling of one bond.
+    pub fn coupling_for(&self, bond: usize) -> f64 {
+        self.couplings[bond]
+    }
+
+    /// Constant energy shift `(1/4) sum_b J_b`.
+    pub const fn energy_shift(&self) -> f64 {
+        self.energy_shift
     }
 
     /// Inverse temperature.
@@ -375,14 +509,26 @@ impl WormHeisenbergSampler {
         self.colors[site]
     }
 
-    /// Physical energy `-<n>/beta + J N_b/4`.
+    /// Physical energy `-<n>/beta + (1/4) sum_b J_b` of the *current*
+    /// configuration.
     pub fn energy(&self) -> f64 {
         self.energy_from_order(self.order())
     }
 
+    /// Physical energy from a measured mean order, the sweep-average estimator
+    /// `-<n>/beta + (1/4) sum_b J_b`.
+    pub fn energy_from_mean_order(&self, mean_order: f64) -> f64 {
+        -mean_order / self.beta + self.energy_shift
+    }
+
+    /// Sweep-average energy `-<n>/beta + (1/4) sum_b J_b`.
+    pub fn mean_energy(&self) -> f64 {
+        self.energy_from_mean_order(self.mean_order())
+    }
+
     /// Energy of an arbitrary expansion order (used by the sweep average).
     fn energy_from_order(&self, order: usize) -> f64 {
-        -(order as f64) / self.beta + self.coupling * self.bonds() as f64 / 4.0
+        -(order as f64) / self.beta + self.energy_shift
     }
 
     /// Is the current configuration a consistent closed string?
@@ -475,13 +621,19 @@ impl WormHeisenbergSampler {
         let n = self.terms.len();
         let gap = rng.random_range(0..=n);
         let bonds = self.graph.edge_count();
-        let bond = rng.random_range(0..bonds) as u32;
+        let bond = rng.random_range(0..bonds);
         let exchange = rng.random::<bool>();
-        let ratio = self.beta * self.coupling * bonds as f64 / (n + 1) as f64;
+        let ratio = self.beta * self.couplings[bond] * bonds as f64 / (n + 1) as f64;
         if rng.random::<f64>() >= ratio.min(1.0) {
             return;
         }
-        self.terms.insert(gap, Term { bond, exchange });
+        self.terms.insert(
+            gap,
+            Term {
+                bond: bond as u32,
+                exchange,
+            },
+        );
         if !self.closed_consistent() {
             self.terms.remove(gap);
             return;
@@ -497,7 +649,8 @@ impl WormHeisenbergSampler {
             return;
         }
         let index = rng.random_range(0..n);
-        let ratio = n as f64 / (self.beta * self.coupling * self.graph.edge_count() as f64);
+        let coupling = self.couplings[self.terms[index].bond as usize];
+        let ratio = n as f64 / (self.beta * coupling * self.graph.edge_count() as f64);
         if rng.random::<f64>() >= ratio.min(1.0) {
             return;
         }
@@ -549,14 +702,15 @@ impl WormHeisenbergSampler {
         let n = self.terms.len();
         let gap = rng.random_range(0..=n);
         let bonds = self.graph.edge_count();
-        let bond = rng.random_range(0..bonds) as u32;
-        let alpha = self.beta * self.beta * self.coupling * self.coupling * bonds as f64
+        let bond = rng.random_range(0..bonds);
+        let coupling = self.couplings[bond];
+        let alpha = self.beta * self.beta * coupling * coupling * bonds as f64
             / (4.0 * ((n + 2) as f64).powi(2));
         if rng.random::<f64>() >= alpha.min(1.0) {
             return;
         }
         let term = Term {
-            bond,
+            bond: bond as u32,
             exchange: true,
         };
         self.terms.insert(gap, term);
@@ -583,12 +737,9 @@ impl WormHeisenbergSampler {
         if !first.exchange || !second.exchange || first.bond != second.bond || index + 1 >= n {
             return;
         }
+        let coupling = self.couplings[first.bond as usize];
         let alpha = 4.0 * (n as f64).powi(2)
-            / (self.beta
-                * self.beta
-                * self.coupling
-                * self.coupling
-                * self.graph.edge_count() as f64);
+            / (self.beta * self.beta * coupling * coupling * self.graph.edge_count() as f64);
         if rng.random::<f64>() >= alpha.min(1.0) {
             return;
         }
@@ -609,7 +760,8 @@ impl WormHeisenbergSampler {
     /// Toggle a uniformly random *subset* of operator types.
     ///
     /// The proposal is symmetric (the subset is drawn independently of the
-    /// current types) and weight-neutral (every operator carries `J/2`), so
+    /// current types) and weight-neutral (every operator carries its own
+    /// `J_b/2`, independent of the type), so
     /// `alpha = 1` whenever the resulting string still closes. This is the only
     /// move that can convert several diagonal operators into exchange
     /// operators at once, which the closure condition of a multi-bond lattice
@@ -644,8 +796,9 @@ impl WormHeisenbergSampler {
     /// A lone trace-spin flip changes the state at the bottom of the string and
     /// is inconsistent with every operator above it unless the string happens
     /// to be short. Flipping a spin and re-drawing a random subset of types
-    /// keeps the proposal symmetric and weight-neutral (the Boltzmann weight
-    /// depends only on `n`), so `alpha = 1` whenever the string still closes.
+    /// keeps the proposal symmetric and weight-neutral (the Boltzmann weight of
+    /// a consistent string depends only on `n` and on the bond table, not on
+    /// the type labels), so `alpha = 1` whenever the string still closes.
     fn try_flip_and_retoggle(&mut self, rng: &mut impl Rng) {
         let sites = self.sigma.len();
         let n = self.terms.len();
@@ -865,6 +1018,19 @@ impl WormHeisenbergSampler {
         self.order_sum / self.order_samples as f64
     }
 
+    /// Average configuration sign `<s>`.
+    ///
+    /// Identically `1`: [`Self::with_couplings`] refuses bond tables with a
+    /// frustrated bond, so every accepted model is sign-free. The accessor is
+    /// kept so a caller can assert that on its own bond table, and returns
+    /// `NaN` before the first measurement like the other estimators.
+    pub fn average_sign(&self) -> f64 {
+        if self.diagonal_samples == 0 {
+            return f64::NAN;
+        }
+        1.0
+    }
+
     /// Full symmetric correlation matrix `M[i][j] = <S_i . S_j>`.
     pub fn correlation_matrix(&self) -> Vec<Vec<f64>> {
         let sites = self.sigma.len();
@@ -963,33 +1129,61 @@ fn rate(ok: u64, tried: u64) -> f64 {
     }
 }
 
-fn bipartite_colors(graph: &CsrGraph) -> Option<Vec<bool>> {
+/// BFS parity colouring of the bonds with a positive coupling.
+///
+/// Returns the site colour of the sublattice rotation described in the module
+/// documentation. Bonds with `J_b = 0` never carry an operator and are ignored,
+/// so a zero coupling removes a bond from the model instead of constraining the
+/// colouring.
+///
+/// # Errors
+///
+/// `topology` when a bond with `J_b > 0` joins two sites of the same colour:
+/// such a bond is frustrated, its exchange matrix element keeps the opposite
+/// sign to its diagonal one, and no positive-weight expansion exists for that
+/// bond table. The message names the offending bonds.
+fn bipartite_colors(graph: &CsrGraph, couplings: &[f64]) -> Result<Vec<bool>, LatticeQmcError> {
     use std::collections::VecDeque;
-    let mut color = vec![None::<bool>; graph.site_count()];
-    for start in 0..graph.site_count() {
-        if color[start].is_some() {
+
+    let sites = graph.site_count();
+    let mut colors = vec![false; sites];
+    let mut seen = vec![false; sites];
+    for start in 0..sites {
+        if seen[start] {
             continue;
         }
-        color[start] = Some(false);
+        seen[start] = true;
         let mut queue = VecDeque::from([start]);
         while let Some(site) = queue.pop_front() {
-            let next_color = !color[site].expect("colored");
+            let next = !colors[site];
             for neighbor in graph.neighbors(site) {
-                match color[neighbor.site] {
-                    None => {
-                        color[neighbor.site] = Some(next_color);
-                        queue.push_back(neighbor.site);
-                    }
-                    Some(existing) if existing != next_color => return None,
-                    Some(_) => {}
+                if couplings[neighbor.edge] <= 0.0 || seen[neighbor.site] {
+                    continue;
                 }
+                colors[neighbor.site] = next;
+                seen[neighbor.site] = true;
+                queue.push_back(neighbor.site);
             }
         }
     }
-    Some(
-        color
-            .into_iter()
-            .map(|value| value.expect("colored"))
-            .collect(),
-    )
+    let frustrated: Vec<usize> = graph
+        .edges()
+        .iter()
+        .enumerate()
+        .filter(|(bond, edge)| couplings[*bond] > 0.0 && colors[edge.source] == colors[edge.target])
+        .map(|(bond, _)| bond)
+        .collect();
+    if frustrated.is_empty() {
+        return Ok(colors);
+    }
+    Err(LatticeQmcError::parameter(
+        "topology",
+        format!(
+            "the positive-weight Heisenberg expansion needs a bipartite bond table, but bonds \
+             {frustrated:?} join two sites of the same gauge colour (frustrated): the exchange \
+             matrix element of such a bond keeps the opposite sign to its diagonal one, and the \
+             closed-string move set of this sampler does not sample the exact |W| ensemble once a \
+             bond is frustrated, so the table is refused instead of being mis-sampled"
+        ),
+    ))
 }
