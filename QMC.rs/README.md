@@ -870,112 +870,91 @@ let z_correlation = estimate.correlation;
 let mean_sign = post.average_sign();
 ```
 
-The kernel is **partial**. Two independent defects were found on top of the
-half-finished kernel, one fixed and one located but not yet fixed.
+The kernel is **partial**. One bookkeeping defect and one connection-class
+error were found and fixed; one anchor is still open.
 
-*Defect 1 (fixed).* `recompute()` propagated the right-hand and Hamiltonian
-strings into the scratch row `check` but never wrote the result back into
-`spins`, the row that `diagonal_update` and every estimator read. Diagonal
-vertices were therefore inserted against a stale pair and produced
-non-closing configurations: with seed 99 the recompute step reported a
-non-closing string for 59 of 500 snapshots (identity kernel) and the two rows
-disagreed in 392 of 500 snapshots (25 466 rows). After the row sync the
-counters are zero and the two regression tests below pass where they used to
-fail by a wide margin (identity kernel: `<S_0^z S_1^z> = +0.0472 +- 0.0078`
-before, `-0.1340 +- 0.0040` after).
+*Defect 1 (fixed): the propagation row was never synchronised.* `recompute()`
+propagated the right-hand and Hamiltonian strings into the scratch row `check`
+but never wrote the result back into `spins`, the row that `diagonal_update`
+and every estimator read. Diagonal vertices were therefore inserted against a
+stale pair and produced non-closing configurations: with seed 99 the recompute
+step reported a non-closing string in 59 of 500 snapshots (identity kernel) and
+the two rows disagreed in 392 of 500 snapshots (25 466 rows). After the sync
+both counters are zero and the identity-kernel correlation moved from
+`+0.0472 +- 0.0078` to `-0.1340 +- 0.0040` (exact `-0.1290`).
 
-Validated now (four-site ring, `beta = 2`, 64 slices, measured bond `(0, 1)`,
-5 000 burn-in + 200 000 samples in 20 blocks):
+*Defect 2 (fixed): the connection class of a flip vertex.* The lattice model
+already lives in the `sigma^z` rotated basis (`SseHeisenbergModel`'s
+Hamiltonian entries are all `+J/2`). Rotating once more by
+`R = prod_{j in B} sigma_j^x` turns a mixed-sublattice bond's exchange matrix
+element into a *flip* (`|up up> <-> |down down>`), so the measured vertex
+channels are `{Diagonal (out == in), Flip (out == -in)}`, not
+`{Diagonal, Swap, Triplet}`. A flip vertex has both incoming legs on one loop
+and both outgoing legs on the other: a *horizontal* connection. The old code
+connected `BondOutcome::Triplet` vertices with `Crossed`, which is
+incompatible with that channel set; almost every loop flip was then rejected
+by `recompute` and the chain was not ergodic. That single mistake is the
+`37.7 sigma` bias of the mixed kernel. With `general_connection()` returning
+`Vertical` for `Identity` and `Horizontal` for `Diagonal | Swap`, the anchors
+are (four-site ring, `beta = 2`, 64 slices, measured bond `(0, 1)`, 5 000
+burn-in + 200 000 samples in 20 blocks):
 
 | kernel | observable | sampled | exact |
 | --- | --- | --- | --- |
-| identity `[1,1,1,1]`, exchange 0 | `E` | `-1.5757 +- 0.0191` | `-1.5477` (1.5 sigma) |
-| identity | `<S_0^z S_1^z>` | `-0.1340 +- 0.0040` | `-0.1290` (1.3 sigma) |
-| diagonal `[1, .5, .5, .25]` | `<S_0^z S_1^z>` | `-0.0392 +- 0.0076` | `-0.0479` (1.1 sigma) |
-| singlet | `<S_0^z S_1^z>` | `-0.2500` | `-0.2500` |
+| identity `[1,1,1,1]`, exchange 0 | `E` | `-1.5476 +- 0.0145` | `-1.5477` (0.00 sigma) |
+| identity | `<S_0^z S_1^z>` | `-0.1274 +- 0.0025` | `-0.1290` (0.66 sigma) |
+| diagonal `[1, .5, .5, .25]` | `<S_0^z S_1^z>` | `-0.0467 +- 0.0057` | `-0.0479` (0.19 sigma) |
+| singlet | `<S_0^z S_1^z>` | `-0.2186 +- 0.0012` | `-0.2185` (0.08 sigma) |
+| non-SU(2) `[1, .3, .2, .7]`, exchange `0.4` | `<S_0^z S_1^z>` | `0.1086 +- 0.0070` | `0.1140` (0.78 sigma) |
+| single-bond POVM | `P([0])` | `0.6311` | `0.6369` (tolerance `0.03`) |
+| two-bond POVM | `P([0,0])` | `0.4883` | `0.4879` (tolerance `0.03`) |
 
-The trace marginals of the sign-free kernels agree with exact diagonalisation
-to `0.0031` (identity `0.0012`, pure diagonal `0.0031`, pure exchange
-`0.0026`), and the per-configuration weight was checked against the hand
-computed `M(beta, alpha) M(alpha, psi)` on 200 000 configurations with no
-mismatch.
-
-*Defect 2 (located, not fixed).* Kernels that mix diagonal and exchange
-entries on the same bond still have a biased stationary distribution. The
-weight formula and the exact reference were both verified, so the error is in
-the class/loop update: on a long Hamiltonian string the exchange route is
-over-represented about three times (`up-dn -> dn-up` weight `0.1638` sampled
-against `0.0549` exact, swap share `0.3269` vs `0.1098`), the signature
-`(d + 2e)^2` predicting a suppression ratio `2.09` against `2.24` measured.
-The defect needs a long operator string: the worst deviation is `0.0011` at
-`beta = 0.02` (mean order `0.02`), `0.0037` at `beta = 0.2` (order `0.24`)
-and `0.0673` at `beta = 2` (order `5.14`); it is not a family effect — the
-singlet (`0.0987`) and triplet-crossed (`0.0640`) families both fail while
-pure-diagonal and pure-exchange kernels pass. Fixing it requires rewriting
-the class update with the two sides as explicit degrees of freedom, as in
-`NonDiagonalPostMeasurementHeisenberg`.
-
-A later round pinned the root cause down to an unreachable parity sector.
-All four moves preserve the parity of the exchange-vertex count:
-`diagonal_update` only inserts or deletes diagonal vertices; the loop move
-turns a vertex into an exchange vertex only when its two legs sit on
-different loops; the class and outcome moves never touch the Hamiltonian
-string; and the trace-state move is rejected by `recompute` except when the
-measured pair happens to be equal. A class-joint probe (four-site ring,
-`beta = 2`, 120 000 samples, seed 311) confirms it: the `(right, left)`
-counts are `[[0, 78231, 0], [0, 0, 41769]]`, i.e. `right == left` always, the
-negative-configuration fraction is `0.00000` and the mean sign is `1.00000`.
-That is exactly why the pure-diagonal and pure-exchange kernels are exact
-(their other sector has zero weight) while any mixture is biased: the two
-sectors carry different weights (`d e` for the exchange route, `d^2` for the
-diagonal one) and only one of them is sampled. A prototype
-`hamiltonian_type_update` (uniformly pick a filled vertex and flip
-`Diagonal <-> Exchange`, Metropolis on `|W_new / W_old|`) did connect the
-sectors — negative-configuration fraction `0.38005` — and improved the mixed
-kernel from `37.7 sigma` to `8.3 sigma`, but it pushed the pure-diagonal
-anchor from `0.1427` to `0.1744 +- 0.0024` (`13.1 sigma`, stable over eight
-seeds of 60 000 samples), so it was reverted and is documented as a dead end:
-the swap route stays over-weighted by roughly three times, and the class
-weight has to be fixed first.
-
-A third round closed the investigation with a mechanism proof and a verdict.
-A single loop flip necessarily toggles an even number of vertices: inside a
-closed loop every visit to a vertex consumes one pair of legs on the same
-row and vertical steps change the row by one, so the number of visits up and
-down must match and the visited vertex count is even — hence the parity of
-`n_exchange` is conserved by the loop move, and the four other moves conserve
-it as well. A single-vertex type flip only helps dilute strings: the
-exchange-count histogram has both parities for the identity and diagonal
-kernels, but for the NNN triplet at mean order `8.53` every odd bin is empty,
-because flipping one vertex makes a later vertex see a parallel pair that
-`recompute` rejects. Where the sectors *are* connected the sector weights are
-still wrong (identity `1.3 -> 3.2` sigma, diagonal `1.1 -> 5.0` sigma), which
-points at the loop move rather than the class update: the loop decomposition
-itself depends on the vertex types, so a Metropolis ratio built from `|W|`
-alone is missing a proposal-density factor for the decomposition. The sign
-convention is confirmed correct — dropping `(-1)^{n_exchange}` makes every
-anchor worse (identity `4.60`, diagonal `5.52`, non-SU(2) `60.35`, NNN
-`19.18` sigma). The type-flip prototype was reverted; the next attempt should
-(i) put the loop-decomposition ratio into the Hastings factor or use a
-symmetric global loop-flip proposal, (ii) add an exchange
-insertion/deletion pair that changes two vertices at once, and (iii) guard
-every step with the already-passing identity and diagonal anchors.
-
-Consequently four tests stay `#[ignore]`d with their measured deviations in
-the reason strings: single-bond two-outcome POVM `P([0]) = 0.6069` against
-`0.6369` (mean sign `0.6703`); non-SU(2) `diag[1.0, 0.3, 0.2, 0.7]` with
-`exchange = 0.4` gives `0.0019 +- 0.0030` against `0.1140` (38 sigma, seed
-independent); class (b) NNN triplet `0.1270 +- 0.0050` against `0.0812`
-(9.1 sigma); two-bond POVM `P([0,0]) = 0.4883` against `0.4879` (mean sign
-`0.4280`) while `<S_0^z S_1^z> = -0.1251 +- 0.0034` against the singlet
-branch `-0.2500`.
+*Still open: the same-colour NNN triplet.* On the four-site ring with bond
+`(0, 2)` measured (a second-neighbour bond, so both legs sit on the same
+sublattice), `beta = 3`, 64 slices, the triplet POVM gives
+`<S_1^z S_3^z> = 0.1458 +- 0.0061` against `0.0812` (10.7 sigma; a
+diagonal-only reference on the same geometry gives `0.1695`). The weight
+formula is *not* the problem: `W = M[alpha, psi_c] M[gamma, alpha]
+<psi_c|string|gamma>` is exactly one term of
+`Tr[P e^{-beta H} P] = sum M[alpha, psi] M[gamma, alpha] <psi|e^{-beta H}|gamma>`,
+the four moves are symmetric Metropolis, and the ratio of the `alpha`
+marginals to their exact values is constant per measurement orientation
+(`1.236` when the pair is parallel, `0.528` when it is anti-parallel — the
+`1/2` plus `1.2` rescaling expected from two missing attachment products).
+The defect is a **missing family**: the class histogram `[right][left]` only
+ever contains `(D, D)` and `(S, S)` (the mixed entries never appear in 40 000
+samples; class acceptance is `5e-4`), because flipping the class alone moves
+the measured pair on row 1 and annihilates every surviving diagonal
+Hamiltonian vertex. The missing attachments halve the anti-parallel sector
+and rescale the rest, predicting `0.1441` against `0.1458` measured. No choice
+of connection fixes this: diagonal `0.1695`, all-horizontal `0.1458`,
+crossed `0.1270`, same-colour-swap-crossed `0.2113`. A follow-up round tested the `O_0 / O_1` split directly. Giving the diagonal
+element half its weight to the identity class and half to the diagonal class
+(so that the two connections together reproduce it once) is correct: in the
+exact small-`beta` limit (`beta = 0.05`, empty string on the four-site ring,
+24 states enumerated by hand) it gives `<S_0^z S_2^z> = 0.0817 +- 0.0035`
+against `0.0833` (`z = 0.46`). The same split with an explicit class degree of
+freedom on *both* strings also passes that check (`0.0857 +- 0.0044`,
+`z = 0.55`) and keeps all six anchors green, but at `beta = 1` and `beta = 3`
+it still sits `7-8 sigma` high, and the class histogram shows why: of the four
+relations `(gamma, psi) in {alpha, swap alpha}^2` that appear in the exact
+contraction, only `(alpha, alpha)` and `(swap alpha, swap alpha)` are ever
+sampled — the two mixed entries stay empty at every `beta` (`[502, 435, 0,
+463, 482, 0, 0, 0, 118]` for `I/D/S` at `beta = 3`). A class change at one end
+alone always fails the full-row closure, and the Hamiltonian string at
+`beta = 3` is too short to flip the measured pair on its own. The next move
+therefore has to change a class *and* rearrange the Hamiltonian string at that
+end together (a joint endpoint move), or treat the string endpoints as
+explicit Gibbs degrees of freedom; the two routes above are both instances of
+this requirement, and the sign-free sibling class gives `0.0814` on the same
+geometry as a reference.
 
 Limitations: real symmetric `S^z`-conserving operators on non-overlapping
 bonds only (no complex or spin-flip operators); no Carlo adapter; sign
 reweighting is mandatory and the sampled mean sign can be far below one
-(`0.4280` in the two-bond POVM check); mixed diagonal-plus-exchange kernels
-are biased at long operator strings (defect 2). The four rectification tests
-stay `#[ignore]`d until that class update is rewritten.
+(`0.4280` in the two-bond POVM check); the same-colour NNN triplet is still
+biased and stays `#[ignore]`d with its measured value until one of the two
+routes above is implemented.
 
 ### Weak measurements
 
