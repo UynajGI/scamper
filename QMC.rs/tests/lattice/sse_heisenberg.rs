@@ -2688,6 +2688,52 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 // need a Hamiltonian string whose net effect flips the measured pair, which the
 // sparse `beta = 3` string almost never contains. So the remaining repair has
 // to move the class and the string together, not the class alone.
+//
+// 2026-11-15 (w23-nnn): the mixed families are now *quantified*, and the
+// blocker is the parity sector, not the class proposal.
+//
+// Exact decomposition of the same anchor into the four attachments of the
+// measured bond operator, with `D = diag(1, 1/2, 1/2, 1)` (the diagonal part of
+// the triplet projector) and `E` the pure exchange part on `(0, 2)`, i.e.
+// `Tr[left * rho * right]` and `Tr[left * rho * right * S^z_1 S^z_3]` on the
+// 16 x 16 exact density (`beta = 3`, `J = 1`, four-site ring):
+//
+//   (D,D)          Z = 351.2008   <S^z_1 S^z_3> = +0.169544   (0.1695)
+//   (D,E) = (E,D)  Z =  37.9112   <S^z_1 S^z_3> = -0.190205
+//   (E,E)          Z =  39.9112   <S^z_1 S^z_3> = -0.180673
+//   total          Z = 466.9343   <S^z_1 S^z_3> = +0.081192   (exact 0.0812)
+//
+// `Tr[D K E] = Tr[E K D]` because `K`, `D` and `E` are symmetric real matrices,
+// and `Z(E,E) - Z(D,E) = 2.0` exactly. The two mixed families carry 16.2 % of
+// `Z` with a large *negative* correlation, so the diagonal plus exchange
+// restriction `(Z_DD + Z_EE)` gives `0.133809`: no class-sampling fix on the
+// even sector can reach 0.0812, and the sampled 0.1458 is not even the
+// restricted value.
+//
+// An instrumented run of the anchor (5 000 sweeps, seed 920, histogram index
+// `3 * right + left` over `{Identity, Diagonal, Swap}`) gives
+// `[0, 0, 0, 0, 4650, 0, 0, 0, 350]` -- only `(D,D)` and `(S,S)`, both mixed
+// entries exactly zero, with 26 470 rejected `recompute` calls in those 5 000
+// sweeps. So the chain is not merely slow to visit the mixed classes: the
+// single-sided class proposal changes `gamma` and breaks the input pairs of the
+// first Hamiltonian slot, which is the 5e-4 class acceptance already recorded.
+//
+// Why the string cannot supply the missing families either: a `(D,S)` or
+// `(S,D)` attachment needs `psi = swap(alpha)` while `gamma = alpha`, i.e. the
+// Hamiltonian string must permute the two sites of the measured pair. Every
+// swap vertex is a transposition of site labels, so the net permutation has to
+// exchange 0 and 2 -- in the four-site ring that is the single transposition
+// `(0 2)`, of odd sign, or `(0 2)(1 3)` with two swap vertices surviving the
+// string. All four moves of the kernel preserve the parity of `n_exchange`
+// (documented on `GeneralPostMeasurementHeisenberg`, which also explains that
+// crossing the parity sectors imports the `(-1)^{n_exchange}` sign of the
+// physical basis), so the odd route is closed and the even route needs two
+// exchange vertices in a string whose mean length is `beta J N_b / 2 = 6`.
+// The mean sign of the anchor is 1.0000 +- 0.0000, i.e. the odd sector is not
+// merely rare but absent. A correct repair has to reopen the parity sectors (or
+// rewrite the update layer in the rotated basis with the negation channel the
+// `general_connection` documentation describes), which is a new sampler, not a
+// patch of this one.
 #[test]
 #[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000, diagonal-only reference 0.1695; the weight is exact but the (psi != gamma) attachment family is never sampled"]
 fn general_post_measurement_triplet_class_is_not_validated() {
