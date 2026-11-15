@@ -1886,12 +1886,15 @@ expansion: the atomic limit reproduces the Fock trace to `2e-16`, hand-built
 configuration weights to `1e-12`, the non-interacting `G_0` to `1e-10`, and
 one orbital degenerates to `SiamModel` to `1e-12`.
 
-**Known limitation (shared with the single-orbital solver).** At `U = 0` the
-sampled density sits 1.1–1.4 % below the exact value at these parameters
-(`z` up to `-3.5`); the same shift appears in `cthyb` at `U = 1e-8`, so it is
-inherited from the hybridization kernel `Delta(tau)` rather than from the
-multi-orbital generalisation. `impurity::fermionic::hybridization` documents
-the convention; an audit is recorded in the coverage ledger (F2-W4).
+**Kernel branch.** The first implementation inherited a mirrored hybridization
+kernel from `cthyb`: it evaluated `Delta(+tau)` instead of `Delta(-tau)`, which
+is invisible for a particle–hole symmetric bath but biased the density low by up
+to 3.3 % for `epsilon_b != 0`. The fixed kernel is
+`M(t) = V^2 (1 - n_p) exp(-eps_p (beta - t))` on `0 < t < beta`; both solvers
+now agree with ED at `|z| <= 1` at `U = 0` and `U = 2`
+(`tests/impurity_delta_audit.rs`). The remaining known limitation is the Green
+estimator's `~1.9e-2` tilt in the last `tau -> beta` bin for asymmetric baths,
+documented in `VALIDATION.md`.
 
 
 ## Constrained-path AFQMC for the Hubbard model
