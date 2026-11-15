@@ -1021,9 +1021,21 @@ measured pair in the trace and the string to move *together*. That residual
 shows up as `<n> = 8.41 +- 0.02` against `8.5703` (`-1.9 %`), which is the
 `3.4 sigma` of the identity-kernel energy and the `4.5 sigma` of the non-SU(2)
 correlation. Loop moves took `<n>` from `5.45` to `8.41` and the NNN anchor
-from `10.7 sigma` (weight-basis sampler) to `|z| < 4`; closing the last 14
-configurations needs a joint trace-plus-string move (`O_0 / O_1` style), which
-is documented as the remaining limitation.
+from `10.7 sigma` (weight-basis sampler) to `|z| < 4`.
+
+A joint exchange-pair move (`exchange_pair_update`, kept on the unmerged
+branch `wt/w25-joint`, commit `71d82f0`) closes the reachability hole
+(43/43) and drops the NNN anchor to `z = 0.72 / 0.17`, but it also moves the
+single-bond POVM anchor to `0.6018` against `0.6369` (tolerance `0.03`). An
+independent `16 x 16` diagonalisation reproduces the exact `0.6369129109`, and
+a two-site check verified the estimator and the attachments, so the residual
+is not the weight: the rotated-basis chain has a **string-length slow mode**
+(even after `420k` sweeps the order per `100k`-sweep block jumps between `3`
+and `10`, and the running mean stays at `0.599-0.611` instead of drifting to
+`0.6369`). Closing it needs either an efficient removal branch (sample only
+the eligible positions with the exact Hastings factor) or a dedicated cluster
+move for the string length; until then the shipped sampler stays at `29/43`
+and the ledger keeps F6-W5 at `validated = partial`.
 
 ### Weak measurements
 
