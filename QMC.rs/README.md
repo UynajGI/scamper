@@ -441,6 +441,63 @@ autocorrelation time dominates the error budget and the naive
 — quote multi-chain errors. Each proposal pays an `O(nN)` re-propagation of
 the operator string, and `head_visits` at `tau != 0` is not validated.
 
+### Per-bond couplings and long-range bond tables (F1-W6)
+
+`WormHeisenbergSampler::with_couplings(graph, couplings, beta)` accepts one
+`J_b` per graph edge, which is how nearest-neighbour, next-nearest-neighbour,
+diagonal and power-law bond tables are all expressed: build the `CsrGraph`
+with every bond you want, pass one coupling per edge (a `0.0` entry simply
+removes that bond), and the sampler works in the same continuous-time
+operator-string representation. The weight becomes
+
+```text
+W(configuration) = (beta^n / n!) * prod_b (J_b / 2)^{n_b},
+E = -<n>/beta + (1/4) sum_b J_b,
+```
+
+with `n_b` the number of operators on bond `b`; the Metropolis ratios are the
+per-bond versions of the uniform ones (insert `beta J_b N_b/(n+1)`, delete
+`n/(beta J_b N_b)`, and the analogous paired-insert/delete ratios). The
+uniform constructor is preserved bit for bit — `WormHeisenbergSampler::new(graph, J, beta)`
+is `with_couplings(graph, vec![J; E], beta)` and every existing anchor is
+unchanged.
+
+```rust
+use qmc_rs::lattice::worm::WormHeisenbergSampler;
+use qmc_rs::prelude::*;
+
+// 4-site ring, only the next-nearest-neighbour bonds (J1 = 0, J2 = 1).
+let graph = CsrGraph::from_edges(4, &[
+    EdgeSpec::new(0, 1), EdgeSpec::new(1, 2),
+    EdgeSpec::new(2, 3), EdgeSpec::new(3, 0),
+    EdgeSpec::new(0, 2), EdgeSpec::new(1, 3),
+]).unwrap();
+let sampler = WormHeisenbergSampler::with_couplings(
+    graph, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0], 4.0,
+).unwrap();
+```
+
+Validated against dense ED on bipartite bond tables: the dimer
+(`E = -0.74870(117)` vs `-0.75`), the 4-site ring with only `J2` and the
+dimerised 6-site ring (couplings `1.0` and `0.35`, a factor 2.9), and
+`K_{3,3}` power-law tables `J(r) ~ r^{-alpha}` with `alpha = 1` and `2`
+(spreads 5x and 25x) — energies and correlations at three distance scales,
+all `|z| < 2.8`. The finite-beta identity `E - sum_b J_b <S_i.S_j> = 0` holds
+to `z = 0.48` on the dimerised ring. Same-seed reruns are bitwise identical,
+and `coupling()` reports the uniform value only when all `J_b` agree.
+
+**Frustrated bond tables are refused.** On a non-bipartite graph the exchange
+matrix element of a bond keeps the opposite sign to its diagonal element, so
+the expansion is not a sum of positive terms *and* the closed-string ensemble
+sampled by the current move set departs from the exact `|W|` ensemble: on the
+triangle at `beta = 1, J = 1` the sampler gives `<n> = 1.318(4)` against
+`1.404` from an exact enumeration of the same strings, while a bipartite
+three-site chain agrees (`0.931(3)` vs `0.928`). `with_couplings` therefore
+rejects such a table with `LatticeQmcError::InvalidParameter { field: "topology" }`
+naming the offending bonds, rather than sampling the wrong measure; fixing the
+move set (or using the SSE/loop representation) is a separate work package.
+The same boundary already applied to `new`, which requires a bipartite graph.
+
 ## SU(N) directed-loop sampler (F1-W3)
 
 `qmc_rs::lattice::directed_loop` samples the SU(N) symmetric exchange
