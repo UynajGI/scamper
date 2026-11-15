@@ -42,6 +42,7 @@ pub mod determinant;
 pub mod gaussian;
 pub mod jastrow;
 pub mod odd;
+pub mod tensor_network;
 pub mod valence_bond;
 
 use super::error::VariationalError;
@@ -53,6 +54,7 @@ pub use determinant::{
 pub use gaussian::GaussianTrap;
 pub use jastrow::{HarmonicJastrow, McMillanJastrow};
 pub use odd::OddHarmonicTrap;
+pub use tensor_network::{MpsSampler, MpsWalker, MpsWavefunction};
 pub use valence_bond::{HeisenbergGraph, RvbSampler, RvbWavefunction, SpinConfig};
 
 /// Spatial dimension of L0 continuum configurations.
