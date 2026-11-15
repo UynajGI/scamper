@@ -2404,6 +2404,70 @@ powerlaw:   s, omega_c
 tabulated:  bath_omegas="...", bath_weights="...", explicit lambda*
 ```
 
+## Carlo.rs adapters for the new solvers
+
+The nine solvers added in this round are reachable from the same
+`Scheduler` / `FromParams` entry path as the original families. Each adapter is
+a thin `MonteCarlo + FromParams` wrapper in the family's own `mc` module, so it
+stays inside the adapter layer enforced by `tests/architecture.rs`.
+
+| Adapter | Module | Parameters (defaults) | Observables |
+|---------|--------|-----------------------|-------------|
+| `WormHeisenberg` | `lattice::worm::mc` | graph (`topology`, `L`, `Lx`, `Ly`, `pbc`, `edges`), `beta`, `J` = 1, `correlation` = first bond | `HeisenbergWormEnergy`, `...Correlation`, `...InsertionAcceptance`, `...MeanOrder` |
+| `SuNLoop` | `lattice::directed_loop::mc` | graph, `beta`, `J` = 1, `colors` = 2 | `SuNLoopAverageSign`, `...MeanOrder`, `...Energy`, `...EnergyFromPairs` |
+| `RotatedMeasurement` | `lattice::sse_heisenberg::mc` | graph, `beta`, `J` = 1, `slices` = 64, `measured` (`"0-1,2-3"`), `bond_operator` = `singlet` / `triplet` / `diag:d0,d1,d2,d3,e`, `correlation` | `RotatedMeasurementEnergy`, `...Sign`, `...Weight`, `...SliceCorrelation` |
+| `InchwormSiam` | `impurity::fermionic::mc` | `beta`, `U`, `eps_d` = -U/2, `bath` = `-0.5:0.6,0.5:0.6`, `slices` = 256, `max_rungs` = 1, `oca` = false | `InchwormDensity`, `...DoubleOccupancy`, `...HartreeShift`, `...DeterminedFraction` |
+| `DmftBethe` | `impurity::fermionic::mc` | `beta`, `U`, `half_bandwidth` = 1, `solver` = `second_order` / `hubbard_atom` / `ctint`, `max_iter` = 100, `tol` = 1e-10, `mixing` = 0.5 | `DmftDensity`, `...Residual`, `...Iterations`, `...SigmaIw0` |
+| `CdetPolaron` | `diagrammatic::mc` | `sites`, `t_c`, `t_d`, `eps_d`, `mu`, `U`, `beta`, `max_order` = 6, `channel` = `partition` / `local-green`, `window`, `green_tau`, `warmup_per_measure` = 200, `sweeps_per_measure` = 400 | `CdetPartitionRatio`, `...GreenAtTau`, `...AverageSign`, `...BathNumber` |
+| `EpCtintHolstein` | `diagrammatic::mc` | `sites`, `flavors`, `t`, `eps`, `omega`, `g`, `beta`, `sweep_proposals` = 16, `measure_block` = 10 | `EpCtintEnergy`, `...Density`, `...BosonOccupation`, `...AverageSign` |
+| `KeldyshRealTime` | `steady::mc` | `energy` = -0.3, `coupling` = 0.8, `U` = 0, `beta` = 5, `max_time` = 4, `bath`, `origin`, `offsets`, inner `thermalization` / `measurements` / `bins` / `max_order` | `KeldyshDensity`, `...AveragePhase`, `...Order`, `...Acceptance`, `...Lesser` / `...LesserImag`, `...Greater` / `...GreaterImag` |
+| `LindbladTrajectory` | `steady::mc` | `model` = `two_level` / `driven` / `chain`, `dt` = 0.01, `trajectories` = 1, `steps` = 10, `gamma` = 0.1 | `TrajectoryPopulation0` / `...1`, `...Entropy`, `...JumpRate`, `...Norm` |
+
+```rust
+use qmc_rs::prelude::*;
+
+let mut params = Params::new();
+params.set("L", 4);
+params.set("beta", 2.0);
+params.set("J", 1.0);
+
+let config = RunConfig {
+    thermalization_sweeps: 200,
+    measurement_sweeps: 2_000,
+    binsize: 20,
+    ..Default::default()
+};
+let results = Scheduler::new(RayonBackend::new(1), config).run_one::<WormHeisenberg>(&params);
+```
+
+Three driver semantics are worth knowing before reading the error bars:
+
+- **Sweep-driven** (`WormHeisenberg`, `SuNLoop`, `RotatedMeasurement`,
+  `EpCtintHolstein`, `LindbladTrajectory`): every `sweep` advances the chain and
+  `measure` publishes the current estimate, so ordinary `RunConfig` bins apply.
+- **Solve-once** (`InchwormSiam`, `DmftBethe`, `KeldyshRealTime`): the first
+  `sweep` runs the whole solver and caches the solution; later sweeps are
+  no-ops and `measure` republishes the same numbers. Use
+  `measurement_sweeps: 1` — extra sweeps add no statistics and the reported
+  standard error is zero by construction. DMFT reports its outer iteration
+  count through `DmftIterations`.
+- **Chunked** (`CdetPolaron`): the CDet sampler borrows its model and has no
+  single-step API, so each `sweep` builds a sampler and runs one independent
+  chunk (`warmup_per_measure` discarded, `sweeps_per_measure` measured). The
+  chunks are independent, so `RunConfig` bins need no autocorrelation
+  correction, but the outer thermalization must be zero.
+
+Criterion benches live in `benches/` (one per sweep-driven solver plus the
+CT-INT impurity chain) on a 4x4 or 6x6 lattice. Reference costs on the
+validation machine: SSE 4x4 `beta = 2`, `M = 64` — 28 µs/sweep; Heisenberg worm
+6x6 `beta = 2` — 461 µs/sweep; SU(3) loop 4x4 `beta = 1` — 28 µs/sweep; CT-INT
+two-level bath, 32 proposals — 6.3 µs/sweep; rotated measurement 4x4
+`beta = 2`, `M = 64` — 1.2 s/sweep (the joint exchange-pair move enumerates the
+marginal over trace states, so it is a research-speed sampler, not a production
+one). `tests/scale_smoke.rs` runs the release-only size smoke (8x8 SSE with
+`M = 256` and 400 warm-up sweeps, 6x6 worm, 4x4 SU(3), CT-INT): 47 ms, 192 ms,
+13 ms and 4.6 ms respectively for 200 sweeps.
+
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:
