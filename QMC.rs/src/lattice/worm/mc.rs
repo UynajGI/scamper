@@ -1,12 +1,14 @@
-//! Carlo.rs adapter for the TFIM worm solver.
+//! Carlo.rs adapters for the worm solvers.
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::graph::CsrGraph;
 use crate::lattice::error::LatticeQmcError;
 use crate::lattice::mc::{graph_from_params, required, to_carlo_error};
 use crate::lattice::pimc::PimcTfimModel;
 
+use super::heisenberg::WormHeisenbergSampler;
 use super::sampler::WormTfimSampler;
 
 /// Runnable worm sampler for the Trotterized TFIM.
@@ -73,4 +75,132 @@ impl FromParams for WormTfim {
         let slices = params.get::<usize>("slices").unwrap_or(32);
         PimcTfimModel::validate_parameters(coupling, field, beta, slices).map_err(to_carlo_error)
     }
+}
+
+/// Runnable worm sampler for the spin-1/2 Heisenberg antiferromagnet.
+///
+/// Wraps [`WormHeisenbergSampler`] in the [`MonteCarlo`] protocol. The
+/// equal-time correlation is published for the site pair given by the
+/// `correlation` parameter (default `0,1`), and `HeisenbergWormMeanOrder` is
+/// the mean expansion order `<n>` accumulated by the sampler itself (one
+/// sample per closed-sector configuration, the same sample as the diagonal
+/// estimator).
+pub struct WormHeisenberg {
+    sampler: WormHeisenbergSampler,
+    correlation: (usize, usize),
+}
+
+impl WormHeisenberg {
+    /// Construct from a bipartite graph, `J > 0` and `beta > 0`.
+    pub fn new(graph: CsrGraph, coupling: f64, beta: f64) -> Result<Self, LatticeQmcError> {
+        Ok(Self {
+            sampler: WormHeisenbergSampler::new(graph, coupling, beta)?,
+            correlation: (0, 1),
+        })
+    }
+
+    /// Current sampler state.
+    pub const fn sampler(&self) -> &WormHeisenbergSampler {
+        &self.sampler
+    }
+
+    /// Site pair of the published `HeisenbergWormCorrelation`.
+    pub const fn correlation_pair(&self) -> (usize, usize) {
+        self.correlation
+    }
+}
+
+impl MonteCarlo for WormHeisenberg {
+    type Rng = Xoshiro256PlusPlus;
+
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.sampler.sweep(&mut ctx.rng);
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        let (site_a, site_b) = self.correlation;
+        ctx.measure("HeisenbergWormEnergy", self.sampler.energy());
+        ctx.measure(
+            "HeisenbergWormCorrelation",
+            self.sampler.correlation(site_a, site_b),
+        );
+        ctx.measure(
+            "HeisenbergWormInsertionAcceptance",
+            self.sampler.insertion_acceptance(),
+        );
+        ctx.measure("HeisenbergWormMeanOrder", self.sampler.mean_order());
+    }
+
+    fn name(&self) -> &'static str {
+        "WormHeisenberg"
+    }
+}
+
+impl FromParams for WormHeisenberg {
+    fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
+        let beta = required::<f64>(params, "beta")?;
+        let coupling = params.get::<f64>("J").unwrap_or(1.0);
+        let graph = graph_from_params(params).map_err(to_carlo_error)?;
+        let mut solver = Self::new(graph, coupling, beta).map_err(to_carlo_error)?;
+        let pair = match params.get::<String>("correlation") {
+            Some(encoded) => parse_site_pair(&encoded, "correlation")?,
+            None => (0, 1),
+        };
+        let sites = solver.sampler.sites();
+        if pair.0 >= sites || pair.1 >= sites {
+            return Err(CarloError::InvalidConfig {
+                field: "correlation".into(),
+                reason: format!(
+                    "sites ({}, {}) are outside the {sites}-site lattice",
+                    pair.0, pair.1
+                ),
+            });
+        }
+        solver.correlation = pair;
+        Ok(solver)
+    }
+
+    fn validate_params(params: &Params) -> Result<(), CarloError> {
+        let beta = required::<f64>(params, "beta")?;
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(CarloError::InvalidConfig {
+                field: "beta".into(),
+                reason: format!("must be finite and positive, got {beta}"),
+            });
+        }
+        let coupling = params.get::<f64>("J").unwrap_or(1.0);
+        if !coupling.is_finite() {
+            return Err(CarloError::InvalidConfig {
+                field: "J".into(),
+                reason: format!("must be finite, got {coupling}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Parse a two-site pair such as `0,1` or `0-1`.
+fn parse_site_pair(encoded: &str, field: &str) -> Result<(usize, usize), CarloError> {
+    let values: Vec<&str> = encoded
+        .split([',', '-', ':', ';'])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if values.len() != 2 {
+        return Err(CarloError::InvalidConfig {
+            field: field.into(),
+            reason: format!("expected two site indices like `0,1`, got `{encoded}`"),
+        });
+    }
+    let mut indices = [0usize; 2];
+    for (slot, token) in indices.iter_mut().zip(&values) {
+        *slot = token
+            .parse::<usize>()
+            .map_err(|_| CarloError::InvalidConfig {
+                field: field.into(),
+                reason: format!("cannot parse `{token}` as a site index"),
+            })?;
+    }
+    Ok((indices[0], indices[1]))
 }

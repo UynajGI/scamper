@@ -11,5 +11,5 @@ pub mod mc;
 pub mod sampler;
 
 pub use heisenberg::WormHeisenbergSampler;
-pub use mc::WormTfim;
+pub use mc::{WormHeisenberg, WormTfim};
 pub use sampler::WormTfimSampler;

@@ -35,6 +35,8 @@
 //! * The SU(N) loop here has no Trotter error and no truncation: the operator
 //!   list length fluctuates.
 
+pub mod mc;
 pub mod su_n;
 
+pub use mc::SuNLoop;
 pub use su_n::SuNLoopSampler;
