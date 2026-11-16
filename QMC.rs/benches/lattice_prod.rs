@@ -69,10 +69,9 @@ fn su_n_group(c: &mut Criterion) {
         }
 
         group.throughput(Throughput::Elements(sites));
-        group.bench_function(
-            format!("{width}x{height}_su{colors}_beta_{beta}"),
-            |b| b.iter(|| sampler.sweep(black_box(&mut rng))),
-        );
+        group.bench_function(format!("{width}x{height}_su{colors}_beta_{beta}"), |b| {
+            b.iter(|| sampler.sweep(black_box(&mut rng)))
+        });
     }
     group.finish();
 }

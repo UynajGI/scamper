@@ -2773,6 +2773,38 @@ one). `tests/scale_smoke.rs` runs the release-only size smoke (8x8 SSE with
 `M = 256` and 400 warm-up sweeps, 6x6 worm, 4x4 SU(3), CT-INT): 47 ms, 192 ms,
 13 ms and 4.6 ms respectively for 200 sweeps.
 
+## Production-scale anchors (release only)
+
+Eight samplers now carry release-only scale tests: `tests/scale_lattice_prod.rs`
+(worm 4x4/6x6/8x8, SU(N) loop), `tests/scale_impurity_prod.rs` (inchworm, DMFT),
+`tests/scale_steady_prod.rs` (Keldysh, trajectories), `tests/scale_fermion_prod.rs`
+(DQMC, CDet). They are compiled to an empty target in debug builds, so the default
+count is unchanged; run them with
+
+```text
+CARGO_INCREMENTAL=0 cargo test --release -p qmc-rs --test scale_lattice_prod -- --nocapture
+```
+
+Measured on a 72-core host (2026-11-16, `8ab3a71`):
+
+| solver | configuration | cost | physical check |
+|---|---|---|---|
+| Heisenberg worm | 8x8 torus, beta=2 | 1.17 ms/sweep | E/site -0.5329 (SSE -0.6073, deficit reported) |
+| SU(N) loop | 4x4 SU(3), beta=1 | 0.055 ms/sweep | E/site -2.519, sign 0.027 |
+| inchworm | U=1, beta=2, 256 slices | 1.89 s/solve | density 0.499998 (ED 0.500000) |
+| DMFT | U=1, beta=8, mixing 0.5 | 306 ms/solve | 48 iterations, residual 6.4e-11 |
+| Keldysh CT-INT | U=0, beta=5 | 0.0007 ms/sweep | n = 0.631519555 (exact) |
+| trajectories | 2000 trajectories, dt=0.05 | 0.0042 ms/trajectory | entropy 0.3435 +/- 0.0078 |
+| DQMC | 4x4, beta=2, U=2 | 1.83 ms/sweep (cached) | E/site -1.5239; 124.6x over reference |
+| CDet | M=4, beta=2 | 0.89 us/sweep | Z/Zc 0.71450 (ED 0.70838) |
+
+The Heisenberg worm's periodic-lattice deficit (about 0.074 in E/site, stable
+across 4x4/6x6/8x8) is a documented open issue: the operator-type toggle has
+zero acceptance on tori, so the chain mixes slowly between sectors. Open
+lattices agree with SSE to 0.001-0.026. The periodic anchors therefore assert
+finiteness, a wide energy window and the cost per sweep, and print the SSE
+deficit as a diagnostic rather than pretending it is converged.
+
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:

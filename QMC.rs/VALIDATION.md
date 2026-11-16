@@ -1,12 +1,13 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-16 (HEAD `88ed2b0` plus the hybridization-kernel audit). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-16 (HEAD `8ab3a71` plus the production-scale anchors). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
 | Default (`cargo test --all-features`) | 787 passed, 0 failed, 13 ignored | ~350s (slowest binary 329s) |
+| Release scale anchors (`--release --test scale_*_prod`, not in default count) | 28 passed, 0 failed | 87 s total |
 | Ignored (`--ignored`) | 13 | not re-run in this round (~3 min) |
 | **Total** | **800** | |
 
