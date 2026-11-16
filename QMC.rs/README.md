@@ -2279,6 +2279,49 @@ error dominates the Monte Carlo noise, so the trustworthy window is
 `U <~ 0.2`; higher orders (2CA and above), a Monte Carlo segment sampler and a
 Carlo adapter are not implemented.
 
+## Coupled determinant-free FFT sampler (F3-W1, sign-limited)
+
+`qmc_rs::fermion::fft::CoupledWorldlineSampler` samples the joint auxiliary-field
+and worldline configuration of the determinant-free route of Kong et al. (2025):
+particles carry a momentum per slice, the fields are Metropolis-updated, and the
+weight is the product of the per-slice FFT transfer elements closed by a
+permutation.
+
+```rust,no_run
+use qmc_rs::fermion::fft::CoupledWorldlineSampler;
+
+# fn build() -> Result<(), Box<dyn std::error::Error>> {
+let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(7);
+let mut sampler = CoupledWorldlineSampler::new(kernel, 2, field_update, &mut rng)?;
+sampler.sweep(&mut rng);
+println!("phase = {:?}", sampler.average_phase());
+# Ok(())
+# }
+```
+
+Validated (`tests/fermion_fft_coupled.rs`, 9 tests):
+
+| check | result |
+|---|---|
+| single-configuration weight vs canonical enumeration | `1.07e-14` (`U/t = 0.5`), `8.05e-15` (`U/t = 2`) |
+| free kernel `n_0` (`U = 0`, `beta = 0.25`) | `1.3220 +- 0.0167` vs ED `1.3202` (`z = 0.11`) |
+| free-kernel mean phase | `0.2963` vs analytic `0.3152` |
+| phase at `U/t = 0.5 / 1 / 2` (`beta = 2`) | `0.215 / 0.047 / 0.018` |
+| error amplification (`beta = 2`) | `1570 / 6987 / ~2.6e6` for 4000 sweeps |
+
+The honest scope is the sign-limited window: the sampler is quantitative while
+`|<s>| >~ 0.05`, i.e. roughly `U/t <= 1` and `beta <= 0.5`. Outside it the
+phase cancels and no amount of statistics rescues the estimate — the
+`phase_efficiency_marks_the_low_temperature_boundary` test asserts that
+boundary explicitly rather than hiding it behind a loose tolerance. The
+comparison with DQMC is deliberately labelled: this sampler is canonical
+(fixed particle number per spin) while the DQMC route is grand canonical, and at
+`mu = 0` the two ensembles differ at the percent level even in the exact model.
+
+Limitations: no stabilisation, so strong coupling and low temperature are not
+reachable; no Carlo adapter; the FFT kernel is regression-checked against the
+dense determinant element to `1e-9`.
+
 ## Power-method projection for excitations (F4-W3)
 
 `qmc_rs::variational::kernel::power` projects a variational trial state onto the
