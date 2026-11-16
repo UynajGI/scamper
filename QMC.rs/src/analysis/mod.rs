@@ -1,31 +1,48 @@
 //! Post-processing analysis for QMC data.
 //!
-//! The first entry is Maximum Entropy analytic continuation of imaginary-time
-//! data (Gubernatis, Kawashima & Werner 2016, Chapter 12 and Appendix O):
-//! recover a non-negative spectral function from a discretized kernel
-//! `G_i = sum_j K_ij A_j` with Gaussian errors by maximizing
-//! `alpha S(A) - chi^2/2`.
+//! The estimators in this module consume the output of a QMC run and turn it
+//! into a physical quantity.
+//!
+//! - [`continuation`] solves the analytic-continuation problem: a spectral
+//!   function from imaginary-time correlators, by maximum entropy.
+//! - [`resummation`] accelerates or resums a coupling-constant expansion,
+//!   which diagrammatic QMC delivers as an asymptotic series: Pade
+//!   approximants, Borel-Pade summation, and Wynn's epsilon algorithm.
 
 use std::fmt;
 
 pub mod continuation;
+pub mod resummation;
 
 pub use continuation::{maximum_entropy, maximum_entropy_svd, MaxEntInput, MaxEntSolution};
+pub use resummation::{
+    gauss_laguerre, BorelPade, Estimator, Pade, PadeFit, PowerSeriesResummation, Resummation,
+    Series, Shanks, DEFAULT_QUADRATURE, MAX_FACTORIAL, MAX_QUADRATURE, SINGULAR_DENOMINATOR,
+    SINGULAR_PIVOT,
+};
 
-/// Errors raised by the analysis helpers.
+/// Failure of a post-processing step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnalysisError {
-    /// A dimension, value, or parameter is invalid.
+    /// An input field is outside its valid domain.
     Invalid {
         /// Field name.
         field: &'static str,
         /// Human-readable reason.
         reason: String,
     },
-    /// The Maximum Entropy Newton iteration did not converge.
+    /// An iterative estimator did not reach its convergence target.
     NotConverged {
-        /// Last gradient norm.
+        /// Final gradient norm.
         gradient: f64,
+    },
+    /// A linear system or a rational approximant is singular, so the
+    /// estimator has no value.
+    SingularSystem {
+        /// Component name.
+        field: &'static str,
+        /// Human-readable reason.
+        reason: String,
     },
 }
 
@@ -41,12 +58,15 @@ impl AnalysisError {
 impl fmt::Display for AnalysisError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid { field, reason } => write!(formatter, "invalid {field}: {reason}"),
+            Self::Invalid { field, reason } => write!(formatter, "invalid `{field}`: {reason}"),
             Self::NotConverged { gradient } => {
                 write!(
                     formatter,
-                    "Maximum Entropy did not converge (|grad| = {gradient})"
+                    "not converged: final gradient norm {gradient:.3e}"
                 )
+            }
+            Self::SingularSystem { field, reason } => {
+                write!(formatter, "singular `{field}`: {reason}")
             }
         }
     }
