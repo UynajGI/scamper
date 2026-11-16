@@ -767,6 +767,46 @@ single Einstein mode (a general `W''` only replaces the kernel `D`); and no
 sign-curing transformation — `average_sign` was `1.000000` at every measured
 point and is reported only as a diagnostic, not as a claim of sign freedom.
 
+## Zero-temperature projector QMC (F3-W4, partial)
+
+`fermion::projector` filters a free-electron Slater determinant with
+`e^{-beta H}` inside a fixed `(N_up, N_down)` sector, with the interaction
+decoupled in the particle-hole symmetric Hubbard-Stratonovich form
+`exp(-dt U (n_up-1/2)(n_down-1/2))` and `cosh(lambda) = exp(dt U / 2)`.
+`beta` is a projection time, not a temperature.
+
+```rust
+use qmc_rs::fermion::hubbard::HubbardModel;
+use qmc_rs::fermion::projector::{ProjectorConfig, ProjectorQmc};
+use qmc_rs::graph::CsrGraph;
+
+let graph = CsrGraph::chain(4, true).unwrap();
+let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 8.0, 160).unwrap();
+let config = ProjectorConfig { beta: 8.0, delta_tau: 0.05, sweeps: 2000,
+                               thermalization: 1000, bins: 20, seed: 7 };
+let mut sampler = ProjectorQmc::with_free_trial(model, config, 2, 2).unwrap();
+let estimate = sampler.run().unwrap();
+```
+
+Validated parts (half-filled four-site ring, `t = 1`, `U = 2`): average sign
+`+1.000000`, density `1.000000 +- 0.000000`, acceptance `0.792`, and an energy
+per site of `-0.715183 +- 0.009808` at `beta = 8` against the exact `-0.707107`
+(1.1 %). The dimer reproduces `Tr[P^T e^{-beta H} P]` by exact enumeration of
+its `2^4` field configurations.
+
+**Open defect.** At `beta = 2` and `beta = 4` the same estimator gives `-0.7452`
+and `-0.7498`, which is *below* the ground state. A mixed expectation
+`sum_n |c_n|^2 e^{-beta E_n} E_n / Z` is a convex combination of eigenvalues,
+so it cannot undershoot `E_0`: the sampler or the estimator still carries an
+unresolved bias. Long runs (20 000 sweeps, three seeds) do not remove it, and
+rebuilding the incremental determinant products every 200 sweeps does not
+change it either. Do not use short projection times; the ignored test
+`short_projection_energy_undershoots_the_ground_state` keeps the numbers
+reproducible.
+
+Limitations: fixed particle-number sector, free-electron trial determinant,
+no forward-walking estimator.
+
 ## Series resummation: Padé, Borel–Padé and Shanks (F5-W4)
 
 `analysis::resummation` turns a truncated power series into a resummed value —
