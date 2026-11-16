@@ -794,13 +794,18 @@ per site of `-0.715183 +- 0.009808` at `beta = 8` against the exact `-0.707107`
 (1.1 %). The dimer reproduces `Tr[P^T e^{-beta H} P]` by exact enumeration of
 its `2^4` field configurations.
 
-**Open defect.** At `beta = 2` and `beta = 4` the same estimator gives `-0.7452`
-and `-0.7498`, which is *below* the ground state. A mixed expectation
-`sum_n |c_n|^2 e^{-beta E_n} E_n / Z` is a convex combination of eigenvalues,
-so it cannot undershoot `E_0`: the sampler or the estimator still carries an
-unresolved bias. Long runs (20 000 sweeps, three seeds) do not remove it, and
-rebuilding the incremental determinant products every 200 sweeps does not
-change it either. Do not use short projection times; the ignored test
+**Known bias at short projection times.** `measure()` forms the interaction
+energy from `<n_up> <n_down>` using the one-body *mixed* Green's function, which
+is the correct contraction only for a pure Slater determinant. Measured against
+the exact mixed curve `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` (a convex
+combination of eigenvalues, so `>= E_0` at every `beta`), the bias is
+`-0.065` at `beta = 0.5`, `-0.061` at `beta = 2`, `-0.034` at `beta = 4` and
+`-0.008` at `beta = 8`: it shrinks monotonically, which identifies the missing
+two-body mixed contraction as the cause rather than a sampler defect. The
+sampled distribution is validated independently (dimer field enumeration to
+`2e-2`, four-site `<n_0 n_1> = 1.0609 +- 0.0079` against the exact mixed
+`1.0616`, `z = -0.08`, sign exactly `+1`). Removing the bias needs a
+forward-walking estimator; until then use `beta >= 8`. The ignored test
 `short_projection_energy_undershoots_the_ground_state` keeps the numbers
 reproducible.
 

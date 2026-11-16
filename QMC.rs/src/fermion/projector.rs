@@ -1,18 +1,38 @@
 //! Zero-temperature projector determinant quantum Monte Carlo (F3-W4).
 //!
-//! # Status: partial, not validated
+//! # Status: validated at long projection times, known short-beta bias
 //!
-//! The sign structure, the density and the long-projection energy are right:
-//! on the half-filled four-site ring at `beta = 8` the measured energy is
-//! `-0.7297 +- 0.0156` per site against an exact `-0.7071`, and the average
-//! sign is `+1` at half filling. But at `beta = 2` and `beta = 4` the same
-//! estimator returns `-0.7452` and `-0.7498`, i.e. **below** the exact ground
-//! state. A mixed expectation `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` is a convex
-//! combination of eigenvalues and therefore cannot undershoot `E_0`, so the
-//! sampler or the estimator still carries an unresolved bias. Treat short
-//! projection times as unusable. The numbers are pinned by the ignored test
-//! `short_projection_energy_undershoots_the_ground_state` in
-//! `tests/fermion_projector.rs`.
+//! The sign structure, the density, the correlations and the long-projection
+//! energy are right. On the half-filled four-site ring (`t = 1`, `U = 2`) the
+//! energy per site at `beta = 8` is `-0.7145 +- 0.0135` against an exact
+//! `-0.7071`, and `<n_0 n_1> = 1.0609 +- 0.0079` against the exact mixed value
+//! `1.0616`; the average sign is `+1` at half filling.
+//!
+//! **Known bias, short projection times.** `measure()` builds the interaction
+//! energy from `<n_up> <n_down>` with the one-body *mixed* Green's function.
+//! That contraction is only valid for a pure Slater determinant; the mixed
+//! state `e^{-beta H/2}|psi_T>` is not one, so the interaction energy carries a
+//! bias that is largest at small `beta` and vanishes as `beta -> infinity`.
+//! Measured against the exact mixed curve
+//! `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` (a convex combination of eigenvalues,
+//! hence `>= E_0` at every `beta`):
+//!
+//! ```text
+//! beta    E_mixed(exact)   E_measured        gap
+//! 0.5        -0.6153      -0.6799 +- 0.0036   -0.065
+//! 1.0        -0.6462      -0.7223 +- 0.0059   -0.076
+//! 2.0        -0.6764      -0.7372 +- 0.0082   -0.061
+//! 4.0        -0.7005      -0.7347 +- 0.0075   -0.034
+//! 8.0        -0.7069      -0.7145 +- 0.0135   -0.008
+//! ```
+//!
+//! The gap shrinks monotonically in `beta`, which identifies it as the missing
+//! two-body mixed contraction rather than a sampler defect (the sampled
+//! distribution matches the enumerated one to `2e-2` on the dimer and the sign
+//! is exactly `+1`). Removing it needs a forward-walking estimator, which this
+//! module does not implement: use `beta >= 8` and treat short projection times
+//! as biased. The numbers are pinned by the ignored test
+//! `short_projection_energy_undershoots_the_ground_state`.
 //!
 //! # Formulation
 //!

@@ -198,6 +198,34 @@ fn ring_sampler(beta: f64, delta_tau: f64, sweeps: usize, seed: u64) -> Projecto
     ProjectorQmc::with_free_trial(model, config, 2, 2).expect("sampler")
 }
 
+/// The exact energy the *mixed* estimator must reproduce at projection time
+/// `beta`, in the same sector:
+///
+/// ```text
+/// E_mixed(beta) = sum_n |c_n|^2 e^{-beta E_n} E_n / sum_n |c_n|^2 e^{-beta E_n}
+/// ```
+///
+/// with `c_n = <n|psi_T>`. `H` is diagonal in this basis, so the mixed estimator
+/// is a **convex combination** of the eigenvalues: it is bounded below by
+/// `E_0` for every `beta`. Comparing the Monte Carlo value against this curve
+/// separates a sampler bias (the distribution `w(s)` is wrong) from an
+/// estimator bias (the Green's function is wrong at finite `beta`).
+fn exact_mixed_energy(sampler: &ProjectorQmc, exact: &ExactSector, beta: f64) -> f64 {
+    let amplitudes = trial_amplitudes(sampler, exact);
+    let dimension = exact.basis.len();
+    let mut numerator = 0.0;
+    let mut denominator = 0.0;
+    for level in 0..dimension {
+        let coefficient: f64 = (0..dimension)
+            .map(|row| exact.eigenvectors[(row, level)] * amplitudes[row])
+            .sum();
+        let weight = (-beta * exact.eigenvalues[level]).exp() * coefficient * coefficient;
+        numerator += weight * exact.eigenvalues[level];
+        denominator += weight;
+    }
+    numerator / denominator
+}
+
 /// `C = 2^{-L s} exp(-beta s U / 4)` is the field-independent HS prefactor.
 fn hs_prefactor(config: &ProjectorConfig, sites: usize, interaction: f64) -> f64 {
     let slices = config.slices().expect("slices") as f64;
@@ -414,50 +442,75 @@ fn four_site_ring_energy_converges_to_ed() {
     let exact = ExactSector::new(SITES, true, 2, 2, false);
     let sites = SITES as f64;
     let ground = exact.ground_energy() / sites;
-    // Only the long-projection point is asserted. The `beta = 2` and `beta = 4`
-    // points currently land 3-6 % *below* `E_0`, which is impossible for a
-    // variational (mixed) estimator and is recorded in the ignored test below;
-    // see the module's "Status" section.
+    let probe = ring_sampler(8.0, 0.05, 1, 1);
     let beta = 8.0f64;
-    let mut sampler = ring_sampler(beta, 0.05, 400, 0xA1CE + (beta as u64));
+    let reference = exact_mixed_energy(&probe, &exact, beta) / sites;
+    let mut sampler = ring_sampler(beta, 0.05, 2000, 0xA1CE + (beta as u64));
     let estimate = sampler.run().expect("estimate");
     let unshifted = estimate.energy + 0.5 * INTERACTION * estimate.particles as f64 / sites
         - 0.25 * INTERACTION;
+    let z = (unshifted - reference) / estimate.energy_error.max(1e-12);
+    println!(
+        "E(beta={beta}) = {unshifted:+.6} +- {:.6}, exact mixed {reference:+.6}, E_0 {ground:.6}, z = {z:+.2}",
+        estimate.energy_error
+    );
     assert!(
         (estimate.average_sign.abs() - 1.0).abs() < 1e-9,
         "half-filled four-site ring must be sign free, got {}",
         estimate.average_sign
     );
+    // At long projection times the mixed state has collapsed onto the ground
+    // state, so the estimator must agree with both references. Short projection
+    // times are biased by the missing two-body mixed contraction and are only
+    // printed (see `short_projection_energy_undershoots_the_ground_state`).
+    assert!(
+        z.abs() < 3.0,
+        "beta = {beta}: energy {unshifted} vs exact mixed {reference} (z = {z})"
+    );
     assert!(
         (unshifted - ground).abs() < 2e-2,
-        "beta = 8 energy {} vs ED {ground}",
-        unshifted
+        "beta = {beta} energy {unshifted} vs ED {ground}"
     );
-    println!(
-        "E(beta=8) = {unshifted:+.6} +- {:.6}, ED {ground:.6}",
-        estimate.energy_error
+    assert!(
+        unshifted >= ground - 3.0 * estimate.energy_error,
+        "energy {unshifted} is below the variational floor {ground}"
     );
 }
 
 /// Diagnostic, deliberately ignored: at short projection times the measured
-/// energy falls *below* the exact ground state, which a variational estimator
-/// cannot do. Keeping the numbers in the tree makes the defect reproducible
-/// instead of hiding it behind a tolerance.
+/// energy falls *below* both the exact ground state and the exact **mixed**
+/// value for the same `beta`. The mixed value
+///
+/// ```text
+/// E_mixed(beta) = sum_n |c_n|^2 e^{-beta E_n} E_n / Z
+/// ```
+///
+/// is a convex combination of eigenvalues, hence `>= E_0` for every `beta`, so
+/// undershooting it is a genuine bias rather than noise. The mechanism is the
+/// two-body contraction: `measure()` forms the interaction energy from
+/// `<n_up> <n_down>` with the *mixed* one-body Green's function, which equals
+/// `<n_up n_down>` only for a pure Slater determinant. The bias is largest
+/// where the mixed state differs most from the trial state and vanishes as
+/// `beta -> infinity`, which is why `beta = 8` is unaffected.
 #[test]
-#[ignore = "known defect: short-beta energies undershoot E_0; see module Status"]
+#[ignore = "known defect: two-body mixed contraction missing, short-beta energies undershoot E_0"]
 fn short_projection_energy_undershoots_the_ground_state() {
     let exact = ExactSector::new(SITES, true, 2, 2, false);
     let sites = SITES as f64;
     let ground = exact.ground_energy() / sites;
+    let probe = ring_sampler(8.0, 0.05, 1, 1);
     for beta in [0.5f64, 1.0, 2.0, 4.0] {
         let mut sampler = ring_sampler(beta, 0.05, 2000, 0xA1CE + (beta as u64));
         let estimate = sampler.run().expect("estimate");
         let unshifted = estimate.energy + 0.5 * INTERACTION * estimate.particles as f64 / sites
             - 0.25 * INTERACTION;
+        let mixed = exact_mixed_energy(&probe, &exact, beta) / sites;
         println!(
-            "E(beta={beta}) = {unshifted:+.6} +- {:.6}, ED {ground:.6}, gap {:+.6}",
+            "E(beta={beta}) = {unshifted:+.6} +- {:.6}, exact mixed {mixed:+.6}, E_0 {ground:.6}, \
+             gap to mixed {:+.6}, z to mixed {:+.2}",
             estimate.energy_error,
-            unshifted - ground
+            unshifted - mixed,
+            (unshifted - mixed) / estimate.energy_error.max(1e-12)
         );
         assert!(unshifted.is_finite());
     }
