@@ -70,3 +70,15 @@ harness = false
 [[bench]]
 name = "steady_prod"
 harness = false
+
+[[bench]]
+name = "lattice_p2"
+harness = false
+
+[[bench]]
+name = "impurity_p2"
+harness = false
+
+[[bench]]
+name = "mixed_p2"
+harness = false
