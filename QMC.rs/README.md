@@ -2775,17 +2775,19 @@ one). `tests/scale_smoke.rs` runs the release-only size smoke (8x8 SSE with
 
 ## Production-scale anchors (release only)
 
-Eight samplers now carry release-only scale tests: `tests/scale_lattice_prod.rs`
-(worm 4x4/6x6/8x8, SU(N) loop), `tests/scale_impurity_prod.rs` (inchworm, DMFT),
-`tests/scale_steady_prod.rs` (Keldysh, trajectories), `tests/scale_fermion_prod.rs`
-(DQMC, CDet). They are compiled to an empty target in debug builds, so the default
-count is unchanged; run them with
+Fifteen samplers now carry release-only scale tests: `tests/scale_lattice_prod.rs`
+(Heisenberg worm, SU(N) loop), `tests/scale_lattice_boson_prod.rs` (Bose-Hubbard
+winding worm, TFIM bond worm), `tests/scale_impurity_prod.rs` (inchworm, DMFT),
+`tests/scale_impurity_p2.rs` (CT-INT, CT-AUX, `CtiGeneral`), `tests/scale_mixed_p2.rs`
+(Holstein CT-INT, rotated measurement, GFMC), `tests/scale_steady_prod.rs` (Keldysh,
+trajectories), `tests/scale_fermion_prod.rs` (DQMC, CDet). They are compiled to an
+empty target in debug builds, so the default count is unchanged; run them with
 
 ```text
 CARGO_INCREMENTAL=0 cargo test --release -p qmc-rs --test scale_lattice_prod -- --nocapture
 ```
 
-Measured on a 72-core host (2026-11-16, `8ab3a71`):
+Measured on a 72-core host (2026-11-16, `8ab3a71` plus the wave-2 anchors):
 
 | solver | configuration | cost | physical check |
 |---|---|---|---|
@@ -2798,17 +2800,48 @@ Measured on a 72-core host (2026-11-16, `8ab3a71`):
 | DQMC | 4x4, beta=2, U=2 | 1.83 ms/sweep (cached) | E/site -1.5239; 124.6x over reference |
 | CDet | M=4, beta=2 | 0.89 us/sweep | Z/Zc 0.71450 (ED 0.70838) |
 
-The Heisenberg worm's periodic-lattice deficit (about 0.074 in E/site, stable
-across 4x4/6x6/8x8) is a documented open issue and the reason F1-W2 stays
-`production = partial`: `toggle_acceptance()` is exactly zero on every torus
-tested, so the operator-type toggle never moves and the chain mixes slowly
-between sectors. Lengthening the chains to 20k sweeps shrinks the deficit to
-0.043 while the chain-to-chain spread *grows* to +-0.08 (two chains landing on
-either side of the SSE value) - the signature of slow mixing, not a wrong
-measure. Open lattices agree with SSE to 0.001-0.026. The periodic anchors
-therefore assert finiteness, a wide energy window and the cost per sweep, and
-print the SSE deficit as a diagnostic rather than pretending it is converged.
+The Heisenberg worm's periodic-lattice deficit **was** 0.074 in E/site on
+4x4/6x6/8x8, with `toggle_acceptance()` exactly zero: the single-operator type
+toggle cannot close on a torus because the state change has no partner to absorb
+it. `fix(QMC): loop-segment type flip` replaced it with the deterministic-loop
+decomposition of the `n` operator gaps (union-find over `(gap, site)`, then a
+Swendsen-Wang half-probability negation of each loop); an operator flips its type
+exactly when its input and output endpoints land in oppositely negated loops, so
+every bond stays antiparallel and the string closes by construction. The
+partition depends on the bond indices only, so the move is weight neutral and
+accepts with alpha = 1. Acceptance is now 0.9994-1.0000 and the periodic
+energies agree with SSE:
 
+| lattice | worm E/site | SSE | z |
+|---|---|---|---|
+| 4x4 torus, beta=2 | -0.64878 +/- 0.01669 | -0.65241 +/- 0.00227 | 0.22 |
+| 6x6 torus, beta=2 | -0.61556 +/- 0.01305 | -0.61468 +/- 0.00150 | 0.07 |
+| 8x8 torus, beta=2 | -0.60930 +/- 0.01239 | -0.60733 +/- 0.00113 | 0.16 |
+
+The open boundaries keep agreeing to 0.0018-0.0079. The loop flip costs
+`O(n * sites)` per sweep, which moved the 8x8 sweep from ~12 ms to ~21 ms.
+
+The other seven solvers of this wave add:
+
+| solver | configuration | cost | physical check |
+|---|---|---|---|
+| Bose-Hubbard worm | 4x4 torus, beta=2 | 0.22-0.28 ms/sweep | density 1.037, `<W^2>` 2.45 |
+| TFIM bond worm | 8x8 torus, beta=2 | 0.72 ms/sweep | `G(0,0->0,1)` 0.9460 vs SSE 0.9361 |
+| CT-INT (16 orbitals) | beta U=3 | 11 us/sweep | density z 0.73, double z 0.57 |
+| CT-AUX (16 orbitals) | beta U=15 | 141 us/sweep | density z 0.56, sign 1.000 |
+| `CtiGeneral` | 6 parameter points | 1.8-51 us/sweep | worst z 1.73 against ED |
+| Holstein CT-INT | 12 sites, 2 flavours, beta=4 | 5.6 us/sweep | g=0 density exact to 1e-10 |
+| rotated measurement | 4x4, beta=1 | 1.18 s/sweep | `<Sz0 Sz1>` -0.25 exactly |
+| GFMC (lattice) | 4/6/8 sites | 0.07-0.13 ms/step | within 2% of E0, never below it |
+
+Two of them are explicitly cost-limited and the docs say so: the rotated
+measurement resamples the trace state by enumerating `2^sites`, so 6x6 would need
+about 15 days per sweep (the test asserts that extrapolation instead of pretending
+the size is runnable), and the Holstein CT-INT cost grows quadratically with the
+expansion order (`beta=4`, `g=0.6` reaches 233 ms/sweep). GFMC carries a real
+~0.3-1.5% short-time plateau that does not vanish with longer projection, so its
+anchors assert `E >= E0`, `E < E_trial` and `|E - E0| < 2%` rather than a
+z-score it cannot meet.
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:
