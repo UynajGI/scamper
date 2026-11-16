@@ -2799,11 +2799,15 @@ Measured on a 72-core host (2026-11-16, `8ab3a71`):
 | CDet | M=4, beta=2 | 0.89 us/sweep | Z/Zc 0.71450 (ED 0.70838) |
 
 The Heisenberg worm's periodic-lattice deficit (about 0.074 in E/site, stable
-across 4x4/6x6/8x8) is a documented open issue: the operator-type toggle has
-zero acceptance on tori, so the chain mixes slowly between sectors. Open
-lattices agree with SSE to 0.001-0.026. The periodic anchors therefore assert
-finiteness, a wide energy window and the cost per sweep, and print the SSE
-deficit as a diagnostic rather than pretending it is converged.
+across 4x4/6x6/8x8) is a documented open issue and the reason F1-W2 stays
+`production = partial`: `toggle_acceptance()` is exactly zero on every torus
+tested, so the operator-type toggle never moves and the chain mixes slowly
+between sectors. Lengthening the chains to 20k sweeps shrinks the deficit to
+0.043 while the chain-to-chain spread *grows* to +-0.08 (two chains landing on
+either side of the SSE value) - the signature of slow mixing, not a wrong
+measure. Open lattices agree with SSE to 0.001-0.026. The periodic anchors
+therefore assert finiteness, a wide energy window and the cost per sweep, and
+print the SSE deficit as a diagnostic rather than pretending it is converged.
 
 ## Verification commands
 

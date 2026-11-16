@@ -7,7 +7,7 @@
 | Layer | Tests | Runtime |
 |-------|-------|---------|
 | Default (`cargo test --all-features`) | 787 passed, 0 failed, 13 ignored | ~350s (slowest binary 329s) |
-| Release scale anchors (`--release --test scale_*_prod`, not in default count) | 28 passed, 0 failed | 87 s total |
+| Release scale anchors (`--release --test scale_*_prod`, not in default count) | 28 passed, 0 failed | ~83 s total |
 | Ignored (`--ignored`) | 13 | not re-run in this round (~3 min) |
 | **Total** | **800** | |
 
