@@ -1,3 +1,7 @@
+// The reference scaffolding keeps fields and matrix indices that read better
+// as explicit ranges; both are test-only and do not affect the solver.
+#![allow(dead_code, clippy::needless_range_loop)]
+
 //! F3-W1 — validation of the coupled determinant-free FFT sampler.
 //!
 //! # What is checked
@@ -109,7 +113,11 @@ fn block_estimate(series: &[f64], blocks: usize) -> Estimate {
     }
     let count = means.len() as f64;
     let mean = means.iter().sum::<f64>() / count;
-    let variance = means.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (count - 1.0);
+    let variance = means
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / (count - 1.0);
     Estimate {
         mean,
         error: (variance / count).sqrt(),
@@ -144,7 +152,7 @@ fn hop_sign(state: u64, from: usize, to: usize) -> Option<(u64, f64)> {
     let lo = from.min(to);
     let hi = from.max(to);
     let between = state & (((1u64 << hi) - 1) & !((1u64 << (lo + 1)) - 1));
-    let parity = if between.count_ones() % 2 == 0 {
+    let parity = if between.count_ones().is_multiple_of(2) {
         1.0
     } else {
         -1.0
@@ -390,8 +398,13 @@ fn ed_grand_canonical_reference(interaction: f64, beta: f64) -> EdReference {
     let normalisation = (0..dimension)
         .map(|state| density_matrix[state * dimension + state])
         .sum::<f64>();
-    let (density, double_occupancy, momentum_occupation) =
-        fock_observables(&states, |state| state as usize, &density_matrix, dimension, normalisation);
+    let (density, double_occupancy, momentum_occupation) = fock_observables(
+        &states,
+        |state| state as usize,
+        &density_matrix,
+        dimension,
+        normalisation,
+    );
     EdReference {
         beta,
         spectrum,
@@ -444,7 +457,7 @@ fn dqmc_reference(
         pairs.push(measured.double_occupancy);
         energy.push(measured.energy);
         signs.push(measured.sign);
-        let mut green = vec![0.0; SITES * SITES];
+        let mut green = [0.0; SITES * SITES];
         for spin in [1.0_f64, -1.0] {
             for row in 0..SITES {
                 for column in 0..SITES {
@@ -457,8 +470,8 @@ fn dqmc_reference(
             let mut sum = 0.0;
             for row in 0..SITES {
                 for column in 0..SITES {
-                    sum += (wave * (row as f64 - column as f64)).cos()
-                        * green[row * SITES + column];
+                    sum +=
+                        (wave * (row as f64 - column as f64)).cos() * green[row * SITES + column];
                 }
             }
             occupations[momentum].push(sum / SITES as f64);
@@ -503,8 +516,8 @@ fn status_quo(
     let model = ring_model(interaction, beta, slices);
     let kernel = ring_kernel(&model);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let mut sampler =
-        WorldlineSampler::new(kernel, PARTICLES, FieldUpdate::Metropolis, &mut rng).expect("sampler");
+    let mut sampler = WorldlineSampler::new(kernel, PARTICLES, FieldUpdate::Metropolis, &mut rng)
+        .expect("sampler");
     for _ in 0..thermalisation {
         sampler.sweep(&mut rng);
     }
@@ -674,7 +687,6 @@ fn dqmc_samples_the_grand_canonical_ensemble() {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Permutation-resolved coupled sampler
 // ---------------------------------------------------------------------------
@@ -772,7 +784,7 @@ fn coupled_run(
     }
     let mut numerator = vec![vec![C64::default(); SITES]; blocks];
     let mut denominator = vec![C64::default(); blocks];
-    let mut modulus = vec![0.0f64; SITES];
+    let mut modulus = [0.0f64; SITES];
     let mut signed_sum = C64::default();
     let mut parity_sum = 0.0;
     let mut log_modulus = 0.0;
@@ -826,11 +838,9 @@ fn coupled_run(
         mean_parity: parity_sum / count,
         log_modulus: log_modulus / count,
         field_acceptance: accepted_fields as f64 / proposed_fields.max(1) as f64,
-        permutation_acceptance: accepted_permutations as f64
-            / proposed_permutations.max(1) as f64,
+        permutation_acceptance: accepted_permutations as f64 / proposed_permutations.max(1) as f64,
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Exact tests of the weight itself
@@ -918,7 +928,8 @@ fn coupled_weight_enumeration_is_exactly_canonical() {
             .collect();
         let mut kernel = ring_kernel(&model);
         kernel.set_fields(&fields).expect("fields");
-        let propagators: Vec<Vec<C64>> = (0..2).map(|spin| dense_propagator(&kernel, spin)).collect();
+        let propagators: Vec<Vec<C64>> =
+            (0..2).map(|spin| dense_propagator(&kernel, spin)).collect();
         // e_2(T) = ((tr T)^2 - tr T^2) / 2, the canonical two-particle weight.
         let mut expected = C64::real(1.0);
         for propagator in &propagators {
@@ -1125,7 +1136,8 @@ fn coupled_sampler_reproduces_the_exact_canonical_ensemble() {
         // the sign and phase biases every occupation.
         let bias = (0..SITES)
             .map(|momentum| {
-                (run.modulus_momentum_occupation[momentum] - reference.momentum_occupation[momentum])
+                (run.modulus_momentum_occupation[momentum]
+                    - reference.momentum_occupation[momentum])
                     .abs()
             })
             .fold(0.0, f64::max);
@@ -1169,7 +1181,8 @@ fn fft_kernel_matches_the_dense_determinant_element() {
                     let transformed = kernel.real_space_matrix(slice, spin);
                     for row in 0..SITES {
                         for column in 0..SITES {
-                            let difference = (transformed[row * SITES + column] - dense[(row, column)]).abs();
+                            let difference =
+                                (transformed[row * SITES + column] - dense[(row, column)]).abs();
                             worst = worst.max(difference);
                             assert!(
                                 difference <= 1e-9,
@@ -1226,7 +1239,7 @@ fn coupled_configuration_stays_in_the_canonical_sector() {
                 }
             }
             let image = sampler.image(spin);
-            let mut seen = vec![false; PARTICLES];
+            let mut seen = [false; PARTICLES];
             for target in image {
                 assert!(!seen[*target], "the closure must be a permutation");
                 seen[*target] = true;
@@ -1281,7 +1294,13 @@ fn phase_efficiency_marks_the_low_temperature_boundary() {
             sweeps as f64 / run.amplification,
             run.amplification
         );
-        table.push((interaction, beta, run.phase_efficiency, run.amplification, run));
+        table.push((
+            interaction,
+            beta,
+            run.phase_efficiency,
+            run.amplification,
+            run,
+        ));
     }
     let lookup = |interaction: f64, beta: f64| {
         table
@@ -1298,7 +1317,10 @@ fn phase_efficiency_marks_the_low_temperature_boundary() {
     }
     let (warm, warm_amplification) = lookup(0.5, 0.25);
     let (cold, cold_amplification) = lookup(0.5, 2.0);
-    assert!(warm > 0.05, "the warm point must still be usable: {warm:.4}");
+    assert!(
+        warm > 0.05,
+        "the warm point must still be usable: {warm:.4}"
+    );
     assert!(
         cold < 0.05,
         "the beta = 2 point must be sign limited: {cold:.4}"

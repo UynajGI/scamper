@@ -2228,7 +2228,7 @@ impl CoupledWorldlineSampler {
         self.metropolis_permutation_sweep(rng, &mut report);
         self.sweeps += 1;
         let weight = self.configuration_weight();
-        self.phase_sum = self.phase_sum + weight.signed_phase();
+        self.phase_sum += weight.signed_phase();
         self.phase_count += 1;
         report
     }
@@ -2264,9 +2264,8 @@ impl CoupledWorldlineSampler {
             let mut next = vec![0.0; sites];
             for (destination, weight) in next.iter_mut().enumerate() {
                 let mut total = 0.0;
-                for (momentum, message) in forward[(step - 1) * sites..step * sites]
-                    .iter()
-                    .enumerate()
+                for (momentum, message) in
+                    forward[(step - 1) * sites..step * sites].iter().enumerate()
                 {
                     total += self
                         .kernel
