@@ -154,20 +154,37 @@
 //! * **delete** a uniformly chosen operator: `q_f = 1/n`,
 //!   `q_r = 1/(n N_b 2)`, ratio `n / (beta J_b N_b)` with `J_b` the coupling of
 //!   that operator's bond;
-//! * **type toggle** diagonal <-> exchange on a uniformly chosen operator, and
-//!   **trace-spin flip** on a uniformly chosen site: both are weight-neutral
-//!   (the operator count is unchanged and both types carry the same `J_b/2`),
-//!   and are accepted whenever the resulting string still closes with every
-//!   bond matrix element allowed (the type label is not part of the weight);
+//! * **loop-segment type flip** (replaces the single-operator toggle): build the
+//!   link decomposition of the `n` operator gaps — gap `n` is gap `0`, the trace
+//!   closure — as a union-find with one node per `(gap, site)`. Each operator
+//!   merges its two endpoints inside its input gap and inside its output gap and
+//!   forwards every other site unchanged. The components are the loops of the
+//!   deterministic-loop sampler, and a single loop is negated (Swendsen-Wang:
+//!   every loop independently with probability `1/2`, so any subset is drawn).
+//!   An operator flips its type exactly when its input and output endpoints sit
+//!   in loops flipped in different directions. Negating a whole loop negates
+//!   *both* endpoints of every bond inside a gap, so every bond stays
+//!   antiparallel where its operator acts and the string closes by construction;
+//!   the move is weight-neutral (the loop partition depends on the bond indices
+//!   only, never on the type labels, and `W` does not depend on them either), so
+//!   the proposal is symmetric and `alpha = 1`. A single operator cannot be
+//!   toggled on its own: on any bond table with more than one bond the state
+//!   change has no partner to absorb it, which is why the previous
+//!   single-operator toggle accepted nothing on a torus. The same structure makes
+//!   the move ergodic in the type sector: single-loop flips generate every type
+//!   assignment that closes on a fixed bond list, so the split of `Z` into bond
+//!   lists is sampled without the label-sector bias the old toggle left behind;
+//! * **trace-spin flip** on a uniformly chosen site: weight-neutral (the
+//!   operator count is unchanged and both types carry the same `J_b/2`), and
+//!   accepted whenever the resulting string still closes with every bond matrix
+//!   element allowed;
 //! * **subset toggle**: flip the diagonal/exchange flag of every operator with
 //!   probability `1/2` and accept iff the string still closes. The proposal
 //!   density is `2^-n` in both directions, so the move is symmetric and
-//!   weight-neutral; it is what makes the exchange-rich strings reachable
-//!   (single-operator toggles almost always break the string);
+//!   weight-neutral;
 //! * **flip and re-toggle**: flip one trace spin `sigma_i` *and* apply a
-//!   subset toggle, accepted iff the result closes. This is the only move that
-//!   changes `sigma` and the operator types together, and it is the reason the
-//!   closed ensemble is not stuck in one `sigma` sector;
+//!   subset toggle, accepted iff the result closes. This move changes `sigma`
+//!   and the operator types together, complementing the loop flip;
 //! * **exchange-pair insert / delete**: two adjacent exchange operators on the
 //!   same bond, inserted at a uniformly chosen gap with a uniform bond
 //!   (`q_f = 1/((n+1) N_b)`, reverse `q_r = 1/(n+2)`),
@@ -289,6 +306,12 @@ pub struct WormHeisenbergSampler {
     config_diagonal: Vec<f64>,
     /// Scratch buffer for re-propagation.
     scratch: Vec<i8>,
+    /// Union-find parents for the loop-segment type flip, `order * sites` long.
+    loop_parent: Vec<usize>,
+    /// One `decided` flag per loop root (same length as [`Self::loop_parent`]).
+    loop_decided: Vec<bool>,
+    /// One flip flag per union-find node (same length as [`Self::loop_parent`]).
+    loop_flipped: Vec<bool>,
     /// Current worm head: `(operator gap, site)`, `None` when closed.
     head: Option<(usize, usize)>,
     /// Fixed worm tail site (the `S_j^+` source at `tau = 0`).
@@ -413,6 +436,9 @@ impl WormHeisenbergSampler {
         let walk_steps = (2.0 * expected_order).ceil().max(8.0) as usize;
         Ok(Self {
             scratch: vec![0; sites],
+            loop_parent: Vec::new(),
+            loop_decided: Vec::new(),
+            loop_flipped: Vec::new(),
             config_diagonal: vec![0.0; sites * sites],
             terms: Vec::with_capacity(4 * expected_order as usize + 8),
             sigma,
@@ -662,17 +688,122 @@ impl WormHeisenbergSampler {
         self.delete_ok += 1;
     }
 
-    /// Toggle diagonal <-> exchange on a random operator (weight neutral).
+    /// Loop-segment flip of the operator types (weight neutral, `alpha = 1`).
+    ///
+    /// The `n` operator gaps of the closed string are the time slices of the
+    /// link decomposition that the deterministic-loop sampler uses
+    /// ([`crate::lattice::sse_heisenberg`]): gap `n` *is* gap `0`, which is
+    /// exactly the trace closure. Every operator merges its two sites inside its
+    /// input gap and inside its output gap and forwards every other site
+    /// unchanged, so the connected components ("loops") of the resulting
+    /// union-find are the same objects the SSE loop update flips.
+    ///
+    /// Negating the state on a whole loop negates *both* endpoints of every bond
+    /// inside a gap, so no antiparallel constraint is violated; toggling an
+    /// operator's type exactly when its input and output endpoints sit in loops
+    /// flipped in different directions then makes the propagation agree with the
+    /// negated states. A single operator cannot be toggled on its own for the
+    /// same reason: on any bond table with more than one bond the state change
+    /// has no partner to absorb it, which is why the old single-operator toggle
+    /// had acceptance `0.0000` on every torus.
+    ///
+    /// Weight neutrality holds because `W` depends on `n` and on the bond
+    /// multiplicities only, never on the type labels; the loop partition depends
+    /// on the bond indices only, never on the labels either, so the proposal
+    /// (draw every loop independently with probability `1/2`, Swendsen-Wang) is
+    /// symmetric and draws the same partition again from the new configuration.
+    /// Hence `alpha = 1` whenever the string still closes, which it does by
+    /// construction; the re-propagation below is a guard against a bug, not a
+    /// filter on the measure. Ergodicity of the type sector follows from the
+    /// same structure: single-loop flips generate every type assignment that
+    /// closes on a fixed bond list, so the split of `Z` into bond lists, and
+    /// with it the expansion-order histogram and `E = -<n>/beta + sum_b J_b/4`,
+    /// is sampled without the label-sector bias the single-operator toggle left
+    /// behind.
     fn try_toggle(&mut self, rng: &mut impl Rng) {
         self.toggle_tried += 1;
         let n = self.terms.len();
+        let sites = self.sigma.len();
         if n == 0 {
             return;
         }
-        let index = rng.random_range(0..n);
-        self.terms[index].exchange = !self.terms[index].exchange;
+        let nodes = n * sites;
+        if self.loop_parent.len() < nodes {
+            self.loop_parent.resize(nodes, 0);
+            self.loop_decided.resize(nodes, false);
+            self.loop_flipped.resize(nodes, false);
+        }
+        {
+            let parent = &mut self.loop_parent[..nodes];
+            for (node, slot) in parent.iter_mut().enumerate() {
+                *slot = node;
+            }
+            for (slot, term) in self.terms.iter().enumerate() {
+                let next = if slot + 1 == n { 0 } else { slot + 1 };
+                let edge = self.graph.edge(term.bond as usize);
+                loop_union(
+                    parent,
+                    slot * sites + edge.source,
+                    slot * sites + edge.target,
+                );
+                loop_union(
+                    parent,
+                    next * sites + edge.source,
+                    next * sites + edge.target,
+                );
+                for site in 0..sites {
+                    if site != edge.source && site != edge.target {
+                        loop_union(parent, slot * sites + site, next * sites + site);
+                    }
+                }
+            }
+            let decided = &mut self.loop_decided[..nodes];
+            let flipped = &mut self.loop_flipped[..nodes];
+            decided.fill(false);
+            for node in 0..nodes {
+                let root = loop_find(parent, node);
+                if !decided[root] {
+                    decided[root] = true;
+                    flipped[root] = rng.random::<bool>();
+                }
+            }
+            for node in 0..nodes {
+                let root = loop_find(parent, node);
+                flipped[node] = flipped[root];
+            }
+        }
+        if !self.loop_flipped[..nodes].iter().any(|&flip| flip) {
+            return;
+        }
+        for slot in 0..n {
+            let next = if slot + 1 == n { 0 } else { slot + 1 };
+            let edge = self.graph.edge(self.terms[slot].bond as usize);
+            let input_flipped = self.loop_flipped[slot * sites + edge.source];
+            let output_flipped = self.loop_flipped[next * sites + edge.source];
+            if input_flipped != output_flipped {
+                self.terms[slot].exchange = !self.terms[slot].exchange;
+            }
+        }
+        for site in 0..sites {
+            if self.loop_flipped[site] {
+                self.sigma[site] = -self.sigma[site];
+            }
+        }
         if !self.closed_consistent() {
-            self.terms[index].exchange = !self.terms[index].exchange;
+            for slot in 0..n {
+                let next = if slot + 1 == n { 0 } else { slot + 1 };
+                let edge = self.graph.edge(self.terms[slot].bond as usize);
+                let input_flipped = self.loop_flipped[slot * sites + edge.source];
+                let output_flipped = self.loop_flipped[next * sites + edge.source];
+                if input_flipped != output_flipped {
+                    self.terms[slot].exchange = !self.terms[slot].exchange;
+                }
+            }
+            for site in 0..sites {
+                if self.loop_flipped[site] {
+                    self.sigma[site] = -self.sigma[site];
+                }
+            }
             return;
         }
         self.toggle_ok += 1;
@@ -1110,6 +1241,25 @@ impl WormHeisenbergSampler {
     /// Fraction of accepted exchange-pair deletions.
     pub fn pair_deletion_acceptance(&self) -> f64 {
         rate(self.pair_delete_ok, self.pair_delete_tried)
+    }
+}
+
+/// Path-halving root of a union-find node (the loop-flip move's own copy, so
+/// the closed-sector update does not depend on the SSE module).
+fn loop_find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+/// Merge the components of two union-find nodes.
+fn loop_union(parent: &mut [usize], first: usize, second: usize) {
+    let first_root = loop_find(parent, first);
+    let second_root = loop_find(parent, second);
+    if first_root != second_root {
+        parent[second_root] = first_root;
     }
 }
 

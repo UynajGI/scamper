@@ -26,49 +26,63 @@
 //!
 //! | lattice | worm `E/site` | SSE `E/site` | difference |
 //! |---|---|---|---|
-//! | 2x4 open | -0.43307 +- 0.00970 | -0.43165 +- 0.00275 | -0.00142 |
-//! | 2x6 open | -0.47436 +- 0.03676 | -0.44854 +- 0.00228 | -0.02582 |
-//! | 4x4 open | -0.46196 +- 0.03254 | -0.47565 +- 0.00204 | +0.01369 |
+//! | 2x4 open | -0.43341 +- 0.00108 | -0.43165 +- 0.00275 | -0.00176 |
+//! | 2x6 open | -0.45238 +- 0.00172 | -0.44854 +- 0.00228 | -0.00384 |
+//! | 4x4 open | -0.48351 +- 0.00286 | -0.47565 +- 0.00204 | -0.00785 |
 //!
-//! The worm's chain-to-chain scatter (`0.010..0.037`) is an order of magnitude
-//! above the SSE standard error, so the agreement is limited by the worm's
-//! autocorrelation, not by a systematic offset: the signs are mixed and
-//! `worm_heisenberg_open_lattice_matches_sse` asserts `|difference| < 0.06`.
-//! That is the quantitative anchor of this file, and it is deliberately loose
-//! enough to be a regression guard rather than a precision claim.
+//! The worm's chain-to-chain scatter is now well below the old
+//! `0.010..0.037`, so the agreement is limited by the worm's residual
+//! autocorrelation; `worm_heisenberg_open_lattice_matches_sse` asserts
+//! `|difference| < 0.06`, which is a regression guard rather than a precision
+//! claim.
 //!
-//! **Periodic (torus) lattices do not.** The same sampler, same coupling, same
-//! `beta`, underestimates `|E/site|` on periodic lattices. At the production
-//! chain length used by the tests (4 chains x 500 sweeps, 200 warm-up + 300
-//! timed on 8x8):
+//! **Periodic (torus) lattices track it too.** The same sampler, same coupling,
+//! same `beta`, at the production chain length used by the tests (4 chains x
+//! 500 sweeps, 200 warm-up + 300 timed on 8x8):
 //!
-//! | lattice | worm `E/site` | SSE `E/site` | deficit |
-//! |---|---|---|---|
-//! | 2x2 periodic | -0.38509 | -0.38576 | +0.00067 |
-//! | 4x4 periodic | -0.57333 +- 0.02294 | -0.65241 +- 0.00227 | +0.07908 |
-//! | 6x6 periodic | -0.54058 +- 0.01723 | -0.61468 +- 0.00150 | +0.07410 |
-//! | 8x8 periodic | -0.53288 +- 0.02343 | -0.60733 +- 0.00113 | +0.07445 |
+//! | lattice | worm `E/site` | SSE `E/site` | difference | `z` |
+//! |---|---|---|---|---|
+//! | 4x4 periodic | -0.64878 +- 0.01669 | -0.65241 +- 0.00227 | +0.00362 | 0.22 |
+//! | 6x6 periodic | -0.61556 +- 0.01305 | -0.61468 +- 0.00150 | -0.00087 | 0.07 |
+//! | 8x8 periodic | -0.60930 +- 0.01239 | -0.60733 +- 0.00113 | -0.00196 | 0.16 |
 //!
-//! The deficit is not a constant offset: it shrinks when the chains are
-//! lengthened (`-0.60786`, deficit `+0.043`, at 20 000 sweeps per chain on 4x4)
-//! and the per-chain spread *grows* instead of shrinking, to `+-0.08` over
-//! 300 000 sweeps, where two chains landed at `-0.604` and `-0.712` — on either
-//! side of the SSE value. That is the signature of extremely slow mixing
-//! between sectors on the torus, not of a wrong measure, and it means a
-//! production-sized torus run cannot reach the equilibrium value within a
-//! practical budget. The sampler's own two estimators also disagree by an amount
-//! that grows with size (`sum_b <S_i.S_j>` minus `-<n>/beta + J N_b/4` is
-//! `+0.011/site` on 2x3 open, `+0.43/site` on 4x4 periodic, `+0.71/site` on 8x8
-//! periodic), and `toggle_acceptance()` is `0.0000` on every periodic square
-//! tested, i.e. the operator-type toggle never moves.
+//! `z` combines the worm's chain scatter and the SSE standard error in
+//! quadrature. Every periodic test asserts `z < 3` (5 on 8x8, which runs only
+//! 300 sweeps per chain) and `toggle_acceptance() > 0`.
 //!
-//! **Therefore the periodic tests assert the properties that are robustly
-//! reproducible (finiteness, a wide energy window that still rejects a broken
-//! sampler, positive order, cost per sweep) and print the SSE deficit as a
-//! diagnostic instead of asserting it.** Asserting the thermodynamic value
-//! would make a known-unmet target look validated; asserting the current value
-//! would pin the defect. Reaching the torus equilibrium within a production
-//! budget is a `src/` change outside this file's write scope.
+//! The torus deficit that earlier revisions of this file documented
+//! (`+0.079` on 4x4, `+0.074` on 6x6 and 8x8, with `toggle_acceptance()` exactly
+//! `0.0000`) was a **move-set** defect, not slow mixing. The closed-sector
+//! update only ever toggled a single operator's diagonal/exchange label, and a
+//! single operator cannot change type on any bond table with more than one bond:
+//! the exchanged state has no partner to absorb it, so the string stops closing
+//! and every proposal is rejected. The type labels therefore stayed frozen in
+//! the sector the initial configuration started in. Because the exact weight
+//! `W = (beta^n/n!) prod_b (J_b/2)^(n_b)` does not depend on the labels but the
+//! *number* of label assignments that close on a given bond list does, freezing
+//! them samples each bond list with the wrong multiplicity and biases `<n>`
+//! downwards — which is exactly an `E/site` that is too small in magnitude,
+//! growing with the number of loops in the bond table, i.e. with lattice size
+//! and with periodic wrapping. On an open lattice most bond lists admit only the
+//! all-diagonal assignment, so the defect was nearly invisible there; a torus
+//! has many more closing assignments per bond list, so the bias showed up
+//! immediately.
+//!
+//! The fix is the loop-segment flip of
+//! [`qmc_rs::lattice::worm::WormHeisenbergSampler`]: the `n` operator gaps form
+//! a link decomposition (gap `n` is gap `0`, the trace closure), a whole
+//! connected loop is negated, and an operator flips its label exactly when its
+//! input and output endpoints land in loops negated in different directions.
+//! Closure is preserved by construction, the partition depends only on the bond
+//! indices so the proposal is symmetric, and the weight does not see the labels,
+//! hence `alpha = 1` and the type sector is sampled exactly. `toggle_acceptance()`
+//! is now `0.99..1.00` on the periodic lattices (it was `0.0000`), the two
+//! internal estimators of `<H>` agree, and the periodic tests assert the SSE
+//! value inside `3 sigma` instead of only a window.
+//!
+//! **There is no torus deficit left.** The tests below assert
+//! `|E/site - SSE| < 3 sigma` on 4x4 and 6x6 (5 sigma on 8x8) and keep the
+//! finiteness, ordering and cost assertions as regression guards.
 //!
 //! **`N = 2` needs a bipartite graph.** A 3x3 *periodic* square has an odd
 //! cycle, so the rotated `N = 2` expansion is refused at construction with
@@ -130,7 +144,8 @@ fn fmt(values: &[f64]) -> String {
         .join(", ")
 }
 
-/// Worm energy per site for one chain, as `(E/site, per_sweep_ms)`.
+/// Worm energy per site for one chain, as
+/// `(E/site, per_sweep_ms, mean_order, toggle_acceptance)`.
 ///
 /// The energy is accumulated as `energy()` once per timed sweep, the
 /// per-configuration estimator `-n/beta + (1/4) sum_b J_b`. Summing that over
@@ -143,7 +158,7 @@ fn worm_chain(
     seed: u64,
     warmup: usize,
     sweeps: usize,
-) -> (f64, f64, f64) {
+) -> (f64, f64, f64, f64) {
     let sites = graph.site_count();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut sampler = WormHeisenbergSampler::new(graph.clone(), 1.0, beta).expect("sampler");
@@ -161,11 +176,13 @@ fn worm_chain(
         energy / sweeps as f64 / sites as f64,
         per_sweep_ms(elapsed, sweeps),
         sampler.mean_order(),
+        sampler.toggle_acceptance(),
     )
 }
 
 /// Pooled worm statistics over `WORM_CHAINS` chains:
-/// `(E/site, sd, max per-sweep ms, order of the last chain)`.
+/// `(E/site, sd, max per-sweep ms, order of the last chain, mean loop-flip
+/// acceptance over the chains)`.
 fn worm_pooled(
     width: usize,
     height: usize,
@@ -174,20 +191,23 @@ fn worm_pooled(
     warmup: usize,
     sweeps: usize,
     tag: u64,
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64) {
     let graph = CsrGraph::square(width, height, periodic).expect("square lattice");
     let mut energies = Vec::new();
+    let mut toggles = Vec::new();
     let mut slowest: f64 = 0.0;
     let mut order = f64::NAN;
     for chain in 0..WORM_CHAINS {
-        let (energy, per_sweep, chain_order) =
+        let (energy, per_sweep, chain_order, toggle) =
             worm_chain(&graph, beta, 0x5eed_0000 ^ tag ^ chain, warmup, sweeps);
         energies.push(energy);
+        toggles.push(toggle);
         slowest = slowest.max(per_sweep);
         order = chain_order;
     }
     let (mean, sd) = mean_sd(&energies);
-    (mean, sd, slowest, order)
+    let (toggle, _) = mean_sd(&toggles);
+    (mean, sd, slowest, order, toggle)
 }
 
 /// Reference `E/site` from the deterministic-loop SSE sampler on the same graph.
@@ -217,6 +237,19 @@ fn sse_reference(width: usize, height: usize, periodic: bool, beta: f64) -> (f64
     (mean, (variance / sweeps as f64).sqrt())
 }
 
+/// Combined-significance deviation of a worm estimate from the SSE reference.
+///
+/// The worm's quoted `sd` is the scatter over independent chains and the SSE
+/// reference carries its own standard error, so the two are added in
+/// quadrature before the `z` is formed. Both are standard errors of a mean, not
+/// single-sample deviations.
+fn combined_z(worm: f64, worm_sd: f64, reference: f64, reference_sd: f64) -> f64 {
+    (worm - reference).abs()
+        / (worm_sd * worm_sd + reference_sd * reference_sd)
+            .sqrt()
+            .max(1.0e-12)
+}
+
 // ---------------------------------------------------------------------------
 // F1-W2: continuous-time Heisenberg worm
 // ---------------------------------------------------------------------------
@@ -237,13 +270,15 @@ fn worm_heisenberg_open_lattice_matches_sse() {
         (2, 6, 20_000),
         (4, 4, 20_000),
     ] {
-        let (energy, sd, _, order) = worm_pooled(width, height, false, 2.0, 1_000, sweeps, 0x0be4);
+        let (energy, sd, _, order, toggle) =
+            worm_pooled(width, height, false, 2.0, 1_000, sweeps, 0x0be4);
         let (reference, reference_sd) = sse_reference(width, height, false, 2.0);
         let difference = energy - reference;
         worst = worst.max(difference.abs());
         eprintln!(
             "worm_heisenberg {width}x{height} open beta=2 J=1: {WORM_CHAINS} chains x {sweeps} sweeps, \
-             E/site = {energy:.5} +- {sd:.5}, mean order = {order:.2} | \
+             E/site = {energy:.5} +- {sd:.5}, mean order = {order:.2}, \
+             loop-flip acceptance = {toggle:.4} | \
              SSE reference = {reference:.5} +- {reference_sd:.5} | difference = {difference:+.5}"
         );
 
@@ -264,24 +299,41 @@ fn worm_heisenberg_open_lattice_matches_sse() {
 /// 4x4 periodic Heisenberg antiferromagnet, `J = 1`, `beta = 2`, 500 sweeps per
 /// chain over 4 chains.
 ///
-/// The energy window admits both the measured value and the SSE reference
-/// (`-0.651`): the torus deficit is reported above, not asserted. See the module
-/// documentation for why.
+/// Asserts the SSE value inside `3 sigma` (combined worm/SSE standard errors);
+/// see the module documentation for the loop-segment type flip that made the
+/// torus reach the exact measure.
 #[test]
 fn worm_heisenberg_4x4_beta_2() {
-    let (energy, sd, per_sweep, order) = worm_pooled(4, 4, true, 2.0, 0, 500, 0x4004);
+    let (energy, sd, per_sweep, order, toggle) = worm_pooled(4, 4, true, 2.0, 200, 500, 0x4004);
     let (reference, reference_sd) = sse_reference(4, 4, true, 2.0);
     eprintln!(
         "worm_heisenberg 4x4 periodic beta=2 J=1: {WORM_CHAINS} chains x 500 sweeps, \
          E/site = {energy:.5} +- {sd:.5}, mean order = {order:.2}, worst sweep = {per_sweep:.3} ms | \
-         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}",
+         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}, \
+         loop-flip acceptance = {toggle:.4}",
         energy - reference
     );
 
     assert!(energy.is_finite(), "E/site is not finite: {energy}");
+    // The loop-segment type flip must actually move: this is the defect the
+    // torus tests used to document (acceptance was exactly 0.0000).
+    assert!(
+        toggle > 0.0,
+        "4x4 periodic loop-flip acceptance {toggle:.4} is zero: the type sector is frozen"
+    );
     assert!(
         (-0.75..=-0.45).contains(&energy),
         "4x4 periodic beta=2 E/site {energy:.5} outside [-0.75, -0.45]"
+    );
+    // The quantitative anchor: with the loop-segment type flip the torus
+    // reaches the exact measure inside the error bars (the pre-fix values sat
+    // `+0.079` above it, i.e. tens of sigma away).
+    let z = combined_z(energy, sd, reference, reference_sd);
+    eprintln!("worm_heisenberg 4x4 periodic: z = {z:.2} against the SSE reference (limit 3)");
+    assert!(
+        z < 3.0,
+        "4x4 periodic beta=2 E/site {energy:.5} +- {sd:.5} vs SSE {reference:.5} +- \
+         {reference_sd:.5}: z = {z:.2} exceeds 3"
     );
     assert!(
         order.is_finite() && order > 0.0,
@@ -296,19 +348,31 @@ fn worm_heisenberg_4x4_beta_2() {
 /// 6x6 periodic Heisenberg antiferromagnet, `beta = 2`, 500 sweeps per chain.
 #[test]
 fn worm_heisenberg_6x6_beta_2() {
-    let (energy, sd, per_sweep, order) = worm_pooled(6, 6, true, 2.0, 0, 500, 0x6006);
+    let (energy, sd, per_sweep, order, toggle) = worm_pooled(6, 6, true, 2.0, 200, 500, 0x6006);
     let (reference, reference_sd) = sse_reference(6, 6, true, 2.0);
     eprintln!(
         "worm_heisenberg 6x6 periodic beta=2 J=1: {WORM_CHAINS} chains x 500 sweeps, \
          E/site = {energy:.5} +- {sd:.5}, mean order = {order:.2}, worst sweep = {per_sweep:.3} ms | \
-         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}",
+         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}, \
+         loop-flip acceptance = {toggle:.4}",
         energy - reference
     );
 
     assert!(energy.is_finite(), "E/site is not finite: {energy}");
     assert!(
+        toggle > 0.0,
+        "6x6 periodic loop-flip acceptance {toggle:.4} is zero: the type sector is frozen"
+    );
+    assert!(
         (-0.72..=-0.44).contains(&energy),
         "6x6 periodic beta=2 E/site {energy:.5} outside [-0.72, -0.44]"
+    );
+    let z = combined_z(energy, sd, reference, reference_sd);
+    eprintln!("worm_heisenberg 6x6 periodic: z = {z:.2} against the SSE reference (limit 3)");
+    assert!(
+        z < 3.0,
+        "6x6 periodic beta=2 E/site {energy:.5} +- {sd:.5} vs SSE {reference:.5} +- \
+         {reference_sd:.5}: z = {z:.2} exceeds 3"
     );
     assert!(
         order.is_finite() && order > 0.0,
@@ -328,19 +392,34 @@ fn worm_heisenberg_6x6_beta_2() {
 /// sweeps at this size.
 #[test]
 fn worm_heisenberg_8x8_beta_2() {
-    let (energy, sd, per_sweep, order) = worm_pooled(8, 8, true, 2.0, 200, 300, 0x8008);
+    let (energy, sd, per_sweep, order, toggle) = worm_pooled(8, 8, true, 2.0, 200, 300, 0x8008);
     let (reference, reference_sd) = sse_reference(8, 8, true, 2.0);
     eprintln!(
         "worm_heisenberg 8x8 periodic beta=2 J=1: {WORM_CHAINS} chains x (200 warmup + 300 sweeps), \
          E/site = {energy:.5} +- {sd:.5}, mean order = {order:.2}, worst sweep = {per_sweep:.3} ms | \
-         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}",
+         SSE reference = {reference:.5} +- {reference_sd:.5}, deficit = {:+.5}, \
+         loop-flip acceptance = {toggle:.4}",
         energy - reference
     );
 
     assert!(energy.is_finite(), "E/site is not finite: {energy}");
     assert!(
+        toggle > 0.0,
+        "8x8 periodic loop-flip acceptance {toggle:.4} is zero: the type sector is frozen"
+    );
+    assert!(
         (-0.70..=-0.40).contains(&energy),
         "8x8 periodic beta=2 E/site {energy:.5} outside [-0.70, -0.40]"
+    );
+    // 8x8 runs 300 sweeps per chain (it is the cost benchmark), so its own
+    // scatter is the largest of the three; the window is 5 sigma rather than 3
+    // to keep it a stable anchor at that chain length.
+    let z = combined_z(energy, sd, reference, reference_sd);
+    eprintln!("worm_heisenberg 8x8 periodic: z = {z:.2} against the SSE reference (limit 5)");
+    assert!(
+        z < 5.0,
+        "8x8 periodic beta=2 E/site {energy:.5} +- {sd:.5} vs SSE {reference:.5} +- \
+         {reference_sd:.5}: z = {z:.2} exceeds 5"
     );
     assert!(
         order.is_finite() && order > 0.0,
@@ -355,7 +434,7 @@ fn worm_heisenberg_8x8_beta_2() {
     // physical value and the measured worm value decrease with size, so the
     // inequality holds with a tolerance; it would fail if the sampler collapsed
     // to a size-independent (e.g. frozen) state.
-    let (reference_4, reference_sd_4, _, _) = worm_pooled(4, 4, true, 2.0, 0, 500, 0x4004);
+    let (reference_4, reference_sd_4, _, _, _) = worm_pooled(4, 4, true, 2.0, 200, 500, 0x4004);
     eprintln!(
         "worm_heisenberg size ordering: |E8| = {:.5} (sd {sd:.5}) vs |E4| = {:.5} (sd {reference_sd_4:.5})",
         energy.abs(),
