@@ -54,3 +54,19 @@ harness = false
 [[bench]]
 name = "ctint_siam_sweep"
 harness = false
+
+[[bench]]
+name = "fermion_prod"
+harness = false
+
+[[bench]]
+name = "lattice_prod"
+harness = false
+
+[[bench]]
+name = "impurity_prod"
+harness = false
+
+[[bench]]
+name = "steady_prod"
+harness = false
