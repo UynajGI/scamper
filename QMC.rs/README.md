@@ -2229,6 +2229,95 @@ no self-consistent bath update, and no analytic continuation; spin
 degeneracy is assumed; each update rebuilds a `k x k` determinant at
 `O(k^3)`; and there is no inchworm or bold resummation.
 
+## Steady-state Keldysh inchworm (F6-W2)
+
+`qmc_rs::steady::inchworm_keldysh` is the deterministic counterpart of
+[`steady::keldysh`](#keldysh-real-time-ct-int-fermi-polaron) on the same closed
+contour: the hybridisation expansion is truncated at a controlled vertex order,
+the self-energy is a functional of the *dressed* restricted propagator, and the
+contour-ordered Dyson equation is solved on a quadrature grid.
+
+```text
+Phi = F_inch[Phi],     Sigma_2(s, s') = -U^2 G(s, s') G(s, s') G(s', s)
+```
+
+One application of the Feynman map grows both time arguments by one slice, so
+layer `|i - j| = n` only reads strictly smaller separations; `n = 1` is the NCA
+single bubble, `n = 2` adds the one-crossing (OCA) cousin. Lines that cross the
+determined boundary factorise into a bare `G0` times the dressed `G`
+(Chen–Cohen–Reichman, JCP **146**, 054105 (2017), Eq. 39). With `U = 0` the
+self-energy vanishes identically, so the restricted propagator *is* the
+closed-form kernel and the grid matrix is exact by construction.
+
+```rust,no_run
+use qmc_rs::steady::inchworm_keldysh::{
+    InchwormKeldysh, InchwormKeldyshConfig, KeldyshProbe,
+};
+
+# fn build() -> Result<(), Box<dyn std::error::Error>> {
+let model = qmc_rs::steady::keldysh::KeldyshModel::new(4.0, 5.0); // t_max, beta
+let config = InchwormKeldyshConfig::new().with_steps(98).with_rungs(1, false);
+let solution = InchwormKeldysh::new(&model, config)?.solve(&KeldyshProbe::default())?;
+println!("n = {}", solution.occupation());
+# Ok(())
+# }
+```
+
+Validated (`tests/steady_inchworm_keldysh.rs`, 7 tests):
+
+| check | result |
+|---|---|
+| `U = 0` structural exactness | `n = 0.631519554769579`, `max abs dG^< = 1.6e-15` at `dt = 0.1` |
+| density vs `steady::keldysh` CT-INT | `U = 0.20 / 0.35 / 0.50`: `z = 0.43 / 1.25 / 0.13` |
+| `G^<` vs exact diagonalisation | `9.2e-3 / 2.7e-2 / 5.4e-2` (truncation ceiling, not statistics) |
+| grid refinement | `dt 0.2667 -> 0.1333` moves `n` by `1.70%` |
+| mean phase | `0.999 / 0.996 / 0.985` (NCA), `0.968` (ladder), `0.971` (ladder + OCA) |
+
+Limitations: the retained orders are NCA and one-crossing OCA; at `U = 0.2`
+the `G^<` cross-check against CT-INT is already `6.8 sigma`, i.e. the truncation
+error dominates the Monte Carlo noise, so the trustworthy window is
+`U <~ 0.2`; higher orders (2CA and above), a Monte Carlo segment sampler and a
+Carlo adapter are not implemented.
+
+## Power-method projection for excitations (F4-W3)
+
+`qmc_rs::variational::kernel::power` projects a variational trial state onto the
+low-lying eigenstates of a Heisenberg graph with `(Lambda - H)^k`, then removes
+the converged lower states by Gram–Schmidt before projecting the next one. The
+shift `Lambda` comes from a rigorous spectral bound, and the whole construction
+works inside a fixed `S^z` sector.
+
+```rust,no_run
+use qmc_rs::variational::kernel::power::PowerProjector;
+use qmc_rs::variational::wavefunction::valence_bond::HeisenbergGraph;
+
+# fn build() -> Result<(), Box<dyn std::error::Error>> {
+let graph = HeisenbergGraph::ring(4, 1.0);
+let projector = PowerProjector::safe(&graph, 0, 0.5)?; // graph, sector, margin
+let (ground, first) = projector.lowest_two(&[0.25, 0.25, 0.25, 0.25])?;
+println!("E0 = {}, E1 = {}", ground.energy, first.energy);
+# Ok(())
+# }
+```
+
+Validated (`tests/variational_power.rs`, 8 tests):
+
+| model | `E0` | `E1` | note |
+|---|---|---|---|
+| two sites | `-0.750000000000` vs exact `-0.75` | `+0.250000000000` vs exact `+0.25` | `abs overlap = 1.1e-16` |
+| four-site ring | `-2.000000000000` vs ED `-2` | `-1.000000000000` vs ED `-1` | `abs overlap = 8.6e-17`, residual `1.3e-17` |
+| six-site ring (walker, `tau = 0.02`) | `-2.7996 +- 0.0154` vs `-2.80278` | — | `z = 0.20`, acceptance `0.039` |
+| four-site walker from a rough trial | `-1.99812 +- 0.0211` | — | `z = 0.09`, improvement from `-1.95772` |
+
+The `Lambda`/`k` table (`Lambda = 3.5, 5, 13`; `k = 5, 20, 100`) shows the
+expected exponential convergence once `Lambda` is above the spectral bound.
+
+Limitations: the shift is fixed rather than adapted, so very large `k` is
+numerically wasteful; the orthogonalisation is a single Gram–Schmidt sweep, not
+iterative re-orthogonalisation; the walker variant is validated on four- and
+six-site rings only, with no larger-scale or parallel benchmarks; both are
+restricted to a fixed `S^z` sector; there is no Carlo adapter yet.
+
 ## Quantum trajectories and entanglement entropy (F6)
 
 `qmc_rs::steady::trajectory` samples the Lindblad master equation
