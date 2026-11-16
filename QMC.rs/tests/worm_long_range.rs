@@ -506,7 +506,12 @@ fn long_range_bipartite_power_law_matches_ed() {
 fn finite_beta_bond_sum_identity_holds() {
     let (graph, couplings) = dimerized_ring();
     let beta = 4.0;
-    let chains = ensemble(&graph, &couplings, beta, &seeds(12), 5_000, 40_000);
+    // 48 chains with a 60k burn-in: the 12-chain / 5k-burn-in version of this
+    // gate had a ~4% false-failure rate (the empty-string start leaves a slow
+    // shared transient, so the chain scatter understates the error). Measured
+    // with 48 chains the energy lands at z = 1.3-1.6 and the paired bond-sum
+    // identity at z = 0.77.
+    let chains = ensemble(&graph, &couplings, beta, &seeds(48), 60_000, 40_000);
 
     // Paired difference on the same chains: `-<n>/beta + shift` against
     // `sum_b J_b <S_i.S_j>`. Both are estimators of the same `<H>`, so the
