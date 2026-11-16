@@ -20,6 +20,7 @@ pub mod dmft;
 pub mod dressed_second_order;
 pub mod hybridization;
 pub mod inchworm;
+pub mod interaction;
 pub mod mc;
 pub mod multiorbital;
 pub mod siam;
@@ -38,6 +39,7 @@ pub use dressed_second_order::{
 };
 pub use hybridization::{ClosureBath, Hybridization, ANALYTIC_BATH_SLICES};
 pub use inchworm::{InchwormConfig, InchwormSolution, InchwormSolver, InchwormWindow};
+pub use interaction::KanamoriInteraction;
 pub use mc::{CauxSiam, CthybSiam, CtiSiam, DmftBethe, InchwormSiam};
 pub use multiorbital::{
     MultiOrbitalCthyb, MultiOrbitalSiam, MultiOrbitalSweepReport, MultiOrbitalUpdateStats,

@@ -53,6 +53,38 @@
 //! sum over pairwise overlaps of occupied intervals, so no general
 //! (non-diagonal) trace evaluation is needed.
 //!
+//! # Kanamori interaction
+//!
+//! [`MultiOrbitalSiam::new`] takes the density-density matrix above, so `U'`
+//! is a single number per orbital pair. The rotationally invariant interaction
+//! of a partially filled shell separates the parallel-spin and anti-parallel
+//! inter-orbital channels, and [`super::interaction::KanamoriInteraction`]
+//! carries that structure: `W = U` inside one orbital, `U'` for anti-parallel
+//! spins of two orbitals, `U' - J` for parallel spins. Attaching one through
+//! [`MultiOrbitalSiam::with_density_density_interaction`] replaces the
+//! interaction matrix by the Kanamori `U` / `U'` values and routes every
+//! coupling through
+//! [`KanamoriInteraction::pair_coupling`](super::interaction::KanamoriInteraction::pair_coupling),
+//! so the segment weights below sample
+//!
+//! ```text
+//! H_int = sum_{f<g} W_fg n_f n_g
+//!       = U   sum_m n_{m,up} n_{m,dn}
+//!       + U'  sum_{m != m'} n_{m,up} n_{m',dn}
+//!       + (U' - J) sum_{m < m', sigma} n_{m,sigma} n_{m',sigma},
+//! ```
+//!
+//! which is the density-density (Ising) part of the Kanamori Hamiltonian. The
+//! pair-hopping and spin-flip operators of the full Slater-Kanamori
+//! interaction are **not** representable here: they are not sums of
+//! occupation-number products, so the segment picture cannot evaluate their
+//! trace. [`MultiOrbitalSiam::with_interaction`] therefore refuses a `J != 0`
+//! interaction with [`ImpurityError::InvalidParameter`] naming both operators,
+//! and the explicit opt-in
+//! [`MultiOrbitalSiam::with_density_density_interaction`] records them in
+//! [`MultiOrbitalSiam::dropped_terms`]. A full interaction needs the matrix
+//! algorithm of Gull et al. (2011), section V C.
+//!
 //! The hybridization function of orbital `m` is Gull Eq. (91) contracted with
 //! the spin-degenerate bath,
 //!
@@ -84,6 +116,13 @@
 //! bath (ten spin orbitals, largest symmetry sector 252) the sampled
 //! densities, double occupancies and inter-orbital correlations agree within
 //! three standard errors, with an average sign of `1.000000`.
+//!
+//! `tests/impurity_general_interaction.rs` repeats that comparison for the
+//! Kanamori parameterisation at `U = 2, 3, 4` and `J / U` up to `1/4`, and pins
+//! the two-body operator of
+//! [`super::interaction::KanamoriInteraction`] against a second-quantised
+//! transcription of Gull Eq. (13) — including the pair-hopping and spin-flip
+//! terms that the segment picture drops.
 //!
 //! The sampled observables nevertheless carry a systematic deviation of order
 //! one percent from the exact diagonalisation, largest for weakly occupied
@@ -124,6 +163,7 @@ use rand::{Rng, RngExt};
 use crate::capabilities::determinant::DenseMatrix;
 use crate::impurity::ImpurityError;
 
+use super::interaction::KanamoriInteraction;
 use super::siam::{fermi, BathLevel};
 
 /// Tolerance used when interval endpoints are compared or merged.
@@ -172,6 +212,8 @@ pub struct MultiOrbitalSiam {
     amplitudes: Vec<Vec<f64>>,
     one_body_energies: Vec<Vec<f64>>,
     one_body_weights: Vec<Vec<f64>>,
+    kanamori: Option<KanamoriInteraction>,
+    dropped_terms: Vec<&'static str>,
 }
 
 impl MultiOrbitalSiam {
@@ -231,6 +273,8 @@ impl MultiOrbitalSiam {
             amplitudes,
             one_body_energies,
             one_body_weights,
+            kanamori: None,
+            dropped_terms: Vec::new(),
         })
     }
 
@@ -344,9 +388,126 @@ impl MultiOrbitalSiam {
         self.epsilon[orbital]
     }
 
-    /// Interaction of orbitals `m` and `n`; the diagonal entry is `U_m`.
+    /// Density-density interaction matrix entry of orbitals `m` and `n`; the
+    /// diagonal entry is `U_m`.
+    ///
+    /// This is the matrix handed to [`Self::new`] (or the `U` / `U'` values of
+    /// an attached Kanamori interaction). It is **not** the coupling the
+    /// sampler uses for a flavour pair: with a Kanamori interaction the
+    /// parallel-spin channel is `U' - J`, so the authoritative per-flavour
+    /// coupling is [`Self::flavour_coupling`].
     pub fn interaction(&self, orbital: usize, other: usize) -> f64 {
         self.interactions[orbital * self.orbitals + other]
+    }
+
+    /// The Kanamori interaction of this model, when one was attached.
+    pub fn kanamori(&self) -> Option<KanamoriInteraction> {
+        self.kanamori
+    }
+
+    /// Interaction terms that were projected out when the Kanamori
+    /// interaction was attached.
+    ///
+    /// Empty for a model built with [`Self::new`] and for one that accepted the
+    /// full Kanamori interaction through [`Self::with_interaction`]. A model
+    /// built with [`Self::with_density_density_interaction`] lists the
+    /// non-diagonal operators of
+    /// [`KanamoriInteraction::non_diagonal_terms`] that the segment picture
+    /// cannot represent: they are *absent* from the sampled Hamiltonian.
+    pub fn dropped_terms(&self) -> &[&'static str] {
+        &self.dropped_terms
+    }
+
+    /// Coupling of two flavours `f = 2 m + sigma` in the density-density
+    /// projection, the coefficient of `n_f n_g` in the interaction action.
+    ///
+    /// Without a Kanamori interaction this is the historical rule: `U_m` for
+    /// the two spins of one orbital, `U'_{mn}` for two orbitals, zero for
+    /// `first == second`. With one attached, the coupling is
+    /// [`KanamoriInteraction::pair_coupling`], which additionally separates the
+    /// parallel-spin inter-orbital channel (`U' - J`) from the anti-parallel
+    /// one (`U'`). Every weight and every move of [`MultiOrbitalCthyb`] goes
+    /// through this function, so the two parameterisations cannot drift.
+    pub fn flavour_coupling(&self, first: usize, second: usize) -> f64 {
+        if first == second {
+            return 0.0;
+        }
+        match self.kanamori {
+            Some(interaction) => interaction.pair_coupling(first, second),
+            None => {
+                let (first_orbital, second_orbital) = (first / 2, second / 2);
+                if first_orbital == second_orbital {
+                    self.interaction(first_orbital, first_orbital)
+                } else {
+                    self.interaction(first_orbital, second_orbital)
+                }
+            }
+        }
+    }
+
+    /// Attach a full Kanamori interaction to the model.
+    ///
+    /// The density-density part of the interaction (the `U` term, the `U'`
+    /// inter-orbital repulsion and the `U' - J` parallel-spin channel) is
+    /// applied exactly by the segment weight through
+    /// [`Self::flavour_coupling`]. The non-diagonal terms (pair hopping and
+    /// spin flip, see [`KanamoriInteraction::non_diagonal_terms`]) cannot be
+    /// written as a sum of occupation-number products and are therefore *not*
+    /// representable in the segment picture.
+    ///
+    /// # Errors
+    ///
+    /// A model whose interaction has non-zero `j_hund` carries both
+    /// non-diagonal terms, and this constructor refuses it with
+    /// [`ImpurityError::InvalidParameter`] on the field `j_hund`, naming both
+    /// operators, instead of sampling a Hamiltonian that differs from the one
+    /// requested. Use [`Self::with_density_density_interaction`] to accept the
+    /// projection explicitly, or a matrix-based algorithm (Gull et al. 2011,
+    /// section V C) for the full interaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the orbital count differs; that cannot happen because the
+    /// interaction is uniform over the orbitals.
+    pub fn with_interaction(self, interaction: KanamoriInteraction) -> Result<Self, ImpurityError> {
+        if interaction.has_non_diagonal() {
+            return Err(ImpurityError::parameter(
+                "j_hund",
+                format!(
+                    "the segment picture cannot represent the non-diagonal Kanamori terms {} for J = {}; use MultiOrbitalSiam::with_density_density_interaction to project them out explicitly, or a matrix-based algorithm for the full interaction",
+                    interaction.non_diagonal_terms().join(" and "),
+                    interaction.j_hund()
+                ),
+            ));
+        }
+        Ok(self.with_density_density_interaction(interaction))
+    }
+
+    /// Attach a Kanamori interaction and keep only its density-density part.
+    ///
+    /// This is the explicit opt-in to the projection: the sampled Hamiltonian
+    /// contains the `U`, `U'` and `U' - J` density-density couplings generated
+    /// by [`Self::flavour_coupling`], and the non-diagonal pair-hopping and
+    /// spin-flip operators are dropped. The discarded operators are recorded
+    /// verbatim in [`Self::dropped_terms`], so the approximation is visible on
+    /// the model rather than buried in the sampler, and every report of a
+    /// result should quote it.
+    pub fn with_density_density_interaction(mut self, interaction: KanamoriInteraction) -> Self {
+        let orbitals = self.orbitals;
+        let mut matrix = vec![0.0; orbitals * orbitals];
+        for row in 0..orbitals {
+            for column in 0..orbitals {
+                matrix[row * orbitals + column] = if row == column {
+                    interaction.u()
+                } else {
+                    interaction.u_prime()
+                };
+            }
+        }
+        self.interactions = matrix;
+        self.kanamori = Some(interaction);
+        self.dropped_terms = interaction.non_diagonal_terms().to_vec();
+        self
     }
 
     /// Bath levels of one orbital.
@@ -849,6 +1010,20 @@ impl MultiOrbitalCthyb {
         self.pair_overlap(2 * orbital, 2 * orbital + 1) / self.model.beta()
     }
 
+    /// Equal-time spin-resolved density correlation
+    /// `<n_{m,sigma} n_{m',sigma'}>` of two flavours.
+    ///
+    /// The flavour index is `f = 2 m + sigma` with `sigma = 0` for spin up and
+    /// `1` for spin down. For `first == second` the single-flavour occupancy
+    /// `<n_f>` is returned, since `n_f^2 = n_f`. In particular
+    /// `spin_correlation(2 * m, 2 * m + 1)` is the double occupancy of orbital
+    /// `m`, and `spin_correlation(2 * m, 2 * m')` the parallel-spin
+    /// inter-orbital correlation that separates `U' - J` from `U'` in the
+    /// Kanamori interaction.
+    pub fn spin_correlation(&self, first: usize, second: usize) -> f64 {
+        self.pair_overlap(first, second) / self.model.beta()
+    }
+
     /// Equal-time density correlation `<n_m n_n>` of two orbitals.
     ///
     /// For `first == second` the correlation is `(n_m^2) = <n_m>` and the
@@ -987,7 +1162,7 @@ impl MultiOrbitalCthyb {
         for first in 0..self.flavours() {
             for second in (first + 1)..self.flavours() {
                 let coupling = self.interaction_coupling(first, second);
-                if coupling <= 0.0 {
+                if coupling == 0.0 {
                     continue;
                 }
                 let overlap = intervals[second]
@@ -1028,16 +1203,12 @@ impl MultiOrbitalCthyb {
     }
 
     /// Interaction of two flavors; zero for a flavor with itself.
+    ///
+    /// Delegates to [`MultiOrbitalSiam::flavour_coupling`], the single source
+    /// of truth for the density-density coupling, so a Kanamori interaction
+    /// reaches every weight and every move.
     fn interaction_coupling(&self, first: usize, second: usize) -> f64 {
-        if first == second {
-            return 0.0;
-        }
-        let (first_orbital, second_orbital) = (first / 2, second / 2);
-        if first_orbital == second_orbital {
-            self.model.interaction(first_orbital, first_orbital)
-        } else {
-            self.model.interaction(first_orbital, second_orbital)
-        }
+        self.model.flavour_coupling(first, second)
     }
 
     /// Overlap of the occupied sets of two flavors.
