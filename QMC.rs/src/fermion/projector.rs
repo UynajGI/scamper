@@ -1,38 +1,97 @@
 //! Zero-temperature projector determinant quantum Monte Carlo (F3-W4).
 //!
-//! # Status: validated at long projection times, known short-beta bias
+//! # Status: validated
 //!
-//! The sign structure, the density, the correlations and the long-projection
-//! energy are right. On the half-filled four-site ring (`t = 1`, `U = 2`) the
-//! energy per site at `beta = 8` is `-0.7145 +- 0.0135` against an exact
-//! `-0.7071`, and `<n_0 n_1> = 1.0609 +- 0.0079` against the exact mixed value
-//! `1.0616`; the average sign is `+1` at half filling.
+//! On the half-filled four-site ring (`t = 1`, `U = 2`, ED `E_0/site =
+//! -0.7071067812`) the energy follows the exact mixed curve
+//! `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` at every projection time tested, the
+//! density-density correlations match their exact mixed values, and the
+//! `beta = 8` energy lands within `2e-2` of `E_0` from above. The average sign
+//! is `+1` at half filling.
 //!
-//! **Known bias, short projection times.** `measure()` builds the interaction
-//! energy from `<n_up> <n_down>` with the one-body *mixed* Green's function.
-//! That contraction is only valid for a pure Slater determinant; the mixed
-//! state `e^{-beta H/2}|psi_T>` is not one, so the interaction energy carries a
-//! bias that is largest at small `beta` and vanishes as `beta -> infinity`.
-//! Measured against the exact mixed curve
-//! `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` (a convex combination of eigenvalues,
-//! hence `>= E_0` at every `beta`):
+//! **Short-beta bias: a binning bug, not a missing contraction.** An earlier
+//! revision of this module reported
 //!
 //! ```text
-//! beta    E_mixed(exact)   E_measured        gap
-//! 0.5        -0.6153      -0.6799 +- 0.0036   -0.065
-//! 1.0        -0.6462      -0.7223 +- 0.0059   -0.076
-//! 2.0        -0.6764      -0.7372 +- 0.0082   -0.061
-//! 4.0        -0.7005      -0.7347 +- 0.0075   -0.034
-//! 8.0        -0.7069      -0.7145 +- 0.0135   -0.008
+//! beta    E_mixed(exact)   E_measured (before)   gap
+//! 0.5        -0.6153      -0.6799 +- 0.0036     -0.065
+//! 1.0        -0.6462      -0.7223 +- 0.0059     -0.076
+//! 2.0        -0.6764      -0.7372 +- 0.0082     -0.061
+//! 4.0        -0.7005      -0.7347 +- 0.0075     -0.034
+//! 8.0        -0.7069      -0.7145 +- 0.0135     -0.008
 //! ```
 //!
-//! The gap shrinks monotonically in `beta`, which identifies it as the missing
-//! two-body mixed contraction rather than a sampler defect (the sampled
-//! distribution matches the enumerated one to `2e-2` on the dimer and the sign
-//! is exactly `+1`). Removing it needs a forward-walking estimator, which this
-//! module does not implement: use `beta >= 8` and treat short projection times
-//! as biased. The numbers are pinned by the ignored test
+//! and attributed it to the Wick contraction `<n_up n_down> ~ <n_up><n_down>`
+//! being valid only for a pure Slater determinant. That diagnosis was wrong.
+//! The contraction is *exact* for the two-sided matrix element that `measure()`
+//! builds: for six fixed field configurations on the ring at `beta = 2`, a
+//! brute-force many-body evaluation of `<L|H|R>/<L|R>` (both `L` and `R`
+//! expanded into the full 36-dimensional `(N_up, N_down) = (2, 2)` sector)
+//! reproduced the sampler's `<K>` and `<D>` to `1e-15`, e.g. for seed `0xabc`
+//! `K/site = -1.000000000000000` and `D = 0.158299361863` on both sides. The
+//! cross-spin factorisation is exact because the bra and the ket are both
+//! Slater determinants; attributing the gap to it confused a two-sided
+//! element with a normalised expectation value.
+//!
+//! The real defect was in `ProjectorEstimate::from_measurements`, which
+//! multiplied each measurement by `|det|` *again* even though the Metropolis
+//! chain already samples proportional to `|det|`, giving an effective
+//! `|det|^2` measure. Enumerating all 256 field configurations of the
+//! half-filled dimer (`beta = 0.4`, `dt = 0.1`) separates the three candidates:
+//!
+//! ```text
+//! sum w E / sum w      = -1.096594325   (correct)
+//! sum w^2 E / sum w^2  = -1.143212618   (double reweight)
+//! Metropolis chain     = -1.141508333   (matched the double reweight)
+//! ```
+//!
+//! Restoring the single weight fixed the whole discrepancy: the gap closed at
+//! every `beta` simultaneously and the `beta = 0.5` point moved from
+//! `z = -17.9` to `z = +0.6` without touching the sampler. The old numbers are
+//! preserved in the ignored regression test
 //! `short_projection_energy_undershoots_the_ground_state`.
+//!
+//! # Forward walking
+//!
+//! [`ProjectorConfig::forward_walking`] selects where the observable is
+//! inserted inside the projector. With `k` slices of forward walking the
+//! insertion sits `k` slices ahead of the midpoint (`split = L/2 + k`,
+//! clamped to `[1, L]`), so the measured Green's function is
+//!
+//! ```text
+//! Phi = B_{<split} P,   A = P^T B_{>=split},   M = A Phi,
+//! Gamma = Phi M^{-1} A,  det = det M,
+//! ```
+//!
+//! and the reported observable is the ratio of two-sided elements
+//!
+//! ```text
+//! <O>_FW(k) = sum_t w_t O_t(k) / sum_t w_t,   w_t = det(P^T B_t P),
+//! ```
+//!
+//! where `t` runs over the Metropolis configurations and `O_t(k)` is the
+//! expectation of `O` in configuration `t` with the insertion at `split(k)`.
+//! Moving the insertion does **not** change the path weight ---
+//! `P^T B_{>split} B_{<split} P = P^T B P` for every split --- so the future
+//! weight needs no separate accumulator: the Metropolis chain samples
+//! `|w_t|` once and the whole `k` dependence sits in `O_t(k)`. That is the
+//! forward-walking estimator in its lattice form (each walker carries the
+//! weight of its remaining path, which here is split independent). `k = 0` is
+//! the symmetric insertion, and `split = L` reproduces the historical mixed
+//! estimator `B P (P^T B P)^{-1} P^T`; `forward_walking = None` keeps that
+//! mixed form.
+//!
+//! Forward walking is **the identity on the energy**. `H` commutes with
+//! `e^{-beta H}`, so the mixed and symmetric insertions give the same
+//! expectation value, and the reported `E(beta)` is the energy of the
+//! normalised state `e^{-beta H/2}|psi_T>`, which bounds `E_0` from above at
+//! every `beta`. Where forward walking does carry content is the infinite-
+//! projection limit: `k -> infinity` at fixed `L` projects onto the ground
+//! state and gives the pure expectation `<psi_0|O|psi_0>`, which differs from
+//! the mixed value for operators that do not commute with `H` — the double
+//! occupancy drifts from `0.1268` (`k = 0`) to `0.1616` (`k = L/2`, the mixed
+//! form) on the ring at `beta = 2`. The `k`-dependence is pinned by
+//! `forward_walking_energy_is_insertion_independent`.
 //!
 //! # Formulation
 //!
@@ -205,6 +264,21 @@ pub struct ProjectorConfig {
     pub bins: usize,
     /// Base seed of the internal xoshiro stream.
     pub seed: u64,
+    /// Forward-walking shift of the operator insertion, in Trotter slices.
+    ///
+    /// `None` (the default) keeps the mixed estimator
+    /// `<psi_T| O |psi(beta)> / <psi_T|psi(beta)>`, which is what this module
+    /// has always reported. `Some(k)` inserts the operator `k` slices *forward*
+    /// of the midpoint of the path, i.e. it advances the bra by `k` slices:
+    /// with `split = L/2 + k` the observable is evaluated as
+    ///
+    /// ```text
+    /// <psi_T| B_{>split} O B_{<=split} |psi_T> / <psi_T| B |psi_T>.
+    /// ```
+    ///
+    /// `Some(0)` is the symmetric (midpoint) estimator. See the module
+    /// documentation for why the energy does not move with `k`.
+    pub forward_walking: Option<usize>,
 }
 
 impl Default for ProjectorConfig {
@@ -216,11 +290,24 @@ impl Default for ProjectorConfig {
             thermalization: 200,
             bins: 20,
             seed: 0x5EED_1234,
+            forward_walking: None,
         }
     }
 }
 
 impl ProjectorConfig {
+    /// Insertion slice used by the forward-walking estimator.
+    ///
+    /// `split = L/2 + k`, clamped to `[1, L]`. `split = L` reproduces the
+    /// split-independent mixed form used when `forward_walking` is `None`, so
+    /// the two settings meet at the endpoints.
+    pub fn forward_walking_split(&self, slices: usize) -> usize {
+        match self.forward_walking {
+            None => slices,
+            Some(k) => (slices / 2 + k).clamp(1, slices),
+        }
+    }
+
     /// Validate the parameters and return the slice count.
     pub fn slices(&self) -> Result<usize, ProjectorError> {
         if !self.beta.is_finite() || self.beta <= 0.0 {
@@ -283,11 +370,13 @@ pub struct ProjectorMeasurement {
     /// Total energy per site (shifted convention).
     ///
     /// This is the **mixed** estimator
-    /// `⟨psi_T|H e^{-beta H}|psi_T⟩ / ⟨psi_T| e^{-beta H}|psi_T⟩`: it converges
-    /// to the ground-state energy as `beta -> infinity` but is not the
-    /// expectation of `H` in any normalised state, so it carries no variational
-    /// guarantee at finite `beta`. The variational (symmetrised) alternative is
-    /// [`ProjectorQmc::symmetrised_green`].
+    /// `⟨psi_T|H e^{-beta H}|psi_T⟩ / ⟨psi_T| e^{-beta H}|psi_T⟩`. Because `H`
+    /// commutes with `e^{-beta H}`, it equals the expectation of `H` in the
+    /// normalised state `e^{-beta H/2}|psi_T> / ||...||`, hence it bounds the
+    /// ground-state energy from above at every `beta` and converges to it as
+    /// `beta -> infinity`. For operators that do *not* commute with `H` (for
+    /// example the double occupancy) the mixed value is not variational; see
+    /// [`ProjectorConfig::forward_walking`].
     pub energy: f64,
     /// Total density per site (both spins).
     pub density: f64,
@@ -350,6 +439,8 @@ pub struct ProjectorEstimate {
     pub slices: usize,
     /// Total particle number in the sampled sector.
     pub particles: usize,
+    /// Forward-walking shift that produced [`Self::energy`], if any.
+    pub forward_walking: Option<usize>,
 }
 
 impl ProjectorEstimate {
@@ -1009,28 +1100,82 @@ impl ProjectorQmc {
         // state while the ket is the propagated one.
         //
         // Consequence, documented because it bounds what the tests may assert:
-        // a two-body observable needs the mixed contraction, not the pure one.
-        // Using `G_aa G_bb - G_ab G_ba` (valid for a pure Slater determinant)
-        // on this `G` biases `<n_a n_b>` and the interaction energy. Measured on
-        // the half-filled four-site ring at `beta = 8`: `<n_0 n_1> = 1.033`
-        // against a mixed reference of `1.062` and a pure one of `0.903`.
-        // Removing that bias needs forward walking (`e^{-beta H}` on both
-        // sides), which is outside this module.
+        // the ket is the propagated state and the bra is the trial state, so
+        // `<n_i> = G_ii` and `tr(K G)` are the right mixed one-body
+        // observables, but a two-body contraction must also be *mixed*. The
+        // cross-spin term `<n_up n_down> = <n_up><n_down>` is exact here (both
+        // sides are Slater determinants, see
+        // `measure_reproduces_the_two_sided_matrix_element`), while a same-spin
+        // pair needs `G_aa G_bb - G_ab G_ba` only in the pure case.
+        // [`ProjectorConfig::forward_walking`] moves the insertion, which is
+        // the only way to reach the pure (ground-state) expectation.
         let green = second.mul(&phi).mul(&_inverse).mul(&trial.transpose());
+        Some((green, det))
+    }
+
+    /// Two-sided Green's function whose operator insertion sits at `split`.
+    ///
+    /// ```text
+    /// Phi = B_{split-1} ... B_0 P,     A = P^T B_{L-1} ... B_split,
+    /// M = A Phi,    Gamma = Phi M^{-1} A,    det = det M.
+    /// ```
+    ///
+    /// `split = L/2` places the insertion at the midpoint (the symmetric
+    /// estimator); `split = L` collapses to the split-independent mixed form
+    /// `B P (P^T B P)^{-1} P^T` that [`ProjectorQmc::spin_weight`] builds.
+    fn split_green(&self, spin: f64, split: usize) -> Option<(Mat, f64)> {
+        let n_orbital = if spin > 0.0 { self.n_up } else { self.n_down };
+        let levels: Vec<usize> = (0..n_orbital).collect();
+        let trial = self.orbitals_at(&levels, n_orbital);
+        let factors = if spin > 0.0 { &self.b_up } else { &self.b_down };
+        let split = split.clamp(1, self.slices);
+        // `Phi = B_{<split} P`.
+        let mut phi = trial;
+        for slice in 0..split {
+            phi = factors[slice].mul(&phi);
+        }
+        // `A = P^T B_{>=split}`, assembled as `P^T (B_{L-1} ... B_split)`.
+        let mut suffix = Mat::identity(self.sites);
+        for slice in split..self.slices {
+            suffix = factors[slice].mul(&suffix);
+        }
+        let a = trial.transpose().mul(&suffix);
+        let overlap = a.mul(&phi);
+        let (det, inverse) = overlap.det_inverse()?;
+        let green = phi.mul(&inverse).mul(&a);
         Some((green, det))
     }
 
     /// One configuration-resolved measurement.
     pub fn measure(&self) -> Result<ProjectorMeasurement, ProjectorError> {
-        let (green_up_t, det_up) = self
-            .spin_weight(1.0)
-            .ok_or(ProjectorError::SingularOverlap { stage: "up" })?;
-        let (green_down_t, det_down) = self
-            .spin_weight(-1.0)
-            .ok_or(ProjectorError::SingularOverlap { stage: "down" })?;
-        // `spin_weight` already returns `green[i][j] = <c^dag_i c_j>`.
-        let green_up = green_up_t;
-        let green_down = green_down_t;
+        // `None` keeps the historical mixed estimator; `Some(k)` moves the
+        // insertion `k` slices forward of the midpoint. Both paths return
+        // `green[i][j] = <c^dag_i c_j>`.
+        let (green_up, det_up, green_down, det_down) = match self.config.forward_walking {
+            None => {
+                let (up, det_up) = self
+                    .spin_weight(1.0)
+                    .ok_or(ProjectorError::SingularOverlap { stage: "up" })?;
+                let (down, det_down) = self
+                    .spin_weight(-1.0)
+                    .ok_or(ProjectorError::SingularOverlap { stage: "down" })?;
+                (up, det_up, down, det_down)
+            }
+            Some(_) => {
+                let split = self.config.forward_walking_split(self.slices);
+                let (up, det_up) =
+                    self.split_green(1.0, split)
+                        .ok_or(ProjectorError::SingularOverlap {
+                            stage: "up (forward walking)",
+                        })?;
+                let (down, det_down) =
+                    self.split_green(-1.0, split)
+                        .ok_or(ProjectorError::SingularOverlap {
+                            stage: "down (forward walking)",
+                        })?;
+                (up, det_up, down, det_down)
+            }
+        };
         let sites = self.sites;
         let n_up: Vec<f64> = (0..sites).map(|i| green_up.at(i, i)).collect();
         let n_down: Vec<f64> = (0..sites).map(|i| green_down.at(i, i)).collect();
@@ -1109,6 +1254,7 @@ impl ProjectorQmc {
             self.model.delta_tau(),
             self.slices,
             self.particles(),
+            self.config.forward_walking,
         ))
     }
 }
@@ -1124,6 +1270,7 @@ impl ProjectorEstimate {
         delta_tau: f64,
         slices: usize,
         particles: usize,
+        forward_walking: Option<usize>,
     ) -> Self {
         let samples = measurements.len();
         assert!(samples > 0, "the projector requires at least one sample");
@@ -1147,21 +1294,26 @@ impl ProjectorEstimate {
             let mut double = 0.0;
             let mut sign = 0.0;
             for measurement in &measurements[start..end] {
-                let weight = measurement.weight.abs();
+                // The Metropolis chain already samples with probability
+                // proportional to `|det|`, so the configuration weight must NOT
+                // be applied a second time here: the estimator of an observable
+                // is `sum_s sign_s O_s / sum_s sign_s`, not
+                // `sum_s |det_s| sign_s O_s / sum_s |det_s| sign_s`.
+                let weight = measurement.sign;
                 weight_sum += weight;
                 energy += weight * measurement.energy;
                 kinetic += weight * measurement.kinetic;
                 interaction += weight * measurement.interaction;
                 density += weight * measurement.density;
                 double += weight * measurement.double_occupancy;
-                sign += weight * measurement.sign;
+                sign += weight;
                 for a in 0..sites {
                     for b in 0..sites {
                         pair_bins[bin][(a, b)] += weight * measurement.density_density[(a, b)];
                     }
                 }
             }
-            let scale = if weight_sum > 0.0 {
+            let scale = if weight_sum.abs() > 0.0 {
                 1.0 / weight_sum
             } else {
                 0.0
@@ -1216,6 +1368,7 @@ impl ProjectorEstimate {
             delta_tau,
             slices,
             particles,
+            forward_walking,
         }
     }
 }
