@@ -789,28 +789,43 @@ let estimate = sampler.run().unwrap();
 ```
 
 Validated parts (half-filled four-site ring, `t = 1`, `U = 2`): average sign
-`+1.000000`, density `1.000000 +- 0.000000`, acceptance `0.792`, and an energy
-per site of `-0.715183 +- 0.009808` at `beta = 8` against the exact `-0.707107`
-(1.1 %). The dimer reproduces `Tr[P^T e^{-beta H} P]` by exact enumeration of
-its `2^4` field configurations.
+`+1.000000`, density `1.000000 +- 0.000000`, acceptance `0.792`. The energy tracks
+the exact mixed curve `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` at every projection
+time: `-0.613237 +- 0.003827` (`beta = 0.5`, `z = +0.53`), `-0.649268 +- 0.005334`
+(`1`, `z = -0.57`), `-0.679661 +- 0.005973` (`2`, `z = -0.54`), `-0.698129 +-
+0.006485` (`4`, `z = +0.36`), `-0.704879 +- 0.005568` (`8`, `z = +0.36`), with
+`|E - E_0| = 2.2e-3` at `beta = 8`. The double occupancy follows its exact mixed
+values (`0.176708 +- 0.001517` at `beta = 1`, `0.163671 +- 0.001427` at `2`,
+`0.151877 +- 0.002332` at `4`), and the dimer reproduces `Tr[P^T e^{-beta H} P]`
+by exact enumeration of its `2^4` field configurations.
 
-**Known bias at short projection times.** `measure()` forms the interaction
-energy from `<n_up> <n_down>` using the one-body *mixed* Green's function, which
-is the correct contraction only for a pure Slater determinant. Measured against
-the exact mixed curve `sum_n |c_n|^2 e^{-beta E_n} E_n / Z` (a convex
-combination of eigenvalues, so `>= E_0` at every `beta`), the bias is
-`-0.065` at `beta = 0.5`, `-0.061` at `beta = 2`, `-0.034` at `beta = 4` and
-`-0.008` at `beta = 8`: it shrinks monotonically, which identifies the missing
-two-body mixed contraction as the cause rather than a sampler defect. The
-sampled distribution is validated independently (dimer field enumeration to
-`2e-2`, four-site `<n_0 n_1> = 1.0609 +- 0.0079` against the exact mixed
-`1.0616`, `z = -0.08`, sign exactly `+1`). Removing the bias needs a
-forward-walking estimator; until then use `beta >= 8`. The ignored test
-`short_projection_energy_undershoots_the_ground_state` keeps the numbers
+**Short projection times: resolved.** An earlier revision reported a monotone
+short-`beta` gap (`-0.065` at `beta = 0.5` down to `-0.008` at `beta = 8`) and
+attributed it to the two-body contraction `<n_up n_down> ~ <n_up> <n_down>`
+being valid only for a pure Slater determinant. That diagnosis was wrong: the
+contraction is exact for the two-sided matrix element `measure()` builds (a
+brute-force many-body evaluation of `<L|H|R>/<L|R>` reproduces `<K>` and `<D>`
+to `1e-15`). The real defect was in `ProjectorEstimate::from_measurements`,
+which multiplied every measurement by `|det|` again although the Metropolis
+chain already samples proportional to `|det|`, giving an effective `|det|^2`
+measure. Dimer enumeration separates the two measures cleanly — `sum w E / sum w
+= -1.096594325` (correct), `sum w^2 E / sum w^2 = -1.143212618`, and the chain
+returned `-1.141508333`. Restoring the single weight closed the gap at every
+`beta` at once, with the sampler untouched.
+
+`forward_walking: Option<usize>` now selects the insertion point
+(`split = L / 2 + k`, clamped to `1..=L`); the sampler's trajectory is
+bit-identical to the previous revision (FNV fingerprint `0xbf104dc9b1dc9cf3`).
+It is the identity on the energy — `H` commutes with `e^{-beta H}` — and the
+`k = 0..20` table confirms it (all points within `1.6 sigma`), while the double
+occupancy drifts from `0.1245` at `k = 0` to `0.1629` at `k = L/2`, which is the
+only place forward walking carries information. The ignored test
+`short_projection_energy_tracks_the_exact_mixed_curve` keeps the pre-fix numbers
 reproducible.
 
-Limitations: fixed particle-number sector, free-electron trial determinant,
-no forward-walking estimator.
+Limitations: fixed particle-number sector and free-electron trial determinant;
+forward walking is implemented but carries no energy information at finite
+`beta`; the Trotter error of the dimer anchor is `4.1e-3`.
 
 ## Series resummation: Padé, Borel–Padé and Shanks (F5-W4)
 
