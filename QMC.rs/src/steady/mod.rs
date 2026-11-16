@@ -32,11 +32,15 @@
 use std::fmt;
 
 pub mod inchworm;
+pub mod inchworm_keldysh;
 pub mod keldysh;
 pub mod mc;
 pub mod trajectory;
 pub mod two_level;
 
+pub use inchworm_keldysh::{
+    ContourGrid, InchwormKeldysh, InchwormKeldyshConfig, InchwormKeldyshSolution,
+};
 pub use keldysh::{
     BathLevel, KeldyshConfig, KeldyshContour, KeldyshModel, KeldyshProbe, KeldyshSampler,
 };
