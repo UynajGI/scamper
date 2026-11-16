@@ -1,0 +1,1377 @@
+//! F3-W1 — validation of the coupled determinant-free FFT sampler.
+//!
+//! # What is checked
+//!
+//! The determinant-free route of Kong et al. (2025) samples the joint
+//! (auxiliary field, single-particle worldline) distribution and never forms a
+//! determinant. `src/fermion/fft.rs` ships the FFT kernel and the worldline
+//! machinery; this file is the *coupled* validation that was missing.
+//!
+//! Two independent references are built here so that the comparison separates
+//! sampler error from Trotter error:
+//!
+//! * [`ed_reference`]: exact diagonalization of the four-site half-filled
+//!   Hubbard ring in the `N_up = N_down = 2` sector (dimension 36), thermal
+//!   averages at finite `beta` of the exact Hamiltonian.
+//! * [`dqmc_reference`]: the committed DQMC sampler on the *same* `(beta,
+//!   slices)` grid, i.e. the same Trotterized model the FFT kernel discretizes.
+//!   Its density, double occupancy, energy and momentum occupation are the
+//!   apples-to-apples target for the determinant-free sampler.
+//!
+//! The momentum occupation is the observable that the determinant-free
+//! representation can actually produce: in the worldline expansion a
+//! momentum-diagonal operator is the number of worldlines through `(k, l)`, so
+//! `n_k` needs no determinant and no inverse.
+//!
+//! # Model conventions
+//!
+//! `H = -t sum_<ij> sum_sigma (c^dag_i c_j + h.c.) + U sum_i (n_up - 1/2)(n_down - 1/2)`
+//! with `t = 1`, `mu = 0` (half filling), four-site periodic ring. That is the
+//! shifted Hirsch convention of [`HubbardModel`], so the energy estimator is
+//! `Tr K - Tr(K G) + U sum_i (n_up n_down - (n_up + n_down)/2 + 1/4)`.
+
+use nalgebra::{DMatrix, SymmetricEigen};
+use qmc_rs::fermion::dqmc::DqmcSampler;
+use qmc_rs::fermion::fft::{
+    canonical_sector_weight, CoupledWeight, CoupledWorldlineSampler, FieldUpdate, FourierKernel,
+    MomentumGrid, WorldlineSampler, C64,
+};
+use qmc_rs::fermion::hubbard::HubbardModel;
+use qmc_rs::graph::CsrGraph;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+/// Lattice sites of the validation ring.
+const SITES: usize = 4;
+/// Spin-degenerate orbitals in the many-body basis (`spin * SITES + site`).
+const ORBITALS: usize = 2 * SITES;
+/// Particles per spin: half filling of the four-site ring.
+const PARTICLES: usize = 2;
+/// Bonds of the four-site periodic ring, each counted once.
+const BONDS: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
+
+// ---------------------------------------------------------------------------
+// Model and kernel helpers
+// ---------------------------------------------------------------------------
+
+fn ring_model(interaction: f64, beta: f64, slices: usize) -> HubbardModel {
+    HubbardModel::new(
+        CsrGraph::chain(SITES, true).expect("ring graph"),
+        1.0,
+        interaction,
+        0.0,
+        beta,
+        slices,
+    )
+    .expect("valid model")
+}
+
+fn ring_kernel(model: &HubbardModel) -> FourierKernel {
+    let grid = MomentumGrid::chain(SITES).expect("momentum grid");
+    FourierKernel::from_hubbard(model, grid).expect("kernel reproduces the model")
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+/// Mean and standard error from block averages of a correlated series.
+#[derive(Debug, Clone, Copy)]
+struct Estimate {
+    mean: f64,
+    error: f64,
+}
+
+impl Estimate {
+    /// `(mean - reference) / error`, with a vanishing error reported as `inf`.
+    fn z(&self, reference: f64) -> f64 {
+        if self.error <= 0.0 {
+            if (self.mean - reference).abs() < 1e-12 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            (self.mean - reference) / self.error
+        }
+    }
+}
+
+fn block_estimate(series: &[f64], blocks: usize) -> Estimate {
+    let blocks = blocks.clamp(2, series.len().max(2));
+    let per = (series.len() / blocks).max(1);
+    let mut means = Vec::new();
+    let mut start = 0;
+    while start + per <= series.len() {
+        let chunk = &series[start..start + per];
+        means.push(chunk.iter().sum::<f64>() / per as f64);
+        start += per;
+    }
+    let count = means.len() as f64;
+    let mean = means.iter().sum::<f64>() / count;
+    let variance = means.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (count - 1.0);
+    Estimate {
+        mean,
+        error: (variance / count).sqrt(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact diagonalization reference (dimension 36)
+// ---------------------------------------------------------------------------
+
+/// One exact thermal average of the four-site half-filled ring.
+#[derive(Debug, Clone)]
+struct EdReference {
+    beta: f64,
+    /// Lowest eigenvalues, ascending (diagnostics only).
+    spectrum: Vec<f64>,
+    /// `(sum w)^2 / sum w^2`, i.e. the number of thermally active levels.
+    effective_states: f64,
+    density: f64,
+    double_occupancy: f64,
+    energy: f64,
+    /// `sum_sigma <n_{k sigma}>` for the four momenta.
+    momentum_occupation: Vec<f64>,
+}
+
+/// Fermionic sign of `c^dag_to c_from` acting on `state`: `(-1)` to the number
+/// of occupied orbitals strictly between `from` and `to`.
+fn hop_sign(state: u64, from: usize, to: usize) -> Option<(u64, f64)> {
+    if state & (1 << from) == 0 || state & (1 << to) != 0 {
+        return None;
+    }
+    let lo = from.min(to);
+    let hi = from.max(to);
+    let between = state & (((1u64 << hi) - 1) & !((1u64 << (lo + 1)) - 1));
+    let parity = if between.count_ones() % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Some(((state ^ (1 << from)) | (1 << to), parity))
+}
+
+/// Half-filled `N_up = N_down = 2` many-body basis of the four-site ring.
+fn half_filled_basis() -> Vec<u64> {
+    let mut states = Vec::new();
+    for up in 0u64..16 {
+        if up.count_ones() as usize != PARTICLES {
+            continue;
+        }
+        for down in 0u64..16 {
+            if down.count_ones() as usize != PARTICLES {
+                continue;
+            }
+            states.push(up | (down << SITES));
+        }
+    }
+    states
+}
+
+fn ed_reference(interaction: f64, beta: f64) -> EdReference {
+    let states = half_filled_basis();
+    let dimension = states.len();
+    assert_eq!(dimension, 36, "the half-filled sector has dimension 36");
+    let mut index = [usize::MAX; 1 << ORBITALS];
+    for (position, state) in states.iter().enumerate() {
+        index[*state as usize] = position;
+    }
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for (column, state) in states.iter().enumerate() {
+        let mut diagonal = 0.0;
+        for site in 0..SITES {
+            let up = ((state >> site) & 1) as f64;
+            let down = ((state >> (SITES + site)) & 1) as f64;
+            diagonal += interaction * (up - 0.5) * (down - 0.5);
+        }
+        hamiltonian[(column, column)] += diagonal;
+        for bond in BONDS {
+            for spin in 0..2 {
+                for (from, to) in [
+                    (spin * SITES + bond.1, spin * SITES + bond.0),
+                    (spin * SITES + bond.0, spin * SITES + bond.1),
+                ] {
+                    if let Some((moved, parity)) = hop_sign(*state, from, to) {
+                        let row = index[moved as usize];
+                        hamiltonian[(row, column)] += -parity;
+                    }
+                }
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let eigenvalues = &eigen.eigenvalues;
+    let ground = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+    // The Boltzmann weights must stay in the eigenvector column order: sorting
+    // them without sorting the vectors silently attaches the wrong weights.
+    let weights: Vec<f64> = eigenvalues
+        .iter()
+        .map(|energy| (-beta * (energy - ground)).exp())
+        .collect();
+    let partition: f64 = weights.iter().sum();
+    let mut spectrum: Vec<f64> = eigenvalues.iter().copied().collect();
+    spectrum.sort_by(f64::total_cmp);
+    let spectrum = spectrum[..spectrum.len().min(8)].to_vec();
+    let effective_states = partition * partition / weights.iter().map(|w| w * w).sum::<f64>();
+    let energy = eigenvalues
+        .iter()
+        .zip(&weights)
+        .map(|(value, weight)| value * weight)
+        .sum::<f64>()
+        / partition;
+    // Thermal density matrix in the Fock basis: N = V diag(w) V^T.
+    let vectors = &eigen.eigenvectors;
+    let mut density_matrix = vec![0.0; dimension * dimension];
+    for (level, weight) in weights.iter().enumerate() {
+        if *weight == 0.0 {
+            continue;
+        }
+        for row in 0..dimension {
+            let row_value = vectors[(row, level)] * weight;
+            for column in 0..dimension {
+                density_matrix[row * dimension + column] += row_value * vectors[(column, level)];
+            }
+        }
+    }
+    let normalisation = density_matrix
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| position % (dimension + 1) == 0)
+        .map(|(_, value)| *value)
+        .sum::<f64>();
+    let (density, double_occupancy, momentum_occupation) = fock_observables(
+        &states,
+        |state| index[state as usize],
+        &density_matrix,
+        dimension,
+        normalisation,
+    );
+    EdReference {
+        beta,
+        spectrum,
+        effective_states,
+        density,
+        double_occupancy,
+        energy: energy / SITES as f64,
+        momentum_occupation,
+    }
+}
+
+/// Spin-summed density, double occupancy and momentum occupation from the
+/// equal-time single-particle density matrix. `lookup` maps a basis state onto
+/// its row/column in `density_matrix`.
+fn fock_observables(
+    states: &[u64],
+    lookup: impl Fn(u64) -> usize,
+    density_matrix: &[f64],
+    dimension: usize,
+    normalisation: f64,
+) -> (f64, f64, Vec<f64>) {
+    let mut density = 0.0;
+    let mut double_occupancy = 0.0;
+    for (position, state) in states.iter().enumerate() {
+        let weight = density_matrix[position * dimension + position] / normalisation;
+        let mut occupation = 0.0;
+        let mut pairs = 0.0;
+        for site in 0..SITES {
+            let n_up = ((state >> site) & 1) as f64;
+            let n_down = ((state >> (SITES + site)) & 1) as f64;
+            occupation += n_up + n_down;
+            pairs += n_up * n_down;
+        }
+        density += weight * occupation;
+        double_occupancy += weight * pairs;
+    }
+    density /= SITES as f64;
+    double_occupancy /= SITES as f64;
+    let mut momentum_occupation = vec![0.0; SITES];
+    for spin in 0..2 {
+        let mut green = [[0.0_f64; SITES]; SITES];
+        for row in 0..SITES {
+            for column in 0..SITES {
+                let from = spin * SITES + column;
+                let to = spin * SITES + row;
+                let mut value = 0.0;
+                for (position, state) in states.iter().enumerate() {
+                    if from == to {
+                        if *state & (1 << from) != 0 {
+                            value += density_matrix[position * dimension + position];
+                        }
+                        continue;
+                    }
+                    if let Some((moved, parity)) = hop_sign(*state, from, to) {
+                        let other = lookup(moved);
+                        value += density_matrix[position * dimension + other] * parity;
+                    }
+                }
+                green[row][column] = value / normalisation;
+            }
+        }
+        for momentum in 0..SITES {
+            let wave = std::f64::consts::TAU * momentum as f64 / SITES as f64;
+            let mut sum = 0.0;
+            for row in 0..SITES {
+                for column in 0..SITES {
+                    sum += (wave * (row as f64 - column as f64)).cos() * green[row][column];
+                }
+            }
+            momentum_occupation[momentum] += sum / SITES as f64;
+        }
+    }
+    (density, double_occupancy, momentum_occupation)
+}
+
+/// Exact thermal averages of the *same* shifted Hubbard Hamiltonian in the
+/// grand-canonical Fock space (all `2^8` states), i.e. without the fixed
+/// `N_up = N_down = 2` constraint.
+///
+/// The committed DQMC samples this ensemble: its field sum runs over a
+/// determinant weight with no particle-number projection. That matters here
+/// because the four-site ring at `mu = 0` has orbitals exactly at the Fermi
+/// level, so the canonical and grand-canonical answers differ by percent-level
+/// amounts even in the exact model.
+fn ed_grand_canonical_reference(interaction: f64, beta: f64) -> EdReference {
+    let dimension = 1usize << ORBITALS;
+    let states: Vec<u64> = (0..dimension as u64).collect();
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for state in 0..dimension as u64 {
+        let mut diagonal = 0.0;
+        for site in 0..SITES {
+            let up = ((state >> site) & 1) as f64;
+            let down = ((state >> (SITES + site)) & 1) as f64;
+            diagonal += interaction * (up - 0.5) * (down - 0.5);
+        }
+        hamiltonian[(state as usize, state as usize)] += diagonal;
+        for bond in BONDS {
+            for spin in 0..2 {
+                for (from, to) in [
+                    (spin * SITES + bond.1, spin * SITES + bond.0),
+                    (spin * SITES + bond.0, spin * SITES + bond.1),
+                ] {
+                    if let Some((moved, parity)) = hop_sign(state, from, to) {
+                        hamiltonian[(moved as usize, state as usize)] += -parity;
+                    }
+                }
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let eigenvalues = &eigen.eigenvalues;
+    let ground = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+    let weights: Vec<f64> = eigenvalues
+        .iter()
+        .map(|energy| (-beta * (energy - ground)).exp())
+        .collect();
+    let partition: f64 = weights.iter().sum();
+    let mut spectrum: Vec<f64> = eigenvalues.iter().copied().collect();
+    spectrum.sort_by(f64::total_cmp);
+    let spectrum = spectrum[..spectrum.len().min(8)].to_vec();
+    let effective_states = partition * partition / weights.iter().map(|w| w * w).sum::<f64>();
+    let energy = eigenvalues
+        .iter()
+        .zip(&weights)
+        .map(|(value, weight)| value * weight)
+        .sum::<f64>()
+        / partition;
+    let vectors = &eigen.eigenvectors;
+    let mut density_matrix = vec![0.0; dimension * dimension];
+    for (level, weight) in weights.iter().enumerate() {
+        if *weight == 0.0 {
+            continue;
+        }
+        for row in 0..dimension {
+            let row_value = vectors[(row, level)] * weight;
+            for column in 0..dimension {
+                density_matrix[row * dimension + column] += row_value * vectors[(column, level)];
+            }
+        }
+    }
+    let normalisation = (0..dimension)
+        .map(|state| density_matrix[state * dimension + state])
+        .sum::<f64>();
+    let (density, double_occupancy, momentum_occupation) =
+        fock_observables(&states, |state| state as usize, &density_matrix, dimension, normalisation);
+    EdReference {
+        beta,
+        spectrum,
+        effective_states,
+        density,
+        double_occupancy,
+        energy: energy / SITES as f64,
+        momentum_occupation,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DQMC reference on the same Trotter grid
+// ---------------------------------------------------------------------------
+
+/// DQMC thermal averages, including the momentum occupation reconstructed from
+/// the equal-time Green's function.
+#[derive(Debug, Clone)]
+struct DqmcReference {
+    density: Estimate,
+    double_occupancy: Estimate,
+    energy: Estimate,
+    momentum_occupation: Vec<Estimate>,
+    acceptance: f64,
+    sign: f64,
+}
+
+fn dqmc_reference(
+    interaction: f64,
+    beta: f64,
+    slices: usize,
+    sweeps: usize,
+    seed: u64,
+) -> DqmcReference {
+    let model = ring_model(interaction, beta, slices);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = DqmcSampler::new(model.clone(), &mut rng).expect("dqmc sampler");
+    for _ in 0..200 {
+        sampler.sweep(&mut rng);
+    }
+    let mut density = Vec::new();
+    let mut pairs = Vec::new();
+    let mut energy = Vec::new();
+    let mut occupations = vec![Vec::new(); SITES];
+    let mut signs = Vec::new();
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+        let measured = sampler.measure();
+        density.push(measured.density);
+        pairs.push(measured.double_occupancy);
+        energy.push(measured.energy);
+        signs.push(measured.sign);
+        let mut green = vec![0.0; SITES * SITES];
+        for spin in [1.0_f64, -1.0] {
+            for row in 0..SITES {
+                for column in 0..SITES {
+                    green[row * SITES + column] += sampler.green_element(spin, row, column);
+                }
+            }
+        }
+        for momentum in 0..SITES {
+            let wave = std::f64::consts::TAU * momentum as f64 / SITES as f64;
+            let mut sum = 0.0;
+            for row in 0..SITES {
+                for column in 0..SITES {
+                    sum += (wave * (row as f64 - column as f64)).cos()
+                        * green[row * SITES + column];
+                }
+            }
+            occupations[momentum].push(sum / SITES as f64);
+        }
+    }
+    let blocks = 20;
+    DqmcReference {
+        density: block_estimate(&density, blocks),
+        double_occupancy: block_estimate(&pairs, blocks),
+        energy: block_estimate(&energy, blocks),
+        momentum_occupation: occupations
+            .iter()
+            .map(|series| block_estimate(series, blocks))
+            .collect(),
+        acceptance: sampler.acceptance(),
+        sign: signs.iter().sum::<f64>() / signs.len() as f64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status quo: the shipped coupled sampler
+// ---------------------------------------------------------------------------
+
+/// What the shipped [`WorldlineSampler`] actually produces.
+#[derive(Debug, Clone)]
+struct StatusQuo {
+    momentum_occupation: Vec<Estimate>,
+    phase: C64,
+    phase_error: f64,
+    field_acceptance: f64,
+    log_weight: f64,
+}
+
+fn status_quo(
+    interaction: f64,
+    beta: f64,
+    slices: usize,
+    thermalisation: usize,
+    sweeps: usize,
+    seed: u64,
+) -> StatusQuo {
+    let model = ring_model(interaction, beta, slices);
+    let kernel = ring_kernel(&model);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler =
+        WorldlineSampler::new(kernel, PARTICLES, FieldUpdate::Metropolis, &mut rng).expect("sampler");
+    for _ in 0..thermalisation {
+        sampler.sweep(&mut rng);
+    }
+    let mut occupations = vec![Vec::new(); SITES];
+    let mut phases_re = Vec::new();
+    let mut phases_im = Vec::new();
+    let mut accepted = 0u64;
+    let mut proposed = 0u64;
+    let mut log_weight = 0.0;
+    for _ in 0..sweeps {
+        let report = sampler.sweep(&mut rng);
+        accepted += report.field_accepted;
+        proposed += report.field_proposed;
+        log_weight += report.log_weight;
+        let phase = sampler.configuration_phase();
+        phases_re.push(phase.re);
+        phases_im.push(phase.im);
+        for momentum in 0..SITES {
+            let mut value = 0.0;
+            for spin in 0..2 {
+                value += sampler.momentum_histogram(spin)[momentum];
+            }
+            occupations[momentum].push(value);
+        }
+    }
+    let blocks = 20;
+    StatusQuo {
+        momentum_occupation: occupations
+            .iter()
+            .map(|series| block_estimate(series, blocks))
+            .collect(),
+        phase: sampler.average_phase(),
+        phase_error: block_estimate(&phases_re, blocks).error,
+        field_acceptance: accepted as f64 / proposed.max(1) as f64,
+        log_weight: log_weight / sweeps as f64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// The exact and DQMC references must agree up to the Trotter bias, otherwise
+/// the comparison table is meaningless.
+#[test]
+fn references_agree_up_to_the_trotter_bias() {
+    let (beta, slices) = (2.0, 8);
+    for interaction in [0.5, 1.0, 2.0] {
+        let exact = ed_reference(interaction, beta);
+        let dqmc = dqmc_reference(interaction, beta, slices, 400, 0x1234);
+        println!(
+            "U = {interaction}: ED density {:.5} D {:.5} E {:.5} (levels {} active, \
+             lowest {:?}) | DQMC {:.5} +- {:.5} D {:.5} +- {:.5} E {:.5} +- {:.5} | sign {:.4}",
+            exact.density,
+            exact.double_occupancy,
+            exact.energy,
+            exact.effective_states,
+            exact.spectrum,
+            dqmc.density.mean,
+            dqmc.density.error,
+            dqmc.double_occupancy.mean,
+            dqmc.double_occupancy.error,
+            dqmc.energy.mean,
+            dqmc.energy.error,
+            dqmc.sign,
+        );
+        println!("  ED n_k {:?}", exact.momentum_occupation);
+        println!(
+            "  DQMC n_k {:?}",
+            dqmc.momentum_occupation
+                .iter()
+                .map(|estimate| (estimate.mean, estimate.error))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            (exact.density - 1.0).abs() < 1e-9,
+            "half filling must give density 1"
+        );
+        // Trotter bias at dt = 0.25 is at the per-mille level.
+        assert!(
+            (exact.density - dqmc.density.mean).abs() < 5.0 * dqmc.density.error.max(1e-4),
+            "ED and DQMC density must agree"
+        );
+        assert!((dqmc.sign - 1.0).abs() < 1e-9, "half filling is sign free");
+    }
+}
+
+/// Status quo of the shipped coupled sampler: the numbers the ledger must
+/// replace must be reproducible before anything is changed.
+#[test]
+fn shipped_coupled_sampler_status_quo() {
+    for interaction in [0.5, 1.0, 2.0] {
+        for (beta, slices) in [(2.0, 8)] {
+            let exact = ed_reference(interaction, beta);
+            let status = status_quo(interaction, beta, slices, 200, 4000, 0x51DE);
+            println!(
+                "U = {interaction}, beta = {beta}, L = {slices}: phase {:?} +- {:.4}, \
+                 field acceptance {:.3}, log|w| {:.3}",
+                status.phase, status.phase_error, status.field_acceptance, status.log_weight
+            );
+            for momentum in 0..SITES {
+                let estimate = status.momentum_occupation[momentum];
+                println!(
+                    "  n_{momentum}: sampler {:.4} +- {:.4}, ED {:.4}, z = {:.1}",
+                    estimate.mean,
+                    estimate.error,
+                    exact.momentum_occupation[momentum],
+                    estimate.z(exact.momentum_occupation[momentum])
+                );
+            }
+        }
+    }
+}
+
+/// The determinant-free worldline sampler is *canonical* (it fixes the particle
+/// number per spin), while the committed DQMC sums over a bare determinant
+/// weight and is therefore *grand canonical*. On the four-site ring at
+/// `mu = 0` two orbitals sit exactly on the Fermi level, so the two ensembles
+/// differ by percent-level amounts even in the exact model. This test pins the
+/// distinction down, because comparing the canonical sampler with the
+/// grand-canonical DQMC would otherwise look like a twenty-percent bug.
+#[test]
+fn dqmc_samples_the_grand_canonical_ensemble() {
+    let (beta, slices) = (2.0, 8);
+    for interaction in [0.5, 1.0, 2.0] {
+        let canonical = ed_reference(interaction, beta);
+        let grand = ed_grand_canonical_reference(interaction, beta);
+        let dqmc = dqmc_reference(interaction, beta, slices, 400, 0x1234);
+        println!(
+            "U = {interaction}: exact canonical D {:.5} E {:.5} | exact grand canonical \
+             D {:.5} E {:.5} | DQMC D {:.5}+-{:.5} E {:.5}+-{:.5}",
+            canonical.double_occupancy,
+            canonical.energy,
+            grand.double_occupancy,
+            grand.energy,
+            dqmc.double_occupancy.mean,
+            dqmc.double_occupancy.error,
+            dqmc.energy.mean,
+            dqmc.energy.error
+        );
+        println!(
+            "  exact canonical n_k {:?}\n  exact grand     n_k {:?}\n  DQMC            n_k {:?}",
+            canonical.momentum_occupation,
+            grand.momentum_occupation,
+            dqmc.momentum_occupation
+                .iter()
+                .map(|estimate| estimate.mean)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            grand.density - 1.0 < 1e-9 && 1.0 - grand.density < 1e-9,
+            "particle-hole symmetry puts the grand-canonical density at half filling"
+        );
+        let dqmc_gap_to_grand = (dqmc.energy.mean - grand.energy).abs();
+        let dqmc_gap_to_canonical = (dqmc.energy.mean - canonical.energy).abs();
+        assert!(
+            dqmc_gap_to_grand < dqmc_gap_to_canonical,
+            "DQMC must sit closer to the grand-canonical than to the canonical answer: \
+             {dqmc_gap_to_grand:.5} vs {dqmc_gap_to_canonical:.5}"
+        );
+        // Residual offset is the Trotter bias of the dt = 0.25 grid: the L scan
+        // moves the energy by less than 0.006 per site.
+        assert!(
+            dqmc_gap_to_grand < 0.02,
+            "Trotter bias must stay small: {dqmc_gap_to_grand:.5}"
+        );
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Permutation-resolved coupled sampler
+// ---------------------------------------------------------------------------
+
+/// One run of the permutation-resolved sampler with everything the validation
+/// needs: reweighted observables, the same observables without reweighting, and
+/// the phase efficiency that bounds how much of the sample is usable.
+struct CoupledRun {
+    /// `sum_sigma <n_{k sigma}>`, reweighted by `parity * phase`.
+    momentum_occupation: Vec<Estimate>,
+    /// The same without reweighting: what the modulus chain actually samples.
+    modulus_momentum_occupation: Vec<f64>,
+    /// `(1/V) sum_k eps_k n_k` with `eps_k = -2 t cos k`.
+    kinetic: Estimate,
+    /// Mean `parity * phase` per configuration.
+    phase: C64,
+    /// `|<s>|`, the fraction of configurations that survive cancellation.
+    phase_efficiency: f64,
+    /// `1 / |<s>|^2`, the variance amplification of every reweighted mean.
+    amplification: f64,
+    mean_parity: f64,
+    log_modulus: f64,
+    field_acceptance: f64,
+    permutation_acceptance: f64,
+}
+
+/// Ratio-of-sums estimate with a delete-one-block jackknife error.
+///
+/// The estimator is `Re(sum_b obs_b / sum_b den_b)` with `obs_b` the complex
+/// numerator of block `b` and `den_b` its signed sum. Jackkniving over blocks
+/// keeps the ratio exact and absorbs autocorrelation, which matters here because
+/// the reweighting can shrink the effective sample by orders of magnitude.
+fn reweighted_blocks(
+    numerator: &[Vec<C64>],
+    denominator: &[C64],
+    coefficients: &[f64],
+) -> Estimate {
+    let blocks = denominator.len();
+    let total_numerator: C64 = (0..blocks)
+        .map(|block| {
+            numerator[block]
+                .iter()
+                .zip(coefficients)
+                .map(|(value, coefficient)| value.scale(*coefficient))
+                .fold(C64::default(), |accumulator, value| accumulator + value)
+        })
+        .fold(C64::default(), |accumulator, value| accumulator + value);
+    let total_denominator: C64 = denominator
+        .iter()
+        .fold(C64::default(), |accumulator, value| accumulator + *value);
+    let mean = (total_numerator / total_denominator).re;
+    let mut jackknife = Vec::with_capacity(blocks);
+    for block in 0..blocks {
+        let numerator = total_numerator
+            - numerator[block]
+                .iter()
+                .zip(coefficients)
+                .map(|(value, coefficient)| value.scale(*coefficient))
+                .fold(C64::default(), |accumulator, value| accumulator + value);
+        let denominator = total_denominator - denominator[block];
+        let value = denominator.re.abs().max(1e-12);
+        jackknife.push((numerator.scale(1.0 / value)).re);
+    }
+    let count = blocks as f64;
+    let centre = jackknife.iter().sum::<f64>() / count;
+    let variance = jackknife
+        .iter()
+        .map(|value| (value - centre).powi(2))
+        .sum::<f64>()
+        * (count - 1.0)
+        / count;
+    Estimate {
+        mean,
+        error: variance.max(0.0).sqrt(),
+    }
+}
+
+fn coupled_run(
+    interaction: f64,
+    beta: f64,
+    slices: usize,
+    thermalisation: usize,
+    sweeps: usize,
+    seed: u64,
+    blocks: usize,
+) -> CoupledRun {
+    let model = ring_model(interaction, beta, slices);
+    let kernel = ring_kernel(&model);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler =
+        CoupledWorldlineSampler::new(kernel, PARTICLES, FieldUpdate::Metropolis, &mut rng)
+            .expect("sampler");
+    for _ in 0..thermalisation {
+        sampler.sweep(&mut rng);
+    }
+    let mut numerator = vec![vec![C64::default(); SITES]; blocks];
+    let mut denominator = vec![C64::default(); blocks];
+    let mut modulus = vec![0.0f64; SITES];
+    let mut signed_sum = C64::default();
+    let mut parity_sum = 0.0;
+    let mut log_modulus = 0.0;
+    let mut accepted_fields = 0u64;
+    let mut proposed_fields = 0u64;
+    let mut accepted_permutations = 0u64;
+    let mut proposed_permutations = 0u64;
+    for sweep in 0..sweeps {
+        let block = sweep * blocks / sweeps;
+        let report = sampler.sweep(&mut rng);
+        let weight = sampler.configuration_weight();
+        let signed = weight.signed_phase();
+        let up = sampler.momentum_histogram(0);
+        let down = sampler.momentum_histogram(1);
+        for k in 0..SITES {
+            let occupation = up[k] + down[k];
+            numerator[block][k] += signed.scale(occupation);
+            modulus[k] += occupation;
+        }
+        denominator[block] += signed;
+        signed_sum += signed;
+        parity_sum += weight.parity;
+        log_modulus += weight.log_modulus;
+        accepted_fields += report.field_accepted;
+        proposed_fields += report.field_proposed;
+        accepted_permutations += report.permutation_accepted;
+        proposed_permutations += report.permutation_proposed;
+    }
+    let count = sweeps as f64;
+    let momentum_occupation: Vec<Estimate> = (0..SITES)
+        .map(|site| {
+            let mut coefficients = vec![0.0; SITES];
+            coefficients[site] = 1.0;
+            reweighted_blocks(&numerator, &denominator, &coefficients)
+        })
+        .collect();
+    // eps_k = -2 t cos(2 pi k / SITES) at t = 1.
+    let eps: Vec<f64> = (0..SITES)
+        .map(|k| -2.0 * (std::f64::consts::TAU * k as f64 / SITES as f64).cos())
+        .collect();
+    let coefficients: Vec<f64> = eps.iter().map(|value| value / SITES as f64).collect();
+    let kinetic = reweighted_blocks(&numerator, &denominator, &coefficients);
+    let phase = signed_sum.scale(1.0 / count);
+    CoupledRun {
+        momentum_occupation,
+        modulus_momentum_occupation: modulus.iter().map(|value| value / count).collect(),
+        kinetic,
+        phase,
+        phase_efficiency: phase.abs(),
+        amplification: 1.0 / phase.norm_sqr().max(1e-300),
+        mean_parity: parity_sum / count,
+        log_modulus: log_modulus / count,
+        field_acceptance: accepted_fields as f64 / proposed_fields.max(1) as f64,
+        permutation_acceptance: accepted_permutations as f64
+            / proposed_permutations.max(1) as f64,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Exact tests of the weight itself
+// ---------------------------------------------------------------------------
+
+/// Dense propagator `T_{L-1} ... T_0` built from [`FourierKernel::matrix`] with
+/// an explicit complex matrix product, so the enumeration below does not reuse
+/// the module's own message machinery.
+fn dense_propagator(kernel: &FourierKernel, spin: usize) -> Vec<C64> {
+    let sites = kernel.site_count();
+    let mut product = vec![C64::default(); sites * sites];
+    for site in 0..sites {
+        product[site * sites + site] = C64::real(1.0);
+    }
+    for slice in 0..kernel.slices() {
+        let matrix = kernel.matrix(slice, spin);
+        let mut next = vec![C64::default(); sites * sites];
+        for row in 0..sites {
+            for column in 0..sites {
+                let mut sum = C64::default();
+                for middle in 0..sites {
+                    sum += matrix[row * sites + middle] * product[middle * sites + column];
+                }
+                next[row * sites + column] = sum;
+            }
+        }
+        product = next;
+    }
+    product
+}
+
+fn dense_trace(matrix: &[C64], sites: usize) -> C64 {
+    (0..sites)
+        .map(|site| matrix[site * sites + site])
+        .fold(C64::default(), |accumulator, value| accumulator + value)
+}
+
+/// `tr(A^2)` of a row-major square matrix.
+fn dense_trace_square(matrix: &[C64], sites: usize) -> C64 {
+    let mut sum = C64::default();
+    for row in 0..sites {
+        for column in 0..sites {
+            sum += matrix[row * sites + column] * matrix[column * sites + row];
+        }
+    }
+    sum
+}
+
+/// Every worldline configuration of `particles` particles with `slices` slices,
+/// listed as `(momenta[particle][slice], closure)` pairs.
+fn enumerate_configurations(sites: usize, slices: usize, particles: usize) -> Vec<Vec<Vec<usize>>> {
+    let paths = sites.pow(slices as u32);
+    let mut configurations = Vec::new();
+    for code in 0..paths.pow(particles as u32) {
+        let mut momenta = vec![vec![0usize; slices]; particles];
+        let mut rest = code;
+        for particle in 0..particles {
+            let path = rest % paths;
+            rest /= paths;
+            let mut digits = path;
+            for slice in 0..slices {
+                momenta[particle][slice] = digits % sites;
+                digits /= sites;
+            }
+        }
+        configurations.push(momenta);
+    }
+    configurations
+}
+
+/// Exact enumeration of the sampler's state space against the canonical weight.
+///
+/// This is the decisive test of the *weight*: it sums `|w| phase parity` over
+/// every worldline configuration and every closure permutation for a frozen
+/// field configuration and compares the result with `N!^2 e_N(T_up) e_N(T_down)`
+/// computed from the dense propagators. No Monte Carlo enters, so the tolerance
+/// can be tight.
+#[test]
+fn coupled_weight_enumeration_is_exactly_canonical() {
+    for interaction in [0.5, 2.0] {
+        let (beta, slices) = (1.0, 2);
+        let model = ring_model(interaction, beta, slices);
+        let fields: Vec<i8> = (0..slices * SITES)
+            .map(|index| if index % 3 == 0 { -1 } else { 1 })
+            .collect();
+        let mut kernel = ring_kernel(&model);
+        kernel.set_fields(&fields).expect("fields");
+        let propagators: Vec<Vec<C64>> = (0..2).map(|spin| dense_propagator(&kernel, spin)).collect();
+        // e_2(T) = ((tr T)^2 - tr T^2) / 2, the canonical two-particle weight.
+        let mut expected = C64::real(1.0);
+        for propagator in &propagators {
+            let trace = dense_trace(propagator, SITES);
+            let square = dense_trace_square(propagator, SITES);
+            let canonical = (trace * trace - square).scale(0.5);
+            // Cross-check against the module's own cycle expansion.
+            let sector = canonical_sector_weight(propagator, SITES, PARTICLES).expect("sector");
+            let difference = (sector.signed - canonical).abs();
+            assert!(
+                difference <= 1e-10 * canonical.abs().max(1.0),
+                "cycle expansion {difference:.3e} disagrees with the minors"
+            );
+            expected = expected * canonical;
+        }
+        // N! configurations per spin share the same unlabelled state.
+        let factorial = [1.0, 1.0, 2.0, 6.0][PARTICLES];
+        // The unlabelled canonical weight carries 1/N! per spin, so the labelled
+        // enumeration needs N!^2 in front of e_2(T_up) e_2(T_down).
+        expected = expected.scale(factorial * factorial);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xE11E);
+        let mut sampler = CoupledWorldlineSampler::new(
+            ring_kernel(&model),
+            PARTICLES,
+            FieldUpdate::Fixed,
+            &mut rng,
+        )
+        .expect("sampler");
+        let configurations = enumerate_configurations(SITES, slices, PARTICLES);
+        let permutations: [Vec<usize>; 2] = [vec![0, 1], vec![1, 0]];
+        let mut total = C64::default();
+        let mut identity_only = C64::default();
+        for up in &configurations {
+            for down in &configurations {
+                for closure_up in &permutations {
+                    for closure_down in &permutations {
+                        let image = [
+                            closure_up[0],
+                            closure_up[1],
+                            closure_down[0],
+                            closure_down[1],
+                        ];
+                        let momenta: Vec<Vec<usize>> =
+                            up.iter().chain(down.iter()).cloned().collect();
+                        sampler
+                            .set_configuration(&fields, &momenta, &image)
+                            .expect("configuration");
+                        let weight: CoupledWeight = sampler.configuration_weight();
+                        let value = weight.signed_phase().scale(weight.log_modulus.exp());
+                        total += value;
+                        if closure_up == &permutations[0] && closure_down == &permutations[0] {
+                            identity_only += value;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "U = {interaction}: enumerated weight {:?} vs canonical {:?} (relative {:.2e})",
+            total,
+            expected,
+            (total - expected).abs() / expected.abs()
+        );
+        assert!(
+            (total - expected).abs() <= 1e-9 * expected.abs(),
+            "enumeration must reproduce the canonical weight: {:?} vs {:?}",
+            total,
+            expected
+        );
+        // The shipped sampler keeps the identity closure only. Its target is
+        // therefore (tr T_up)^2 (tr T_down)^2, not the antisymmetrised weight.
+        let mut identity_expected = C64::real(1.0);
+        for propagator in &propagators {
+            let trace = dense_trace(propagator, SITES);
+            identity_expected = identity_expected * trace * trace;
+        }
+        // The identity sector sums over labelled particles already: no N! enters.
+        println!(
+            "  identity closure {:?} vs (tr T)^2 target {:?}: {}x the canonical weight",
+            identity_only,
+            identity_expected,
+            (identity_only.abs() / expected.abs()).round()
+        );
+        assert!(
+            (identity_only - identity_expected).abs() <= 1e-9 * identity_expected.abs(),
+            "identity-only closure must reproduce (tr T)^N"
+        );
+        assert!(
+            identity_only.abs() > 1.2 * expected.abs(),
+            "the missing transposition sector must be a large effect"
+        );
+    }
+}
+
+/// At `U = 0` the phase is exactly one and the whole reweighting efficiency is
+/// the fermionic sector cancellation, which is known in closed form from the
+/// free propagator. That makes `average_phase` checkable without any statistics.
+#[test]
+fn free_kernel_phase_matches_the_free_propagator() {
+    for (beta, slices) in [(0.25, 8), (0.5, 8), (2.0, 8)] {
+        let model = ring_model(0.0, beta, slices);
+        let mut kernel = ring_kernel(&model);
+        let fields = vec![1i8; slices * SITES];
+        kernel.set_fields(&fields).expect("fields");
+        let propagator = dense_propagator(&kernel, 0);
+        let mut signed = C64::real(1.0);
+        let mut absolute = 1.0;
+        for _ in 0..2 {
+            let mut trace = 0.0;
+            let mut square = 0.0;
+            for momentum in 0..SITES {
+                let value = propagator[momentum * SITES + momentum].abs();
+                trace += value;
+                square += value * value;
+            }
+            signed = signed * C64::real(trace * trace - square);
+            absolute *= trace * trace + square;
+        }
+        let analytic = signed.abs() / absolute;
+        let run = coupled_run(0.0, beta, slices, 200, 20000, 0x00C0_FFEE, 20);
+        println!(
+            "beta = {beta}: analytic |<s>| = {analytic:.5}, sampler {:.5} (parity {:.5})",
+            run.phase_efficiency, run.mean_parity
+        );
+        assert!(
+            (run.phase_efficiency - analytic).abs() <= 0.02 + 0.1 * analytic,
+            "average phase {:.5} must match the free prediction {analytic:.5}",
+            run.phase_efficiency
+        );
+        assert!(
+            (run.mean_parity.abs() - analytic).abs() <= 0.02 + 0.1 * analytic,
+            "at U = 0 the efficiency is pure parity"
+        );
+    }
+}
+
+/// The sampler is exact: at moderate `beta`, where the cancellation is still
+/// affordable, it reproduces the exact canonical `n_k` and kinetic energy.
+///
+/// The guard on the amplification is what makes the word "validated" mean
+/// something: a point is only compared when the reweighting keeps at least a few
+/// per cent of the sample, otherwise the error bar swallows the physics and the
+/// test would be vacuous.
+#[test]
+fn coupled_sampler_reproduces_the_exact_canonical_ensemble() {
+    let (beta, slices) = (0.25, 8);
+    for interaction in [0.0, 0.5, 1.0] {
+        let reference = ed_reference(interaction, beta);
+        let run = coupled_run(interaction, beta, slices, 300, 40000, 0x00C0_FFEE, 20);
+        println!(
+            "U = {interaction}, beta = {beta}: |<s>| {:.4}, phase {:?}, amplification {:.0}, \
+             N_eff {:.0} of 40000, field acceptance {:.3}, permutation acceptance {:.3}",
+            run.phase_efficiency,
+            run.phase,
+            run.amplification,
+            40000.0 / run.amplification,
+            run.field_acceptance,
+            run.permutation_acceptance
+        );
+        assert!(
+            run.amplification <= 3000.0,
+            "the validation point must keep a usable sample: amplification {:.0}",
+            run.amplification
+        );
+        for momentum in 0..SITES {
+            let estimate = run.momentum_occupation[momentum];
+            let exact = reference.momentum_occupation[momentum];
+            println!(
+                "  n_{momentum}: sampler {:.4} +- {:.4}, exact {:.4}, z = {:+.2} \
+                 (modulus-only {:.4})",
+                estimate.mean,
+                estimate.error,
+                exact,
+                estimate.z(exact),
+                run.modulus_momentum_occupation[momentum]
+            );
+            assert!(
+                (estimate.mean - exact).abs() <= 3.0 * estimate.error + 0.02,
+                "n_{momentum} = {:.4} +- {:.4} must match {exact:.4}",
+                estimate.mean,
+                estimate.error
+            );
+        }
+        let exact_kinetic = reference.energy - interaction * (reference.double_occupancy - 0.25);
+        println!(
+            "  K/site: sampler {:.4} +- {:.4}, exact {:.4}, z = {:+.2}",
+            run.kinetic.mean,
+            run.kinetic.error,
+            exact_kinetic,
+            run.kinetic.z(exact_kinetic)
+        );
+        assert!(
+            (run.kinetic.mean - exact_kinetic).abs() <= 3.0 * run.kinetic.error + 0.02,
+            "kinetic energy must match: {:.4} +- {:.4} vs {exact_kinetic:.4}",
+            run.kinetic.mean,
+            run.kinetic.error
+        );
+        assert!(
+            run.log_modulus.is_finite(),
+            "the modulus weight must stay finite"
+        );
+        // The modulus chain alone is *not* the physical distribution: dropping
+        // the sign and phase biases every occupation.
+        let bias = (0..SITES)
+            .map(|momentum| {
+                (run.modulus_momentum_occupation[momentum] - reference.momentum_occupation[momentum])
+                    .abs()
+            })
+            .fold(0.0, f64::max);
+        println!("  modulus-only bias {bias:.4}");
+        // The modulus chain is sign free, so its own noise is tiny; a bias this
+        // large is the sign/phase, not statistics.
+        assert!(
+            bias > 0.05,
+            "reweighting must matter: {bias:.4} occupation numbers"
+        );
+    }
+}
+
+/// The FFT kernel *is* the dense slice matrix in real space.
+///
+/// The kernel is only worth anything if `T_{l,sigma}` transformed back to real
+/// space reproduces `HubbardModel::slice_matrix` — that is the object the
+/// committed DQMC multiplies. The comparison is done at the same `(beta,
+/// slices)` so the two discretizations are identical, and it is the regression
+/// that keeps the FFT path honest: the plane-wave kernel is Hermitian but not
+/// real, so a sign or an ordering slip in the transform is not visible from the
+/// kernel alone.
+#[test]
+fn fft_kernel_matches_the_dense_determinant_element() {
+    let mut worst = 0.0f64;
+    for interaction in [0.0, 1.0, 2.0] {
+        for slices in [2usize, 8] {
+            let beta = 2.0;
+            let model = ring_model(interaction, beta, slices);
+            let mut kernel = ring_kernel(&model);
+            let fields: Vec<i8> = (0..slices * SITES)
+                .map(|index| ((index * 37 + 11) % 5) as i8 - 2)
+                .collect();
+            kernel.set_fields(&fields).expect("fields");
+            for slice in 0..slices {
+                for spin in 0..2 {
+                    // `HubbardModel::slice_matrix` takes sigma = +1 for up, -1
+                    // for down, while the kernel uses a 0/1 spin index.
+                    let sigma = if spin == 0 { 1.0 } else { -1.0 };
+                    let dense = model.slice_matrix(sigma, slice, &fields);
+                    let transformed = kernel.real_space_matrix(slice, spin);
+                    for row in 0..SITES {
+                        for column in 0..SITES {
+                            let difference = (transformed[row * SITES + column] - dense[(row, column)]).abs();
+                            worst = worst.max(difference);
+                            assert!(
+                                difference <= 1e-9,
+                                "U = {interaction}, L = {slices}, slice {slice}, spin {spin}, \
+                                 [{row}, {column}]: FFT {:.12} vs dense {:.12}",
+                                transformed[row * SITES + column],
+                                dense[(row, column)]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("worst FFT-vs-dense element deviation {worst:.3e}");
+    assert!(worst <= 1e-9, "kernel regression: {worst:.3e}");
+}
+
+/// The sampler's configuration stays inside its sector.
+///
+/// Two labelled particles per spin, each worldline a closed loop with a
+/// permutation closure: that is the canonical `N = 2` sector of the four-site
+/// ring, so the density is exactly `2 * N / V` for every configuration and no
+/// observability test can hide a leaked particle. The modulus chain is also
+/// checked to stay finite (the weight floor is what keeps `ln` bounded).
+#[test]
+fn coupled_configuration_stays_in_the_canonical_sector() {
+    let model = ring_model(1.0, 2.0, 8);
+    let kernel = ring_kernel(&model);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED);
+    let mut sampler =
+        CoupledWorldlineSampler::new(kernel, PARTICLES, FieldUpdate::Metropolis, &mut rng)
+            .expect("sampler");
+    for _ in 0..200 {
+        let report = sampler.sweep(&mut rng);
+        assert!(report.field_accepted <= report.field_proposed);
+        assert!(report.permutation_accepted <= report.permutation_proposed);
+        assert!(report.shift_accepted <= report.shift_proposed);
+        for spin in 0..2 {
+            let histogram = sampler.momentum_histogram(spin);
+            let total: f64 = histogram.iter().sum();
+            assert!(
+                (total - PARTICLES as f64).abs() <= 1e-12,
+                "spin {spin} carries {total} worldlines, expected {PARTICLES}"
+            );
+            for momentum in &histogram {
+                assert!(*momentum >= 0.0 && momentum.is_finite());
+            }
+            for particle in 0..PARTICLES {
+                let path = sampler.momenta(spin)[particle].clone();
+                assert_eq!(path.len(), 8, "one momentum per slice");
+                for momentum in &path {
+                    assert!(*momentum < SITES, "momentum {momentum} out of range");
+                }
+            }
+            let image = sampler.image(spin);
+            let mut seen = vec![false; PARTICLES];
+            for target in image {
+                assert!(!seen[*target], "the closure must be a permutation");
+                seen[*target] = true;
+            }
+            assert!(seen.iter().all(|hit| *hit));
+        }
+        // 2 up + 2 down on 4 sites.
+        let density = 2.0 * PARTICLES as f64 / SITES as f64;
+        assert!((density - 1.0).abs() <= 1e-12);
+        let weight = sampler.configuration_weight();
+        assert!(weight.log_modulus.is_finite());
+        assert!(weight.parity.abs() == 1.0);
+        assert!(weight.signed_phase().abs() <= 1.0 + 1e-12);
+    }
+}
+
+/// The reweighting efficiency as a function of `(U, beta)`, and with it the
+/// boundary where the coupled sampler stops being usable.
+///
+/// `|<s>|` is the fraction of configurations that survive the sign and phase
+/// cancellation, so `N_eff = N |<s>|^2` and the variance amplification is
+/// `1/|<s>|^2`. The table is the applicability boundary demanded by the task:
+/// below `|<s>| ~ 0.05` a run needs more than `400 |O|` sweeps per unit of
+/// statistical error and the sampler cannot resolve the physics on this lattice.
+#[test]
+fn phase_efficiency_marks_the_low_temperature_boundary() {
+    let mut table = Vec::new();
+    // dt = 0.25 on every row, so the rows differ only in beta and U.
+    for (interaction, beta, slices) in [
+        (0.5, 0.25, 8),
+        (0.5, 0.5, 8),
+        (0.5, 1.0, 8),
+        (0.5, 2.0, 8),
+        (0.5, 4.0, 16),
+        (1.0, 0.25, 8),
+        (1.0, 0.5, 8),
+        (1.0, 1.0, 8),
+        (1.0, 2.0, 8),
+        (1.0, 4.0, 16),
+        (2.0, 0.25, 8),
+        (2.0, 0.5, 8),
+        (2.0, 1.0, 8),
+        (2.0, 2.0, 8),
+    ] {
+        let sweeps = 4000usize;
+        let run = coupled_run(interaction, beta, slices, 200, sweeps, 0x00C0_FFEE, 20);
+        println!(
+            "U = {interaction}, beta = {beta}, L = {slices}: |<s>| = {:.4} (parity {:.4}), \
+             N_eff = {:.1} of {sweeps}, amplification {:.0}",
+            run.phase_efficiency,
+            run.mean_parity,
+            sweeps as f64 / run.amplification,
+            run.amplification
+        );
+        table.push((interaction, beta, run.phase_efficiency, run.amplification, run));
+    }
+    let lookup = |interaction: f64, beta: f64| {
+        table
+            .iter()
+            .find(|(u, b, _, _, _)| *u == interaction && *b == beta)
+            .map(|(_, _, efficiency, amplification, _)| (*efficiency, *amplification))
+            .expect("tabulated point")
+    };
+    for (_, _, efficiency, _, _) in &table {
+        assert!(
+            *efficiency > 0.0 && *efficiency <= 1.0,
+            "the efficiency is a modulus fraction"
+        );
+    }
+    let (warm, warm_amplification) = lookup(0.5, 0.25);
+    let (cold, cold_amplification) = lookup(0.5, 2.0);
+    assert!(warm > 0.05, "the warm point must still be usable: {warm:.4}");
+    assert!(
+        cold < 0.05,
+        "the beta = 2 point must be sign limited: {cold:.4}"
+    );
+    assert!(
+        cold_amplification > 1000.0,
+        "the variance amplification at beta = 2 must be explicit: {cold_amplification:.0}"
+    );
+    assert!(
+        cold_amplification > 10.0 * warm_amplification,
+        "the amplification must degrade with beta: {warm_amplification:.0} -> {cold_amplification:.0}"
+    );
+    // At fixed beta the efficiency falls with the coupling, monotonically.
+    let weak = lookup(0.5, 0.25).0;
+    let middle = lookup(1.0, 0.25).0;
+    let strong = lookup(2.0, 0.25).0;
+    println!(
+        "coupling trend at beta = 0.25: |<s>| = {weak:.4} (U = 0.5), {middle:.4} (U = 1), \
+         {strong:.4} (U = 2)"
+    );
+    assert!(
+        weak > middle && middle > strong,
+        "efficiency must fall with U at fixed beta: {weak:.4} {middle:.4} {strong:.4}"
+    );
+    // At fixed weak/moderate coupling it also falls with beta. At U = 2 the trend
+    // reverses slightly: field scattering spreads the worldlines over momenta and
+    // partially undoes the free-propagator cancellation, so the minimum of the
+    // whole table sits at weak coupling and low temperature (see the U = 0 row of
+    // `free_kernel_phase_matches_the_free_propagator`).
+    for interaction in [0.5, 1.0] {
+        let (warm, _) = lookup(interaction, 0.25);
+        let (cold, _) = lookup(interaction, 2.0);
+        assert!(
+            cold < warm,
+            "efficiency must fall with beta at U = {interaction}: {warm:.4} -> {cold:.4}"
+        );
+    }
+    let (low_u, high_u) = (lookup(2.0, 0.5).0, lookup(2.0, 2.0).0);
+    println!(
+        "non-monotone corner: at U = 2 the efficiency rises from {low_u:.4} at beta = 0.5 to \
+         {high_u:.4} at beta = 2"
+    );
+    // Every low-temperature row is sign limited, and the error bars are larger
+    // than the physics they would have to resolve.
+    for (interaction, beta, _, _, run) in &table {
+        if *beta < 1.0 {
+            continue;
+        }
+        assert!(
+            lookup(*interaction, *beta).0 < 0.05,
+            "every beta >= 1 row must be sign limited"
+        );
+        let reference = ed_reference(*interaction, *beta);
+        let widest = run
+            .momentum_occupation
+            .iter()
+            .map(|estimate| estimate.error)
+            .fold(0.0, f64::max);
+        let spread = reference
+            .momentum_occupation
+            .iter()
+            .fold(0.0f64, |accumulator, value| accumulator.max(*value))
+            - reference
+                .momentum_occupation
+                .iter()
+                .fold(f64::INFINITY, |accumulator, value| accumulator.min(*value));
+        println!(
+            "  U = {interaction}, beta = {beta}: widest n_k error {widest:.3} against a \
+             physical spread of {spread:.3}"
+        );
+        assert!(
+            widest > 0.1,
+            "the low-temperature error bar must be visibly unusable: {widest:.3}"
+        );
+    }
+}

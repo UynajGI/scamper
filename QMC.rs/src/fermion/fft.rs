@@ -964,6 +964,21 @@ impl FourierKernel {
             .scale(self.half_kinetic[k_prime] * self.half_kinetic[k] / sites as f64)
     }
 
+    /// Modulus of [`Self::element`], `|T_{l,sigma}(k', k)|`.
+    ///
+    /// The plane-wave kernel is Hermitian but not real, so its modulus is a
+    /// *different* matrix. That distinction matters for importance sampling:
+    /// forward-backward messages built from `|T|` are the exact conditional
+    /// weights of the modulus target `prod_l |T_l(k_{l+1}, k_l)|`, whereas
+    /// taking the modulus of complex messages is not exact for either target.
+    pub fn modulus_element(&self, slice: usize, spin: usize, k_prime: usize, k: usize) -> f64 {
+        let transform = self.potential_transform(slice, spin);
+        let sites = self.grid.site_count();
+        let difference = self.grid.difference(k_prime, k);
+        transform[difference].abs() * self.half_kinetic[k_prime] * self.half_kinetic[k]
+            / sites as f64
+    }
+
     /// Full kernel matrix, row-major `matrix[k_prime * sites + k]`.
     pub fn matrix(&self, slice: usize, spin: usize) -> Vec<C64> {
         let sites = self.grid.site_count();
@@ -1763,6 +1778,631 @@ impl WorldlineSampler {
             }
         }
         (accepted, proposed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical, permutation-resolved worldline sampler
+// ---------------------------------------------------------------------------
+
+/// Fermionic sign and complex phase of one worldline configuration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoupledWeight {
+    /// `sum_l ln |T_l(k_{l+1}, k_l)|` over both spins.
+    pub log_modulus: f64,
+    /// `prod_l T_l / |T_l|`: the phase the plane-wave kernel puts on a closed
+    /// worldline. It is one exactly when the potential transform is real.
+    pub phase: C64,
+    /// `(-1)^(N - c(sigma))` for the sampled closure permutation.
+    pub parity: f64,
+}
+
+impl CoupledWeight {
+    /// `parity * phase`, the factor the reweighted estimator needs.
+    pub fn signed_phase(&self) -> C64 {
+        self.phase.scale(self.parity)
+    }
+}
+
+/// Counters of one [`CoupledWorldlineSampler::sweep`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoupledSweepReport {
+    /// Permutation cycles whose worldlines were resampled.
+    pub cycles: u64,
+    /// Field flips accepted.
+    pub field_accepted: u64,
+    /// Field flips proposed.
+    pub field_proposed: u64,
+    /// Closure-permutation moves accepted.
+    pub permutation_accepted: u64,
+    /// Closure-permutation moves proposed.
+    pub permutation_proposed: u64,
+    /// Whole-loop momentum shifts accepted.
+    pub shift_accepted: u64,
+    /// Whole-loop momentum shifts proposed.
+    pub shift_proposed: u64,
+}
+
+/// Draw one index from an unnormalised non-negative weight table.
+fn draw_weighted(weights: &[f64], total: f64, rng: &mut impl Rng) -> usize {
+    let target = rng.random::<f64>() * total;
+    let mut cumulative = 0.0;
+    for (index, weight) in weights.iter().enumerate() {
+        cumulative += weight;
+        if cumulative > target {
+            return index;
+        }
+    }
+    weights.len() - 1
+}
+
+/// Determinant-free worldline sampler for the *canonical* sector, with the
+/// permutation cycles of the antisymmetrised weight resolved explicitly.
+///
+/// # What [`WorldlineSampler`] gets wrong
+///
+/// The canonical weight of `N` particles is the cycle expansion
+///
+/// ```text
+/// e_N(T) = (1/N!) sum_{sigma in S_N} (-1)^(N - c(sigma)) prod_{cycles c} tr(T^|c|)
+/// ```
+///
+/// a sum over permutation sectors. [`WorldlineSampler`] keeps `N` *labelled*
+/// worldlines with the identity closure only, so it sums the identity term
+/// alone: per spin its target is `(tr T)^N` instead of `e_N`. On the four-site
+/// ring at half filling the transposition sector carries the `-tr(T^2)` piece,
+/// so this is not a small correction.
+///
+/// Two further differences matter for correctness:
+///
+/// * the worldline update here uses forward-backward messages of the *modulus*
+///   kernel [`FourierKernel::modulus_element`], which is the exact conditional
+///   of the modulus target. [`FourierKernel::sample_segment`] takes the modulus
+///   of complex messages instead, which is exact for neither target.
+/// * the fermionic sign is never folded into an acceptance ratio. The chain
+///   samples `|w|`; the sign rides on [`CoupledWeight::parity`] and the phase on
+///   [`CoupledWeight::phase`], and observables are estimated by the ratio
+///   `sum O w / sum w`. That keeps the sampler exact and puts the sign problem
+///   where it belongs: in the variance, not in a biased acceptance test.
+///
+/// # Sampling scheme
+///
+/// * *Worldlines*: each permutation cycle is a single closed loop threading
+///   `cycle.len() * slices` nodes. One node is held fixed and the rest are
+///   resampled by forward-backward sampling against `prod_l |T_l|`, i.e. an
+///   exact Gibbs step for the modulus target. The fixed node rotates by one
+///   slice per sweep so that every slice moves.
+/// * *Fields*: single-site Metropolis on the same modulus target. A flip only
+///   changes the transform of its own slice, so the ratio costs `O(N)` links
+///   plus one slice refresh.
+/// * *Permutation*: transposition Metropolis. Only the two closure links of the
+///   swapped particles change.
+///
+/// # Cost
+///
+/// `O(L V^2)` per worldline cycle and sweep, `O(L V^2)` for the field sweep
+/// (dominated by slice refreshes), with `V` momenta and `L` slices. No
+/// determinant and no matrix inverse is ever formed.
+#[derive(Debug, Clone)]
+pub struct CoupledWorldlineSampler {
+    kernel: FourierKernel,
+    fields: Vec<i8>,
+    /// `momenta[(spin * particles + particle) * slices + slice]`.
+    momenta: Vec<Vec<usize>>,
+    /// `image[spin * particles + particle]` is the particle whose slice-zero
+    /// value the closing link of `particle` lands on.
+    image: Vec<usize>,
+    particles: usize,
+    field_update: FieldUpdate,
+    /// Chain nodes `(particle, slice)` of the cycle being resampled.
+    nodes: Vec<(usize, usize)>,
+    sweeps: u64,
+    phase_sum: C64,
+    phase_count: u64,
+}
+
+impl CoupledWorldlineSampler {
+    /// Build a sampler with random fields, random momenta and the identity
+    /// closure permutation.
+    pub fn new(
+        kernel: FourierKernel,
+        particles: usize,
+        field_update: FieldUpdate,
+        rng: &mut impl Rng,
+    ) -> Result<Self, FftError> {
+        let sites = kernel.site_count();
+        if particles == 0 || particles > sites {
+            return Err(FftError::InvalidParameter {
+                reason: format!("particle number {particles} must lie in 1..={sites}"),
+            });
+        }
+        let slices = kernel.slices();
+        let fields: Vec<i8> = (0..slices * sites)
+            .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+            .collect();
+        let momenta: Vec<Vec<usize>> = (0..SPINS * particles)
+            .map(|_| (0..slices).map(|_| rng.random_range(0..sites)).collect())
+            .collect();
+        let image: Vec<usize> = (0..SPINS)
+            .flat_map(|_| (0..particles).collect::<Vec<_>>())
+            .collect();
+        let mut kernel = kernel;
+        kernel.set_fields(&fields)?;
+        Ok(Self {
+            kernel,
+            fields,
+            momenta,
+            image,
+            particles,
+            field_update,
+            nodes: Vec::new(),
+            sweeps: 0,
+            phase_sum: C64::default(),
+            phase_count: 0,
+        })
+    }
+
+    /// Underlying kernel.
+    pub const fn kernel(&self) -> &FourierKernel {
+        &self.kernel
+    }
+
+    /// Mutable access, e.g. to change the temperature or the potential.
+    pub const fn kernel_mut(&mut self) -> &mut FourierKernel {
+        &mut self.kernel
+    }
+
+    /// Auxiliary fields, row-major `slice * sites + site`.
+    pub fn fields(&self) -> &[i8] {
+        &self.fields
+    }
+
+    /// Worldlines of one spin: `momenta()[particle][slice]`.
+    pub fn momenta(&self, spin: usize) -> &[Vec<usize>] {
+        let base = spin * self.particles;
+        &self.momenta[base..base + self.particles]
+    }
+
+    /// Closure permutation of one spin: particle `p` closes onto
+    /// `momenta()[image()[p]][0]`.
+    pub fn image(&self, spin: usize) -> &[usize] {
+        let base = spin * self.particles;
+        &self.image[base..base + self.particles]
+    }
+
+    /// Particles per spin.
+    pub const fn particles(&self) -> usize {
+        self.particles
+    }
+
+    /// Active field update strategy.
+    pub const fn field_update(&self) -> FieldUpdate {
+        self.field_update
+    }
+
+    /// Number of sweeps that contributed to [`Self::average_phase`].
+    pub const fn phase_samples(&self) -> u64 {
+        self.phase_count
+    }
+
+    /// Mean sampled `parity * phase`. Its modulus is the fraction of
+    /// configurations that survive sign and phase cancellation, i.e. the
+    /// reweighting efficiency of the estimator.
+    pub fn average_phase(&self) -> C64 {
+        if self.phase_count == 0 {
+            C64::default()
+        } else {
+            self.phase_sum.scale(1.0 / self.phase_count as f64)
+        }
+    }
+
+    /// Momentum occupation `n_k` of one spin: the fraction of imaginary time
+    /// each worldline spends in each momentum state. Inserting `n_k` is the
+    /// same on every slice by cyclicity, so averaging over slices is exact and
+    /// costs nothing beyond the configuration itself.
+    pub fn momentum_histogram(&self, spin: usize) -> Vec<f64> {
+        let sites = self.kernel.site_count();
+        let mut histogram = vec![0.0; sites];
+        for particle in 0..self.particles {
+            for &momentum in &self.momenta[spin * self.particles + particle] {
+                histogram[momentum] += 1.0;
+            }
+        }
+        let samples = self.kernel.slices() as f64;
+        for value in &mut histogram {
+            *value /= samples;
+        }
+        histogram
+    }
+
+    /// Momentum at `(particle, slice)` of `spin`.
+    fn momentum_at(&self, spin: usize, particle: usize, slice: usize) -> usize {
+        self.momenta[spin * self.particles + particle][slice]
+    }
+
+    fn set_momentum(&mut self, spin: usize, particle: usize, slice: usize, value: usize) {
+        self.momenta[spin * self.particles + particle][slice] = value;
+    }
+
+    /// Slice-zero value of the particle that the closing link of `particle`
+    /// lands on.
+    fn closure_target(&self, spin: usize, particle: usize) -> usize {
+        let landing = self.image[spin * self.particles + particle];
+        self.momenta[spin * self.particles + landing][0]
+    }
+
+    /// Modulus of the transfer element leaving `(particle, slice)`. For the last
+    /// slice that is the closing link, whose destination is another particle's
+    /// slice zero whenever the closure is not the identity.
+    fn link_modulus(&self, spin: usize, particle: usize, slice: usize) -> f64 {
+        let source = self.momentum_at(spin, particle, slice);
+        let destination = if slice + 1 == self.kernel.slices() {
+            self.closure_target(spin, particle)
+        } else {
+            self.momentum_at(spin, particle, slice + 1)
+        };
+        self.kernel
+            .modulus_element(slice, spin, destination, source)
+            .max(WEIGHT_FLOOR)
+    }
+
+    /// Complex transfer element leaving `(particle, slice)`.
+    fn link_element(&self, spin: usize, particle: usize, slice: usize) -> C64 {
+        let source = self.momentum_at(spin, particle, slice);
+        let destination = if slice + 1 == self.kernel.slices() {
+            self.closure_target(spin, particle)
+        } else {
+            self.momentum_at(spin, particle, slice + 1)
+        };
+        self.kernel.element(slice, spin, destination, source)
+    }
+
+    /// `sum_l ln |T_l|` over the links that leave `slice`, both spins.
+    fn slice_log_modulus(&self, slice: usize) -> f64 {
+        let mut total = 0.0;
+        for spin in 0..SPINS {
+            for particle in 0..self.particles {
+                total += self.link_modulus(spin, particle, slice).ln();
+            }
+        }
+        total
+    }
+
+    /// log modulus of the full configuration weight.
+    pub fn log_modulus(&self) -> f64 {
+        let mut total = 0.0;
+        for slice in 0..self.kernel.slices() {
+            total += self.slice_log_modulus(slice);
+        }
+        total
+    }
+
+    /// `(-1)^(N - c(sigma))` of the sampled closure permutation, both spins.
+    pub fn parity(&self) -> f64 {
+        let mut parity = 1.0;
+        for spin in 0..SPINS {
+            let mut seen = vec![false; self.particles];
+            let mut cycles = 0;
+            for start in 0..self.particles {
+                if seen[start] {
+                    continue;
+                }
+                cycles += 1;
+                let mut node = start;
+                while !seen[node] {
+                    seen[node] = true;
+                    node = self.image[spin * self.particles + node];
+                }
+            }
+            if (self.particles - cycles) % 2 == 1 {
+                parity = -parity;
+            }
+        }
+        parity
+    }
+
+    /// Phase and parity of the sampled configuration.
+    pub fn configuration_weight(&self) -> CoupledWeight {
+        let mut log_modulus = 0.0;
+        let mut phase = C64::real(1.0);
+        for spin in 0..SPINS {
+            for particle in 0..self.particles {
+                for slice in 0..self.kernel.slices() {
+                    let element = self.link_element(spin, particle, slice);
+                    log_modulus += element.abs().max(WEIGHT_FLOOR).ln();
+                    phase = phase * element.unit_phase();
+                }
+            }
+        }
+        CoupledWeight {
+            log_modulus,
+            phase,
+            parity: self.parity(),
+        }
+    }
+
+    /// Replace the sampled state wholesale: auxiliary fields, worldlines of both
+    /// spins and the closure permutation.
+    ///
+    /// This is the hook validation needs: it lets a caller put the sampler on an
+    /// explicitly enumerated configuration and read back
+    /// [`Self::configuration_weight`], so the weight formula can be checked
+    /// against an exact enumeration instead of against another Monte Carlo.
+    pub fn set_configuration(
+        &mut self,
+        fields: &[i8],
+        momenta: &[Vec<usize>],
+        image: &[usize],
+    ) -> Result<(), FftError> {
+        let sites = self.kernel.site_count();
+        let slices = self.kernel.slices();
+        if fields.len() != slices * sites {
+            return Err(FftError::InvalidParameter {
+                reason: format!(
+                    "expected {} field values, got {}",
+                    slices * sites,
+                    fields.len()
+                ),
+            });
+        }
+        if momenta.len() != SPINS * self.particles {
+            return Err(FftError::InvalidParameter {
+                reason: format!(
+                    "expected {} worldlines, got {}",
+                    SPINS * self.particles,
+                    momenta.len()
+                ),
+            });
+        }
+        for worldline in momenta {
+            if worldline.len() != slices {
+                return Err(FftError::InvalidParameter {
+                    reason: format!("expected {slices} slice values, got {}", worldline.len()),
+                });
+            }
+            if let Some(momentum) = worldline.iter().find(|value| **value >= sites) {
+                return Err(FftError::InvalidParameter {
+                    reason: format!("momentum {momentum} is outside 0..{sites}"),
+                });
+            }
+        }
+        if image.len() != SPINS * self.particles {
+            return Err(FftError::InvalidParameter {
+                reason: format!(
+                    "expected {} closure entries, got {}",
+                    SPINS * self.particles,
+                    image.len()
+                ),
+            });
+        }
+        let mut seen = vec![false; self.particles];
+        for spin in 0..SPINS {
+            seen.iter_mut().for_each(|flag| *flag = false);
+            for particle in 0..self.particles {
+                let target = image[spin * self.particles + particle];
+                if target >= self.particles || seen[target] {
+                    return Err(FftError::InvalidParameter {
+                        reason: "the closure must be a permutation of the particles".to_string(),
+                    });
+                }
+                seen[target] = true;
+            }
+        }
+        if self.fields != fields {
+            self.kernel.set_fields(fields)?;
+            self.fields.clear();
+            self.fields.extend_from_slice(fields);
+        }
+        self.momenta = momenta.to_vec();
+        self.image = image.to_vec();
+        Ok(())
+    }
+
+    /// One sweep: field pass, one Gibbs pass over every permutation cycle, then
+    /// the closure-permutation pass.
+    pub fn sweep(&mut self, rng: &mut impl Rng) -> CoupledSweepReport {
+        let mut report = CoupledSweepReport::default();
+        if self.field_update == FieldUpdate::Metropolis {
+            self.metropolis_field_sweep(rng, &mut report);
+        }
+        let anchor = (self.sweeps as usize) % self.kernel.slices();
+        let mut cycle = Vec::new();
+        for spin in 0..SPINS {
+            let mut seen = vec![false; self.particles];
+            for start in 0..self.particles {
+                if seen[start] {
+                    continue;
+                }
+                cycle.clear();
+                let mut node = start;
+                while !seen[node] {
+                    seen[node] = true;
+                    cycle.push(node);
+                    node = self.image[spin * self.particles + node];
+                }
+                self.resample_cycle(spin, &cycle, anchor, rng);
+                self.metropolis_cycle_shift(spin, &cycle, rng, &mut report);
+                report.cycles += 1;
+            }
+        }
+        self.metropolis_permutation_sweep(rng, &mut report);
+        self.sweeps += 1;
+        let weight = self.configuration_weight();
+        self.phase_sum = self.phase_sum + weight.signed_phase();
+        self.phase_count += 1;
+        report
+    }
+
+    /// Exact Gibbs step for the modulus target on one closed worldline loop.
+    ///
+    /// `cycle` lists the particles of one permutation cycle in loop order; the
+    /// loop runs `(p0, anchor..L-1), (p1, 0..L-1), ..., (p0, 0..anchor-1)`, so
+    /// the link leaving the last slice of a particle is the closing link onto
+    /// the next particle's slice zero. Node zero is held fixed.
+    fn resample_cycle(&mut self, spin: usize, cycle: &[usize], anchor: usize, rng: &mut impl Rng) {
+        let slices = self.kernel.slices();
+        let sites = self.kernel.grid().site_count();
+        let length = cycle.len() * slices;
+        self.nodes.clear();
+        for (index, particle) in cycle.iter().enumerate() {
+            let first = if index == 0 { anchor } else { 0 };
+            let count = if index == 0 { slices - anchor } else { slices };
+            for offset in 0..count {
+                self.nodes.push((*particle, (first + offset) % slices));
+            }
+        }
+        for offset in 0..anchor {
+            self.nodes.push((cycle[0], offset));
+        }
+        debug_assert_eq!(self.nodes.len(), length);
+        let anchor_value = self.momentum_at(spin, cycle[0], anchor);
+        // Forward messages of the modulus kernel from the fixed node.
+        let mut forward = vec![0.0; length * sites];
+        forward[anchor_value] = 1.0;
+        for step in 1..length {
+            let slice = self.nodes[step - 1].1;
+            let mut next = vec![0.0; sites];
+            for (destination, weight) in next.iter_mut().enumerate() {
+                let mut total = 0.0;
+                for (momentum, message) in forward[(step - 1) * sites..step * sites]
+                    .iter()
+                    .enumerate()
+                {
+                    total += self
+                        .kernel
+                        .modulus_element(slice, spin, destination, momentum)
+                        .max(WEIGHT_FLOOR)
+                        * message;
+                }
+                *weight = total;
+            }
+            forward[step * sites..(step + 1) * sites].copy_from_slice(&next);
+        }
+        // Sample backwards, starting from the link that lands on the anchor.
+        let (last_particle, last_slice) = self.nodes[length - 1];
+        let mut weights = vec![0.0; sites];
+        let mut total = 0.0;
+        for (momentum, weight) in weights.iter_mut().enumerate() {
+            *weight = forward[(length - 1) * sites + momentum]
+                * self
+                    .kernel
+                    .modulus_element(last_slice, spin, anchor_value, momentum)
+                    .max(WEIGHT_FLOOR);
+            total += *weight;
+        }
+        let mut next_value = draw_weighted(&weights, total, rng);
+        self.set_momentum(spin, last_particle, last_slice, next_value);
+        for step in (1..length - 1).rev() {
+            let (particle, slice) = self.nodes[step];
+            let mut total = 0.0;
+            for (momentum, weight) in weights.iter_mut().enumerate() {
+                *weight = forward[step * sites + momentum]
+                    * self
+                        .kernel
+                        .modulus_element(slice, spin, next_value, momentum)
+                        .max(WEIGHT_FLOOR);
+                total += *weight;
+            }
+            next_value = draw_weighted(&weights, total, rng);
+            self.set_momentum(spin, particle, slice, next_value);
+        }
+    }
+
+    /// Single-site Metropolis pass on the modulus target.
+    fn metropolis_field_sweep(&mut self, rng: &mut impl Rng, report: &mut CoupledSweepReport) {
+        let slices = self.kernel.slices();
+        let sites = self.kernel.grid().site_count();
+        for slice in 0..slices {
+            for site in 0..sites {
+                let index = slice * sites + site;
+                let current = self.fields[index];
+                let before = self.slice_log_modulus(slice);
+                self.fields[index] = -current;
+                self.kernel.refresh_slice(slice, &self.fields);
+                let after = self.slice_log_modulus(slice);
+                report.field_proposed += 1;
+                if (after - before).min(0.0).exp() > rng.random::<f64>() {
+                    report.field_accepted += 1;
+                } else {
+                    self.fields[index] = current;
+                    self.kernel.refresh_slice(slice, &self.fields);
+                }
+            }
+        }
+    }
+
+    /// Uniform momentum shift of every worldline in one permutation cycle.
+    ///
+    /// A single-site Gibbs step cannot leave a momentum sector when the kernel is
+    /// (nearly) diagonal: at `U = 0` the kernel *is* diagonal, so every
+    /// conditional collapses to a delta and the worldlines would stay frozen at
+    /// their initial momenta forever. Shifting a whole closed loop at once is a
+    /// symmetric proposal, so the Metropolis ratio is just the modulus ratio of
+    /// the moved links, and it restores ergodicity in the free limit.
+    fn metropolis_cycle_shift(
+        &mut self,
+        spin: usize,
+        cycle: &[usize],
+        rng: &mut impl Rng,
+        report: &mut CoupledSweepReport,
+    ) {
+        let sites = self.kernel.site_count();
+        if sites < 2 {
+            return;
+        }
+        let shift = rng.random_range(1..sites);
+        let before = self.log_modulus();
+        for particle in cycle {
+            let index = spin * self.particles + particle;
+            for momentum in &mut self.momenta[index] {
+                *momentum = (*momentum + shift) % sites;
+            }
+        }
+        let after = self.log_modulus();
+        report.shift_proposed += 1;
+        if (after - before).min(0.0).exp() > rng.random::<f64>() {
+            report.shift_accepted += 1;
+            return;
+        }
+        for particle in cycle {
+            let index = spin * self.particles + particle;
+            for momentum in &mut self.momenta[index] {
+                *momentum = (*momentum + sites - shift) % sites;
+            }
+        }
+    }
+
+    /// Transposition Metropolis on the closure permutation. Only the two closing
+    /// links of the swapped particles change, so the ratio is `O(1)`.
+    fn metropolis_permutation_sweep(
+        &mut self,
+        rng: &mut impl Rng,
+        report: &mut CoupledSweepReport,
+    ) {
+        let slices = self.kernel.slices();
+        if self.particles < 2 {
+            return;
+        }
+        for spin in 0..SPINS {
+            for particle in 0..self.particles {
+                let other = rng.random_range(0..self.particles);
+                if other == particle {
+                    continue;
+                }
+                let base = spin * self.particles;
+                let before = self.link_modulus(spin, particle, slices - 1).ln()
+                    + self.link_modulus(spin, other, slices - 1).ln();
+                self.image.swap(base + particle, base + other);
+                let after = self.link_modulus(spin, particle, slices - 1).ln()
+                    + self.link_modulus(spin, other, slices - 1).ln();
+                report.permutation_proposed += 1;
+                if (after - before).min(0.0).exp() > rng.random::<f64>() {
+                    report.permutation_accepted += 1;
+                } else {
+                    self.image.swap(base + particle, base + other);
+                }
+            }
+        }
     }
 }
 
