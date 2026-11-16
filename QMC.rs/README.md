@@ -2044,6 +2044,56 @@ implemented — density–density, the intra-orbital double occupancy and the
 rather than silently dropped; a matrix/Krylov algorithm (Gull 2011 §V C) is the
 named follow-up.
 
+## Constrained-phase AFQMC: phase constraint and diagnostics (F3-W3, partial)
+
+`AfqmcSampler` now takes a `Constraint::{Path, Phase}` switch. `Path` is the
+historical constrained-path sampler and is bit-frozen: an 18-value `u64`
+fingerprint test pins it to the pre-rewrite implementation of `9c47c13`.
+`Phase` adds complex weights with the standard CPMC importance sampling — a
+charge-channel Hirsch–Hubbard–Stratonovich field with `gamma = sqrt(dt * U)`,
+walker weight `R = e^{-|phi|^2/2} O(phi)/O(0)`, acceptance `max(0, Re R)`, and a
+gauge rotation `Phi <- e^{-i arg O/(N_up+N_down)} Phi` that makes each walker's
+overlap real and positive (all mixed estimators are ratios of overlaps, so the
+gauge cancels). The analytic derivatives `d ln O / d phi_j = i gamma X_jj` and
+`d^2 ln O / d phi_k d phi_j = gamma^2 X_jk X_kj - delta_jk gamma^2 X_jj` are
+public as `log_overlap`, `log_overlap_gradient` and `log_overlap_curvature`.
+
+Diagnostics that are part of the contract: `mean_cos_phase()` (the average
+`cos` of the per-slice phase), effective sample size, and `path_acceptance()`.
+Measured on a half-filled six-site ring at `U = 1` (`dt = 0.05`, 400 walkers):
+`Path` gives `E/site = -1.3503173 +- 0.0001059` against ED `-1.350193049`
+(`z = -1.17`); `Phase` gives `-1.3485902 +- 0.0000641` (`z = +25`, i.e. a
+`0.12 %` constraint bias that needs about `69x` the samples to resolve at
+`3 sigma`) with `mean_cos_phase = 0.92746`.
+
+The phase factor is quantitative, not a numerical artifact: on the four-site
+ring `1 - <cos dtheta> = 0.02486, 0.04896, 0.09604, 0.18183` at `U = 0.5, 1, 2,
+4`, i.e. `1 - cos ~ dt * U`, and halving `dt` at `U = 2` halves it exactly
+(`0.094150 -> 0.048512`). That is the physical per-slice weight loss, so the
+combined factor over the projection is `exp(-U tau / 2)` regardless of `dt`.
+The phase is stable along the projection (`0.90282` at `tau = 5` through
+`0.87304` at `tau = 75`).
+
+Limitations, measured rather than assumed. The four-site `U = 2` ring does
+**not** reach `|z| < 3`: `Path` sits `+0.020042` above ED (`z = +41.3`) and
+`Phase` `+0.115344` above (`z = +200`), both with the *upper-bound* sign and
+independent of `dt` (`0.05` vs `0.025` differ by `6e-5`) and of the projection
+window — this is the intrinsic constrained-path/constrained-phase bias, not
+statistics or Trotter error. The mixed two-body estimator keeps its bias
+(`<n_0 n_1>` is `+500 sigma` on `Path`), which back-propagation would fix and
+this module does not do. The phase constraint discards walkers: about 45 % of
+the four-site `U = 2` slices are dropped by `cos <= 0`, and the survival rate is
+asserted in the tests. The usable criterion is `dt * U <~ 1` (equivalently a
+long-run `mean_cos_phase > 0.5`), not a fixed `U`; on a doped four-site ring
+with three electrons the phase stays above `0.89` up to `U = 4`, so the
+precision there is limited by the constraint bias instead.
+
+Two pre-existing bugs were fixed on the way: walkers never renormalised their
+determinants, so `tau >~ 30` overflowed `f64` and every move was silently
+rejected as sign-changing; and the test-side Jordan–Wigner string used an empty
+interval on the closing bond of a ring, which made a free four-site ring read
+`-4.9932` instead of `-4.0`.
+
 ## Constrained-path AFQMC for the Hubbard model
 
 `qmc_rs::fermion::afqmc` projects a population of Slater determinants in
