@@ -18,6 +18,7 @@ pub mod dqmc;
 pub mod fft;
 pub mod hubbard;
 pub mod mc;
+pub mod projector;
 pub mod stabilization;
 
 pub use afqmc::AfqmcSampler;
@@ -30,4 +31,8 @@ pub use fft::{
 };
 pub use hubbard::{DqmcObservables, HubbardModel};
 pub use mc::{AfqmcHubbard, CtauxHubbard, CtintHubbard, DqmcHubbard};
+pub use projector::{
+    ProjectorConfig, ProjectorError, ProjectorEstimate, ProjectorMeasurement, ProjectorQmc,
+    SweepStats,
+};
 pub use stabilization::StabilizedProduct;
