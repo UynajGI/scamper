@@ -1,15 +1,15 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-16 (HEAD `d2b9a91` plus the wave-2 production anchors). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-17 (HEAD `c55a865` plus the Phase C wave-2 solvers). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 791 passed, 0 failed, 14 ignored | ~350s (slowest binary 329s) |
+| Default (`cargo test --all-features`) | 840 passed, 0 failed, 14 ignored | ~1550s (slowest binary 1100s) |
 | Release scale anchors (`--release --test scale_*`, not in default count) | 54 passed, 0 failed | ~380 s total |
 | Ignored (`--ignored`) | 14 | not re-run in this round (~3 min) |
-| **Total** | **830** | |
+| **Total** | **854** | |
 
 ## Incremental validation (2026-10-31)
 
