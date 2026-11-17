@@ -1804,6 +1804,51 @@ impl CoupledWeight {
     }
 }
 
+/// Variance amplification of a phase-quenched estimator.
+///
+/// A coupled run samples `|w|` and carries the phase (and permutation parity)
+/// separately, so the reweighted mean `sum_i s_i O_i / sum_i s_i` costs
+/// `1/|<s>|^2` times the variance of the same estimator on the modulus
+/// distribution. `modulus` is `|<s>|`, the magnitude of
+/// [`CoupledWorldlineSampler::average_phase`]; a vanishing average phase gives
+/// an infinite amplification.
+pub fn phase_amplification(modulus: f64) -> f64 {
+    if modulus <= 0.0 {
+        f64::INFINITY
+    } else {
+        1.0 / (modulus * modulus)
+    }
+}
+
+/// Raw sweeps a reweighted run needs to resolve a relative signal at a given
+/// confidence.
+///
+/// With `N` raw samples the reweighted estimator has relative standard error
+/// `1 / (|<s>| sqrt(N))` against the intrinsic spread of the observable, so
+/// reaching a relative signal `relative_signal` at `sigma` standard errors
+/// costs
+///
+/// ```text
+/// N = sigma^2 / (|<s>|^2 relative_signal^2).
+/// ```
+///
+/// This is the cost formula F3-W1 reports: everything the sampler can do is
+/// already in `|<s>|`, and `|<s>|` is a property of the Matsubara
+/// cancellation, not of the arithmetic. See `tests/fermion_fft_coupled.rs` for
+/// the measured scaling of `ln|<s>|`.
+pub fn samples_for_sigma(modulus: f64, relative_signal: f64, sigma: f64) -> f64 {
+    if modulus <= 0.0 || relative_signal <= 0.0 || sigma <= 0.0 {
+        f64::INFINITY
+    } else {
+        sigma * sigma / (modulus * modulus * relative_signal * relative_signal)
+    }
+}
+
+/// [`samples_for_sigma`] at three standard errors and a unit relative signal.
+pub fn samples_for_three_sigma(modulus: f64) -> f64 {
+    samples_for_sigma(modulus, 1.0, 3.0)
+}
+
 /// Counters of one [`CoupledWorldlineSampler::sweep`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoupledSweepReport {

@@ -33,8 +33,8 @@
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::fft::{
-    canonical_sector_weight, CoupledWeight, CoupledWorldlineSampler, FieldUpdate, FourierKernel,
-    MomentumGrid, WorldlineSampler, C64,
+    canonical_sector_weight, phase_amplification, samples_for_three_sigma, CoupledWeight,
+    CoupledWorldlineSampler, FieldUpdate, FourierKernel, MomentumGrid, WorldlineSampler, C64,
 };
 use qmc_rs::fermion::hubbard::HubbardModel;
 use qmc_rs::graph::CsrGraph;
@@ -1478,5 +1478,122 @@ fn phase_efficiency_marks_the_low_temperature_boundary() {
             widest > 0.1,
             "the low-temperature error bar must be visibly unusable: {widest:.3}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F3-W1: measured phase-loss scaling and the quantitative window
+// ---------------------------------------------------------------------------
+
+/// Average phase of the coupled sampler on a periodic ring of `sites` sites.
+fn coupled_phase(
+    sites: usize,
+    interaction: f64,
+    beta: f64,
+    slices: usize,
+    thermalisation: usize,
+    sweeps: usize,
+    seed: u64,
+) -> (C64, f64) {
+    let model = HubbardModel::new(
+        CsrGraph::chain(sites, true).expect("ring graph"),
+        1.0,
+        interaction,
+        0.0,
+        beta,
+        slices,
+    )
+    .expect("valid model");
+    let grid = MomentumGrid::chain(sites).expect("momentum grid");
+    let kernel = FourierKernel::from_hubbard(&model, grid).expect("kernel reproduces the model");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = CoupledWorldlineSampler::new(kernel, 2, FieldUpdate::Metropolis, &mut rng)
+        .expect("sampler");
+    for _ in 0..thermalisation {
+        sampler.sweep(&mut rng);
+    }
+    let mut real_parts = Vec::new();
+    let mut imaginary_parts = Vec::new();
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+        let phase = sampler.configuration_weight().signed_phase();
+        real_parts.push(phase.re);
+        imaginary_parts.push(phase.im);
+    }
+    let error = block_estimate(&real_parts, 20).error + block_estimate(&imaginary_parts, 20).error;
+    (sampler.average_phase(), error)
+}
+
+/// Measured phase loss of the coupled sampler, and the window it allows.
+///
+/// The table below is the measurement this test reproduces (200 thermalisation
+/// sweeps, 3000 sweeps, seed `0x9A17`, four time slices, two particles per
+/// spin, `|<s>|` with its block error):
+///
+/// ```text
+/// sites beta  U    |<s>|            ln|<s>|  amplification  N_3sigma
+///    4  0.25  0.5  1.5863e-1 +- 2.8e-2  -1.841   4.0e1          3.6e2
+///    4  0.25  1    1.0003e-1 +- 2.7e-2  -2.302   1.0e2          9.0e2
+///    4  0.25  2    2.8382e-2 +- 2.4e-2  -3.562   1.2e3          1.1e4
+///    4  0.5   0.5  7.3764e-2 +- 2.1e-2  -2.607   1.8e2          1.7e3
+///    4  0.5   1    4.0478e-2 +- 2.7e-2  -3.207   6.1e2          5.5e3
+///    4  0.5   2    2.2626e-2 +- 2.1e-2  -3.789   2.0e3          1.8e4
+///    6  0.25  0.5  2.5346e-1 +- 2.6e-2  -1.373   1.6e1          1.4e2
+///    6  0.25  1    1.2105e-1 +- 2.2e-2  -2.112   6.8e1          6.1e2
+///    6  0.25  2    4.3011e-2 +- 2.9e-2  -3.146   5.4e2          4.9e3
+///    6  0.5   0.5  1.0681e-1 +- 3.0e-2  -2.237   8.8e1          7.9e2
+///    6  0.5   1    3.5738e-2 +- 2.0e-2  -3.332   7.8e2          7.0e3
+///    6  0.5   2    2.1011e-3 +- 2.4e-2  -6.165   2.3e5          2.0e6
+/// ```
+///
+/// Fitted lower envelope: `1/|<s>|^2 >= 60 sqrt(beta) U^2`, i.e.
+/// `ln|<s>| <= -0.5 ln(60 sqrt(beta) U^2)`, with the smallest measured margin a
+/// factor 2.1 (at `sites = 6, beta = 0.25, U = 0.5`). This is the quantitative
+/// boundary F3-W1 asks for: there is no stabilisation to add (see
+/// `phase_amplification`), so the reachable window is set by the cost formula
+/// `N = 9 / |<s>|^2`, and a 1 % answer at `U/t = 2`, `beta = 0.5` already costs
+/// `100 * 9 * 2.3e5 ~ 2e8` sweeps.
+#[test]
+fn phase_loss_scaling_bounds_the_coupled_sampler_window() {
+    let thermalisation = 200;
+    let sweeps = 3_000;
+    for &sites in &[4usize, 6] {
+        for &beta in &[0.25f64, 0.5] {
+            let mut weak = 0.0;
+            for &interaction in &[0.5f64, 1.0, 2.0] {
+                let (phase, error) =
+                    coupled_phase(sites, interaction, beta, 4, thermalisation, sweeps, 0x9A17);
+                let modulus = phase.abs();
+                let amplification = phase_amplification(modulus);
+                let three_sigma = samples_for_three_sigma(modulus);
+                println!(
+                    "sites {sites} beta {beta} U {interaction}: |<s>| {modulus:.4e} +- {error:.1e}, \
+                     ln|<s>| {:.3}, amplification {amplification:.1e}, N_3sigma {three_sigma:.1e}",
+                    modulus.ln()
+                );
+                // A phase average never exceeds the modulus bound, and the cost
+                // formula is exactly the amplification times sigma^2.
+                assert!(
+                    modulus <= 1.0 + 1e-12,
+                    "sites {sites} beta {beta} U {interaction}"
+                );
+                assert!((three_sigma - 9.0 * amplification).abs() <= 1e-9 * three_sigma.max(1.0));
+                // Measured lower envelope: the amplification grows at least like
+                // sqrt(beta) U^2 over the window this sampler can reach.
+                assert!(
+                    amplification >= 60.0 * beta.sqrt() * interaction * interaction,
+                    "sites {sites} beta {beta} U {interaction}: amplification {amplification:.3e}"
+                );
+                if interaction == 0.5 {
+                    weak = amplification;
+                } else if interaction == 2.0 {
+                    // Stronger coupling always costs more.
+                    assert!(
+                        amplification > weak,
+                        "sites {sites} beta {beta}: {amplification:.3e} vs {weak:.3e}"
+                    );
+                }
+            }
+        }
     }
 }

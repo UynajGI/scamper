@@ -1082,9 +1082,199 @@ fn accumulate_frequencies(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Equal-time (tadpole) insertions and the one-particle-irreducible split
+// ---------------------------------------------------------------------------
+
+/// Slot indices at which the running boson momentum returns to the vacuum.
+///
+/// Slot `j` in `1..2n` is listed when every phonon line opened below `j` has
+/// closed again below `j`. The bare propagator between slots `j - 1` and `j` is
+/// then a vacuum propagator, so cutting it factorises the word into two words
+/// joined by that single propagator: the word is a chain of two irreducible
+/// blocks and belongs to the geometric series of the Dyson equation.
+///
+/// The three second-order topologies separate exactly here: `nested`
+/// (`[0, 1, 1, 0]`) and `crossed` (`[0, 1, 0, 1]`) have no such slot, while
+/// `sequential` (`[0, 0, 1, 1]`) has one at slot 2.
+pub fn zero_returns(ends: &[PhononEnd]) -> Vec<usize> {
+    let mut open: Vec<usize> = Vec::with_capacity(ends.len());
+    let mut returns = Vec::new();
+    for (slot, end) in ends.iter().enumerate() {
+        match open.iter().position(|&line| line == end.line) {
+            Some(position) => {
+                open.swap_remove(position);
+            }
+            None => open.push(end.line),
+        }
+        if open.is_empty() && slot + 1 < ends.len() {
+            returns.push(slot + 1);
+        }
+    }
+    returns
+}
+
+/// Split of the exact word sum into irreducible blocks and their chains.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IrreducibleSplit {
+    /// Full word sum over orders `1..=max_order`, without the tadpole.
+    pub total: MatsubaraValue,
+    /// Sum of the words with no interior zero of the running boson momentum:
+    /// the one-particle-irreducible diagrams the word space can express.
+    pub irreducible: MatsubaraValue,
+    /// Sum of the remaining words, each a chain of two or more irreducible
+    /// blocks joined by bare propagators.
+    pub reducible: MatsubaraValue,
+    /// Per order `n` (entry `n - 1`): number of irreducible words out of the
+    /// `2^order (2n - 1)!!` labelled words collapsed to canonical form.
+    pub irreducible_words: Vec<usize>,
+    /// Per order `n` (entry `n - 1`): number of reducible words.
+    pub reducible_words: Vec<usize>,
+}
+
+/// Exact split of the order-`g^(2n)` word sums into irreducible blocks and
+/// chains, for orders `1..=min(max_order, 3)`.
+///
+/// Cost is `O(V^max_order)` word evaluations with `V = 2 cutoff + 1` bosonic
+/// frequencies, exactly like [`exact_order_sum`], so the practical ceiling is
+/// order two with `cutoff = 40` or order three with a small cutoff.
+pub fn exact_irreducible_split(
+    model: &HolsteinModel,
+    frequency: usize,
+    max_order: usize,
+    cutoff: i64,
+) -> IrreducibleSplit {
+    let external = fermionic_frequency(model, frequency);
+    let mut split = IrreducibleSplit {
+        total: ZERO,
+        irreducible: ZERO,
+        reducible: ZERO,
+        irreducible_words: Vec::new(),
+        reducible_words: Vec::new(),
+    };
+    for order in 1..=max_order.min(3) {
+        let mut accumulate = ZERO;
+        let mut block = ZERO;
+        let mut chain = ZERO;
+        let mut block_words = 0;
+        let mut chain_words = 0;
+        for ends in canonical_words(order) {
+            let mut word = ZERO;
+            let mut indices = Vec::with_capacity(order);
+            let mut evaluate = |indices: &[i64]| word_weight_raw(model, external, &ends, indices);
+            for_each_frequency(order, cutoff, &mut indices, &mut word, &mut evaluate);
+            accumulate += word;
+            if zero_returns(&ends).is_empty() {
+                block += word;
+                block_words += 1;
+            } else {
+                chain += word;
+                chain_words += 1;
+            }
+        }
+        let symmetry = MatsubaraValue::new((1u32 << order) as f64, 0.0);
+        split.total += accumulate / symmetry;
+        split.irreducible += block / symmetry;
+        split.reducible += chain / symmetry;
+        split.irreducible_words.push(block_words);
+        split.reducible_words.push(chain_words);
+    }
+    split
+}
+
+/// Self-energy of any number of equal-time (tadpole) insertions at the two
+/// external points.
+///
+/// A self-loop carries no bare propagator and sums to the frequency-independent
+/// `T = -g^2 / Omega` ([`HolsteinModel::tadpole_self_energy`]), so inserting any
+/// number of them in series with the bare propagator is the exact geometric
+/// series
+///
+/// ```text
+/// Sigma_tad(i w) = T + T G0 T + T G0 T G0 T + ... = T / (1 - G0(i w) T).
+/// ```
+///
+/// This family has no word representation: a word spends two distinct slots on
+/// a phonon line, so a line whose two ends sit at the same time has zero
+/// measure in the strict time ordering. The series is exact to all orders in
+/// `g^2`, so nothing is truncated here. At order `g^4` it contributes
+/// `G0 T^2 = G0(i w)` at `Omega = 1`, and that is exactly the piece by which
+/// [`exact_second_order_topologies`] plus this chain reproduces the imaginary
+/// part of the exact `g^4` self-energy.
+pub fn tadpole_dressed_self_energy(model: &HolsteinModel, frequency: usize) -> MatsubaraValue {
+    let external = fermionic_frequency(model, frequency);
+    let tadpole = MatsubaraValue::new(model.tadpole_self_energy(), 0.0);
+    let denominator = ONE - bare_green(model, external) * tadpole;
+    tadpole / denominator
+}
+
+/// Best self-energy the word space plus its external-point resummation can
+/// reach: the dressed tadpole chain plus the irreducible part of the exact
+/// word sum.
+///
+/// The reducible (sequential) words are dropped because the geometric series of
+/// [`tadpole_dressed_self_energy`] already resums exactly the chains that a
+/// scalar block can produce; keeping them as well double counts the chain
+/// class. The residual against the exact single-site answer is measured in the
+/// tests below: it is purely real at order `g^4` and represents the
+/// coincident-vertex diagrams that no word can express.
+pub fn expressible_self_energy(
+    model: &HolsteinModel,
+    frequency: usize,
+    max_order: usize,
+    cutoff: i64,
+) -> MatsubaraValue {
+    let split = exact_irreducible_split(model, frequency, max_order, cutoff);
+    tadpole_dressed_self_energy(model, frequency) + split.irreducible
+}
+
+/// Exact `g^4` coefficient of the single-site Holstein self-energy at
+/// `beta = 4`, `omega = 1`, `epsilon = 0`, computed from the Franck-Condon sum
+///
+/// ```text
+/// G(i w_n) = -(1/Z) sum_{m,k} |<k|D(-g/Omega)|m>|^2 e^{-beta Omega m}
+///            [e^{((Omega m - Omega k - E0) + i w_n) beta} - 1]
+///            / ((Omega m - Omega k - E0) + i w_n),
+/// Sigma(i w_n) = i w_n - epsilon - 1/G(i w_n),
+/// ```
+///
+/// with `E0 = -g^2/Omega` and `Z = (1 + e^{-beta E0})/(1 - e^{-beta Omega})`,
+/// and extracted with a three-point Vandermonde fit in `g^2` (a four-point fit
+/// agrees to `4e-5`). The real part of every entry equals the real part of the
+/// exact order-`g^4` self-energy, the imaginary part is `nested + crossed +
+/// G0 T^2`, and the real part has no word representation. `tests/diagrammatic/
+/// second_order.rs` quotes the same numbers (`-0.9151 - 0.1538 i` at
+/// `i w_0`) from a 20-phonon Fock-space diagonalisation.
+pub const EXACT_G4_SELF_ENERGY: [(f64, f64); 3] = [
+    (-0.915_060_6, -0.153_751_7),
+    (-1.584_737_2, -0.184_203_0),
+    (-1.822_731_2, -0.178_122_4),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Coefficient of `g^4` in a series in `g^2`, from three couplings.
+    ///
+    /// `evaluate(g)` must be the value at coupling `g`; the couplings are fixed at
+    /// `g = 0.1, 0.05, 0.025`, where the neglected `g^8` term of a `g^4`-truncated
+    /// series is below `1e-8`.
+    fn quartic_coefficient(mut evaluate: impl FnMut(f64) -> MatsubaraValue) -> MatsubaraValue {
+        let couplings = [0.1f64, 0.05, 0.025];
+        let nodes: Vec<f64> = couplings.iter().map(|g| g * g).collect();
+        let mut coefficient = ZERO;
+        for (index, &node) in nodes.iter().enumerate() {
+            let mut weight = 1.0;
+            for (other, &node_other) in nodes.iter().enumerate() {
+                if other != index {
+                    weight *= node - node_other;
+                }
+            }
+            coefficient += evaluate(couplings[index]) * MatsubaraValue::new(1.0 / weight, 0.0);
+        }
+        coefficient
+    }
 
     #[test]
     fn word_space_has_expected_symmetry_capacity() {
@@ -1171,5 +1361,146 @@ mod tests {
         diagram.remove_line(0);
         assert_eq!(diagram.order(), 0);
         assert!(diagram.ends().is_empty());
+    }
+
+    #[test]
+    fn zero_returns_classify_the_second_order_topologies() {
+        let word = |line_of: [usize; 4]| -> Vec<PhononEnd> {
+            line_of
+                .iter()
+                .map(|&line| PhononEnd { line, sign: 1 })
+                .collect()
+        };
+        assert!(zero_returns(&word([0, 1, 1, 0])).is_empty());
+        assert!(zero_returns(&word([0, 1, 0, 1])).is_empty());
+        assert_eq!(zero_returns(&word([0, 0, 1, 1])), vec![2]);
+        assert!(zero_returns(&[]).is_empty());
+        assert!(zero_returns(&[PhononEnd { line: 0, sign: 1 }]).is_empty());
+    }
+
+    #[test]
+    fn irreducible_split_separates_nested_and_crossed_from_sequential() {
+        let model = HolsteinModel::new(0.0, 1.0, 0.1, 4.0).expect("model");
+        let split = exact_irreducible_split(&model, 0, 2, 40);
+        let [(_, nested), (_, crossed), (_, sequential)] =
+            exact_second_order_topologies(&model, 0, 40);
+        // The irreducible part also contains the one-vertex diagram.
+        let one_vertex = exact_order_sum(&model, 0, 1, 40);
+        assert!(
+            (split.irreducible - (one_vertex + nested + crossed))
+                .norm_sqr()
+                .sqrt()
+                < 1e-12
+        );
+        assert!((split.reducible - sequential).norm_sqr().sqrt() < 1e-12);
+        assert!((split.irreducible + split.reducible - split.total).norm_sqr() < 1e-24);
+        // Out of the twelve canonical order-two words, eight are irreducible
+        // (four nested, four crossed) and four are sequential chains.
+        assert_eq!(split.irreducible_words, vec![2, 8]);
+        assert_eq!(split.reducible_words, vec![0, 4]);
+        assert_eq!(
+            split.irreducible_words[1] + split.reducible_words[1],
+            canonical_words(2).len()
+        );
+    }
+
+    #[test]
+    fn word_sums_are_purely_imaginary_at_zero_epsilon() {
+        // A word of order n has 2n vertices and 2n - 1 bare propagators, and
+        // every G0 is purely imaginary at epsilon = 0, so the product is purely
+        // imaginary. This is the structural reason the word space can never
+        // reproduce the real part of the exact self-energy.
+        let model = HolsteinModel::new(0.0, 1.0, 0.1, 4.0).expect("model");
+        for (frequency, &(_, imaginary)) in EXACT_G4_SELF_ENERGY.iter().enumerate() {
+            for order in 1..=3 {
+                assert!(imaginary < 0.0);
+                let value = exact_order_sum(&model, frequency, order, 12);
+                assert!(
+                    value.re.abs() < 1e-14,
+                    "order {order} frequency {frequency} real part {}",
+                    value.re
+                );
+            }
+        }
+        // The exact order-g^4 self-energy does have a real part, and it is not
+        // small: no truncation order of the word space can produce it.
+        for (frequency, &(real, _)) in EXACT_G4_SELF_ENERGY.iter().enumerate() {
+            assert!(real < -0.9, "frequency {frequency} real part {real}");
+        }
+    }
+
+    #[test]
+    fn tadpole_chain_reproduces_the_exact_g4_imaginary_part() {
+        let model = |coupling: f64| HolsteinModel::new(0.0, 1.0, coupling, 4.0).expect("model");
+        for (frequency, &(exact_real, exact_imaginary)) in EXACT_G4_SELF_ENERGY.iter().enumerate() {
+            let expressible = quartic_coefficient(|coupling| {
+                expressible_self_energy(&model(coupling), frequency, 2, 40)
+            });
+            let word_only = quartic_coefficient(|coupling| {
+                exact_self_energy(&model(coupling), frequency, 2, 40)
+            });
+            println!(
+                "n = {frequency}: exact {exact_real:.6} + {exact_imaginary:.6} i, \
+                 expressible {:.6} + {:.6} i, word only {:.6} + {:.6} i",
+                expressible.re, expressible.im, word_only.re, word_only.im
+            );
+            // The dressed tadpole chain plus the irreducible words reproduces
+            // the exact imaginary part to the accuracy of the anchor.
+            assert!(
+                (expressible.im - exact_imaginary).abs() < 1e-3,
+                "frequency {frequency}: {} vs {}",
+                expressible.im,
+                exact_imaginary
+            );
+            // What it cannot do is produce the real part: every word weight is
+            // purely imaginary and the tadpole chain is real at order g^4.
+            assert!(
+                expressible.re.abs() < 0.05,
+                "frequency {frequency} real part {}",
+                expressible.re
+            );
+            assert!(
+                (expressible.re - exact_real).abs() > 0.8,
+                "frequency {frequency}: {} vs {}",
+                expressible.re,
+                exact_real
+            );
+            // The unfixed word sum is off by more than 1.5 in the imaginary
+            // part at order g^4, which is the discrepancy the ledger reports.
+            assert!(
+                (word_only.im - exact_imaginary).abs() > 0.2,
+                "frequency {frequency}: {} vs {}",
+                word_only.im,
+                exact_imaginary
+            );
+        }
+    }
+
+    #[test]
+    fn topology_sampler_reports_phase_and_order_distribution() {
+        use rand::SeedableRng;
+        let model = HolsteinModel::new(0.0, 1.0, 0.1, 4.0).expect("model");
+        let sampler = TopologySampler::new(&model, 1, 20, 2).expect("sampler");
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x5EED);
+        let run = sampler.run(200, 4_000, &mut rng);
+        let chain = &run.chains[0];
+        println!(
+            "mean order {:.4}, phase {:?}, vacuum {:.3}, acceptance {:?}",
+            chain.mean_order, chain.average_sign, chain.vacuum_fraction, chain.acceptance
+        );
+        println!(
+            "order fractions {:?}, topologies {:?}",
+            chain.order_fractions, chain.topology_fractions
+        );
+        let total: f64 = chain.order_fractions.iter().sum();
+        assert!((total - 1.0).abs() < 1e-12, "order fractions sum {total}");
+        assert!(chain.mean_order > 0.0 && chain.mean_order <= 2.0);
+        assert!(chain.vacuum_fraction >= 0.0 && chain.vacuum_fraction <= 1.0);
+        let topologies: f64 = chain.topology_fractions.iter().sum();
+        assert!(
+            topologies <= 1.0 + 1e-12,
+            "topology fractions sum {topologies}"
+        );
+        assert!(chain.average_sign.norm_sqr() <= 1.0 + 1e-12);
     }
 }
