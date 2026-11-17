@@ -187,6 +187,9 @@ pub struct AfqmcSampler {
     trial_down: DMatrix<f64>,
     kinetic: DMatrix<f64>,
     constraint: Constraint,
+    /// `true` when the sign constraint is switched off: every finite move is
+    /// accepted and the sign it carries stays in the walker weight.
+    free_projection: bool,
     walkers: Vec<Walker>,
     phase_walkers: Vec<PhaseWalker>,
     /// `exp(-dt K/2)` in complex arithmetic, for the charge-channel slice.
@@ -296,6 +299,7 @@ impl AfqmcSampler {
             trial_down,
             kinetic,
             constraint,
+            free_projection: false,
             walkers,
             phase_walkers,
             half_hop,
@@ -320,6 +324,57 @@ impl AfqmcSampler {
     /// Active constraint.
     pub const fn constraint(&self) -> Constraint {
         self.constraint
+    }
+
+    /// Switch the sign constraint off: accept every finite move and keep the
+    /// sign of the overlap ratio in the walker weight.
+    ///
+    /// This turns the constrained-path sampler into an exact (unconstrained)
+    /// projector. The population is resampled proportionally to `|w|` and the
+    /// sign travels with the survivor, so `sum(w O) / sum(w)` is the
+    /// sign-reweighted estimate and [`Self::average_sign`] reports how much
+    /// weight is left. It exists to *measure* the constraint bias: once the
+    /// average sign decays to zero the estimator is noise, which is the
+    /// fermionic sign problem itself and not a defect of the sampler.
+    ///
+    /// Only [`Constraint::Path`] is supported; the phase branch already
+    /// carries its own importance weight.
+    pub fn with_free_projection(mut self) -> Result<Self, String> {
+        if self.constraint != Constraint::Path {
+            return Err("free projection is only defined for the path constraint".into());
+        }
+        self.free_projection = true;
+        Ok(self)
+    }
+
+    /// Whether the sign constraint is switched off.
+    pub const fn free_projection(&self) -> bool {
+        self.free_projection
+    }
+
+    /// `sum(w) / sum(|w|)` over the current population.
+    ///
+    /// One for a constrained-path run, where every weight is positive. For a
+    /// free projection it is the average sign, which decays with the
+    /// projection length; it is the diagnostic that says how far the run can
+    /// be trusted.
+    pub fn average_sign(&self) -> f64 {
+        match self.constraint {
+            Constraint::Path => {
+                let mut sum = 0.0;
+                let mut absolute = 0.0;
+                for walker in &self.walkers {
+                    sum += walker.weight;
+                    absolute += walker.weight.abs();
+                }
+                if absolute > 0.0 {
+                    sum / absolute
+                } else {
+                    f64::NAN
+                }
+            }
+            Constraint::Phase => f64::NAN,
+        }
     }
 
     /// Number of walkers.
@@ -482,7 +537,11 @@ impl AfqmcSampler {
         match self.constraint {
             Constraint::Path => {
                 for walker in &self.walkers {
-                    let weight = walker.weight.max(0.0);
+                    let weight = if self.free_projection {
+                        walker.weight
+                    } else {
+                        walker.weight.max(0.0)
+                    };
                     if weight == 0.0 {
                         continue;
                     }
@@ -523,7 +582,12 @@ impl AfqmcSampler {
                 }
             }
         }
-        if norm > 0.0 {
+        let normalizable = if self.free_projection {
+            norm != 0.0 && norm.is_finite()
+        } else {
+            norm > 0.0
+        };
+        if normalizable {
             total.energy /= norm;
             total.density /= norm;
             total.double_occupancy /= norm;
@@ -582,9 +646,16 @@ impl AfqmcSampler {
             let new_overlap =
                 overlap(&self.trial_up, &new_up) * overlap(&self.trial_down, &new_down);
             self.path_attempts += 1;
-            // Constrained path: a sign-changing move has zero weight.
-            let product = new_overlap * old_overlap;
-            if !product.is_finite() || product <= 0.0 {
+            // Constrained path: a sign-changing move has zero weight. With the
+            // constraint off the move is always taken, so `new_overlap` may be
+            // negative and the sign rides along in `walker.weight`.
+            if !self.free_projection {
+                let product = new_overlap * old_overlap;
+                if !product.is_finite() || product <= 0.0 {
+                    self.path_rejections += 1;
+                    continue;
+                }
+            } else if !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0 {
                 self.path_rejections += 1;
                 continue;
             }
@@ -847,7 +918,13 @@ impl AfqmcSampler {
         let weights: Vec<f64> = self
             .walkers
             .iter()
-            .map(|walker| walker.weight.max(0.0))
+            .map(|walker| {
+                if self.free_projection {
+                    walker.weight.abs()
+                } else {
+                    walker.weight.max(0.0)
+                }
+            })
             .collect();
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
@@ -867,7 +944,19 @@ impl AfqmcSampler {
             let target = shift + position as f64 / count as f64;
             index = locate(&cumulative, index, target);
             let mut clone = self.walkers[index].clone();
-            clone.weight = 1.0;
+            // The sign of the accumulated weight has to survive resampling:
+            // `|w|` is what decides the parent, `sign(w)` is what the child
+            // carries into the next sweep.
+            clone.weight = if self.free_projection {
+                let sign = self.walkers[index].weight.signum();
+                if sign == 0.0 {
+                    1.0
+                } else {
+                    sign
+                }
+            } else {
+                1.0
+            };
             next.push(clone);
         }
         self.walkers = next;
@@ -997,7 +1086,7 @@ fn effective_samples(weights: impl Iterator<Item = f64>) -> f64 {
     let mut sum = 0.0;
     let mut square = 0.0;
     for weight in weights {
-        let weight = weight.max(0.0);
+        let weight = weight.abs();
         sum += weight;
         square += weight * weight;
     }

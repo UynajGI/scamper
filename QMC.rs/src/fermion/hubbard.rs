@@ -336,3 +336,147 @@ fn fermi(energy: f64, beta: f64) -> f64 {
         1.0 / (1.0 + x.exp())
     }
 }
+
+/// Extended Hubbard model: [`HubbardModel`] plus a density-density coupling on
+/// every graph edge.
+///
+/// `H_V = sum_b V_b (n_i - 1)(n_j - 1)` with `n_i = n_{i up} + n_{i down}`,
+/// which is the half-filled convention matching the on-site
+/// `U (n_up - 1/2)(n_down - 1/2)`: both terms vanish on the average-density
+/// configuration `n = 1`. The couplings are stored per edge in
+/// [`CsrGraph::edges`] order, so an arbitrary graph carries an arbitrary set of
+/// bond couplings — the fermionic counterpart of the per-bond `J_b` that the
+/// lattice family's Heisenberg sampler takes.
+///
+/// # What is different from the lattice (bosonic) long-range case
+///
+/// Two things, and both are fermionic:
+///
+/// * The bond correlation is not a spin-spin correlator but a *density*
+///   correlator, and for a Slater determinant it obeys
+///   `<n_i n_j> = <n_i><n_j> - sum_s |<c^dag_{is} c_{js}>|^2`. The minus sign
+///   is the Pauli hole: it is what makes the free six-site ring's bond
+///   correlation `7/9` instead of `1`. [`Self::bond_correlation`] implements
+///   exactly this, so it is only valid on a determinant (equal-time DQMC)
+///   Green's function, not on a mixed AFQMC estimator.
+/// * The Trotter factor of one bond, `exp(-a n_i n_j)` with `n in {0,1,2}`,
+///   has no single-field Hubbard-Stratonovich transform. Any one-field
+///   decoupling produces a bond matrix `M[n,n'] = D[n] G[n,n'] D[n']` with
+///   `G[n,n'] = exp(c (n +- n')^2 / 2)`, and every such matrix satisfies
+///   `M[0,1]^2 = M[0,0] M[1,1]`. The true matrix is `[[1,1],[1,exp(-a)]]`,
+///   whose `1 != exp(-a)` violates the identity, so a rank-two (two-field or
+///   two-term) decomposition is the minimum. A sampler built on it therefore
+///   has a genuine sign problem in the bond channel — the honest diagnostic is
+///   an average sign, exactly the quantity [`crate::fermion::AfqmcSampler::average_sign`]
+///   reports for the constrained-path mode.
+#[derive(Debug, Clone)]
+pub struct ExtendedHubbardModel {
+    hubbard: HubbardModel,
+    bond_couplings: Vec<f64>,
+}
+
+impl ExtendedHubbardModel {
+    /// Validate the parameters and cache the free propagator.
+    ///
+    /// `bond_couplings` must have one entry per graph edge; `V_b` may be of
+    /// either sign (repulsive or attractive).
+    pub fn new(
+        graph: CsrGraph,
+        hopping: f64,
+        interaction: f64,
+        bond_couplings: Vec<f64>,
+        chemical_potential: f64,
+        beta: f64,
+        slices: usize,
+    ) -> Result<Self, String> {
+        let edges = graph.edges().len();
+        if bond_couplings.len() != edges {
+            return Err(format!(
+                "the extended Hubbard model needs one bond coupling per edge: {} given for {edges} edges",
+                bond_couplings.len()
+            ));
+        }
+        if bond_couplings.iter().any(|value| !value.is_finite()) {
+            return Err("bond couplings must be finite".into());
+        }
+        Ok(Self {
+            hubbard: HubbardModel::new(
+                graph,
+                hopping,
+                interaction,
+                chemical_potential,
+                beta,
+                slices,
+            )?,
+            bond_couplings,
+        })
+    }
+
+    /// The underlying on-site Hubbard model.
+    pub const fn hubbard(&self) -> &HubbardModel {
+        &self.hubbard
+    }
+
+    /// Bond couplings, in [`CsrGraph::edges`] order.
+    pub fn bond_couplings(&self) -> &[f64] {
+        &self.bond_couplings
+    }
+
+    /// Number of coupled bonds.
+    pub fn bond_count(&self) -> usize {
+        self.bond_couplings.len()
+    }
+
+    /// `<n_i n_j>` for one edge, from equal-time determinant Green's functions.
+    ///
+    /// `green_up` / `green_down` are the matrices returned by
+    /// [`HubbardModel::green_function`]`.inverse()`, whose diagonal is
+    /// `<c c^dag> = 1 - <n>`. The Pauli term uses the particle-hole
+    /// combination `P = I - G`, i.e. `P_ij = <c^dag_i c_j>`.
+    pub fn bond_correlation(
+        &self,
+        green_up: &DenseMatrix,
+        green_down: &DenseMatrix,
+        edge: usize,
+    ) -> f64 {
+        let source = self.hubbard.graph().edges()[edge];
+        let (left, right) = (source.source, source.target);
+        let particle = |green: &DenseMatrix, row: usize, column: usize| {
+            if row == column {
+                1.0 - green[(row, column)]
+            } else {
+                -green[(row, column)]
+            }
+        };
+        let mut density = 0.0;
+        let mut exchange = 0.0;
+        for green in [green_up, green_down] {
+            density += particle(green, left, left) + particle(green, right, right);
+            exchange += particle(green, left, right) * particle(green, right, left);
+        }
+        let density = density / 2.0;
+        density * density - exchange
+    }
+
+    /// `sum_b V_b (<n_i n_j> - <n_i> - <n_j> + 1)` per site.
+    ///
+    /// This is the bond part of the energy; [`HubbardModel::observables_from_greens`]
+    /// supplies the kinetic and on-site parts.
+    pub fn bond_energy(&self, green_up: &DenseMatrix, green_down: &DenseMatrix) -> f64 {
+        let sites = self.hubbard.site_count();
+        let mut total = 0.0;
+        for (edge, &coupling) in self.bond_couplings.iter().enumerate() {
+            let bond = self.hubbard.graph().edges()[edge];
+            let density_left =
+                2.0 - green_up[(bond.source, bond.source)] - green_down[(bond.source, bond.source)];
+            let density_right =
+                2.0 - green_up[(bond.target, bond.target)] - green_down[(bond.target, bond.target)];
+            total += coupling
+                * (self.bond_correlation(green_up, green_down, edge)
+                    - density_left
+                    - density_right
+                    + 1.0);
+        }
+        total / sites as f64
+    }
+}

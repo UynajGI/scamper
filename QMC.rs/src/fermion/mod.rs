@@ -29,10 +29,10 @@ pub use fft::{
     canonical_sector_weight, FftError, FourierKernel, MessageScratch, MomentumGrid, SectorWeight,
     WorldlineSampler, C64,
 };
-pub use hubbard::{DqmcObservables, HubbardModel};
+pub use hubbard::{DqmcObservables, ExtendedHubbardModel, HubbardModel};
 pub use mc::{AfqmcHubbard, CtauxHubbard, CtintHubbard, DqmcHubbard};
 pub use projector::{
     ProjectorConfig, ProjectorError, ProjectorEstimate, ProjectorMeasurement, ProjectorQmc,
     SweepStats,
 };
-pub use stabilization::StabilizedProduct;
+pub use stabilization::{ManyElectronPropagator, StabilizedProduct};
