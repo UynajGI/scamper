@@ -100,3 +100,7 @@ harness = false
 [[bench]]
 name = "steady_d1"
 harness = false
+
+[[bench]]
+name = "resummation_d1"
+harness = false
