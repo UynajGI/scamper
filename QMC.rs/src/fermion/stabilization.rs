@@ -11,7 +11,7 @@
 
 use nalgebra::DMatrix;
 
-use crate::capabilities::determinant::MatrixError;
+use crate::capabilities::determinant::{DenseMatrix, MatrixError};
 
 /// Product of square matrices kept in a re-orthogonalized `Q R` form.
 #[derive(Debug, Clone)]
@@ -240,4 +240,114 @@ mod tests {
             .push(&DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 0.0]))
             .is_err());
     }
+}
+
+/// The many-electron propagator: the `N`-body weight of a time-ordered
+/// product of single-particle slice matrices.
+///
+/// `B = B_{L-1} ... B_0` is kept in the re-orthogonalized `Q R` form of
+/// [`StabilizedProduct`], and the many-body content is read off without ever
+/// forming `B` or `I + B`:
+///
+/// ```text
+/// I + Q R = Q (Q^T + R)   =>   det(I + B) = det(Q) det(Q^T + R)
+///                              (I + B)^-1 = (Q^T + R)^-1 Q^T
+/// ```
+///
+/// Both the determinant and the equal-time Green's function therefore come
+/// from one `sites x sites` solve with `Q` orthogonal and `R` triangular. The
+/// naive route overflows: for the free 4-site ring at `beta = 400` the entries
+/// of `B` reach `exp(800)` and `det(I + B)` is `inf`, while the stabilized
+/// form still returns `2 beta + 2 ln 2 = 801.386...` to machine precision.
+///
+/// This is the object determinant QMC calls the *many-electron propagator*:
+/// the single-particle product `B` is promoted to the many-body weight
+/// `det(I + B)` (a Slater determinant's worth of orbitals) and to the
+/// equal-time Green's function that all equal-time estimators are built from.
+#[derive(Debug, Clone)]
+pub struct ManyElectronPropagator {
+    sites: usize,
+    product: StabilizedProduct,
+}
+
+impl ManyElectronPropagator {
+    /// Start from the identity product on `sites` orbitals.
+    pub fn new(sites: usize, interval: usize) -> Result<Self, MatrixError> {
+        Ok(Self {
+            sites,
+            product: StabilizedProduct::new(sites, interval)?,
+        })
+    }
+
+    /// Number of accumulated slices.
+    pub const fn steps(&self) -> usize {
+        self.product.steps()
+    }
+
+    /// Number of orbitals.
+    pub const fn sites(&self) -> usize {
+        self.sites
+    }
+
+    /// Left-multiply by the next slice, `B <- slice * B`.
+    ///
+    /// Slices are the same [`DenseMatrix`] values that
+    /// [`crate::fermion::hubbard::HubbardModel::slice_matrix`] returns.
+    pub fn push(&mut self, slice: &DenseMatrix) -> Result<(), MatrixError> {
+        self.product.push(&nalgebra_from_dense(slice))
+    }
+
+    /// Right-multiply by the next slice, `B <- B * slice`.
+    pub fn push_right(&mut self, slice: &DenseMatrix) -> Result<(), MatrixError> {
+        self.product.push_right(&nalgebra_from_dense(slice))
+    }
+
+    /// The accumulated product `B`, formed from `Q R`.
+    pub fn product(&self) -> DenseMatrix {
+        dense_from_nalgebra(&self.product.product())
+    }
+
+    /// `(sign, ln|det(I + B)|)` in the stabilized form.
+    pub fn sign_and_log_abs_determinant_one_plus(&self) -> (f64, f64) {
+        let shifted = self.shifted();
+        let determinant = shifted.determinant();
+        let (sign, log_abs) = self.product.sign_and_log_abs_determinant();
+        let shifted_sign = if determinant < 0.0 { -1.0 } else { 1.0 };
+        (sign * shifted_sign, log_abs + determinant.abs().ln())
+    }
+
+    /// `Q^T + R`, the matrix whose determinant and inverse carry the
+    /// many-body weight of `I + B`.
+    fn shifted(&self) -> DMatrix<f64> {
+        self.product.q().transpose() + self.product.r()
+    }
+
+    /// Equal-time Green's function `(I + B)^-1`.
+    ///
+    /// In the convention of [`crate::fermion::hubbard::HubbardModel`] the
+    /// diagonal of this matrix is `<c_i c_i^dag> = 1 - <n_i>`.
+    pub fn green_function(&self) -> Result<DenseMatrix, MatrixError> {
+        let shifted = self.shifted();
+        let transposed = self.product.q().transpose();
+        let inverse = shifted
+            .lu()
+            .solve(&transposed)
+            .ok_or(MatrixError::Singular)?;
+        Ok(dense_from_nalgebra(&inverse))
+    }
+}
+
+/// Row-major dense matrix in the crate's own representation.
+fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
+    DenseMatrix::from_row_major(
+        matrix.nrows(),
+        matrix.ncols(),
+        matrix.iter().copied().collect(),
+    )
+    .expect("dimensions are consistent by construction")
+}
+
+/// nalgebra view of a crate matrix, for the QR helpers.
+fn nalgebra_from_dense(matrix: &DenseMatrix) -> DMatrix<f64> {
+    DMatrix::from_row_slice(matrix.rows(), matrix.columns(), matrix.data())
 }
