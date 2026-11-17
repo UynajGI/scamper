@@ -37,10 +37,15 @@
 //! (correlated-sampling variance minimization on `argmin`'s Nelder–Mead).
 
 pub mod linear_method;
+pub mod newton;
 pub mod sr;
 pub mod variance;
 
 pub use linear_method::LinearMethod;
+pub use newton::{
+    natural_gradient_minimize, newton_minimize, NaturalGradientReport, Newton, NewtonModel,
+    NewtonOptions, NewtonReport,
+};
 pub use sr::StochasticReconfiguration;
 pub use variance::{
     ReferenceSample, VarianceMinimization, VarianceMinimizationResult, VarianceObjective,

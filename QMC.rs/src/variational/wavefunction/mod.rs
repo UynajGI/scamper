@@ -41,6 +41,7 @@ pub mod backflow;
 pub mod determinant;
 pub mod gaussian;
 pub mod jastrow;
+pub mod nqs;
 pub mod odd;
 pub mod tensor_network;
 pub mod valence_bond;
@@ -53,6 +54,7 @@ pub use determinant::{
 };
 pub use gaussian::GaussianTrap;
 pub use jastrow::{HarmonicJastrow, McMillanJastrow};
+pub use nqs::{NqsExactStatistics, RbmNqs};
 pub use odd::OddHarmonicTrap;
 pub use tensor_network::{MpsSampler, MpsWalker, MpsWavefunction};
 pub use valence_bond::{HeisenbergGraph, RvbSampler, RvbWavefunction, SpinConfig};

@@ -92,6 +92,7 @@
 //! has the usual `O(τ)` short-time bias, so `τ → 0` extrapolation is the
 //! honest reading of its numbers.
 
+use nalgebra::{DMatrix, SymmetricEigen};
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -541,6 +542,120 @@ impl<'a> PowerProjector<'a> {
         })
     }
 
+    /// Project a block of `k` orthonormal starting vectors onto the lowest
+    /// `k` eigenpairs simultaneously (block power with Gram-Schmidt and a
+    /// final Rayleigh-Ritz rotation).
+    ///
+    /// Every step applies `(Lambda - H)` to each vector of the current block
+    /// and re-orthonormalises the block with two-pass modified Gram-Schmidt.
+    /// The block therefore converges to the span of the `k` lowest
+    /// eigenvectors instead of deflating them one at a time; a final
+    /// Rayleigh-Ritz diagonalisation inside that span resolves the individual
+    /// states and handles degenerate eigenvalues (a degenerate multiplet is
+    /// returned as an arbitrary orthonormal basis of its eigenspace, with
+    /// equal energies).
+    ///
+    /// `starts` must be linearly independent (they are orthonormalised here)
+    /// and `1 <= starts.len() <= dim`. Convergence of the block is geometric
+    /// with the ratio `(Lambda - E_k)/(Lambda - E_0)`: the smallest gap to the
+    /// retained levels sets the number of steps, not the number of states.
+    pub fn project_subspace(
+        &self,
+        starts: &[Vec<f64>],
+        steps: usize,
+    ) -> Result<PowerSubspace, VariationalError> {
+        if steps == 0 {
+            return Err(VariationalError::invalid("steps", "must be at least 1"));
+        }
+        if starts.is_empty() {
+            return Err(VariationalError::invalid(
+                "starts",
+                "need at least one starting vector",
+            ));
+        }
+        if starts.len() > self.dim() {
+            return Err(VariationalError::invalid(
+                "starts",
+                format!(
+                    "{} starting vectors exceed the sector dimension {}",
+                    starts.len(),
+                    self.dim()
+                ),
+            ));
+        }
+        let dim = self.dim();
+        let mut block = self.orthonormal_basis(starts)?;
+        let mut applied: Vec<Vec<f64>> = Vec::with_capacity(block.len());
+        for _ in 0..steps {
+            applied.clear();
+            for vector in &block {
+                let mut projected = vec![0.0; dim];
+                self.apply(vector, &mut projected)?;
+                applied.push(projected);
+            }
+            block = self.orthonormal_basis(&applied)?;
+        }
+        let k = block.len();
+        let mut hamiltonian = DMatrix::zeros(k, k);
+        for (i, vector) in block.iter().enumerate() {
+            let mut hv = vec![0.0; dim];
+            self.hamiltonian(vector, &mut hv)?;
+            for (j, other) in block.iter().enumerate().skip(i) {
+                let element = dot(other, &hv);
+                hamiltonian[(i, j)] = element;
+                hamiltonian[(j, i)] = element;
+            }
+        }
+        let eigen = SymmetricEigen::new(hamiltonian);
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| {
+            eigen.eigenvalues[a]
+                .partial_cmp(&eigen.eigenvalues[b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut energies = Vec::with_capacity(k);
+        let mut residuals = Vec::with_capacity(k);
+        let mut variances = Vec::with_capacity(k);
+        let mut vectors = Vec::with_capacity(k);
+        for &column in &order {
+            let energy = eigen.eigenvalues[column];
+            let mut vector = vec![0.0; dim];
+            for (j, basis_vector) in block.iter().enumerate() {
+                let coefficient = eigen.eigenvectors[(j, column)];
+                for (value, basis_value) in vector.iter_mut().zip(basis_vector.iter()) {
+                    *value += coefficient * basis_value;
+                }
+            }
+            let length = norm(&vector);
+            if !length.is_finite() || length <= 0.0 {
+                return Err(VariationalError::invalid(
+                    "starts",
+                    "the Rayleigh-Ritz rotation produced a zero vector",
+                ));
+            }
+            for value in vector.iter_mut() {
+                *value /= length;
+            }
+            energies.push(energy);
+            residuals.push(self.residual(&vector, energy)?);
+            variances.push(self.variance(&vector)?);
+            vectors.push(vector);
+        }
+        let mut orthogonality: f64 = 0.0;
+        for (i, first) in vectors.iter().enumerate() {
+            for second in vectors.iter().skip(i + 1) {
+                orthogonality = orthogonality.max(dot(first, second).abs());
+            }
+        }
+        Ok(PowerSubspace {
+            energies,
+            residuals,
+            variances,
+            vectors,
+            orthogonality,
+        })
+    }
+
     /// Row of the bit mask `bits` (`InvalidConfig` if it left the sector).
     fn partner_row(&self, bits: u64) -> Result<usize, VariationalError> {
         self.sector.row_of(bits).ok_or_else(|| {
@@ -679,6 +794,53 @@ impl PowerState {
     /// Number of projection steps performed.
     pub fn steps(&self) -> usize {
         self.energy_history.len()
+    }
+}
+
+/// Result of one [`PowerProjector::project_subspace`] run: the lowest `k`
+/// eigenpairs reached from a block of starting vectors.
+#[derive(Clone, Debug)]
+pub struct PowerSubspace {
+    /// Eigenvalues in ascending order (Rayleigh-Ritz after the block power).
+    pub energies: Vec<f64>,
+    /// Residual `||H phi_i - E_i phi_i||` of each returned vector.
+    pub residuals: Vec<f64>,
+    /// Local-energy variance of each returned vector.
+    pub variances: Vec<f64>,
+    /// Orthonormal eigenvectors, in the same order as `energies`.
+    pub vectors: Vec<Vec<f64>>,
+    /// Largest off-diagonal `|<phi_i|phi_j>|` among the returned vectors.
+    pub orthogonality: f64,
+}
+
+impl PowerSubspace {
+    /// Number of states in the subspace.
+    pub fn len(&self) -> usize {
+        self.energies.len()
+    }
+
+    /// `true` when the subspace carries no state (the projector refuses that
+    /// request, so this only documents the empty case).
+    pub fn is_empty(&self) -> bool {
+        self.energies.is_empty()
+    }
+
+    /// Signed error of state `index` against a reference energy.
+    pub fn error(&self, index: usize, reference: f64) -> Option<f64> {
+        self.energies.get(index).map(|energy| energy - reference)
+    }
+
+    /// Gap `E_index - E_0` (`None` when `index` is out of range).
+    pub fn gap(&self, index: usize) -> Option<f64> {
+        let ground = *self.energies.first()?;
+        self.energies.get(index).map(|energy| energy - ground)
+    }
+
+    /// Amplitude of configuration `row` in state `index`.
+    pub fn amplitude(&self, index: usize, row: usize) -> Option<f64> {
+        self.vectors
+            .get(index)
+            .and_then(|vector| vector.get(row).copied())
     }
 }
 

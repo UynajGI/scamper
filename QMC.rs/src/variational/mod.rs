@@ -31,16 +31,18 @@ pub use error::VariationalError;
 pub use estimators::{correlated_energy, local_energy, CorrelatedEnergy, LocalEnergy};
 pub use hamiltonian::{ContinuumHamiltonian, HarmonicTrap, PairPotential};
 pub use kernel::{
-    DmcKernel, DmcStats, GfmcKernel, PigsKernel, PigsStats, VmcKernel, VmcStats, Walker,
-    DMC_CHECKPOINT_FORMAT, GFMC_NAME, VMC_CHECKPOINT_FORMAT,
+    DmcKernel, DmcStats, GfmcKernel, PigsKernel, PigsStats, PowerSubspace, ReptationSampler,
+    ReptationTarget, VmcKernel, VmcStats, Walker, DMC_CHECKPOINT_FORMAT, GFMC_NAME,
+    VMC_CHECKPOINT_FORMAT,
 };
 pub use optimizer::{
-    BlockStats, LinearMethod, Optimizer, ReferenceSample, StochasticReconfiguration,
-    VarianceMinimization, VarianceMinimizationResult, VarianceObjective,
+    natural_gradient_minimize, newton_minimize, BlockStats, LinearMethod, NaturalGradientReport,
+    Newton, NewtonModel, NewtonOptions, NewtonReport, Optimizer, ReferenceSample,
+    StochasticReconfiguration, VarianceMinimization, VarianceMinimizationResult, VarianceObjective,
 };
 pub use wavefunction::{
     harmonic_closed_shell_electrons, harmonic_closed_shell_energy, harmonic_trap_orbitals,
     Backflow, DeltaLog, GaussianTrap, GradBuffer, GtoOrbital, HarmonicJastrow, McMillanJastrow,
-    OddHarmonicTrap, ParamGradBuffer, Point, Positions, Product, SlaterDeterminant, WaveFunction,
-    WaveFunctionParams, DIM,
+    NqsExactStatistics, OddHarmonicTrap, ParamGradBuffer, Point, Positions, Product, RbmNqs,
+    SlaterDeterminant, WaveFunction, WaveFunctionParams, DIM,
 };
