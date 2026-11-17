@@ -13,19 +13,72 @@ use rand::{Rng, RngExt};
 use crate::lattice::error::LatticeQmcError;
 
 use super::model::SseHeisenbergModel;
+use super::on_the_fly::{OnTheFlyOperators, Operator};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operator {
-    Null,
-    Diagonal { bond: usize },
-    OffDiagonal { bond: usize },
+/// How the operator string is stored.
+///
+/// [`Self::Wide`] is the original `Vec<Operator>` layout (16 bytes per slot on
+/// a 64-bit target); [`Self::Compact`] packs every slot into a `u32` (4 bytes)
+/// and decodes vertices on demand. Both variants answer the same queries with
+/// the same values, and neither draws a random number, so the two modes are
+/// bit-for-bit equivalent for the same seed. The variant is fixed for the
+/// lifetime of a sampler, so the dispatch below is perfectly predictable.
+#[derive(Debug, Clone)]
+enum OperatorStorage {
+    /// One [`Operator`] per time slot.
+    Wide(Vec<Operator>),
+    /// One packed `u32` per time slot.
+    Compact(OnTheFlyOperators),
 }
 
-impl Operator {
-    const fn bond(self) -> Option<usize> {
+impl OperatorStorage {
+    /// Empty string of `slots` null operators.
+    fn wide(slots: usize) -> Self {
+        Self::Wide(vec![Operator::Null; slots])
+    }
+
+    /// Number of time slots.
+    fn len(&self) -> usize {
         match self {
-            Self::Null => None,
-            Self::Diagonal { bond } | Self::OffDiagonal { bond } => Some(bond),
+            Self::Wide(operators) => operators.len(),
+            Self::Compact(packed) => packed.len(),
+        }
+    }
+
+    /// Decode one slot.
+    fn get(&self, slot: usize) -> Operator {
+        match self {
+            Self::Wide(operators) => operators[slot],
+            Self::Compact(packed) => packed.get(slot),
+        }
+    }
+
+    /// Encode one slot.
+    fn set(&mut self, slot: usize, operator: Operator) {
+        match self {
+            Self::Wide(operators) => operators[slot] = operator,
+            Self::Compact(packed) => packed.set(slot, operator),
+        }
+    }
+
+    /// Expansion order (non-null slots).
+    fn order(&self) -> usize {
+        match self {
+            Self::Wide(operators) => operators.iter().filter(|op| !op.is_null()).count(),
+            Self::Compact(packed) => packed.order(),
+        }
+    }
+
+    /// Whether the compact encoding is in use.
+    const fn is_compact(&self) -> bool {
+        matches!(self, Self::Compact(_))
+    }
+
+    /// Payload bytes of the slot array, excluding the `Vec` header.
+    fn storage_bytes(&self) -> usize {
+        match self {
+            Self::Wide(operators) => operators.len() * std::mem::size_of::<Operator>(),
+            Self::Compact(packed) => packed.storage_bytes(),
         }
     }
 }
@@ -34,7 +87,8 @@ impl Operator {
 #[derive(Debug, Clone)]
 pub struct SseHeisenbergSampler {
     model: SseHeisenbergModel,
-    operators: Vec<Operator>,
+    /// Operator string; either wide (`Operator`) or packed (`u32`) slots.
+    operators: OperatorStorage,
     /// Spin at each time slice (`slices` rows); slice 0 is the trace state.
     spins: Vec<Vec<i8>>,
     initial: Vec<i8>,
@@ -58,7 +112,7 @@ impl SseHeisenbergSampler {
         let slices = model.slices();
         let spins = vec![initial.clone(); slices];
         let mut sampler = Self {
-            operators: vec![Operator::Null; slices],
+            operators: OperatorStorage::wide(slices),
             model,
             spins,
             initial,
@@ -145,10 +199,51 @@ impl SseHeisenbergSampler {
 
     /// Expansion order `n` (non-null operators).
     pub fn order(&self) -> usize {
-        self.operators
-            .iter()
-            .filter(|operator| !matches!(operator, Operator::Null))
-            .count()
+        self.operators.order()
+    }
+
+    /// Switch the operator string to the compact `u32` encoding.
+    ///
+    /// The packed layout stores one `u32` per time slot (0 = null,
+    /// `2*bond+1` = diagonal, `2*bond+2` = off-diagonal) instead of a 16-byte
+    /// [`Operator`], i.e. a 4x smaller operator string at `M = 1024`
+    /// (16 KiB -> 4 KiB). The change is a pure storage choice: reads decode
+    /// back to [`Operator`], writes encode from it, and no random number is
+    /// drawn by the encoding, so the diagonal update, the loop construction
+    /// and the loop flip consume the RNG stream in exactly the same order.
+    /// A sampler built with `new`/`with_frozen` and one built with
+    /// `new(...).with_compact_storage()` therefore produce bit-identical
+    /// configurations, energies and orders for the same seed.
+    ///
+    /// Calling it twice is a no-op.
+    pub fn with_compact_storage(mut self) -> Self {
+        if !self.operators.is_compact() {
+            let mut packed = OnTheFlyOperators::new(self.model.bonds(), self.operators.len());
+            for slot in 0..self.operators.len() {
+                packed.set(slot, self.operators.get(slot));
+            }
+            self.operators = OperatorStorage::Compact(packed);
+        }
+        self
+    }
+
+    /// Whether the compact `u32` operator-string encoding is in use.
+    pub const fn is_compact_storage(&self) -> bool {
+        self.operators.is_compact()
+    }
+
+    /// Number of operator-string time slots `M`.
+    pub fn operator_slots(&self) -> usize {
+        self.operators.len()
+    }
+
+    /// Payload bytes of the operator string, excluding the `Vec` header.
+    ///
+    /// `16 * M` for the default `Vec<Operator>` layout and `4 * M` for the
+    /// compact encoding, so it is a direct measurement of the storage
+    /// reduction.
+    pub fn operator_storage_bytes(&self) -> usize {
+        self.operators.storage_bytes()
     }
 
     /// Acceptance rate of the diagonal update.
@@ -263,7 +358,7 @@ impl SseHeisenbergSampler {
         let weight_sum = self.model.diagonal_weight_sum();
         let mut order = self.order();
         for slot in 0..slices {
-            match self.operators[slot] {
+            match self.operators.get(slot) {
                 Operator::Null => {
                     self.diagonal_proposed += 1;
                     let insertion = (beta * weight_sum / (slices - order) as f64).min(1.0);
@@ -273,7 +368,7 @@ impl SseHeisenbergSampler {
                     let bond = rng.random_range(0..bonds);
                     let edge = self.model.graph().edge(bond);
                     if self.spins[slot][edge.source] != self.spins[slot][edge.target] {
-                        self.operators[slot] = Operator::Diagonal { bond };
+                        self.operators.set(slot, Operator::Diagonal { bond });
                         order += 1;
                         self.diagonal_accepted += 1;
                     }
@@ -282,7 +377,7 @@ impl SseHeisenbergSampler {
                     self.diagonal_proposed += 1;
                     let removal = ((slices - order + 1) as f64 / (beta * weight_sum)).min(1.0);
                     if rng.random::<f64>() < removal {
-                        self.operators[slot] = Operator::Null;
+                        self.operators.set(slot, Operator::Null);
                         order -= 1;
                         self.diagonal_accepted += 1;
                     }
@@ -301,7 +396,7 @@ impl SseHeisenbergSampler {
         let mut parent: Vec<usize> = (0..nodes).collect();
         for slot in 0..slices {
             let next = (slot + 1) % slices;
-            match self.operators[slot] {
+            match self.operators.get(slot) {
                 Operator::Null => {
                     for site in 0..sites {
                         union(&mut parent, slot * sites + site, next * sites + site);
@@ -392,7 +487,7 @@ impl SseHeisenbergSampler {
         }
         let mut new_operators = self.operators.clone();
         for slot in 0..slices {
-            let Some(bond) = self.operators[slot].bond() else {
+            let Some(bond) = self.operators.get(slot).bond() else {
                 continue;
             };
             let next = (slot + 1) % slices;
@@ -400,11 +495,12 @@ impl SseHeisenbergSampler {
             let input_flipped = flip[root[slot * sites + edge.source]];
             let output_flipped = flip[root[next * sites + edge.source]];
             if input_flipped ^ output_flipped {
-                new_operators[slot] = match self.operators[slot] {
+                let toggled = match self.operators.get(slot) {
                     Operator::Diagonal { bond } => Operator::OffDiagonal { bond },
                     Operator::OffDiagonal { bond } => Operator::Diagonal { bond },
                     Operator::Null => unreachable!("bond() returned for null"),
                 };
+                new_operators.set(slot, toggled);
             }
         }
         self.operators = new_operators;
@@ -427,7 +523,7 @@ impl SseHeisenbergSampler {
         let mut state = self.initial.clone();
         for slot in 0..self.spins.len() {
             self.spins[slot].copy_from_slice(&state);
-            if let Operator::OffDiagonal { bond } = self.operators[slot] {
+            if let Operator::OffDiagonal { bond } = self.operators.get(slot) {
                 let edge = self.model.graph().edge(bond);
                 state.swap(edge.source, edge.target);
             }
@@ -436,8 +532,8 @@ impl SseHeisenbergSampler {
     }
 
     fn operators_valid(&self) -> bool {
-        for (slot, operator) in self.operators.iter().enumerate() {
-            let Some(bond) = operator.bond() else {
+        for slot in 0..self.operators.len() {
+            let Some(bond) = self.operators.get(slot).bond() else {
                 continue;
             };
             let edge = self.model.graph().edge(bond);
@@ -450,12 +546,11 @@ impl SseHeisenbergSampler {
 
     /// Diagnostic map of the current operator string (for tests).
     pub fn operator_kinds(&self) -> Vec<(u8, usize)> {
-        self.operators
-            .iter()
-            .map(|operator| match operator {
+        (0..self.operators.len())
+            .map(|slot| match self.operators.get(slot) {
                 Operator::Null => (0, 0),
-                Operator::Diagonal { bond } => (1, *bond),
-                Operator::OffDiagonal { bond } => (2, *bond),
+                Operator::Diagonal { bond } => (1, bond),
+                Operator::OffDiagonal { bond } => (2, bond),
             })
             .collect()
     }

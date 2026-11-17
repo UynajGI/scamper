@@ -21,6 +21,7 @@
 
 pub mod mc;
 pub mod model;
+pub mod on_the_fly;
 pub mod post_measurement;
 pub mod rotated_measurement;
 pub mod sampler;
@@ -28,6 +29,7 @@ pub mod weak_measurement;
 
 pub use mc::{RotatedMeasurement, SseHeisenberg};
 pub use model::SseHeisenbergModel;
+pub use on_the_fly::{OnTheFlyOperators, Operator, Vertex, VertexKind};
 pub use post_measurement::{
     BondOutcome, FrozenPostMeasurementHeisenberg, NonDiagonalPostMeasurementHeisenberg,
     PostMeasurementHeisenberg,
