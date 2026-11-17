@@ -1,13 +1,13 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-17 (HEAD `8bcd5bf` plus the Phase C wave-3 packages F1-W4/F1-W5/F1-W7). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-18 (HEAD `29a348e`, the Phase D wave-1 production anchors). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
 | Default (`cargo test --all-features`) | 872 passed, 0 failed, 14 ignored | ~1700s (slowest binary 1163s) |
-| Release scale anchors (`--release --test scale_*`, not in default count) | 54 passed, 0 failed | ~380 s total |
+| Release scale anchors (`--release --test scale_*`, not in default count) | 82 passed, 0 failed | ~510 s total |
 | Ignored (`--ignored`) | 14 | not re-run in this round (~3 min) |
 | **Total** | **886** | |
 
@@ -85,6 +85,39 @@ Documented limits that the tests assert instead of hiding:
 - F5-W3: cost grows quadratically with the expansion order (233 ms/sweep at beta=4, 12 sites, g=0.6); `phonon_number` sits 1-2% low, so it is only bounded, not z-scored.
 - F6-W5: 6x6 would need about 1.4e6 s per sweep (extrapolated and asserted), so 4x4 is the largest runnable size.
 - F4-W4: the lattice projector carries a 0.3-1.5% short-time plateau that does not vanish with longer projection (6/8 sites reach z 3.4/13.0), so its anchors assert `E >= E0 - 3 sigma`, `E < E_trial` and `|dE| < 2%`.
+
+## Production-scale anchors, wave D1 (2026-11-18)
+
+Release-only files (`#![cfg(not(debug_assertions))]`, empty targets in debug so the
+default count is unchanged). Fifteen more packages reach the production bar; the
+two that could not are pinned with the reason instead of a weaker assertion.
+
+| Work package | file | scale points and evidence | cost |
+|---|---|---|---|
+| F1-W4 compact operator storage | `scale_lattice_w4.rs` | 4x4/8x8/16x16 torus, `beta=2`: E/site -0.64828 +/- 0.00580 / -0.60838 +/- 0.00279 / -0.59435 +/- 0.00174; compact and wide sessions bit-identical (`energy().to_bits()`, order, every spin, every counter); 6144 B -> 1536 B and 24576 B -> 6144 B (4.00x) | 0.035 / 0.339 / 4.981 us/sweep |
+| F1-W5 Binder on real QMC | `scale_lattice_w4.rs` | 4x4/6x6/8x8 over `beta=0.5..3`: U4 falls 0.35 -> 0.09; the crossing series does **not** converge (Tc 0.455 -> 0.850) and the collapse through that anchor gives chi2/point 11.26 — the 2D Heisenberg model has no finite-T U4 fixed point, so this is physics, asserted as such | sweep cost from the SSE sampler |
+| F1-W6 power-law bond tables | `scale_lattice_w4.rs` | `K_{3,3}` `beta=2`: alpha=1 E = -5.25362 +/- 0.01135 vs ED -5.24707 (z -0.42), alpha=2 E = -10.18703 +/- 0.00814 vs -10.17865 (z -0.52), sign exactly 1, 7.73x cost for 4x the bonds | near-linear in bonds |
+| F1-W7 parallel loop builder | `scale_lattice_w4.rs` | labels bit-identical to serial for 1/2/4/8 threads at 8x8 and 16x16; speedup 8x8 1.00/1.03/0.89/0.73x, 16x16 1.41/1.28/1.17/1.38x — the model builder is a linear scan, so rayon fork-join plus the serial cross-chunk reduction cost more than the unions it saves. Asserted as characterisation, no speed claim | — |
+| F2-W3 Kanamori at scale | `scale_impurity_w6.rs` | three orbitals, `beta=2/4`: U=0 reproduces finite-bath ED at abs(z)<=1.76 per orbital; U=2 keeps sign exactly +1 and stays physical | 0.009-0.019 ms/sweep |
+| F2-W4 three/four orbitals | `scale_impurity_w6.rs` | four orbitals `beta=2`: total density 4.068 +/- 0.018 vs ED 4.017 (z +2.93), sign +1 | 0.012 ms/sweep |
+| F3-W4 projector at scale | `scale_impurity_w6.rs` | 6x6 is refused by the stack cap (<=8 sites) and the test asserts the refusal; 6-site ring ED E/site -0.90157614, double occupancy 0.180816, residual 2.29e-14; 4x4 anchor keeps abs(E-E0)<2e-2 and E >= E0-3 sigma | — |
+| F4-W1 RVB covering counts | `scale_variational_w5.rs` | counts follow `(N-1)!!` exactly (3/15/105/945/10395 for N=4..12); N=16 refused with field `coverings` (over 200000 matchings); SR lowers the N=8 ring monotonically, always above ED | enumeration-limited |
+| F4-W2 MPS bond dimension | `scale_variational_w5.rs` | N=8 needs D=16 (1.332e-15), N=10 needs D=32 (4.441e-15), N=12 centre-cut rank 64 (D=8 leaves +4.635e-5, D=64 reaches -9.770e-15); amplitude cost ~O(N D^2) | 24.5x at N=16 D=64 vs D=2 |
+| F4-W3 power-method projection | `scale_variational_w5.rs` | N=4 and N=8 rings reach the dense ED ground state; per-row matvec 37-41 ns | Gram-Schmidt dominated when retaining levels |
+| F5-W4 resummation at length | `scale_resummation_d1.rs` | diagonal Pade exact to 1e-8 through 20 terms (e^z at [9/9]: error 0.0e0) then a loud `SingularSystem` at [11/11] (pivot 7.9e-13) and [14/14]; a degree-one Borel transform must be fitted at [0/1] (over-fitting [9/9] is rank deficient); Wynn epsilon reaches ln 2 to 3.3e-15 at order 9 and reports its own degeneracy at 13/19 | build 0.47-1.15 us, evaluate 35-59 ns |
+| F6-W2 Keldysh contour scaling | `scale_steady_w7.rs` | U=0 density is the closed form exactly on every grid; U=0.2 holds the strict windows only where spacing >= 0.09 and T_max <= 4 (density -3.3e-3..-7.5e-3, `G^<` 7.6e-3..1.2e-2, CT-INT z 2.30/2.90); dt=0.05 (10.2 s/solve) and T_max=6 are characterisation rows because the segment bookkeeping bias grows like 1/dt (the same 1.70% measured between dt 0.2667 and 0.1333) | 10.2 s/solve at dt=0.05 |
+| F6-W3 weak-measurement scan | `scale_steady_w7.rs` | energy moves monotonically from -1.54425 +/- 0.00360 (mu=0) to -1.26610 +/- 0.01424 (mu=40), sign exactly +1 at every mu, loop acceptance >0.99 | — |
+| F6-W4 NNN triplet at scale | `scale_steady_w7.rs` | beta=2: `<H>` -1.62092 +/- 0.00160 vs ED -1.624609 (z 2.31), `<Sz0 Sz2>` 0.07071 vs 0.070902 (z 0.39), sign 1; beta=4: `<H>` -1.93886 +/- 0.00774 vs -1.945973 (z 0.92) | — |
+| F6-W7 trace-state energy estimator | `scale_steady_w7.rs` | at mu=0 the estimator and `-d ln Z/d beta` agree to 4.4e-16; the finite-beta gap is printed (`gap*beta`, `gap*beta^2`) rather than assumed to scale, because the two quantities differ at finite beta | — |
+
+Documented limits that the tests assert instead of hiding:
+
+- F1-W4: 16x16 at `M=512` sits at 98% of the string ceiling (mean order 503.4), so E/site reads -0.483 against -0.606 untruncated; the scale test asserts the truncation, not convergence.
+- F1-W5: a non-convergent crossing is the BKT physics of the 2D Heisenberg model; the test asserts non-convergence and the collapse residual.
+- F1-W7: no speed-up at 8x8 (0.73-1.03x); the switch stays off by default and the numbers are characterisation.
+- F2-W4: four orbitals put the total density at z=+2.93, i.e. the edge of the |z|<3 window; eight spin orbitals is where estimator variance starts to matter.
+- F4-W1: `(N-1)!!` growth with `MAX_COVERINGS=200000` is the hard edge; N=16 is refused, not extrapolated.
+- F6-W2: only the validated operating point (T_max=4, dt~0.13) is asserted; finer grids and longer contours are recorded as the cost/bias trade.
 
 ## Carlo adapters (2026-11-15)
 

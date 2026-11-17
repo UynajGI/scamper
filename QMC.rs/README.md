@@ -3132,6 +3132,121 @@ expansion order (`beta=4`, `g=0.6` reaches 233 ms/sweep). GFMC carries a real
 ~0.3-1.5% short-time plateau that does not vanish with longer projection, so its
 anchors assert `E >= E0`, `E < E_trial` and `|E - E0| < 2%` rather than a
 z-score it cannot meet.
+## Production-scale anchors, wave D1 (release only)
+
+The wave above covered fifteen samplers at their validated operating points.
+This wave pushes the remaining fifteen implemented-and-validated packages to the
+same bar, in four release-only files:
+
+```text
+cargo test --release -p qmc-rs --test scale_lattice_w4    -- --nocapture
+cargo test --release -p qmc-rs --test scale_impurity_w6  -- --nocapture
+cargo test --release -p qmc-rs --test scale_variational_w5 -- --nocapture
+cargo test --release -p qmc-rs --test scale_resummation_d1 -- --nocapture
+cargo test --release -p qmc-rs --test scale_steady_w7    -- --nocapture
+```
+
+`F1-W4` — compact operator storage. The `u32` encoding (`0` null, `2*bond+1`
+diagonal, `2*bond+2` off-diagonal) is exactly 4x smaller than the wide
+representation at every size tested, and the two sessions are bit-identical
+(`energy().to_bits()`, order, every spin, every acceptance counter):
+
+| lattice | slots | sweep cost | E/site | compact vs wide |
+|---|---|---|---|---|
+| 4x4 | 96 | 0.035 us | -0.64828 +/- 0.00580 | bit-identical |
+| 8x8 | 384 | 0.339 us | -0.60838 +/- 0.00279 | 6144 B -> 1536 B (4.00x) |
+| 16x16 | 1536 | 4.981 us | -0.59435 +/- 0.00174 | 24576 B -> 6144 B (4.00x) |
+
+Saturation is the sharp edge here: at `M = 512` on 16x16 the mean order is 503.4 of
+512 slots (98% of the ceiling) and E/site reads -0.483 against an un-truncated
+-0.606, so the scale test asserts the *truncation* rather than pretending the
+number is converged.
+
+`F1-W5` — Binder cumulants on real QMC data. The machinery is exercised
+end-to-end (4x4/6x6/8x8, beta = 0.5 .. 3): U4 falls from 0.35 to 0.09 as
+temperature rises, the crossing series does **not** converge (Tc drifts
+0.455 -> 0.850), and the data collapse through that anchor gives chi2/point 11.26.
+That is the correct outcome and is documented as such: the 2D Heisenberg model
+has no finite-temperature U4 fixed point (BKT), so a non-convergent crossing is
+the physics, not a defect.
+
+`F1-W6` — per-bond power-law couplings. `K_{3,3}` at beta=2, six chains x 20000
+sweeps: alpha=1 E = -5.25362 +/- 0.01135 (ED -5.24707, z = -0.42), alpha=2
+E = -10.18703 +/- 0.00814 (ED -10.17865, z = -0.52), sign exactly 1, operator
+string consistent. Cost grows 7.73x for 4x the bonds (near-linear in the bond
+table).
+
+`F1-W7` — parallel deterministic-loop builder. The labels are bit-identical to
+the serial build for 1/2/4/8 threads at every size, but the speedup is **not**
+there: 8x8 runs at 1.00/1.03/0.89/0.73x, 16x16 at 1.41/1.28/1.17/1.38x. The
+builder is a linear scan with predictable branches, so the rayon fork-join, the
+per-chunk vector collection and the serial reduction cost more than the union
+work it parallelises. The test therefore asserts correctness only and records
+the timings as characterisation.
+
+`F2-W3` — three-orbital Kanamori at beta = 2 and 4. U=0 reproduces the finite-bath
+ED to |z| <= 1.76 on every orbital; U=2 keeps sign exactly +1 and stays physical
+(densities in [0, 2], doubles in [0, 0.02]). Cost 0.009-0.019 ms/sweep.
+
+`F2-W4` — 3- and 4-orbital CT-HYB. Four orbitals at beta=2: total density
+4.068 +/- 0.018 against ED 4.017 (z = +2.93), 0.012 ms/sweep, sign +1. The
+four-orbital total is at the edge of the |z| < 3 window, which is the honest
+statement: eight spin orbitals is where the estimator's variance starts to
+matter.
+
+`F3-W4` — zero-temperature projector at 4x4 and 6x6. 6x6 is refused by the stack
+cap (at most 8 sites), so the scale test asserts the refusal and runs 4x4/6-site
+rings instead: 6-site ring ED E/site -0.90157614, double occupancy 0.180816,
+residual 2.29e-14; the 4x4 anchor keeps |E - E0| < 2e-2 and E >= E0 - 3 sigma.
+
+`F4-W1` — RVB covering enumeration. The counts follow `(N-1)!!` exactly
+(3/15/105/945/10395 for N = 4..12) and N=16 is refused with
+`field 'coverings' - more than 200000 perfect matchings`. SR lowers the N=8 ring
+energy monotonically; the exact covering sum is not tractable at N=16 and the
+test says so instead of extrapolating.
+
+`F4-W2` — MPS bond dimension. The exact bond dimension is the Schmidt rank of
+the cut: N=8 needs D=16 and reaches 1.332e-15, N=10 needs D=32 and reaches
+4.441e-15; the N=12 chain has centre-cut rank 64, so D=8 leaves +4.635e-5 and
+D=64 reaches -9.770e-15. Amplitude cost scales like O(N D^2): N=16 at D=64 is
+24.5x the D=2 cost for 364x the contraction work.
+
+`F4-W3` — power-method projection. N=4 and N=8 rings reach the dense ED ground
+state; per-row matvec is 37-41 ns at N=4/N=8, and the cost of retaining levels
+grows with the Gram-Schmidt work rather than with the matvec.
+
+`F5-W4` — resummation at production series length. The diagonal Pade solve is
+exact to 1e-8 up to twenty terms (e^z at [9/9] gives 2.718281828459045, error
+0.0e0) and then trips the pivot guard at [11/11] (pivot 7.9e-13 of the largest
+entry) and [14/14] — a loud `SingularSystem`, never a plausible wrong number. A
+degree-one Borel transform must be fitted at [0/1]: over-fitting it at [9/9] is
+rank deficient and refused. Wynn's epsilon acceleration reaches ln 2 to 3.3e-15
+at order 9 (naive 40-term sum is off by 1.23e-2) and reports its own degeneracy
+at orders 13 and 19. Build cost 0.47-1.15 us, evaluate 35-59 ns, Borel evaluation
+0.23-0.46 us.
+
+`F6-W2` — Keldysh inchworm contour scaling. At U=0 the density is the closed form
+0.631519555 exactly and no contour moves it; at U=0.2 the strict windows hold on
+grids no finer than the validated 0.13 spacing and on contours no longer than
+T_max=4 (density -3.3e-3 .. -7.5e-3, `G^<` 7.6e-3 .. 1.2e-2, CT-INT z 2.30/2.90).
+Finer grids (dt=0.05, 10.2 s/solve) and longer contours (T_max=6) are recorded as
+characterisation: the segment bookkeeping bias grows with 1/dt, which is the same
+1.70% effect already documented between dt=0.2667 and 0.1333.
+
+`F6-W3` — weak-measurement strength scan. The energy moves monotonically from the
+unmeasured thermal value (-1.54425 +/- 0.00360 at mu=0) toward the projective
+value (-1.26610 +/- 0.01424 at mu=40), sign stays exactly +1 at every mu, loop
+acceptance stays above 0.99.
+
+`F6-W4` — NNN triplet class. beta=2: `<H>` -1.62092 +/- 0.00160 (ED -1.624609,
+z 2.31), `<Sz0 Sz2>` 0.07071 (ED 0.070902, z 0.39), sign 1; beta=4: `<H>`
+-1.93886 +/- 0.00774 (ED -1.945973, z 0.92).
+
+`F6-W7` — trace-state energy estimator. At mu=0 the estimator and the
+`-d ln Z / d beta` value agree to 4.4e-16; as beta grows the gap between the two
+is printed (`gap * beta`, `gap * beta^2`) rather than assumed to scale, because
+they estimate different quantities at finite beta.
+
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:
