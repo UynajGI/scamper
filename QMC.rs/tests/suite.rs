@@ -53,6 +53,8 @@ mod lattice_spin1;
 mod lattice_sse;
 #[path = "lattice/sse_heisenberg.rs"]
 mod lattice_sse_heisenberg;
+#[path = "lattice/sse_on_the_fly.rs"]
+mod lattice_sse_on_the_fly;
 #[path = "lattice/tfim_ct.rs"]
 mod lattice_tfim_ct;
 #[path = "lattice/worm.rs"]
