@@ -1231,6 +1231,7 @@ dependencies = [
  "nalgebra",
  "rand 0.10.2",
  "rand_xoshiro 0.8.0",
+ "rayon",
  "serde_json",
  "thiserror",
 ]

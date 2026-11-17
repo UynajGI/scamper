@@ -20,12 +20,14 @@ carlo-rs = { workspace = true }
 nalgebra = { workspace = true }
 rand = "0.10.0"
 rand_xoshiro = "0.8"
+rayon = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 approx = "0.5"
 criterion = { version = "0.5", features = ["html_reports"] }
+rayon = { workspace = true }
 
 [features]
 default = []
@@ -34,6 +36,10 @@ mpi = ["carlo-rs/mpi"]
 
 [lints]
 workspace = true
+
+[[test]]
+name = "sse_parallel_loop"
+path = "tests/lattice/sse_parallel_loop.rs"
 
 [[bench]]
 name = "sse_heisenberg_sweep"
