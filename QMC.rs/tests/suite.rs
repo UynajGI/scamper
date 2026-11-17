@@ -51,6 +51,8 @@ mod lattice_scattering_generic_s;
 mod lattice_spin1;
 #[path = "lattice/sse.rs"]
 mod lattice_sse;
+#[path = "lattice/scaling.rs"]
+mod lattice_scaling;
 #[path = "lattice/sse_heisenberg.rs"]
 mod lattice_sse_heisenberg;
 #[path = "lattice/tfim_ct.rs"]
