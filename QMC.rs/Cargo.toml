@@ -84,3 +84,19 @@ harness = false
 [[bench]]
 name = "mixed_p2"
 harness = false
+
+[[bench]]
+name = "lattice_d1"
+harness = false
+
+[[bench]]
+name = "impurity_d1"
+harness = false
+
+[[bench]]
+name = "variational_d1"
+harness = false
+
+[[bench]]
+name = "steady_d1"
+harness = false
