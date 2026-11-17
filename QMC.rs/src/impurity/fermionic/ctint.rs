@@ -33,6 +33,7 @@ use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatr
 use crate::impurity::ImpurityError;
 
 use super::siam::SiamModel;
+use super::sign_stabilization::{StabCounters, StabPolicy, StabilizedInverse};
 
 /// Accepted determinant updates between full re-factorizations of the cached
 /// inverse.
@@ -101,11 +102,9 @@ pub struct CtiSampler {
     proposed: u64,
     accepted: u64,
     path: DeterminantPath,
-    /// Cached inverse of the `G0` determinant matrix.
-    inverse: InverseMatrix,
-    /// Accepted updates between full re-factorizations.
-    stabilization_interval: u64,
-    updates_since_stabilization: u64,
+    /// Cached inverse of the `G0` determinant matrix, wrapped in the shared
+    /// stabilization path (F2-W6).
+    stabilized: StabilizedInverse,
     border: BorderScratch,
     stats: CtiUpdateStats,
 }
@@ -138,9 +137,7 @@ impl CtiSampler {
             proposed: 0,
             accepted: 0,
             path,
-            inverse: InverseMatrix::empty(),
-            stabilization_interval: DEFAULT_STABILIZATION_INTERVAL,
-            updates_since_stabilization: 0,
+            stabilized: StabilizedInverse::with_policy(StabPolicy::default()),
             border: BorderScratch::default(),
             stats: CtiUpdateStats::default(),
         })
@@ -154,8 +151,41 @@ impl CtiSampler {
                 "must be at least 1",
             ));
         }
-        self.stabilization_interval = interval;
+        self.stabilized = StabilizedInverse::with_policy(StabPolicy::fixed(interval));
         Ok(self)
+    }
+
+    /// Override the drift tolerance of the adaptive stabilization schedule.
+    ///
+    /// The refresh interval then adapts to the measured drift
+    /// `||I - D^-1 D||_max`: it halves when the drift at a refresh exceeds the
+    /// tolerance and doubles while it stays eight times below it, so the
+    /// schedule settles on the loosest interval that still honours the
+    /// requested accuracy.
+    pub fn with_stabilization_tolerance(mut self, tolerance: f64) -> Result<Self, ImpurityError> {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err(ImpurityError::parameter(
+                "stabilization_tolerance",
+                "must be finite and positive",
+            ));
+        }
+        self.stabilized = StabilizedInverse::with_policy(StabPolicy::adaptive(tolerance));
+        Ok(self)
+    }
+
+    /// Stabilization counters of the cached determinant path.
+    pub fn stabilization_counters(&self) -> StabCounters {
+        self.stabilized.counters()
+    }
+
+    /// Worst drift `||I - D^-1 D||_max` measured at a refresh.
+    pub fn stabilization_drift(&self) -> f64 {
+        self.stabilized.worst_drift()
+    }
+
+    /// Current refresh interval of the stabilization policy.
+    pub fn stabilization_interval(&self) -> u64 {
+        self.stabilized.policy().interval
     }
 
     /// Model parameters.
@@ -239,27 +269,21 @@ impl CtiSampler {
     fn stabilize(&mut self) -> bool {
         let matrix = self.determinant_matrix(&self.times);
         self.stats.factorizations += 1;
-        self.updates_since_stabilization = 0;
-        match InverseMatrix::new(&matrix) {
-            Ok(inverse) => {
-                self.inverse = inverse;
-                self.stats.stabilization_rebuilds += 1;
-                true
-            }
-            Err(_) => {
-                if self.path.is_cached() {
-                    self.path = DeterminantPath::Recompute;
-                    self.stats.reference_fallbacks += 1;
-                }
-                false
-            }
+        let report = self.stabilized.refresh(&matrix);
+        if report.rebuilt {
+            self.stats.stabilization_rebuilds += 1;
+            return true;
         }
+        if self.path.is_cached() {
+            self.path = DeterminantPath::Recompute;
+            self.stats.reference_fallbacks += 1;
+        }
+        false
     }
 
     /// Count one accepted determinant update and re-factorize when due.
     fn note_update(&mut self) {
-        self.updates_since_stabilization += 1;
-        if self.updates_since_stabilization >= self.stabilization_interval {
+        if self.stabilized.note_update() {
             self.stabilize();
         }
     }
@@ -295,7 +319,7 @@ impl CtiSampler {
         let tau = rng.random::<f64>() * self.model.beta();
         let position = self.times.partition_point(|&existing| existing <= tau);
         self.fill_border(tau, None);
-        let sigma = match self.inverse.bordered_append_ratio(
+        let sigma = match self.stabilized.inverse_mut().bordered_append_ratio(
             position,
             &self.border.column,
             &self.border.row,
@@ -313,7 +337,7 @@ impl CtiSampler {
         if rng.random::<f64>() >= ratio.min(1.0) {
             return false;
         }
-        let applied = self.inverse.bordered_append(
+        let applied = self.stabilized.inverse_mut().bordered_append(
             position,
             &self.border.column,
             &self.border.row,
@@ -340,12 +364,12 @@ impl CtiSampler {
             return self.remove_reference(rng);
         }
         let index = rng.random_range(0..order);
-        let pivot = self.inverse.inverse()[(index, index)];
+        let pivot = self.stabilized.inverse().inverse()[(index, index)];
         let ratio = pivot * pivot * order as f64 / (self.model.interaction() * self.model.beta());
         if rng.random::<f64>() >= ratio.min(1.0) {
             return false;
         }
-        let applied = self.inverse.bordered_remove(index);
+        let applied = self.stabilized.inverse_mut().bordered_remove(index);
         self.times.remove(index);
         if applied.is_err() {
             self.stats.numeric_rejections += 1;
@@ -375,7 +399,7 @@ impl CtiSampler {
             .filter(|&(slot, &existing)| slot != index && existing <= tau)
             .count();
         self.fill_border(tau, Some(index));
-        let ratio = match self.inverse.bordered_replace_ratio(
+        let ratio = match self.stabilized.inverse_mut().bordered_replace_ratio(
             index,
             &self.border.column,
             &self.border.row,
@@ -394,9 +418,9 @@ impl CtiSampler {
         // Replay the move as "delete vertex `index`, insert the new time" so
         // the cached inverse follows the new ordering. The bordered entries
         // were already computed for the reduced configuration.
-        let removed = self.inverse.bordered_remove(index);
+        let removed = self.stabilized.inverse_mut().bordered_remove(index);
         self.times.remove(index);
-        let inserted = self.inverse.bordered_append(
+        let inserted = self.stabilized.inverse_mut().bordered_append(
             position,
             &self.border.column,
             &self.border.row,
@@ -508,9 +532,10 @@ impl CtiSampler {
             return Ok(0.0);
         }
         let reference = InverseMatrix::new(&self.determinant_matrix(&self.times))?;
-        debug_assert_eq!(reference.size(), self.inverse.size());
+        debug_assert_eq!(reference.size(), self.stabilized.size());
         Ok(self
-            .inverse
+            .stabilized
+            .inverse()
             .inverse()
             .data()
             .iter()
@@ -534,7 +559,7 @@ impl CtiSampler {
         }
         let rebuilt;
         let inverse = if self.path.is_cached() {
-            &self.inverse
+            self.stabilized.inverse()
         } else {
             rebuilt = InverseMatrix::new(&self.determinant_matrix(&self.times))?;
             &rebuilt
@@ -594,7 +619,7 @@ mod tests {
         let model = SiamModel::new(-0.5, 1.0, 2.0, Vec::new()).expect("model");
         let sampler = CtiSampler::new(model, 8).expect("sampler");
         assert_eq!(sampler.order(), 0);
-        assert_eq!(sampler.inverse.size(), 0);
+        assert_eq!(sampler.stabilized.size(), 0);
         assert_eq!(sampler.sign(), 1.0);
     }
 }

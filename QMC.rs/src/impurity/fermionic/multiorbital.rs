@@ -165,6 +165,7 @@ use crate::impurity::ImpurityError;
 
 use super::interaction::KanamoriInteraction;
 use super::siam::{fermi, BathLevel};
+use super::sign_stabilization::determinant_estimate;
 
 /// Tolerance used when interval endpoints are compared or merged.
 const TIME_EPS: f64 = 1e-10;
@@ -1178,11 +1179,12 @@ impl MultiOrbitalCthyb {
     }
 
     /// Sign and logarithm of the absolute determinant of one flavor.
-    fn determinant(&self, flavour: usize) -> Option<(f64, f64)> {
+    /// Hybridization matrix of one flavour, `None` when the flavour is empty.
+    fn segment_matrix(&self, flavour: usize) -> Option<DenseMatrix> {
         let segments = &self.segments[flavour];
         let size = segments.len();
         if size == 0 {
-            return Some((1.0, 0.0));
+            return None;
         }
         let orbital = flavour / 2;
         let mut entries = Vec::with_capacity(size * size);
@@ -1194,12 +1196,37 @@ impl MultiOrbitalCthyb {
                 );
             }
         }
-        let matrix = DenseMatrix::from_row_major(size, size, entries).ok()?;
-        let (sign, log_abs) = matrix.sign_and_log_abs_determinant().ok()?;
-        if sign == 0.0 || !log_abs.is_finite() {
+        DenseMatrix::from_row_major(size, size, entries).ok()
+    }
+
+    fn determinant(&self, flavour: usize) -> Option<(f64, f64)> {
+        let Some(matrix) = self.segment_matrix(flavour) else {
+            return Some((1.0, 0.0));
+        };
+        let estimate = determinant_estimate(&matrix).ok()?;
+        if estimate.sign() == 0.0 || !estimate.log_abs_det().is_finite() {
             return None;
         }
-        Some((sign, log_abs))
+        Some((estimate.sign(), estimate.log_abs_det()))
+    }
+
+    /// Pivot ratio `min|u_ii| / max|u_ii|` of the hybridization determinant of
+    /// one flavour (`1.0` for an empty flavour, `0.0` when it is singular).
+    pub fn determinant_pivot_ratio(&self, flavour: usize) -> f64 {
+        match self.segment_matrix(flavour) {
+            None => 1.0,
+            Some(matrix) => determinant_estimate(&matrix)
+                .map(|estimate| estimate.pivot_ratio())
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// Numerical resolution of [`Self::sign`]: the smallest pivot ratio over the
+    /// occupied flavours.
+    pub fn sign_resolution(&self) -> f64 {
+        (0..self.flavours())
+            .map(|flavour| self.determinant_pivot_ratio(flavour))
+            .fold(1.0_f64, f64::min)
     }
 
     /// Interaction of two flavors; zero for a flavor with itself.
