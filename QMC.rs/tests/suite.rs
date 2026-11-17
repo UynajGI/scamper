@@ -45,18 +45,20 @@ mod lattice_loop_su_n;
 mod lattice_nqs;
 #[path = "lattice/pimc.rs"]
 mod lattice_pimc;
+#[path = "lattice/scaling.rs"]
+mod lattice_scaling;
 #[path = "lattice/lattice_scattering_generic_s.rs"]
 mod lattice_scattering_generic_s;
 #[path = "lattice/lattice_spin1.rs"]
 mod lattice_spin1;
 #[path = "lattice/sse.rs"]
 mod lattice_sse;
-#[path = "lattice/scaling.rs"]
-mod lattice_scaling;
 #[path = "lattice/sse_heisenberg.rs"]
 mod lattice_sse_heisenberg;
 #[path = "lattice/sse_on_the_fly.rs"]
 mod lattice_sse_on_the_fly;
+#[path = "lattice/sse_parallel_loop.rs"]
+mod lattice_sse_parallel_loop;
 #[path = "lattice/tfim_ct.rs"]
 mod lattice_tfim_ct;
 #[path = "lattice/worm.rs"]

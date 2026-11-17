@@ -26,9 +26,9 @@
 //! comparison would be.
 
 use qmc_rs::lattice::scaling::{
-    crossing_point, crossing_series, data_collapse, linear_fit, nu_from_straightness, tfim_critical_gap,
-    tfim_momentum_gap, zero_temperature_extrapolation, BinderCumulant, CumulantCurve,
-    ExtrapolationOrder, PowerLawFit, ScalingError,
+    crossing_point, crossing_series, data_collapse, linear_fit, nu_from_straightness,
+    tfim_critical_gap, tfim_momentum_gap, zero_temperature_extrapolation, BinderCumulant,
+    CumulantCurve, ExtrapolationOrder, PowerLawFit, ScalingError,
 };
 
 // ---------------------------------------------------------------------------
@@ -231,13 +231,9 @@ fn tfim_gap_extrapolates_to_zero() {
     // 1/L absorbs the sine correction and lands within its (small) error bar.
     let gaps = tfim_gaps();
     let sigma: Vec<f64> = gaps.iter().map(|g| 1e-3 * g).collect();
-    let fit = zero_temperature_extrapolation(
-        &sizes_f64(),
-        &gaps,
-        &sigma,
-        ExtrapolationOrder::Quadratic,
-    )
-    .expect("quadratic");
+    let fit =
+        zero_temperature_extrapolation(&sizes_f64(), &gaps, &sigma, ExtrapolationOrder::Quadratic)
+            .expect("quadratic");
     assert!(
         fit.consistent_with_zero(),
         "Delta_inf = {:.3e} +- {:.3e} should be consistent with zero",
@@ -279,7 +275,11 @@ fn master_curve(x: f64) -> f64 {
 ///
 /// `O(T,L) = L^{-1/8} ( f((T - Tc) L) + correction / L )`, i.e. exact collapse
 /// for `nu = 1`, `beta/nu = 1/8` up to the explicit `O(1/L)` correction.
-fn synthetic_onsager(sizes: &[f64], correction: f64, relative_noise: f64) -> Vec<(f64, f64, f64, f64)> {
+fn synthetic_onsager(
+    sizes: &[f64],
+    correction: f64,
+    relative_noise: f64,
+) -> Vec<(f64, f64, f64, f64)> {
     let tc = onsager_tc();
     let mut points = Vec::new();
     for &l in sizes {
@@ -347,7 +347,9 @@ fn collapse_residual_falls_with_l_and_punishes_wrong_exponents() {
     // (a finite-size window always flatters a wrong exponent).
     let last = [32.0, 48.0, 64.0];
     let points = synthetic_onsager(&last, 0.4, 1e-3);
-    let right = data_collapse(&points, tc, 1.0, 0.125).expect("collapse").chi2_per_point;
+    let right = data_collapse(&points, tc, 1.0, 0.125)
+        .expect("collapse")
+        .chi2_per_point;
     for (nu, beta_over_nu, label) in [
         (0.6, 0.125, "nu too small"),
         (1.4, 0.125, "nu too large"),
@@ -677,8 +679,7 @@ fn binder_cumulant_propagates_errors_with_the_cross_term() {
     let correlated = BinderCumulant::new(1.0, 1.5, 0.01, 0.01, 1e-4).expect("cumulant");
     assert!(correlated.error < no_cov.error);
     assert!(
-        (no_cov.error * no_cov.error
-            - (correlated.error * correlated.error + 2.0 * 1e-4 / 3.0))
+        (no_cov.error * no_cov.error - (correlated.error * correlated.error + 2.0 * 1e-4 / 3.0))
             .abs()
             < 1e-15,
         "the cross term must enter with weight 2 * dU4/dm4 * dU4/dm2 = -2/3"

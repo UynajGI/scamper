@@ -7,8 +7,20 @@
 //! back onto the other site at every bond operator; flipping a loop flips its
 //! spins and toggles each crossed operator between the two types. All loops
 //! are flipped independently with probability 1/2 (Swendsen-Wang).
+//!
+//! The loop decomposition (the union-find over the `slices * sites`
+//! space-time nodes) can be built either serially, the default and the
+//! reference path, or in parallel with
+//! [`SseHeisenbergSampler::with_parallel_loops`]. The two builders process the
+//! same edge set and only the *representative* node of a component can differ,
+//! so the induced partition is identical. Because the loop flip draws one
+//! random bit per component in the order in which the components first appear
+//! in the node scan, the random-number consumption is a function of that
+//! partition alone: the parallel builder leaves the sampled chain bit for bit
+//! equal to the serial one.
 
 use rand::{Rng, RngExt};
+use rayon::prelude::*;
 
 use crate::lattice::error::LatticeQmcError;
 
@@ -94,6 +106,8 @@ pub struct SseHeisenbergSampler {
     initial: Vec<i8>,
     /// Sites whose trace state is fixed by a diagonal measurement.
     frozen: Vec<(usize, i8)>,
+    /// Build the loop decomposition with the parallel union-find.
+    parallel_loops: bool,
     diagonal_proposed: u64,
     diagonal_accepted: u64,
     loop_proposed: u64,
@@ -117,6 +131,7 @@ impl SseHeisenbergSampler {
             spins,
             initial,
             frozen: Vec::new(),
+            parallel_loops: false,
             diagonal_proposed: 0,
             diagonal_accepted: 0,
             loop_proposed: 0,
@@ -195,6 +210,21 @@ impl SseHeisenbergSampler {
     /// Frozen trace-state sites and outcomes.
     pub fn frozen(&self) -> &[(usize, i8)] {
         &self.frozen
+    }
+
+    /// Select the parallel deterministic-loop builder (default: serial).
+    ///
+    /// Both builders return the same loop partition, so the sampled chain is
+    /// unchanged; only the wall-clock cost of the loop construction differs.
+    /// See [`Self::loop_labels`] for the diagnostic that exposes the labels.
+    pub fn with_parallel_loops(mut self, parallel: bool) -> Self {
+        self.parallel_loops = parallel;
+        self
+    }
+
+    /// Whether the parallel loop builder is selected.
+    pub const fn parallel_loops(&self) -> bool {
+        self.parallel_loops
     }
 
     /// Expansion order `n` (non-null operators).
@@ -389,7 +419,24 @@ impl SseHeisenbergSampler {
 
     /// Root label of every space-time node in the current deterministic-loop
     /// decomposition (identical labels mean "same loop").
+    ///
+    /// A label is always an index in `0..slices * sites` that names the loop:
+    /// two nodes share a loop exactly when their labels are equal. The label
+    /// *values* themselves are not part of the contract -- both builders
+    /// report a union-find root, and which node represents a component depends
+    /// on the union order -- only the induced partition is. Use
+    /// [`Self::loop_labels`] when a canonical labelling is wanted.
     fn loop_root(&self) -> Vec<usize> {
+        if self.parallel_loops {
+            self.loop_root_parallel()
+        } else {
+            self.loop_root_serial()
+        }
+    }
+
+    /// Reference loop decomposition: one serial union-find over every
+    /// space-time edge, slot by slot. This is the default path.
+    fn loop_root_serial(&self) -> Vec<usize> {
         let slices = self.model.slices();
         let sites = self.model.sites();
         let nodes = slices * sites;
@@ -427,6 +474,107 @@ impl SseHeisenbergSampler {
             *root_slot = find(&mut parent, node);
         }
         root
+    }
+
+    /// Deterministic parallel loop decomposition.
+    ///
+    /// The decomposition is induced by three families of space-time edges,
+    /// written with `node(slot, site) = slot * sites + site`:
+    ///
+    /// * **propagation** `node(s, j) -- node(s+1, j)` for every site `j` that
+    ///   is not carried by a bond operator in slot `s` (all sites in a null
+    ///   slot), with `s+1` taken modulo `slices`;
+    /// * **bond-in** `node(s, source) -- node(s, target)` for a bond operator
+    ///   in slot `s`;
+    /// * **bond-out** `node(s+1, source) -- node(s+1, target)` for the same
+    ///   operator (both endpoints in slot `s+1`).
+    ///
+    /// Connectivity is the transitive closure of that edge set, and a
+    /// union-find is order independent, so the loop partition is identical to
+    /// the serial one no matter how the edges are distributed over workers.
+    ///
+    /// The slots are cut into chunks of [`Self::chunk_slots`] slots, a value
+    /// fixed before any work starts and independent of the operator string.
+    /// Each chunk owns a contiguous node range, so its union-find runs in
+    /// place on the global `parent` array through `par_chunks_mut`: no
+    /// per-chunk renumbering, no merge of chunk-local component tables. Only
+    /// the propagation edges that leave a chunk are recorded, and at most
+    /// `sites` of them cross each boundary, so one short serial union-find
+    /// closes the chunks together afterwards.
+    fn loop_root_parallel(&self) -> Vec<usize> {
+        let slices = self.model.slices();
+        let sites = self.model.sites();
+        let nodes = slices * sites;
+        let chunk_slots = self.chunk_slots();
+        let chunk_len = chunk_slots * sites;
+        let mut parent: Vec<u32> = (0..nodes as u32).collect();
+
+        // Parallel phase: disjoint node ranges, in place in `parent`. A chunk
+        // reports `(local root, global node)` for each edge that leaves it.
+        let deferred: Vec<Vec<(u32, usize)>> = parent
+            .par_chunks_mut(chunk_len)
+            .enumerate()
+            .map(|(chunk, block)| {
+                // The chunk's union-find indexes `block` from zero, so start
+                // from the local identity permutation and rebase the finished
+                // roots onto global node numbers afterwards; the serial phase
+                // and the final labelling both work in global indices.
+                let base = chunk * chunk_len;
+                for (local, entry) in block.iter_mut().enumerate() {
+                    *entry = local as u32;
+                }
+                let start = chunk * chunk_slots;
+                let end = (start + chunk_slots).min(slices);
+                let mut deferred = build_loop_chunk(self, block, start, end);
+                for entry in block.iter_mut() {
+                    *entry += base as u32;
+                }
+                for edge in deferred.iter_mut() {
+                    edge.0 += base as u32;
+                }
+                deferred
+            })
+            .collect();
+
+        // Serial phase: at most `sites` cross-chunk edges per boundary.
+        for edges in &deferred {
+            for &(root, target) in edges {
+                union_u32(&mut parent, root as usize, target);
+            }
+        }
+
+        // Labels: one path-halving pass, exactly like the serial builder.
+        // `loop_update` only compares labels, so no canonicalization is
+        // needed here; `loop_labels` canonicalizes when an exact vector
+        // comparison is wanted.
+        let mut labels: Vec<usize> = (0..nodes).collect();
+        for (node, label) in labels.iter_mut().enumerate() {
+            *label = find_u32(&mut parent, node) as usize;
+        }
+        labels
+    }
+
+    /// Slots per chunk in the parallel builder.
+    ///
+    /// Aiming at about `2 * n_threads` chunks keeps every worker busy without
+    /// fragmenting the work; the floor of 4 slots keeps the per-chunk
+    /// bookkeeping amortized over at least a few hundred nodes. The value
+    /// depends on the machine and `slices` only, never on the sampled
+    /// configuration, so the partition cannot depend on it.
+    fn chunk_slots(&self) -> usize {
+        let slices = self.model.slices();
+        let target = (slices / (2 * rayon::current_num_threads().max(1))).max(4);
+        target.min(slices)
+    }
+
+    /// Canonical loop labels of every space-time node.
+    ///
+    /// The label of a node is the smallest node index of its deterministic
+    /// loop, so two configurations have the same loop decomposition exactly
+    /// when their label vectors are equal. This is the comparison the
+    /// serial and parallel builders are held to.
+    pub fn loop_labels(&self) -> Vec<usize> {
+        canonical_labels(&self.loop_root())
     }
 
     /// Slice- and bond-averaged transverse correlation `(1/2) P(same loop)`
@@ -553,6 +701,92 @@ impl SseHeisenbergSampler {
                 Operator::OffDiagonal { bond } => (2, bond),
             })
             .collect()
+    }
+}
+
+/// Map every loop to the smallest node index it contains.
+fn canonical_labels(root: &[usize]) -> Vec<usize> {
+    let mut smallest: Vec<usize> = vec![usize::MAX; root.len()];
+    for (node, &label) in root.iter().enumerate() {
+        smallest[label] = smallest[label].min(node);
+    }
+    root.iter().map(|&label| smallest[label]).collect()
+}
+
+/// Apply every space-time edge owned by the slots `start..end`.
+///
+/// `block` holds the nodes `start * sites .. end * sites`, so the global node
+/// number of a block index is that index plus `start * sites`. The returned
+/// pairs are `(root, global target)` for the propagation edges that leave the
+/// chunk; the roots are still block-local, and the caller rebases them.
+fn build_loop_chunk(
+    sampler: &SseHeisenbergSampler,
+    block: &mut [u32],
+    start: usize,
+    end: usize,
+) -> Vec<(u32, usize)> {
+    let slices = sampler.model.slices();
+    let sites = sampler.model.sites();
+    let base = start * sites;
+    let mut deferred: Vec<(u32, usize)> = Vec::new();
+    for slot in start..end {
+        let offset = slot * sites - base;
+        let next = slot + 1;
+        let leaves_chunk = next >= end;
+        let global_next = if next == slices { 0 } else { next } * sites;
+
+        // Bond-out of the predecessor: both endpoints sit in this slice, so
+        // the edge belongs to whichever chunk owns this slot.
+        let predecessor = (slot + slices - 1) % slices;
+        if let Some(bond) = sampler.operators.get(predecessor).bond() {
+            let edge = sampler.model.graph().edge(bond);
+            union_u32(block, offset + edge.source, offset + edge.target);
+        }
+
+        match sampler.operators.get(slot) {
+            Operator::Null => {
+                for site in 0..sites {
+                    let here = offset + site;
+                    if leaves_chunk {
+                        deferred.push((find_u32(block, here), global_next + site));
+                    } else {
+                        union_u32(block, here, offset + sites + site);
+                    }
+                }
+            }
+            Operator::Diagonal { bond } | Operator::OffDiagonal { bond } => {
+                let edge = sampler.model.graph().edge(bond);
+                for site in 0..sites {
+                    if site == edge.source || site == edge.target {
+                        continue;
+                    }
+                    let here = offset + site;
+                    if leaves_chunk {
+                        deferred.push((find_u32(block, here), global_next + site));
+                    } else {
+                        union_u32(block, here, offset + sites + site);
+                    }
+                }
+                union_u32(block, offset + edge.source, offset + edge.target);
+            }
+        }
+    }
+    deferred
+}
+
+fn find_u32(parent: &mut [u32], mut node: usize) -> u32 {
+    while parent[node] != node as u32 {
+        parent[node] = parent[parent[node] as usize];
+        node = parent[node] as usize;
+    }
+    node as u32
+}
+
+fn union_u32(parent: &mut [u32], first: usize, second: usize) {
+    let first_root = find_u32(parent, first);
+    let second_root = find_u32(parent, second);
+    if first_root != second_root {
+        parent[second_root as usize] = first_root;
     }
 }
 
