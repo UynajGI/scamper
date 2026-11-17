@@ -3247,6 +3247,33 @@ z 2.31), `<Sz0 Sz2>` 0.07071 (ED 0.070902, z 0.39), sign 1; beta=4: `<H>`
 is printed (`gap * beta`, `gap * beta^2`) rather than assumed to scale, because
 they estimate different quantities at finite beta.
 
+## Phase E anchors (2026-11-18)
+
+Closes the ten `validated=partial` packages. Eight gained independent anchors; two keep
+`partial` but now carry a quantitative boundary (no tolerance was relaxed):
+
+- **F2-W6** — one `sign_stabilization` path shared by CT-INT, CT-AUX, CT-HYB and the
+  multi-orbital solver. Turning the schedule on/off leaves the same-seed trajectory
+  bit-identical, so stabilization is bookkeeping only. At the atomic limit with `βU=8`,
+  `⟨sgn⟩ = 1.2513e-5`, amplification `7.9917e4`, a 1% estimate costs `6.3867e13` samples,
+  and the cost grows as `e^{3βU}` (measured `1.6792e5` at ×1.5, `2.7444e10` at ×2).
+- **F3-W1** — the coupled FFT sampler is still sign-limited, but the window is now stated
+  as a law: `amplification ≥ 60·sqrt(β)·U²` and `N(3σ) = 9·amplification` for
+  sites ∈ {4,6}, β ∈ {0.25,0.5}, U ∈ {0.5,1,2}.
+- **F3-W3** — the 4-ring `U=2` bias `+0.020042` (z = +41.26) is bit-identical with the
+  constraint switched off, so it is not constraint-induced: it lives in the mixed
+  estimator/propagator (ring6 `U=1` is unbiased, z = −0.76).
+- **F3-W5/F3-W6** — many-electron propagator against the dense inverse and the free
+  partition function; extended Hubbard (V terms) 4-ring ED and two-site analytic.
+- **F4-W5/F4-W6** — block power recovers the three lowest states of n = 4/6/8 rings with
+  orthogonality ≤ 1.4e-16; Newton converges in 9 steps where natural gradient needs 69,
+  to the same `E = −2.771534223765`.
+- **F4-W7/F4-W8** — reptation histograms match exact `|ψ|²` (`χ²=12.78/df5` and
+  `χ²=22.02/df19`; local-move control `χ²=4.4e5`), and analytic NQS gradients agree with
+  finite differences to `1.607e-8`, reaching ED energies on n = 8/10/12 chains.
+- **F5-W1** — `zero_returns`/`exact_irreducible_split` classify the second-order
+  topologies, and the tadpole chain reproduces the exact g⁴ imaginary part.
+
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:

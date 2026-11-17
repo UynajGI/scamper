@@ -1,15 +1,15 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-18 (HEAD `29a348e`, the Phase D wave-1 production anchors). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-18 (HEAD `1cf6fed`, the Phase E validated-partial closure). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
-| Default (`cargo test --all-features`) | 872 passed, 0 failed, 14 ignored | ~1700s (slowest binary 1163s) |
+| Default (`cargo test --all-features`) | 894 passed, 0 failed, 14 ignored | ~1740s (slowest binary ~1163s) |
 | Release scale anchors (`--release --test scale_*`, not in default count) | 82 passed, 0 failed | ~510 s total |
 | Ignored (`--ignored`) | 14 | not re-run in this round (~3 min) |
-| **Total** | **886** | |
+| **Total** | **908** | |
 
 ## Incremental validation (2026-10-31)
 
@@ -225,3 +225,21 @@ every PARTIAL/MISSING criterion cell closed with named-test evidence.
 | 2026-08-19 | Variational family L2 (SR + linear method) | ✅ Outer-loop optimizers on nalgebra: `BlockStats` moments (force/metric/three-point; weighted pushes for deterministic quadrature), `StochasticReconfiguration` (natural gradient + trust region) and `LinearMethod` (generalized eigenproblem, Cholesky-reduced symmetric eig; c₀=1 gauge), `collect_block_stats` + `update_wave_function_params` (snapshot/rollback) on the kernel. Gates: SR/LM converge to the closed-form α\*=ω/2 of the Gaussian toy against quadrature-exact statistics; LM predicted energy ≤ block energy (subspace convexity — step-count dominance over SR honestly NOT gated on a 1-param toy, documented); force ≡ 0 for the exact state (deterministic + through Metropolis); analytic-moment agreement ≤ 1e-4 (box-truncation budget documented); trust-region escalate/relax; input rejection; 2-param droplet improved beyond noise. 264 tests (257 + 7 long) |
 | 2026-08-19 | Variational family L2-b (variance minimization) | ✅ Third entry point on `argmin` (Nelder–Mead, `argmin-math` "vec" feature): `ReferenceSample` carries the sampling-measure density so the correlated reweighting `w = base·\|ψ_p/ψ_ref\|²` is exact importance sampling (uniform grid ⇒ exact quadrature at any candidate — the bug this caught: weights without the base measure silently measure the wrong distribution); two-pass weighted variance objective (no cancellation floor); derivative-free because the ∂_p gradient needs third-order chains the trait does not carry (documented); out-of-domain params cost a finite penalty, never a panic. Gates: objective ≡ closed form `Var(α) = c(α)²·3/(8α²)` and ≡ 0 at the exact state; deterministic NM convergence to α\*=ω/2; kernel-sampled statistical run cuts the variance ≥ 10× and lands α within 10% of exact. 265 tests (258 + 7 long) |
 | 2026-08-19 | Variational family L3 (nodeless DMC) | ✅ `DmcKernel`: drift-diffusion with exact Green-ratio Metropolis, `⌊g+u⌋` branching, E_T feedback, forward-walking pure estimators (lineage rings; credited once per surviving line = descendant weighting), `qmc-rs-dmc-v1` checkpoints with lineage serialization. **Two physics bugs caught by the gates and fixed**: (1) the backward Green displacement is `R−R'−τb(R')`, whose square has a + sign on the backward drift — flipping it parked the population on a wrong stationary manifold (DMC above VMC, diagnosed by an isolated move-stationary probe against the analytic ⟨r²⟩ of ψ² and a 1-D sandbox replication); (2) the exact-state Jastrow remainder is `a = (Ω−ω)/4`, not `Ω/4` (the GaussianTrap already carries part of the relative gaussian). Gates: DMC converges to the derived separable `E₀ = (3/2)(ω+√(ω²+2k))` from an approximate nodeless ψ_T, strictly closer than VMC; exact-ψ_T identity (mixed = pure = E₀ at 1e-10); population-control bias shrinks 8→64 walkers at equal budgets; bit-identical same-seed runs, checkpoint round-trip/replay, corruption/mismatch/validation rejections. Validated domain: nodeless states; fixed-node enforcement (signed amplitudes + crossing rejection) is the named follow-up. 269 tests (262 + 7 long) |
+
+## Phase E anchors (2026-11-18)
+
+Closes the ten `validated=partial` packages: eight now carry independent anchors; two
+(F3-W1, F3-W3) stay partial with a *quantified* boundary instead of a relaxed tolerance.
+
+| Package | Status | Anchor (measured) |
+|---|---|---|
+| F2-W6 sign/determinant | validated | Shared `sign_stabilization` for CT-INT/CT-AUX/CT-HYB/multiorbital; schedule on/off bit-identical trajectories; atomic limit `⟨sgn⟩(βU=8)=1.2513e-5`, amplification `7.9917e4`, 1% cost `6.3867e13` samples, growth `e^{3βU}` (×1.5→`1.6792e5`, ×2→`2.7444e10`, 5%); finite-bath ED sign; 6 replicas scatter 0.4-2.0× the reported error |
+| F3-W1 coupled FFT | partial (bounded) | `amplification ≥ 60√β·U²` over sites∈{4,6}, β∈{0.25,0.5}, U∈{0.5,1,2}; `N_3σ = 9·amplification`. Outside the window the sign still dominates — the bound, not a tolerance, is the deliverable |
+| F3-W3 constrained-phase AFQMC | partial (diagnosed) | 4-ring U=2 bias `+0.020042` (z=+41.26) is bit-identical with the constraint switched off ⇒ not constraint-induced; ring6 U=1 unbiased (z=−0.76); Phase variant `+0.115344` (z=+200) |
+| F3-W5 many-electron propagator | validated | Dense-inverse agreement, free partition function, long-projection survival (3 anchors) |
+| F3-W6 extended Hubbard | validated | 4-ring ED and two-site analytic (V terms) |
+| F4-W5 excited states | validated | Block power on n=4/6/8 rings: lowest three states, orthogonality `2.7e-17/1.4e-16/1.1e-16`, energies to ED |
+| F4-W6 Newton / variance | validated | Newton 9 steps vs natural gradient 69, same `E=−2.771534223765`, `dE=0` |
+| F4-W7 reptation | validated | Histograms vs exact `|ψ|²`: RVB4 `χ²=12.78/df5` (z=2.46), MPS6 `χ²=22.02/df19` (z=0.49); local-move negative control `χ²=4.4e5/1.65e5` |
+| F4-W8 NQS gradients | validated | Analytic vs finite difference `rel=1.607e-8`; n=8/10/12 chains `−3.651078/−4.515175/−5.364192` (n=8 ED `−3.651093`) |
+| F5-W1 DiagMC topology | validated | `zero_returns` separates nested/crossed/sequential; `exact_irreducible_split`; tadpole chain reproduces the exact g⁴ imaginary part |
