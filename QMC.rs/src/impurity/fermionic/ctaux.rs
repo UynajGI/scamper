@@ -43,6 +43,8 @@ use rand::{Rng, RngExt};
 use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
 use crate::impurity::ImpurityError;
 
+use super::sign_stabilization::{StabCounters, StabPolicy, StabilizedInverse};
+
 use super::siam::SiamModel;
 
 /// Accepted determinant updates between full re-factorizations of the cached
@@ -131,13 +133,10 @@ pub struct CauxSampler {
     proposed: u64,
     accepted: u64,
     path: DeterminantPath,
-    /// Cached inverse of `N_up^-1`.
-    inverse_up: InverseMatrix,
-    /// Cached inverse of `N_down^-1`.
-    inverse_down: InverseMatrix,
-    /// Accepted updates between full re-factorizations.
-    stabilization_interval: u64,
-    updates_since_stabilization: u64,
+    /// Stabilized cached inverse of `N_up^-1` (F2-W6).
+    up: StabilizedInverse,
+    /// Stabilized cached inverse of `N_down^-1` (F2-W6).
+    down: StabilizedInverse,
     /// Bordered entries, one set per spin sector (`0` up, `1` down).
     borders: [BorderScratch; 2],
     /// Rank-one column changes, one set per spin sector.
@@ -203,10 +202,8 @@ impl CauxSampler {
             proposed: 0,
             accepted: 0,
             path,
-            inverse_up: InverseMatrix::empty(),
-            inverse_down: InverseMatrix::empty(),
-            stabilization_interval: DEFAULT_STABILIZATION_INTERVAL,
-            updates_since_stabilization: 0,
+            up: StabilizedInverse::default(),
+            down: StabilizedInverse::default(),
             borders: [BorderScratch::default(), BorderScratch::default()],
             flip_updates: [Vec::new(), Vec::new()],
             unit_vector: Vec::new(),
@@ -222,8 +219,41 @@ impl CauxSampler {
                 "must be at least 1",
             ));
         }
-        self.stabilization_interval = interval;
+        self.up = StabilizedInverse::with_policy(StabPolicy::fixed(interval));
+        self.down = StabilizedInverse::with_policy(StabPolicy::fixed(interval));
         Ok(self)
+    }
+
+    /// Override the drift tolerance of the adaptive stabilization schedule.
+    ///
+    /// Both spin sectors follow the same schedule: the interval halves when a
+    /// refresh measures `||I - D^-1 D||_max` above the tolerance and doubles
+    /// while it stays eight times below it.
+    pub fn with_stabilization_tolerance(mut self, tolerance: f64) -> Result<Self, ImpurityError> {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err(ImpurityError::parameter(
+                "stabilization_tolerance",
+                "must be finite and positive",
+            ));
+        }
+        self.up = StabilizedInverse::with_policy(StabPolicy::adaptive(tolerance));
+        self.down = StabilizedInverse::with_policy(StabPolicy::adaptive(tolerance));
+        Ok(self)
+    }
+
+    /// Stabilization counters of the cached determinant path.
+    pub fn stabilization_counters(&self) -> StabCounters {
+        self.up.counters()
+    }
+
+    /// Worst drift measured at a refresh, over both spin sectors.
+    pub fn stabilization_drift(&self) -> f64 {
+        self.up.worst_drift().max(self.down.worst_drift())
+    }
+
+    /// Current refresh interval of the stabilization policy.
+    pub fn stabilization_interval(&self) -> u64 {
+        self.up.policy().interval
     }
 
     /// Shifted non-interacting model used for `G0`.
@@ -259,7 +289,7 @@ impl CauxSampler {
     /// Configuration sign.
     pub fn sign(&self) -> f64 {
         if self.path.is_cached() {
-            self.inverse_up.sign() * self.inverse_down.sign()
+            self.up.sign() * self.down.sign()
         } else {
             self.weight().1
         }
@@ -311,31 +341,24 @@ impl CauxSampler {
     fn stabilize(&mut self) -> bool {
         let up = self.determinant_matrix(1, &self.vertices);
         let down = self.determinant_matrix(-1, &self.vertices);
-        let rebuilt =
-            InverseMatrix::new(&up).and_then(|up| InverseMatrix::new(&down).map(|down| (up, down)));
         self.stats.factorizations += 2;
-        self.updates_since_stabilization = 0;
-        match rebuilt {
-            Ok((up, down)) => {
-                self.inverse_up = up;
-                self.inverse_down = down;
-                self.stats.stabilization_rebuilds += 1;
-                true
-            }
-            Err(_) => {
-                if self.path.is_cached() {
-                    self.path = DeterminantPath::Recompute;
-                    self.stats.reference_fallbacks += 1;
-                }
-                false
-            }
+        let up_report = self.up.refresh(&up);
+        let down_report = self.down.refresh(&down);
+        if up_report.rebuilt && down_report.rebuilt {
+            self.stats.stabilization_rebuilds += 1;
+            return true;
         }
+        if self.path.is_cached() {
+            self.path = DeterminantPath::Recompute;
+            self.stats.reference_fallbacks += 1;
+        }
+        false
     }
 
     /// Count one accepted determinant update and re-factorize when due.
     fn note_update(&mut self) {
-        self.updates_since_stabilization += 1;
-        if self.updates_since_stabilization >= self.stabilization_interval {
+        if self.up.note_update() {
+            self.down.note_update();
             self.stabilize();
         }
     }
@@ -429,13 +452,13 @@ impl CauxSampler {
         if rng.random::<f64>() >= ratio.min(1.0) {
             return false;
         }
-        let up = self.inverse_up.bordered_append(
+        let up = self.up.inverse_mut().bordered_append(
             position,
             &self.borders[0].column,
             &self.borders[0].row,
             self.borders[0].corner,
         );
-        let down = self.inverse_down.bordered_append(
+        let down = self.down.inverse_mut().bordered_append(
             position,
             &self.borders[1].column,
             &self.borders[1].row,
@@ -462,8 +485,8 @@ impl CauxSampler {
             return self.remove_reference(rng);
         }
         let index = rng.random_range(0..order);
-        let ratio = (self.inverse_up.inverse()[(index, index)]
-            * self.inverse_down.inverse()[(index, index)])
+        let ratio = (self.up.inverse().inverse()[(index, index)]
+            * self.down.inverse().inverse()[(index, index)])
             .abs()
             * order as f64
             / self.k_parameter;
@@ -471,8 +494,8 @@ impl CauxSampler {
             return false;
         }
         self.vertices.remove(index);
-        let up = self.inverse_up.bordered_remove(index);
-        let down = self.inverse_down.bordered_remove(index);
+        let up = self.up.inverse_mut().bordered_remove(index);
+        let down = self.down.inverse_mut().bordered_remove(index);
         if up.is_err() || down.is_err() {
             self.stats.numeric_rejections += 1;
             self.stabilize();
@@ -506,14 +529,14 @@ impl CauxSampler {
             .filter(|&(slot, existing)| slot != index && existing.time <= time)
             .count();
         self.fill_border(1, candidate, Some(index));
-        let up = self.inverse_up.bordered_replace_ratio(
+        let up = self.up.inverse_mut().bordered_replace_ratio(
             index,
             &self.borders[0].column,
             &self.borders[0].row,
             self.borders[0].corner,
         );
         self.fill_border(-1, candidate, Some(index));
-        let down = self.inverse_down.bordered_replace_ratio(
+        let down = self.down.inverse_mut().bordered_replace_ratio(
             index,
             &self.borders[1].column,
             &self.borders[1].row,
@@ -533,16 +556,16 @@ impl CauxSampler {
         // The ratio was computed as "delete vertex `index`, insert the moved
         // vertex"; replay exactly that pair of bordered updates so the cached
         // inverse follows the new ordering.
-        let up_removed = self.inverse_up.bordered_remove(index);
-        let down_removed = self.inverse_down.bordered_remove(index);
+        let up_removed = self.up.inverse_mut().bordered_remove(index);
+        let down_removed = self.down.inverse_mut().bordered_remove(index);
         self.vertices.remove(index);
-        let up_inserted = self.inverse_up.bordered_append(
+        let up_inserted = self.up.inverse_mut().bordered_append(
             position,
             &self.borders[0].column,
             &self.borders[0].row,
             self.borders[0].corner,
         );
-        let down_inserted = self.inverse_down.bordered_append(
+        let down_inserted = self.down.inverse_mut().bordered_append(
             position,
             &self.borders[1].column,
             &self.borders[1].row,
@@ -585,10 +608,12 @@ impl CauxSampler {
             return false;
         }
         let up = self
-            .inverse_up
+            .up
+            .inverse_mut()
             .rank_one_update(&self.flip_updates[0], &self.unit_vector);
         let down = self
-            .inverse_down
+            .down
+            .inverse_mut()
             .rank_one_update(&self.flip_updates[1], &self.unit_vector);
         self.vertices[index].spin = -self.vertices[index].spin;
         if up.is_err() || down.is_err() {
@@ -610,14 +635,14 @@ impl CauxSampler {
         position: usize,
     ) -> Result<f64, MatrixError> {
         self.fill_border(1, vertex, None);
-        let up = self.inverse_up.bordered_append_ratio(
+        let up = self.up.inverse_mut().bordered_append_ratio(
             position,
             &self.borders[0].column,
             &self.borders[0].row,
             self.borders[0].corner,
         )?;
         self.fill_border(-1, vertex, None);
-        let down = self.inverse_down.bordered_append_ratio(
+        let down = self.down.inverse_mut().bordered_append_ratio(
             position,
             &self.borders[1].column,
             &self.borders[1].row,
@@ -658,8 +683,8 @@ impl CauxSampler {
         self.unit_vector[index] = 1.0;
         self.flip_updates[slot] = update;
         let inverse = match spin {
-            1 => &mut self.inverse_up,
-            _ => &mut self.inverse_down,
+            1 => self.up.inverse_mut(),
+            _ => self.down.inverse_mut(),
         };
         inverse.rank_one_ratio(&self.flip_updates[slot], &self.unit_vector)
     }
@@ -756,8 +781,8 @@ impl CauxSampler {
 
     fn weight(&self) -> (f64, f64) {
         if self.path.is_cached() {
-            let log_abs = self.inverse_up.log_abs_det() + self.inverse_down.log_abs_det();
-            let sign = self.inverse_up.sign() * self.inverse_down.sign();
+            let log_abs = self.up.log_abs_det() + self.down.log_abs_det();
+            let sign = self.up.sign() * self.down.sign();
             (log_abs.exp(), sign)
         } else {
             self.weight_of(&self.vertices)
@@ -800,8 +825,8 @@ impl CauxSampler {
         }
         let up = InverseMatrix::new(&self.determinant_matrix(1, &self.vertices))?;
         let down = InverseMatrix::new(&self.determinant_matrix(-1, &self.vertices))?;
-        Ok(max_abs_difference(&self.inverse_up, &up)
-            .max(max_abs_difference(&self.inverse_down, &down)))
+        Ok(max_abs_difference(self.up.inverse(), &up)
+            .max(max_abs_difference(self.down.inverse(), &down)))
     }
 
     /// Paper-convention non-interacting Green's function
@@ -828,7 +853,7 @@ impl CauxSampler {
         }
         let rebuilt;
         let inverse = if self.path.is_cached() {
-            &self.inverse_up
+            self.up.inverse()
         } else {
             rebuilt = InverseMatrix::new(&self.determinant_matrix(1, &self.vertices))?;
             &rebuilt

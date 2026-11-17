@@ -24,6 +24,7 @@ pub mod interaction;
 pub mod mc;
 pub mod multiorbital;
 pub mod siam;
+pub mod sign_stabilization;
 
 pub use ctaux::{CauxSampler, CauxSweepReport, CauxVertex};
 pub use cthyb::{CthybSampler, CthybSweepReport, CthybUpdateStats};

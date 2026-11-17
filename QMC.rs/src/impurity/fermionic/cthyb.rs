@@ -92,6 +92,7 @@ use crate::capabilities::determinant::{DenseMatrix, MatrixError};
 use crate::impurity::ImpurityError;
 
 use super::siam::{fermi, SiamModel};
+use super::sign_stabilization::determinant_estimate;
 
 /// Flavor whose impurity Green's function is measured.
 const GREEN_SPIN: usize = 0;
@@ -660,31 +661,64 @@ impl CthybSampler {
         ))
     }
 
+    /// Hybridization matrix of one spin sector, `None` when the sector is
+    /// empty.
+    ///
+    /// This is the matrix whose determinant carries the whole configuration
+    /// weight, so it is also what the sign diagnostics factorize.
+    fn segment_matrix(&self, spin: usize) -> Option<DenseMatrix> {
+        let segments = &self.segments[spin];
+        if segments.is_empty() {
+            return None;
+        }
+        let size = segments.len();
+        let mut entries = Vec::with_capacity(size * size);
+        for end in segments {
+            for start in segments {
+                entries.push(self.hybridization(end.end - start.start));
+            }
+        }
+        DenseMatrix::from_row_major(size, size, entries).ok()
+    }
+
+    /// Pivot ratio `min|u_ii| / max|u_ii|` of the segment determinant of one
+    /// spin sector (`1.0` for an empty sector, `0.0` when it is singular).
+    pub fn determinant_pivot_ratio(&self, spin: usize) -> f64 {
+        match self.segment_matrix(spin) {
+            None => 1.0,
+            Some(matrix) => determinant_estimate(&matrix)
+                .map(|estimate| estimate.pivot_ratio())
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// Numerical resolution of [`Self::sign`]: the smallest pivot ratio over
+    /// the spin sectors.
+    ///
+    /// A ratio near zero means the determinant, and therefore the sign, is
+    /// decided by roundoff rather than by the configuration; a run whose
+    /// resolution falls to roundoff is sign-limited no matter what average sign
+    /// it reports.
+    pub fn sign_resolution(&self) -> f64 {
+        self.determinant_pivot_ratio(0)
+            .min(self.determinant_pivot_ratio(1))
+    }
+
     fn weight(&self) -> (f64, f64) {
         let mut sign = 1.0;
         let mut log_weight = 0.0;
         for spin in 0..2 {
-            let segments = &self.segments[spin];
-            if segments.is_empty() {
+            let Some(matrix) = self.segment_matrix(spin) else {
                 continue;
-            }
-            let size = segments.len();
-            let mut entries = Vec::with_capacity(size * size);
-            for end in segments {
-                for start in segments {
-                    entries.push(self.hybridization(end.end - start.start));
-                }
-            }
-            let matrix =
-                DenseMatrix::from_row_major(size, size, entries).expect("square segment matrix");
+            };
             // A bath of `K` levels makes the hybridization matrix rank `K`, so
             // segment sets larger than `K` are exactly singular and carry
             // weight zero.
-            let Ok((determinant_sign, log_abs)) = matrix.sign_and_log_abs_determinant() else {
+            let Ok(estimate) = determinant_estimate(&matrix) else {
                 return (0.0, f64::NEG_INFINITY);
             };
-            sign *= determinant_sign;
-            log_weight += log_abs;
+            sign *= estimate.sign();
+            log_weight += estimate.log_abs_det();
         }
         let mu = -self.model.impurity_energy();
         let length = self.occupied_length(0) + self.occupied_length(1);
