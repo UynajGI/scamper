@@ -371,6 +371,60 @@ heat, the uniform susceptibility, and the loop off-diagonal bond
 correlation); every loop update is valid, the loop flip rate is 1/2, and
 same-seed runs are bitwise reproducible.
 
+### Compact operator storage (F1-W4)
+
+`SseHeisenbergSampler` stores the operator string in one of two layouts:
+
+```rust
+use qmc_rs::lattice::sse_heisenberg::{SseHeisenbergModel, SseHeisenbergSampler};
+
+let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 256)?;
+let mut sampler = SseHeisenbergSampler::new(model, &mut rng)?;
+sampler = sampler.with_compact_storage(); // opt-in, default is the wide layout
+assert!(sampler.is_compact_storage());
+```
+
+The compact layout packs one `u32` per time slot: `0` is null, `2*bond+1` is a
+diagonal operator and `2*bond+2` is an exchange operator, so decoding is
+`bond = (code - 1) / 2` plus an odd/even test. It is a storage change only:
+the diagonal update, the deterministic loop update and the measurement path
+consume exactly the same random numbers in the same order, so the two layouts
+produce identical trajectories.
+
+Validated (`tests/lattice/sse_on_the_fly.rs`, 5 tests): on a 4x4 periodic
+square lattice with `J = 1`, `beta = 2`, `M = 256` and seed `0x5eed_0f1a`, 300
+sweeps agree at every sweep on the expansion order, all `256 x 16` spin
+values, `energy().to_bits()` and the full operator string, and the counters
+(`acceptance`, `loop_acceptance`, `loop_flip_rate`, `nearest_neighbor_z`)
+agree bit for bit at the end. Memory at `M = 1024` drops from 16384 B to
+4096 B (**4.00x**); wall clock is unchanged within noise (release
+81.056 -> 79.687 us/sweep). The gain is in the operator string itself, not in
+the union-find buffers, so end-to-end memory falls by less than 4x. Bond
+indices are limited to `2^31 - 1` by the `u32` encoding.
+
+### Parallel loop construction (F1-W7)
+
+`with_parallel_loops(true)` builds the deterministic-loop decomposition with
+rayon. The space-time nodes are cut into a fixed number of contiguous chunks
+(a function of the slice count and the thread pool only, never of the
+configuration), each chunk unions its local edges in order, and the few edges
+that cross a chunk boundary are deferred and unioned once at the end. The loop
+flip itself stays serial, so the random-number consumption order - and hence
+the trajectory - is identical to the sequential path.
+
+Validated (`tests/lattice/sse_parallel_loop.rs`, 3 tests): 200 random
+configurations produce identical canonical loop labels, and the per-sweep
+`spin_at` arrays of the sequential and parallel samplers agree bit for bit.
+Measured performance is honest but modest: on 8x8 at `beta = 2`, `M = 256`,
+8 threads and 1000 sweeps, the whole sweep runs at **0.875x** (0.2434 s
+sequential vs 0.2780 s parallel); at 16x16 with `M = 512` over 60 sweeps it
+reaches **1.263x** (0.1066 s vs 0.0844 s). Isolating the loop builder shows
+0.615x at 8x8 and 0.839x at 16x16: at 256 nodes the serial cross-chunk
+reduction and the rayon scheduling cost outweigh the parallel work, and only
+larger lattices turn the whole sweep positive. The switch therefore defaults
+to off, and the numbers are pinned as a characterisation test rather than a
+speed-up claim.
+
 ## Heisenberg worm sampler
 
 `qmc_rs::lattice::worm::WormHeisenbergSampler` is an independent (single
@@ -1362,6 +1416,45 @@ gap on the six-site ring), and `theta` is deliberately not tuned to close that
 gap; VMC only, with no DMC/GFMC projection and no checkpointing;
 `HeisenbergGraph` lives in this module until a lattice Hamiltonian layer is
 promoted.
+
+## Finite-size scaling and zero-temperature extrapolation (F1-W5)
+
+`qmc_rs::lattice::scaling` turns a family of finite-size QMC runs into a
+critical point and its exponents:
+
+```rust
+use qmc_rs::lattice::scaling::{PowerLawFit, crossing_point, zero_temperature_extrapolation};
+
+// U4(T) curves for two sizes -> pseudocritical coupling of that pair
+let tc = crossing_point(&curve_l8, &curve_l16)?;
+// gap(L) at the critical point -> (E_inf - E0) and the 1/L intercept
+let extrapolation = zero_temperature_extrapolation(&gaps, &errors, ExtrapolationOrder::Quadratic)?;
+// gap(L) = a L^{-1/nu} with a correction term
+let fit = PowerLawFit::fit_corrected(&lengths, &gaps, &errors, 1.0)?;
+let nu = fit.nu_from_gap_exponent();
+```
+
+The module provides `BinderCumulant` (with a delta-method error), `crossing_point`
+and `crossing_series` for pseudocritical points, a weighted log-domain
+Levenberg-Marquardt `PowerLawFit` (plain, plus a `1 + c x^{-omega}` correction),
+`data_collapse` for scaling plots, and `zero_temperature_extrapolation` in
+`1/L` (linear and quadratic).
+
+Validated against the exact 1D transverse-field Ising gap
+`Delta(L) = 4 sin(pi / (2 (2L + 1)))` for `L = 8 ... 64`: the corrected fit
+returns **nu = 1.0008305 +- 0.0018234** (z = 0.46 against 1), the
+optimizer-free straightness estimator `nu = 0.999645` (relative error
+3.6e-4), and the plain power law deliberately gives an offset
+`nu = 1.025514` (+2.6%), which is exactly what the test asserts. `L * Delta`
+extrapolated quadratically in `1/L` reaches **3.141599521 +- 0.003836**
+against `pi` (z = 0.002). Synthetic 2D Ising data collapses monotonically as
+the size set grows (chi-square 2115 -> 762 -> 285) while a wrong `nu = 0.6`
+inflates it 47x and a 1% `Tc` error inflates it 126x.
+
+Limitations: `data_collapse` reports a residual, it does not fit
+`(Tc, nu, beta/nu)`; its `chi2_per_point` is a relative diagnostic, not a
+p-value, because the nearest-neighbour smoother correlates neighbouring
+points.
 
 ## MPS trial wavefunction (tensor network, F4-W2)
 
