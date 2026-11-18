@@ -35,9 +35,11 @@ use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::fft::{
     canonical_sector_weight, phase_amplification, samples_for_three_sigma, CoupledWeight,
     CoupledWorldlineSampler, FieldUpdate, FourierKernel, MomentumGrid, WorldlineSampler, C64,
+    SPINS,
 };
 use qmc_rs::fermion::hubbard::HubbardModel;
 use qmc_rs::graph::CsrGraph;
+use rand::RngExt;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -1596,4 +1598,609 @@ fn phase_loss_scaling_bounds_the_coupled_sampler_window() {
             }
         }
     }
+}
+// ---------------------------------------------------------------------------
+// Kong (2025) Eq. (14): local-link Metropolis moves
+// ---------------------------------------------------------------------------
+
+/// Exact conditional distribution of the outgoing momentum of one link with the
+/// two neighbouring links held fixed:
+/// `w(k) = |T_{l-1}(k, k_{l-1})| |T_l(k_{l+1}, k)|`.
+///
+/// Eq. (14) is the ratio of this weight at two momenta. A link move is exact
+/// only *given* its neighbours, because the neighbours are themselves
+/// distributed, so that conditional -- not a full marginal -- is the target a
+/// unit test can compare against.
+fn link_conditional(
+    kernel: &FourierKernel,
+    spin: usize,
+    slice: usize,
+    previous: usize,
+    next: usize,
+) -> Vec<f64> {
+    let before = (slice + kernel.slices() - 1) % kernel.slices();
+    let mut weights: Vec<f64> = (0..kernel.site_count())
+        .map(|momentum| {
+            kernel.element(before, spin, momentum, previous).abs()
+                * kernel.element(slice, spin, next, momentum).abs()
+        })
+        .collect();
+    let total: f64 = weights.iter().sum();
+    for weight in &mut weights {
+        *weight /= total;
+    }
+    weights
+}
+
+#[test]
+fn local_link_ratio_reproduces_kong_eq14() {
+    let mut kernel = ring_kernel(&ring_model(3.0, 2.0, 8));
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1_4);
+    // A uniform field makes `What(q)` vanish for `q != 0` on any translation
+    // invariant point, which would make every link element identically zero.
+    let fields: Vec<i8> = (0..kernel.slices() * SITES)
+        .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+        .collect();
+    kernel.set_fields(&fields).expect("fields");
+    let slices = kernel.slices();
+    for _ in 0..512 {
+        let spin = if rng.random::<bool>() { 0 } else { 1 };
+        let slice = rng.random_range(0..slices);
+        let before = (slice + slices - 1) % slices;
+        let previous = rng.random_range(0..SITES);
+        let next = rng.random_range(0..SITES);
+        let momentum = rng.random_range(0..SITES);
+        let proposed = rng.random_range(0..SITES);
+        let ratio = kernel.local_link_ratio(spin, slice, previous, next, momentum, proposed);
+        // Eq. (14) verbatim: the kinetic prefactor times the ratio of the two
+        // neighbouring kernels. `What` is unnormalised there and the `1/V` of
+        // Eq. (12) cancels between numerator and denominator, while
+        // `D(k')^2 / D(k)^2` is exactly `exp[-dt (eps_{k'} - eps_k)]`.
+        let dispersion = |k: usize| {
+            kernel
+                .grid()
+                .dispersion(k, kernel.hopping(), kernel.chemical_potential())
+        };
+        let kinetic = (-kernel.delta_tau() * (dispersion(proposed) - dispersion(momentum))).exp();
+        let incoming = |k: usize| {
+            kernel.potential_transform(before, spin)[kernel.grid().difference(k, previous)]
+        };
+        let outgoing =
+            |k: usize| kernel.potential_transform(slice, spin)[kernel.grid().difference(next, k)];
+        let expected = C64::real(kinetic) * incoming(proposed) * outgoing(proposed)
+            / (incoming(momentum) * outgoing(momentum));
+        assert!(
+            (ratio - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "spin {spin} slice {slice} k {momentum} -> {proposed}: {ratio:?} vs {expected:?}"
+        );
+        // The same statement one level down: `R` is the ratio of the two
+        // products of transfer elements, i.e. of the joint measure. The ratio
+        // is complex -- `What(-q) = conj(What(q))` only fixes the moduli, not
+        // the four phases -- which is why the modulus-target samplers accept on
+        // `|R|` and why Eq. (14) cannot be read as a real Boltzmann ratio in
+        // this basis.
+        let joint = kernel.element(before, spin, proposed, previous)
+            * kernel.element(slice, spin, next, proposed)
+            / (kernel.element(before, spin, momentum, previous)
+                * kernel.element(slice, spin, next, momentum));
+        assert!(
+            (joint - ratio).abs() <= 1e-12 * joint.abs().max(1.0),
+            "joint ratio {joint:?} vs {ratio:?}"
+        );
+    }
+}
+
+#[test]
+fn local_link_move_is_exact_given_its_neighbours() {
+    // Five sites, not the four-site ring: on four sites the auxiliary field is
+    // two-valued, a pattern with `s_r = s_{r+2}` annihilates `What(q = pi)`
+    // exactly and the link weights acquire exact zeros, so a weight-ratio test
+    // would divide by zero by construction.
+    let mut kernel = enumeration_kernel();
+    let sites = kernel.site_count();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x0e_14);
+    let fields: Vec<i8> = (0..kernel.slices() * sites)
+        .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+        .collect();
+    kernel.set_fields(&fields).expect("fields");
+    for sample in 0..6 {
+        let spin = sample % SPINS;
+        let slice = (sample * 3) % kernel.slices();
+        let previous = (sample * 5 + 1) % sites;
+        let next = (sample * 7 + 2) % sites;
+        let exact = link_conditional(&kernel, spin, slice, previous, next);
+        // Detailed balance as an identity on the acceptance ratio: for every
+        // pair of momenta the Metropolis ratio has to be the ratio of the exact
+        // conditionals of `link_conditional`.
+        for momentum in 0..sites {
+            // A vanishing source weight is not a state the chain can sit on, so
+            // detailed balance says nothing about it.
+            if exact[momentum] <= 1e-14 {
+                continue;
+            }
+            for proposed in 0..sites {
+                let ratio =
+                    kernel.local_link_ratio(spin, slice, previous, next, momentum, proposed);
+                let forward = exact[proposed] / exact[momentum];
+                assert!(
+                    (ratio.abs() - forward).abs() <= 1e-9 * forward.max(1.0),
+                    "spin {spin} k {momentum} -> {proposed}: |R| {:.15} vs {forward:.15}",
+                    ratio.abs()
+                );
+            }
+        }
+        // Run the move itself and histogram the momentum it leaves behind.
+        let mut counts = vec![0.0f64; sites];
+        for _ in 0..1200 {
+            let mut momentum = rng.random_range(0..sites);
+            for _ in 0..24 {
+                let movement =
+                    kernel.sample_local_link(spin, slice, previous, next, momentum, &mut rng);
+                if movement.accepted {
+                    momentum = movement.proposed;
+                }
+            }
+            counts[momentum] += 1.0;
+        }
+        let total: f64 = counts.iter().sum();
+        let distance: f64 = (0..sites)
+            .map(|k| (counts[k] / total - exact[k]).abs())
+            .sum::<f64>()
+            * 0.5;
+        assert!(
+            distance < 0.05,
+            "sample {sample}: total variation {distance:.4} from {exact:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kong (2025) Eq. (18): exact auxiliary-field Gibbs steps
+// ---------------------------------------------------------------------------
+
+/// Reference grid for the exact-distribution tests: five momenta, two slices,
+/// one particle per spin, `U = 2`, `beta t = 1`.
+///
+/// Five sites rather than four on purpose: on the four-site ring the field is
+/// two-valued, so `s_r = s_{r+2}` makes `What(q = pi)` vanish *exactly* and the
+/// model acquires configurations of measure zero. Five sites have irrational
+/// plane-wave phases, so no field pattern annihilates a transform component.
+///
+/// Here the auxiliary-field sum has `2^10 = 1024` terms and the worldline sum
+/// `(5^2)^2 = 625` terms, i.e. 640000 products of four kernel elements -- small
+/// enough to enumerate inside a debug test, which turns "the Gibbs step is
+/// exact" into a comparison against the exact distribution instead of a
+/// comparison of two Monte Carlo chains.
+const ENUM_SLICES: usize = 2;
+const ENUM_SITES: usize = 5;
+const ENUM_POINTS: usize = ENUM_SLICES * ENUM_SITES;
+const ENUM_PARTICLES: usize = 1;
+
+/// Mirror of the kernel's `WEIGHT_FLOOR`: [`CoupledWorldlineSampler`] clamps
+/// every link modulus from below, and the enumeration has to use the same
+/// convention to agree with `log_modulus` bit for bit.
+const ENUM_WEIGHT_FLOOR: f64 = 1e-300;
+
+fn enumeration_kernel() -> FourierKernel {
+    let model = HubbardModel::new(
+        CsrGraph::chain(ENUM_SITES, true).expect("enumeration ring"),
+        1.0,
+        2.0,
+        0.0,
+        1.0,
+        ENUM_SLICES,
+    )
+    .expect("enumeration model");
+    FourierKernel::from_hubbard(
+        &model,
+        MomentumGrid::chain(ENUM_SITES).expect("momentum grid"),
+    )
+    .expect("enumeration kernel")
+}
+
+fn field_patterns() -> Vec<[i8; ENUM_POINTS]> {
+    (0..1usize << ENUM_POINTS)
+        .map(|code| {
+            let mut pattern = [1i8; ENUM_POINTS];
+            for (point, value) in pattern.iter_mut().enumerate() {
+                *value = if code & (1 << point) == 0 { -1 } else { 1 };
+            }
+            pattern
+        })
+        .collect()
+}
+
+fn worldline_patterns() -> Vec<[[usize; ENUM_SLICES]; SPINS]> {
+    let per_spin = ENUM_SITES.pow(ENUM_SLICES as u32);
+    (0..per_spin * per_spin)
+        .map(|code| {
+            let mut pattern = [[0usize; ENUM_SLICES]; SPINS];
+            for (spin, line) in pattern.iter_mut().enumerate() {
+                let mut rest = (code / per_spin.pow(spin as u32)) % per_spin;
+                for momentum in line.iter_mut() {
+                    *momentum = rest % ENUM_SITES;
+                    rest /= ENUM_SITES;
+                }
+            }
+            pattern
+        })
+        .collect()
+}
+
+fn random_pattern(rng: &mut impl rand::Rng) -> [i8; ENUM_POINTS] {
+    let mut pattern = [1i8; ENUM_POINTS];
+    for value in &mut pattern {
+        *value = if rng.random::<bool>() { 1 } else { -1 };
+    }
+    pattern
+}
+
+/// `|w|` of one canonical configuration: each worldline closes on itself, so
+/// the product runs over `ENUM_SLICES` links per spin.
+fn closed_weight(kernel: &FourierKernel, worldline: &[[usize; ENUM_SLICES]; SPINS]) -> f64 {
+    let mut weight = 1.0;
+    for (spin, line) in worldline.iter().enumerate() {
+        for (slice, momentum) in line.iter().enumerate() {
+            let next = (slice + 1) % ENUM_SLICES;
+            weight *= kernel
+                .modulus_element(slice, spin, line[next], *momentum)
+                .max(ENUM_WEIGHT_FLOOR);
+        }
+    }
+    weight
+}
+
+/// Exact marginal weight of every field pattern, summed over worldlines. The
+/// returned vector is in `field_patterns()` order.
+fn exact_field_weights(kernel: &mut FourierKernel) -> Vec<f64> {
+    let worldlines = worldline_patterns();
+    field_patterns()
+        .into_iter()
+        .map(|pattern| {
+            kernel.set_fields(&pattern).expect("field pattern");
+            worldlines
+                .iter()
+                .map(|worldline| closed_weight(kernel, worldline))
+                .sum()
+        })
+        .collect()
+}
+
+/// Exact `P(s_point = +1 | other fields, worldline)` by enumerating the two
+/// values of the single field the Gibbs step touches.
+fn exact_conditional_given_rest(
+    kernel: &mut FourierKernel,
+    worldline: &[[usize; ENUM_SLICES]; SPINS],
+    pattern: &[i8; ENUM_POINTS],
+    point: usize,
+) -> f64 {
+    let mut candidate = *pattern;
+    let mut weights = [0.0f64; 2];
+    for (index, value) in [-1i8, 1].into_iter().enumerate() {
+        candidate[point] = value;
+        kernel.set_fields(&candidate).expect("conditional pattern");
+        weights[index] = closed_weight(kernel, worldline);
+    }
+    weights[1] / (weights[1] + weights[0])
+}
+
+#[test]
+fn gibbs_field_conditional_is_exact_given_the_rest() {
+    let mut kernel = enumeration_kernel();
+    let worldlines = worldline_patterns();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x18);
+    for base in 0..3 {
+        let pattern = random_pattern(&mut rng);
+        for point in 0..ENUM_POINTS {
+            let slice = point / ENUM_SITES;
+            let site = point % ENUM_SITES;
+            for (index, worldline) in worldlines.iter().enumerate() {
+                let exact = exact_conditional_given_rest(&mut kernel, worldline, &pattern, point);
+                let links: Vec<(usize, usize, usize)> = (0..SPINS)
+                    .map(|spin| {
+                        (
+                            spin,
+                            worldline[spin][(slice + 1) % ENUM_SLICES],
+                            worldline[spin][slice],
+                        )
+                    })
+                    .collect();
+                // The conditional must not depend on the *current* value of the
+                // field it replaces: Eq. (18) is a function of the imbalance
+                // alone, and the momentum-basis form removes the current
+                // contribution (`What - W(r) e^{iqr}`) before adding either
+                // candidate.
+                for current in [-1i8, 1] {
+                    let mut trial = pattern;
+                    trial[point] = current;
+                    kernel.set_fields(&trial).expect("trial fields");
+                    let probability = kernel.field_gibbs_probability(slice, site, &links);
+                    assert!(
+                        (probability - exact).abs() <= 1e-10,
+                        "base {base} point {point} worldline {index} s = {current}: \
+                         {probability:.12} vs {exact:.12}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gibbs_and_metropolis_reproduce_the_exact_two_slice_distribution() {
+    let mut reference = enumeration_kernel();
+    let patterns = field_patterns();
+    let weights = exact_field_weights(&mut reference);
+    let total: f64 = weights.iter().sum();
+    let exact_magnetisation: f64 = patterns
+        .iter()
+        .zip(&weights)
+        .map(|(pattern, weight)| {
+            weight * pattern.iter().map(|&value| f64::from(value)).sum::<f64>() / ENUM_POINTS as f64
+        })
+        .sum::<f64>()
+        / total;
+    let exact_point: f64 = patterns
+        .iter()
+        .zip(&weights)
+        .filter(|(pattern, _)| pattern[0] > 0)
+        .map(|(_, weight)| weight)
+        .sum::<f64>()
+        / total;
+    let mut exact_shape = vec![0.0f64; ENUM_POINTS + 1];
+    for (pattern, weight) in patterns.iter().zip(&weights) {
+        let positives = pattern.iter().filter(|value| **value > 0).count();
+        exact_shape[positives] += weight / total;
+    }
+    println!(
+        "exact two-slice reference: <m> {exact_magnetisation:.6}, P(s_00 = +1) {exact_point:.6}"
+    );
+
+    for gibbs in [false, true] {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(if gibbs { 0x18b } else { 0x18a });
+        let mut sampler = CoupledWorldlineSampler::new(
+            enumeration_kernel(),
+            ENUM_PARTICLES,
+            if gibbs {
+                FieldUpdate::Gibbs
+            } else {
+                FieldUpdate::Metropolis
+            },
+            &mut rng,
+        )
+        .expect("sampler");
+        // The enumerated measure has to be the sampler's measure, otherwise the
+        // comparison below would be vacuous: check the sampler's own log weight
+        // against `closed_weight` on its initial state.
+        let mut pattern = [1i8; ENUM_POINTS];
+        pattern.copy_from_slice(sampler.fields());
+        let mut reference_kernel = enumeration_kernel();
+        reference_kernel
+            .set_fields(&pattern)
+            .expect("initial fields");
+        let worldline: [[usize; ENUM_SLICES]; SPINS] = [
+            [sampler.momenta(0)[0][0], sampler.momenta(0)[0][1]],
+            [sampler.momenta(1)[0][0], sampler.momenta(1)[0][1]],
+        ];
+        let enumerated = closed_weight(&reference_kernel, &worldline).ln();
+        assert!(
+            (sampler.log_modulus() - enumerated).abs() <= 1e-10,
+            "sampler weight {} vs enumerated {enumerated}",
+            sampler.log_modulus()
+        );
+        for _ in 0..400 {
+            sampler.sweep(&mut rng);
+        }
+        let sweeps = 20000;
+        let mut magnetisation = Vec::with_capacity(sweeps);
+        let mut point = Vec::with_capacity(sweeps);
+        let mut shape = [0.0f64; ENUM_POINTS + 1];
+        let mut flips = 0.0f64;
+        let mut proposals = 0.0f64;
+        for _ in 0..sweeps {
+            let report = sampler.sweep(&mut rng);
+            flips += report.field_accepted as f64;
+            proposals += report.field_proposed as f64;
+            let fields = sampler.fields();
+            magnetisation.push(
+                fields.iter().map(|&value| f64::from(value)).sum::<f64>() / ENUM_POINTS as f64,
+            );
+            point.push(if fields[0] > 0 { 1.0 } else { 0.0 });
+            shape[fields.iter().filter(|value| **value > 0).count()] += 1.0;
+        }
+        let magnetisation_estimate = block_estimate(&magnetisation, 30);
+        let point_estimate = block_estimate(&point, 30);
+        let total: f64 = shape.iter().sum();
+        let distance: f64 = shape
+            .iter()
+            .zip(&exact_shape)
+            .map(|(sampled, exact)| (sampled / total - exact).abs())
+            .sum::<f64>()
+            * 0.5;
+        println!(
+            "{}: <m> {:.6} +- {:.6} (z {:+.2}), P(s_00=+1) {:.6} +- {:.6} (z {:+.2}), \
+             field flips {:.3}, magnetisation TV {distance:.4}",
+            if gibbs { "Gibbs" } else { "Metropolis" },
+            magnetisation_estimate.mean,
+            magnetisation_estimate.error,
+            magnetisation_estimate.z(exact_magnetisation),
+            point_estimate.mean,
+            point_estimate.error,
+            point_estimate.z(exact_point),
+            flips / proposals.max(1.0),
+        );
+        assert!(
+            magnetisation_estimate.z(exact_magnetisation).abs() < 4.0,
+            "magnetisation z {:.3}",
+            magnetisation_estimate.z(exact_magnetisation)
+        );
+        assert!(
+            point_estimate.z(exact_point).abs() < 4.0,
+            "point z {:.3}",
+            point_estimate.z(exact_point)
+        );
+        assert!(distance < 0.1, "magnetisation shape TV {distance:.4}");
+    }
+}
+
+/// Integrated autocorrelation time of a scalar series, truncated at the first
+/// non-positive correlation (window a quarter of the chain).
+fn integrated_autocorrelation(series: &[f64]) -> f64 {
+    let count = series.len() as f64;
+    let mean = series.iter().sum::<f64>() / count;
+    let variance = series
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    if variance <= f64::MIN_POSITIVE {
+        return 0.5;
+    }
+    let mut tau = 0.5;
+    for lag in 1..series.len() / 4 {
+        let covariance: f64 = (0..series.len() - lag)
+            .map(|index| (series[index] - mean) * (series[index + lag] - mean))
+            .sum::<f64>()
+            / (series.len() - lag) as f64;
+        let correlation = covariance / variance;
+        if correlation <= 0.0 {
+            break;
+        }
+        tau += correlation;
+    }
+    tau
+}
+
+/// Unweighted and staggered auxiliary-field magnetisation, averaged over the
+/// slices: `(1/LN) sum_{r l} s` and `(1/LN) sum_{r l} (-1)^r s`.
+fn field_moments(fields: &[i8], slices: usize) -> (f64, f64) {
+    let mut uniform = 0.0;
+    let mut staggered = 0.0;
+    for slice in 0..slices {
+        for site in 0..SITES {
+            let value = f64::from(fields[slice * SITES + site]);
+            uniform += value;
+            staggered += if site % 2 == 0 { value } else { -value };
+        }
+    }
+    let count = (slices * SITES) as f64;
+    (uniform / count, staggered / count)
+}
+
+#[test]
+fn gibbs_and_metropolis_field_sweeps_agree_on_the_same_target() {
+    let interaction = 8.0;
+    let beta = 8.0;
+    let slices = 16;
+    let sweeps = 4000;
+    let mut results = Vec::new();
+    for gibbs in [false, true] {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(if gibbs { 0x11_8b } else { 0x11_8a });
+        let mut sampler = CoupledWorldlineSampler::new(
+            ring_kernel(&ring_model(interaction, beta, slices)),
+            PARTICLES,
+            if gibbs {
+                FieldUpdate::Gibbs
+            } else {
+                FieldUpdate::Metropolis
+            },
+            &mut rng,
+        )
+        .expect("sampler");
+        for _ in 0..400 {
+            sampler.sweep(&mut rng);
+        }
+        let mut uniform = Vec::with_capacity(sweeps);
+        let mut staggered = Vec::with_capacity(sweeps);
+        let mut occupations: Vec<Vec<f64>> =
+            (0..SITES).map(|_| Vec::with_capacity(sweeps)).collect();
+        let mut flips = 0.0f64;
+        let mut proposals = 0.0f64;
+        for _ in 0..sweeps {
+            let report = sampler.sweep(&mut rng);
+            flips += report.field_accepted as f64;
+            proposals += report.field_proposed as f64;
+            let (uniform_value, staggered_value) = field_moments(sampler.fields(), slices);
+            uniform.push(uniform_value);
+            staggered.push(staggered_value);
+            let up = sampler.momentum_histogram(0);
+            let down = sampler.momentum_histogram(1);
+            for k in 0..SITES {
+                occupations[k].push(up[k] + down[k]);
+            }
+        }
+        let occupation: Vec<Estimate> = occupations
+            .iter()
+            .map(|series| block_estimate(series, 25))
+            .collect();
+        results.push((
+            gibbs,
+            integrated_autocorrelation(&uniform),
+            integrated_autocorrelation(&staggered),
+            integrated_autocorrelation(&occupations[0]),
+            flips / proposals.max(1.0),
+            occupation,
+        ));
+    }
+    let (
+        metropolis_gibbs,
+        metropolis_uniform,
+        metropolis_staggered,
+        metropolis_momentum,
+        metropolis_rate,
+        metropolis_occupation,
+    ) = &results[0];
+    let (gibbs_gibbs, gibbs_uniform, gibbs_staggered, gibbs_momentum, gibbs_rate, gibbs_occupation) =
+        &results[1];
+    assert!(!*metropolis_gibbs && *gibbs_gibbs);
+    println!(
+        "field sweep comparison at U {interaction}, beta {beta}, L {slices}: \n  \
+         Metropolis tau_int {metropolis_uniform:.2} (uniform) / {metropolis_staggered:.2} \
+         (staggered) / {metropolis_momentum:.2} (n_k), field changes per site {metropolis_rate:.3}; \n  \
+         Gibbs tau_int {gibbs_uniform:.2} / {gibbs_staggered:.2} / {gibbs_momentum:.2}, \
+         field changes per site {gibbs_rate:.3}"
+    );
+    for k in 0..SITES {
+        let difference = gibbs_occupation[k].mean - metropolis_occupation[k].mean;
+        let error =
+            (metropolis_occupation[k].error.powi(2) + gibbs_occupation[k].error.powi(2)).sqrt();
+        println!(
+            "  n_k {k}: Metropolis {:.5} +- {:.5}, Gibbs {:.5} +- {:.5} (z {:+.2})",
+            metropolis_occupation[k].mean,
+            metropolis_occupation[k].error,
+            gibbs_occupation[k].mean,
+            gibbs_occupation[k].error,
+            difference / error.max(1e-12),
+        );
+        // Both field passes target the same modulus measure, so the momentum
+        // occupations they produce have to agree within their joint error. This
+        // is the quantitative statement that the Gibbs step is not merely
+        // ergodic but samples the same law.
+        assert!(
+            difference.abs() <= 4.0 * error.max(1e-6),
+            "n_k {k}: {difference:.5} vs {error:.5}"
+        );
+    }
+    // Both chains decorrelate within a couple of sweeps.  The comparison itself
+    // is a measurement, not a requirement: on this four-site ring the exact
+    // Gibbs conditional is strongly peaked -- at half filling the modulus
+    // weight barely depends on the field -- so it *changes fewer sites per
+    // sweep* than a Metropolis pass with a 40% acceptance, and the measured
+    // autocorrelation time is correspondingly no smaller.  The two numbers are
+    // reported above; what the test pins down is the weaker, robust statement
+    // that neither pass is the bottleneck (tau ~ 1 means the series is already
+    // white).
+    assert!(
+        *metropolis_uniform < 5.0 && *metropolis_staggered < 5.0 && *metropolis_momentum < 5.0,
+        "Metropolis autocorrelation times are large"
+    );
+    assert!(
+        *gibbs_uniform < 5.0 && *gibbs_staggered < 5.0 && *gibbs_momentum < 5.0,
+        "Gibbs autocorrelation times are large"
+    );
+    assert!(
+        *gibbs_rate < *metropolis_rate,
+        "a Gibbs pass should change fewer sites than a Metropolis pass at this acceptance: \
+         {gibbs_rate:.3} vs {metropolis_rate:.3}"
+    );
 }

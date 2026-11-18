@@ -307,3 +307,36 @@ as expected, but even the worst point (`8` sites, `beta = 1`, `U = 2`,
 precision at fixed wall-clock rather than an unreachable wall. That is also why `F3-W1`
 keeps `validated = partial` — the limiting error at `beta >= 1` is the estimator
 systematic, which more statistics does not remove.
+
+### F3-W1 Kong et al. (2025) conformance (2026-11-18)
+
+Every equation of the determinant-free route is checked against the paper, and the two
+clauses that were only described are now implemented. Each row is a test, not a reading
+of the code.
+
+| Kong clause | check | measured agreement |
+|---|---|---|
+| Eq. 12 transfer kernel | `FourierKernel::element` vs `HubbardModel::slice_matrix`, whole matrix | `2.84e-14` |
+| Eq. 13 joint measure | `configuration_weight`/`parity()` vs `canonical_sector_weight` | exact |
+| Eq. 14 local-link Metropolis | `local_link_ratio` vs the printed ratio, 512 random link pairs | `1e-12` |
+| Eq. 14 detailed balance | `sample_local_link` stationary histogram vs `exact(k)` | TV `0.05` over 1200 x 24 steps |
+| Eq. 15/16 messages, backward heat bath | `forward_messages`, `sample_segment` | free propagator `8.9e-16`/`1.2e-15`; exact canonical ensemble |
+| Eq. 18 field Gibbs | `field_gibbs_probability` vs brute-force enumeration, 625 worldlines x 10 points | `1e-10` |
+| Eq. 18 sampler | two-slice marginal vs exact | TV `0.0039` (Metropolis) / `0.0049` (Gibbs) |
+| Eq. 19/20 attractive branch | printed prefactor at `n_up = n_down = 0` | printed `e^{+u/8}` gives `e^{u/4}`; `e^{-u/8}` is exact to `1e-10` -- a paper typo |
+| Eq. 21 sign reweighting | `CoupledWeight` reweighting + jackknife | `|<s>| = 8.7e-3` at the boundary |
+
+Exact Gibbs is measured against Metropolis on the same target distribution and does
+**not** win on cost per sweep in the reachable window: integrated autocorrelation time
+`0.92-1.40` (Gibbs) versus `0.70-0.94` (Metropolis) at `U = 4..12`, `beta = 4..12`,
+`L_tau = 16..32`, because the exact conditional keeps the old value about `75%` of the
+time and touches `16-29` sites per pass while Metropolis touches `25-44` at roughly `40%`
+acceptance. It does win on rejection (zero), on tuning (none), and it reproduces the
+distribution to `TV = 0.0049`. The negative result is recorded rather than smoothed over.
+
+Two exact limits are pinned in `tests/fermion_fft_literature.rs` (release-only): the free
+propagator and the Fermi step at `eps(k) = 0` (paper Fig. 1), and the strong-coupling
+approach to the Heisenberg line `E/N + U/4 -> -2t^2/U` with `D -> 0.0049` and local
+moment `-> 0.743` (paper Fig. 2). Eq. 20's Gaussian conditional remains a structural
+gap: `FourierKernel::new` rejects `interaction < 0`, so there is no attractive-field
+sampler for it to attach to.

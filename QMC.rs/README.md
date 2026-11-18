@@ -2667,7 +2667,7 @@ println!("phase = {:?}", sampler.average_phase());
 # }
 ```
 
-Validated (`tests/fermion_fft_coupled.rs`, 9 tests):
+Validated (`tests/fermion_fft_coupled.rs`, 15 tests):
 
 | check | result |
 |---|---|
@@ -2699,6 +2699,51 @@ reachable; no Carlo adapter; the FFT kernel is regression-checked against the
 dense determinant element to `1e-9`; the production-cost table is release-only
 (`tests/scale_fermion_fft.rs`) because twenty thousand sweeps per point is too
 slow for the debug gate.
+
+### Kong et al. (2025) conformance (Phase H)
+
+The determinant-free route is pinned to the paper equation by equation. Two
+clauses that were missing are now implemented rather than only described:
+
+| Kong clause | implementation | measured agreement |
+|---|---|---|
+| Eq. 12 transfer kernel | `FourierKernel::element` = `W(k'-k) D(k') D(k) / V` | full matrix vs `HubbardModel::slice_matrix`: `2.84e-14` |
+| Eq. 13 joint measure | `configuration_weight`, `parity()` | exact vs `canonical_sector_weight` |
+| Eq. 14 local-link Metropolis | `local_link_ratio`, `sample_local_link` | ratio vs the printed formula `1e-12`; detailed-balance histogram TV `0.05` |
+| Eq. 15/16 messages and backward heat bath | `forward_messages`, `sample_segment` | free propagator `1e-15`; exact canonical ensemble |
+| Eq. 18 field Gibbs | `field_gibbs_probability`, `FieldUpdate::Gibbs`, `gibbs_field_sweep` | conditional vs brute force `1e-10`; two-slice TV `0.0039` (Metropolis) / `0.0049` (Gibbs) |
+| Eq. 19/20 attractive branch | reproduced only in the numerical check | the printed prefactor `e^{+u/8}` is wrong: at `n_up = n_down = 0` it gives `e^{u/4}`, not 1; `e^{-u/8}` makes all four occupations exact to `1e-10` |
+| Eq. 21 sign reweighting | `CoupledWeight::{signed_phase, phase_amplification, samples_for_three_sigma}` | `|<s>| = 8.7e-3` boundary |
+
+Exact Gibbs is *not* faster per sweep in the reachable window, and the
+measurement says so instead of the opposite: at `U = 4..12`, `beta = 4..12`,
+`L_tau = 16..32` the integrated autocorrelation time of the energy is
+`0.92-1.40` under Gibbs versus `0.70-0.94` under Metropolis, because the exact
+conditional keeps the old value about `75%` of the time and touches `16-29`
+sites per pass while Metropolis proposes every field and touches `25-44` at
+roughly `40%` acceptance. What Gibbs does deliver is zero rejection, no tuning
+parameter, and the same distribution to within `TV = 0.0049` against the exact
+two-slice marginal (`<m>`: exact `-0.000000`, Metropolis `0.001071 +- 0.001105`,
+Gibbs `0.003463 +- 0.001982`).
+
+Two exact limits are pinned in release builds
+(`tests/fermion_fft_literature.rs`), matching the paper's figures:
+
+- free limit (`U = 0`): `FourierKernel::propagator` reproduces
+  `exp(-beta eps_k)` to `8.9e-16` (`L = 4`) and `1.2e-15` / `9.4e-11`
+  (`L = 8`, diagonal/off-diagonal), `n_k` follows the Fermi function to `1e-9`,
+  and the occupation is a step at `eps(k) = 0` outside `|eps| < 4/beta` --
+  Fig. 1 of the paper.
+- strong coupling: `E/N + U/4 = -0.502604 / -0.296694 / -0.102134` for
+  `U/t = 4 / 8 / 20` against the Heisenberg `-2t^2/U = -0.5 / -0.25 / -0.1`,
+  double occupancy falls to `0.004945`, the local moment rises to `0.742583`
+  (`3/4`), and `S(pi,pi)` stays above the free value and above `1` -- Fig. 2.
+  `S(pi,pi)` is not monotonic in `U` at fixed `beta`, so the test asserts only
+  the two bounds it actually satisfies.
+
+The attractive branch stays a structural gap rather than an approximation:
+`FourierKernel::new` rejects `interaction < 0` and the fields are the two-valued
+`i8` of Eq. 17, so Eq. 20's Gaussian conditional has no sampler to attach to.
 
 ## Power-method projection for excitations (F4-W3)
 

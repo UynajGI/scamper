@@ -856,6 +856,70 @@ impl FourierKernel {
         &self.what[start..start + self.grid.site_count()]
     }
 
+    /// Exact Gibbs conditional of one auxiliary field in the momentum basis.
+    ///
+    /// Kong 2025, Eq. (18) is the position-resolved form
+    /// `P(s = +1) = (1 + tanh(lambda m)) / 2` with `m = n_up - n_down` at one
+    /// spacetime point. The determinant-free representation of Eq. (12)-(16)
+    /// keeps no positions: a worldline is a sequence of momenta and the field
+    /// enters only through the transform
+    /// `What_{l,sigma}(q) = sum_r W_{l,sigma}(r) e^{+i q r}`. Flipping
+    /// `s_{r l}` replaces exactly one term of that sum,
+    ///
+    /// ```text
+    /// What^{s}_{l,sigma}(q) = A_{l,sigma}(q) + e^{sigma lambda s} e^{i q r},
+    /// A_{l,sigma}(q) = What_{l,sigma}(q) - W_{l,sigma}(r) e^{i q r},
+    /// ```
+    ///
+    /// so the conditional of the modulus target that the samplers below
+    /// actually sample is
+    ///
+    /// ```text
+    /// P(s = +1) = prod |What^{+1}_{l,sigma}(q_p)|
+    ///             / sum_{s'} prod |What^{s'}_{l,sigma}(q_p)|,
+    /// ```
+    ///
+    /// with `q_p = k_{l+1} - k_l` over every worldline link that leaves slice
+    /// `l`. That is Bayes' rule applied to the exact weight, i.e. a Gibbs step
+    /// with no rejection, and it collapses to Eq. (18) in the position-resolved
+    /// limit: there every `q_p` selects the occupied site, the product over
+    /// worldlines becomes `exp(sigma lambda s m)`, and
+    /// `P(+1) / P(-1) = exp(2 lambda m)`.
+    ///
+    /// `links` holds `(spin, k_next, k)` for the links leaving `slice`.
+    pub fn field_gibbs_probability(
+        &self,
+        slice: usize,
+        site: usize,
+        links: &[(usize, usize, usize)],
+    ) -> f64 {
+        debug_assert!(slice < self.slices);
+        debug_assert!(site < self.grid.site_count());
+        let lambda = self.lambda;
+        let mut log_plus = 0.0;
+        let mut log_minus = 0.0;
+        for &(spin, k_next, k) in links {
+            let sigma = if spin == SPIN_UP { 1.0 } else { -1.0 };
+            let transfer = self.grid.difference(k_next, k);
+            let plane = self.grid.plane_phase(transfer, site);
+            // Remove the present contribution of `(slice, site)` from the
+            // transform, then add the two candidate values back in turn.
+            let base = self.potential_transform(slice, spin)[transfer]
+                - plane.scale(self.potential_weight(slice, spin, site));
+            let plus = (base + plane.scale((sigma * lambda).exp())).abs();
+            let minus = (base + plane.scale((-sigma * lambda).exp())).abs();
+            log_plus += plus.max(WEIGHT_FLOOR).ln();
+            log_minus += minus.max(WEIGHT_FLOOR).ln();
+        }
+        let scale = log_plus.max(log_minus);
+        if !scale.is_finite() {
+            return 0.5;
+        }
+        let plus = (log_plus - scale).exp();
+        let minus = (log_minus - scale).exp();
+        plus / (plus + minus)
+    }
+
     /// Recompute `W` and `What` for both spins on one slice.
     ///
     /// This is the "one FFT per updated slice" cost of Sec. 3.5.4 (line 221).
@@ -977,6 +1041,70 @@ impl FourierKernel {
         let difference = self.grid.difference(k_prime, k);
         transform[difference].abs() * self.half_kinetic[k_prime] * self.half_kinetic[k]
             / sites as f64
+    }
+
+    /// Kong 2025, Eq. (14): exact ratio of the joint measure for moving the
+    /// link `k_l -> k'_l` of one worldline while the two neighbouring links
+    /// `k_{l-1} -> k_l` and `k'_l -> k_{l+1}` stay fixed.
+    ///
+    /// Eq. (14) reads
+    ///
+    /// ```text
+    /// R = exp[-dt (eps_{k'} - eps_k)]
+    ///     * What_{l-1}(k' - k_{l-1}) What_l(k_{l+1} - k')
+    ///     / [What_{l-1}(k - k_{l-1}) What_l(k_{l+1} - k)] .
+    /// ```
+    ///
+    /// The implementation multiplies the two exact Eq. (12) elements instead of
+    /// hard-coding that expression, and the two are the same number: every
+    /// element carries one `1/V` and one `D` factor per leg, so the `1/V`s
+    /// cancel and `D(k')^2 / D(k)^2 = exp[-dt (eps_{k'} - eps_k)]` reproduces
+    /// the kinetic prefactor of Eq. (14) exactly. Tying the two forms together
+    /// is what makes it impossible for the sign and the `1/V` convention to
+    /// drift apart between [`Self::element`] and this update.
+    pub fn local_link_ratio(
+        &self,
+        spin: usize,
+        slice: usize,
+        previous: usize,
+        next: usize,
+        k: usize,
+        k_prime: usize,
+    ) -> C64 {
+        let before = (slice + self.slices - 1) % self.slices;
+        let incoming_new = self.element(before, spin, k_prime, previous);
+        let outgoing_new = self.element(slice, spin, next, k_prime);
+        let incoming_old = self.element(before, spin, k, previous);
+        let outgoing_old = self.element(slice, spin, next, k);
+        (incoming_new * outgoing_new) / (incoming_old * outgoing_old)
+    }
+
+    /// Kong 2025, Eq. (14): one Metropolis update of a single worldline link.
+    ///
+    /// The proposal is uniform over the `V` momenta, so the acceptance
+    /// probability is `min(1, |R|)`. As everywhere else in this module the
+    /// sampled target is the modulus `|R|`; the phase of `R` is returned in
+    /// [`LocalLinkMove::ratio`] so that a caller that sign-reweights
+    /// (Eq. 21) can carry it.
+    pub fn sample_local_link(
+        &self,
+        spin: usize,
+        slice: usize,
+        previous: usize,
+        next: usize,
+        k: usize,
+        rng: &mut impl Rng,
+    ) -> LocalLinkMove {
+        let sites = self.grid.site_count();
+        let k_prime = rng.random_range(0..sites);
+        let ratio = self.local_link_ratio(spin, slice, previous, next, k, k_prime);
+        let modulus = ratio.abs();
+        let accepted = modulus >= 1.0 || rng.random::<f64>() < modulus;
+        LocalLinkMove {
+            accepted,
+            proposed: k_prime,
+            ratio,
+        }
     }
 
     /// Full kernel matrix, row-major `matrix[k_prime * sites + k]`.
@@ -1427,6 +1555,17 @@ pub fn canonical_sector_weight(
 // Auxiliary-field updates
 // ---------------------------------------------------------------------------
 
+/// Outcome of one Kong 2025 Eq. (14) local-link update.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalLinkMove {
+    /// Whether the proposed momentum was accepted.
+    pub accepted: bool,
+    /// The proposed momentum `k'_l`.
+    pub proposed: usize,
+    /// Exact complex ratio of Eq. (14) for that proposal.
+    pub ratio: C64,
+}
+
 /// Auxiliary-field update strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldUpdate {
@@ -1442,6 +1581,17 @@ pub enum FieldUpdate {
     /// from `What' = What + (W' - W) e^{+i q r}` in `O(1)` per worldline, so
     /// only an accepted flip pays for a slice refresh (one transform).
     Metropolis,
+
+    /// Exact Gibbs on the modulus of the worldline path weight.
+    ///
+    /// One pass draws every field from its exact conditional,
+    /// [`FourierKernel::field_gibbs_probability`], i.e. Bayes' rule on the same
+    /// modulus target that [`FieldUpdate::Metropolis`] explores: no rejection,
+    /// no accept/reject autocorrelation, at the price of evaluating both
+    /// candidate probabilities instead of only their ratio. In the
+    /// position-resolved limit the conditional is Eq. (18),
+    /// `P(+1) = (1 + tanh(lambda m))/2`.
+    Gibbs,
 }
 
 /// Exact Gibbs conditional of Eq. (18): `P(s = +1) = (1 + tanh(lambda m))/2`.
@@ -1692,10 +1842,18 @@ impl WorldlineSampler {
     pub fn sweep(&mut self, rng: &mut impl Rng) -> WorldlineSweepReport {
         let slices = self.kernel.slices();
         let mut report = WorldlineSweepReport::default();
-        if self.field_update == FieldUpdate::Metropolis {
-            let (accepted, proposed) = self.metropolis_field_sweep(rng);
-            report.field_accepted = accepted;
-            report.field_proposed = proposed;
+        match self.field_update {
+            FieldUpdate::Fixed => {}
+            FieldUpdate::Metropolis => {
+                let (accepted, proposed) = self.metropolis_field_sweep(rng);
+                report.field_accepted = accepted;
+                report.field_proposed = proposed;
+            }
+            FieldUpdate::Gibbs => {
+                let sites = self.kernel.site_count();
+                report.field_proposed = (self.kernel.slices() * sites) as u64;
+                report.field_accepted = self.gibbs_field_sweep(rng);
+            }
         }
         for spin in 0..SPINS {
             for particle in 0..self.particles {
@@ -1726,6 +1884,46 @@ impl WorldlineSampler {
         self.phase_sum += self.configuration_phase();
         self.phase_count += 1;
         report
+    }
+
+    /// One exact Gibbs pass over all auxiliary fields, Eq. (18) in the
+    /// momentum representation.
+    ///
+    /// Every field is drawn from [`FourierKernel::field_gibbs_probability`]
+    /// evaluated on the links of the current worldlines, so the pass is exact
+    /// for the modulus target this sampler explores. Returns the number of
+    /// fields that changed. A changed field costs one slice refresh, exactly
+    /// like an accepted Metropolis flip.
+    pub fn gibbs_field_sweep(&mut self, rng: &mut impl Rng) -> u64 {
+        let sites = self.kernel.site_count();
+        let slices = self.kernel.slices();
+        let mut links: Vec<(usize, usize, usize)> = Vec::with_capacity(SPINS * self.particles);
+        let mut changed = 0;
+        for slice in 0..slices {
+            let next = (slice + 1) % slices;
+            for site in 0..sites {
+                links.clear();
+                for spin in 0..SPINS {
+                    for particle in 0..self.particles {
+                        let path = &self.momenta[spin * self.particles + particle];
+                        links.push((spin, path[next], path[slice]));
+                    }
+                }
+                let probability = self.kernel.field_gibbs_probability(slice, site, &links);
+                let value: i8 = if rng.random::<f64>() < probability {
+                    1
+                } else {
+                    -1
+                };
+                let index = slice * sites + site;
+                if self.fields[index] != value {
+                    self.fields[index] = value;
+                    self.kernel.refresh_slice(slice, &self.fields);
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// One Metropolis pass over all auxiliary fields.
@@ -2247,8 +2445,14 @@ impl CoupledWorldlineSampler {
     /// the closure-permutation pass.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> CoupledSweepReport {
         let mut report = CoupledSweepReport::default();
-        if self.field_update == FieldUpdate::Metropolis {
-            self.metropolis_field_sweep(rng, &mut report);
+        match self.field_update {
+            FieldUpdate::Fixed => {}
+            FieldUpdate::Metropolis => self.metropolis_field_sweep(rng, &mut report),
+            FieldUpdate::Gibbs => {
+                let sites = self.kernel.site_count();
+                report.field_proposed = (self.kernel.slices() * sites) as u64;
+                report.field_accepted = self.gibbs_field_sweep(rng);
+            }
         }
         let anchor = (self.sweeps as usize) % self.kernel.slices();
         let mut cycle = Vec::new();
@@ -2350,6 +2554,48 @@ impl CoupledWorldlineSampler {
             next_value = draw_weighted(&weights, total, rng);
             self.set_momentum(spin, particle, slice, next_value);
         }
+    }
+
+    /// Exact Gibbs pass over the auxiliary fields, Eq. (18) in the momentum
+    /// representation, for the closure-resolved canonical sampler.
+    ///
+    /// The closing link of the last slice lands on the closure target, so the
+    /// links handed to [`FourierKernel::field_gibbs_probability`] follow the
+    /// permutation. Returns the number of fields that changed.
+    pub fn gibbs_field_sweep(&mut self, rng: &mut impl Rng) -> u64 {
+        let slices = self.kernel.slices();
+        let sites = self.kernel.site_count();
+        let mut links: Vec<(usize, usize, usize)> = Vec::with_capacity(SPINS * self.particles);
+        let mut changed = 0;
+        for slice in 0..slices {
+            for site in 0..sites {
+                links.clear();
+                for spin in 0..SPINS {
+                    for particle in 0..self.particles {
+                        let source = self.momentum_at(spin, particle, slice);
+                        let destination = if slice + 1 == slices {
+                            self.closure_target(spin, particle)
+                        } else {
+                            self.momentum_at(spin, particle, slice + 1)
+                        };
+                        links.push((spin, destination, source));
+                    }
+                }
+                let probability = self.kernel.field_gibbs_probability(slice, site, &links);
+                let value: i8 = if rng.random::<f64>() < probability {
+                    1
+                } else {
+                    -1
+                };
+                let index = slice * sites + site;
+                if self.fields[index] != value {
+                    self.fields[index] = value;
+                    self.kernel.refresh_slice(slice, &self.fields);
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// Single-site Metropolis pass on the modulus target.
