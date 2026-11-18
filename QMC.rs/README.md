@@ -1153,14 +1153,28 @@ therefore has to change a class *and* rearrange the Hamiltonian string at that
 end together (a joint endpoint move), or treat the string endpoints as
 explicit Gibbs degrees of freedom; the two routes above are both instances of
 this requirement, and the sign-free sibling class gives `0.0814` on the same
-geometry as a reference.
+geometry as a reference. A later round quantified the obstruction three
+ways on the unmodified sampler (seed 920, `beta = 3`): 40 000 sweeps visit
+only `(D,D)` (n = 36 519, `<S^z_1 S^z_3> = 0.17709`) and `(S,S)` (n = 3 481,
+`-0.18249`); the pair-exchanging permutation `(0 2)(1 3)` occurs 2 816 times
+and always with a *parallel* measured pair while all 3 799 antiparallel pairs
+live in permutation families that do not exchange the pair; and for each of
+the 5 440 pair-exchanging parallel configurations, flipping one trace site and
+calling `recompute` fails 5 440 / 5 440 times, so the mixed family lies
+outside the closure of the state space the derived seam admits. That is why
+the anchor moved to the rotated sampler rather than staying open here.
 
 Limitations: real symmetric `S^z`-conserving operators on non-overlapping
 bonds only (no complex or spin-flip operators); no Carlo adapter; sign
 reweighting is mandatory and the sampled mean sign can be far below one
-(`0.4280` in the two-bond POVM check); the same-colour NNN triplet is still
-biased and stays `#[ignore]`d with its measured value until one of the two
-routes above is implemented.
+(`0.4280` in the two-bond POVM check); the same-colour NNN triplet stays out
+of reach of this derived-seam sampler -- it is a missing attachment family,
+not a sign problem (mean sign `1.0000`) and not a tolerance issue (the
+reachable even sector is bounded below by `0.133809`, 5.3 times the `0.01`
+tolerance). The anchor that used to be `#[ignore]`d for this case now runs
+against `RotatedPostMeasurementHeisenberg` (see below) at the same fixed
+`0.01` tolerance and passes: `<S^z_1 S^z_3> = 0.0761 +- 0.0037` against the
+exact `0.0812` (`z = 1.36`), mean sign `1.0000`.
 
 ### Rotated-basis gauge sampler (experimental)
 
