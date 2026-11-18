@@ -25,6 +25,15 @@
 //! where `s^{ij}` flips both spins of an antiparallel bond; parallel bonds have
 //! no exchange contribution.
 //!
+//! The same ansatz describes the transverse-field Ising model of Eq. (1) of the
+//! paper, `H = −J Σ_{⟨ij⟩} σ^z_i σ^z_j − h Σ_i σ^x_i`, whose local energy
+//! [`RbmNqs::local_energy_tfim`] evaluates with the positive ratio
+//! `ψ(s^i)/ψ(s)` that real parameters guarantee (Perron–Frobenius).
+//! [`RbmSampler`] is the matching Metropolis sampler: it draws `|ψ|²` with the
+//! acceptance rule `min(1, |ψ(s')/ψ(s)|²)` of Eq. (C6) and keeps the
+//! hidden-angle table `θ_j` up to date through Eq. (C7), so one sweep costs
+//! `O(α N²)` rather than `O(N² M)`.
+//!
 //! # Backpropagation
 //!
 //! [`RbmNqs::log_amplitude_and_gradient`] is a hand-written reverse pass
@@ -446,6 +455,242 @@ impl RbmNqs {
         Ok(history)
     }
 
+    /// Hidden-unit density `α = M/N` (Carleo–Troyer 2017, main text).
+    pub fn alpha(&self) -> f64 {
+        self.n_hidden as f64 / self.n_sites as f64
+    }
+
+    /// Hidden angles `θ_j = b_j + Σ_i W_{ji} s_i` (Eq. C2 of the appendix).
+    pub fn theta_from_spins(&self, spins: &[f64]) -> Result<Vec<f64>, VariationalError> {
+        self.check_spins(spins)?;
+        Ok(self.theta_cached(spins))
+    }
+
+    /// `ln ψ(s)` from a hidden-angle table already at `s` (Eq. C1),
+    /// `ln ψ = Σ_i a_i s_i + Σ_j ln(2 cosh θ_j)`.
+    pub fn log_amplitude_from_theta(
+        &self,
+        spins: &[f64],
+        theta: &[f64],
+    ) -> Result<f64, VariationalError> {
+        self.check_spins(spins)?;
+        self.check_theta(theta)?;
+        Ok(self.log_amplitude_cached(spins, theta))
+    }
+
+    /// `ln[ψ(s')/ψ(s)]` when every site of `sites` is flipped, given the
+    /// angles `θ(s)` of the unflipped configuration.
+    ///
+    /// Flipping site `i` shifts every hidden angle by `−2 W_{ji} s_i`
+    /// (Eq. C7), so the ratio costs `O(K M)` for `K` flipped sites instead of
+    /// `O(N M)`. It is the quantity entering the Metropolis acceptance
+    /// `min(1, |ψ(s')/ψ(s)|²)` (Eq. C6) and the off-diagonal local energies.
+    pub fn log_ratio_flips(
+        &self,
+        spins: &[f64],
+        theta: &[f64],
+        sites: &[usize],
+    ) -> Result<f64, VariationalError> {
+        self.check_spins(spins)?;
+        self.check_theta(theta)?;
+        for (position, &site) in sites.iter().enumerate() {
+            if site >= self.n_sites {
+                return Err(VariationalError::invalid(
+                    "sites",
+                    format!("site {site} is outside a lattice of {} spins", self.n_sites),
+                ));
+            }
+            if sites[..position].contains(&site) {
+                return Err(VariationalError::invalid(
+                    "sites",
+                    "every flipped site must be listed exactly once",
+                ));
+            }
+        }
+        Ok(self.log_ratio_cached(spins, theta, sites))
+    }
+
+    /// `ln ψ` and its reverse-mode gradient from a hidden-angle table.
+    ///
+    /// Identical to [`RbmNqs::log_amplitude_and_gradient`] but reuses the
+    /// angles `θ(s)`, which a Metropolis sampler keeps up to date anyway.
+    pub fn log_amplitude_and_gradient_from_theta(
+        &self,
+        spins: &[f64],
+        theta: &[f64],
+    ) -> Result<(f64, Vec<f64>), VariationalError> {
+        self.check_spins(spins)?;
+        self.check_theta(theta)?;
+        Ok((
+            self.log_amplitude_cached(spins, theta),
+            self.gradient_cached(spins, theta),
+        ))
+    }
+
+    /// Local energy of the transverse-field Ising model (Eq. 1 of the paper),
+    ///
+    /// ```text
+    /// H = −J Σ_{⟨ij⟩} σ^z_i σ^z_j − h Σ_i σ^x_i,
+    /// E_L(s) = −J Σ_{⟨ij⟩} s_i s_j − h Σ_i ψ(s^i)/ψ(s),
+    /// ```
+    ///
+    /// with `s^i` the configuration with spin `i` flipped and `bonds` the
+    /// periodic interacting pairs. With real parameters every amplitude is
+    /// positive (Perron–Frobenius), so `ψ(s^i)/ψ(s) = exp(log_ratio)` and no
+    /// phase tracking is needed.
+    pub fn local_energy_tfim(
+        &self,
+        spins: &[f64],
+        bonds: &[(usize, usize)],
+        coupling: f64,
+        field: f64,
+    ) -> Result<f64, VariationalError> {
+        self.check_spins(spins)?;
+        if !coupling.is_finite() || !field.is_finite() {
+            return Err(VariationalError::invalid(
+                "coupling",
+                "the coupling and the field must be finite",
+            ));
+        }
+        let theta = self.theta_cached(spins);
+        self.local_energy_tfim_from_theta(spins, &theta, bonds, coupling, field)
+    }
+
+    /// [`RbmNqs::local_energy_tfim`] from a cached hidden-angle table.
+    pub fn local_energy_tfim_from_theta(
+        &self,
+        spins: &[f64],
+        theta: &[f64],
+        bonds: &[(usize, usize)],
+        coupling: f64,
+        field: f64,
+    ) -> Result<f64, VariationalError> {
+        self.check_spins(spins)?;
+        self.check_theta(theta)?;
+        let mut energy = 0.0;
+        for &(left, right) in bonds {
+            if left >= self.n_sites || right >= self.n_sites || left == right {
+                return Err(VariationalError::invalid(
+                    "bonds",
+                    format!("bond ({left}, {right}) is not a pair of distinct sites"),
+                ));
+            }
+            energy -= coupling * spins[left] * spins[right];
+        }
+        for site in 0..self.n_sites {
+            energy -= field * self.log_ratio_cached(spins, theta, &[site]).exp();
+        }
+        Ok(energy)
+    }
+
+    /// Local energy of `H = J Σ_{⟨ij⟩} S_i·S_j` in the Marshall basis from a
+    /// cached hidden-angle table.
+    ///
+    /// Same value as [`RbmNqs::local_energy`], but each bond costs `O(M)`
+    /// instead of `O(N M)`.
+    pub fn local_energy_heisenberg_from_theta(
+        &self,
+        spins: &[f64],
+        theta: &[f64],
+        bonds: &[(usize, usize)],
+        coupling: f64,
+    ) -> Result<f64, VariationalError> {
+        self.check_spins(spins)?;
+        self.check_theta(theta)?;
+        if !coupling.is_finite() {
+            return Err(VariationalError::invalid(
+                "coupling",
+                "the coupling must be finite",
+            ));
+        }
+        let mut energy = 0.0;
+        for &(left, right) in bonds {
+            if left >= self.n_sites || right >= self.n_sites {
+                return Err(VariationalError::invalid(
+                    "bonds",
+                    format!("bond ({left}, {right}) is outside the lattice"),
+                ));
+            }
+            energy += 0.25 * coupling * spins[left] * spins[right];
+            if spins[left] != spins[right] {
+                let log_ratio = self.log_ratio_cached(spins, theta, &[left, right]);
+                energy -= 0.5 * coupling * log_ratio.exp();
+            }
+        }
+        Ok(energy)
+    }
+
+    fn check_theta(&self, theta: &[f64]) -> Result<(), VariationalError> {
+        if theta.len() != self.n_hidden {
+            return Err(VariationalError::invalid(
+                "theta",
+                format!(
+                    "expected {} hidden angles, got {}",
+                    self.n_hidden,
+                    theta.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `θ_j = b_j + Σ_i W_{ji} s_i` without validating `spins`.
+    fn theta_cached(&self, spins: &[f64]) -> Vec<f64> {
+        let mut theta = self.b.clone();
+        for (hidden, angle) in theta.iter_mut().enumerate() {
+            let row = &self.w[hidden * self.n_sites..(hidden + 1) * self.n_sites];
+            *angle += row
+                .iter()
+                .zip(spins.iter())
+                .map(|(w, s)| w * s)
+                .sum::<f64>();
+        }
+        theta
+    }
+
+    /// `ln ψ(s)` from angles that are already at `s`, without validating.
+    fn log_amplitude_cached(&self, spins: &[f64], theta: &[f64]) -> f64 {
+        self.a
+            .iter()
+            .zip(spins.iter())
+            .map(|(a, s)| a * s)
+            .sum::<f64>()
+            + theta.iter().map(|angle| log_two_cosh(*angle)).sum::<f64>()
+    }
+
+    /// `ln[ψ(s')/ψ(s)]` for the listed flips without validating.
+    fn log_ratio_cached(&self, spins: &[f64], theta: &[f64], sites: &[usize]) -> f64 {
+        let mut log_ratio = 0.0;
+        for &site in sites {
+            log_ratio -= 2.0 * self.a[site] * spins[site];
+        }
+        for (hidden, &angle) in theta.iter().enumerate() {
+            let mut shift = 0.0;
+            for &site in sites {
+                shift += 2.0 * self.w[hidden * self.n_sites + site] * spins[site];
+            }
+            log_ratio += log_two_cosh(angle - shift) - log_two_cosh(angle);
+        }
+        log_ratio
+    }
+
+    /// Reverse-mode gradient in parameter order `[a, b, W]` without validating.
+    fn gradient_cached(&self, spins: &[f64], theta: &[f64]) -> Vec<f64> {
+        let mut gradient = vec![0.0; self.n_params()];
+        for (site, spin) in spins.iter().enumerate() {
+            gradient[site] = *spin;
+        }
+        let hidden_offset = self.n_sites;
+        let weight_offset = self.n_sites + self.n_hidden;
+        for (hidden, &angle) in theta.iter().enumerate() {
+            let delta = angle.tanh();
+            gradient[hidden_offset + hidden] = delta;
+            for (site, spin) in spins.iter().enumerate() {
+                gradient[weight_offset + hidden * self.n_sites + site] = spin * delta;
+            }
+        }
+        gradient
+    }
     fn check_spins(&self, spins: &[f64]) -> Result<(), VariationalError> {
         if spins.len() != self.n_sites {
             return Err(VariationalError::invalid(
@@ -460,6 +705,197 @@ impl RbmNqs {
             ));
         }
         Ok(())
+    }
+}
+
+/// Metropolis sampler for [`RbmNqs`] with an incrementally updated
+/// hidden-angle table.
+///
+/// One Markov step picks a single spin and accepts the flip with probability
+/// `min(1, |ψ(s')/ψ(s)|²)` (Eq. C6), the detailed-balance rule for sampling
+/// `|ψ(s)|²`; on acceptance the cached angles are shifted by
+/// `θ_j ← θ_j − 2 W_{ji} s_i` (Eq. C7). A sweep of `N` proposals therefore
+/// costs `O(N M) = O(α N²)` instead of the `O(N² M)` of recomputing every
+/// angle from scratch, and the local energies and logarithmic derivatives
+/// reuse the same table.
+#[derive(Clone, Debug)]
+pub struct RbmSampler {
+    nqs: RbmNqs,
+    spins: Vec<f64>,
+    theta: Vec<f64>,
+    proposed: u64,
+    accepted: u64,
+}
+
+impl RbmSampler {
+    /// Sample from a random `±1` configuration of a fresh chain.
+    pub fn new(nqs: RbmNqs, rng: &mut impl RngExt) -> Self {
+        let spins: Vec<f64> = (0..nqs.n_sites)
+            .map(|_| if rng.random::<bool>() { 1.0 } else { -1.0 })
+            .collect();
+        let theta = nqs.theta_cached(&spins);
+        Self {
+            nqs,
+            spins,
+            theta,
+            proposed: 0,
+            accepted: 0,
+        }
+    }
+
+    /// Start a chain from an explicit configuration.
+    pub fn from_spins(nqs: RbmNqs, spins: &[f64]) -> Result<Self, VariationalError> {
+        let theta = nqs.theta_from_spins(spins)?;
+        Ok(Self {
+            nqs,
+            spins: spins.to_vec(),
+            theta,
+            proposed: 0,
+            accepted: 0,
+        })
+    }
+
+    /// The wavefunction being sampled.
+    pub const fn nqs(&self) -> &RbmNqs {
+        &self.nqs
+    }
+
+    /// The current spin configuration.
+    pub fn spins(&self) -> &[f64] {
+        &self.spins
+    }
+
+    /// The cached hidden angles `θ_j` of the current configuration.
+    pub fn theta(&self) -> &[f64] {
+        &self.theta
+    }
+
+    /// Fraction of accepted proposals so far (`0` before the first one).
+    pub fn acceptance(&self) -> f64 {
+        if self.proposed == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.proposed as f64
+        }
+    }
+
+    /// Number of proposals made so far.
+    pub const fn proposed(&self) -> u64 {
+        self.proposed
+    }
+
+    /// Number of accepted proposals so far.
+    pub const fn accepted(&self) -> u64 {
+        self.accepted
+    }
+
+    /// One Markov step: propose the flip of `site` (Eqs. C6 and C7).
+    ///
+    /// Returns whether the proposal was accepted.
+    pub fn propose(&mut self, site: usize, rng: &mut impl RngExt) -> bool {
+        assert!(
+            site < self.nqs.n_sites,
+            "site {site} is outside a lattice of {} spins",
+            self.nqs.n_sites
+        );
+        let spin = self.spins[site];
+        let log_ratio = self.nqs.log_ratio_cached(&self.spins, &self.theta, &[site]);
+        let ratio = (2.0 * log_ratio).exp();
+        let accept = ratio >= 1.0 || rng.random::<f64>() < ratio;
+        if accept {
+            self.spins[site] = -spin;
+            for (hidden, angle) in self.theta.iter_mut().enumerate() {
+                *angle -= 2.0 * self.nqs.w[hidden * self.nqs.n_sites + site] * spin;
+            }
+            self.accepted += 1;
+        }
+        self.proposed += 1;
+        accept
+    }
+
+    /// One sweep: `N` single-spin proposals at uniformly chosen sites.
+    pub fn sweep(&mut self, rng: &mut impl RngExt) {
+        let sites = self.nqs.n_sites;
+        for _ in 0..sites {
+            let site = rng.random_range(0..sites);
+            self.propose(site, rng);
+        }
+    }
+
+    /// `sweeps` consecutive sweeps.
+    pub fn thermalize(&mut self, rng: &mut impl RngExt, sweeps: usize) {
+        for _ in 0..sweeps {
+            self.sweep(rng);
+        }
+    }
+
+    /// Replace the parameters and refresh the angle table.
+    pub fn set_parameters(&mut self, params: &[f64]) -> Result<(), VariationalError> {
+        self.nqs.set_parameters(params)?;
+        self.sync_parameters()
+    }
+
+    /// Add a parameter update `[Δa, Δb, ΔW]` and refresh the angle table.
+    pub fn update_params(&mut self, delta: &[f64]) -> Result<(), VariationalError> {
+        self.nqs.update_params(delta)?;
+        self.sync_parameters()
+    }
+
+    /// Recompute the hidden angles from the current spins, e.g. after the
+    /// parameters changed behind the sampler's back.
+    pub fn sync_parameters(&mut self) -> Result<(), VariationalError> {
+        self.theta = self.nqs.theta_from_spins(&self.spins)?;
+        Ok(())
+    }
+
+    /// Logarithmic derivatives `O_k = ∂_k ln ψ` in parameter order `[a, b, W]`
+    /// (Eqs. C3–C5) for the current configuration.
+    pub fn log_derivatives(&self) -> Vec<f64> {
+        self.nqs.gradient_cached(&self.spins, &self.theta)
+    }
+
+    /// Local energy of the Marshall-transformed Heisenberg model (see
+    /// [`RbmNqs::local_energy`]) using the cached angles.
+    pub fn local_energy_heisenberg(
+        &self,
+        bonds: &[(usize, usize)],
+        coupling: f64,
+    ) -> Result<f64, VariationalError> {
+        self.nqs
+            .local_energy_heisenberg_from_theta(&self.spins, &self.theta, bonds, coupling)
+    }
+
+    /// Local energy of the transverse-field Ising model (Eq. 1) using the
+    /// cached angles.
+    pub fn local_energy_tfim(
+        &self,
+        bonds: &[(usize, usize)],
+        coupling: f64,
+        field: f64,
+    ) -> Result<f64, VariationalError> {
+        self.nqs
+            .local_energy_tfim_from_theta(&self.spins, &self.theta, bonds, coupling, field)
+    }
+
+    /// Mean `σ^z_i σ^z_j` over the given bonds for the current configuration.
+    pub fn bond_correlation(&self, bonds: &[(usize, usize)]) -> Result<f64, VariationalError> {
+        if bonds.is_empty() {
+            return Err(VariationalError::invalid(
+                "bonds",
+                "at least one bond is required",
+            ));
+        }
+        let mut total = 0.0;
+        for &(left, right) in bonds {
+            if left >= self.nqs.n_sites || right >= self.nqs.n_sites || left == right {
+                return Err(VariationalError::invalid(
+                    "bonds",
+                    format!("bond ({left}, {right}) is not a pair of distinct sites"),
+                ));
+            }
+            total += self.spins[left] * self.spins[right];
+        }
+        Ok(total / bonds.len() as f64)
     }
 }
 

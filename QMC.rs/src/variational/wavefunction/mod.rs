@@ -54,7 +54,7 @@ pub use determinant::{
 };
 pub use gaussian::GaussianTrap;
 pub use jastrow::{HarmonicJastrow, McMillanJastrow};
-pub use nqs::{NqsExactStatistics, RbmNqs};
+pub use nqs::{NqsExactStatistics, RbmNqs, RbmSampler};
 pub use odd::OddHarmonicTrap;
 pub use tensor_network::{MpsSampler, MpsWalker, MpsWavefunction};
 pub use valence_bond::{HeisenbergGraph, RvbSampler, RvbWavefunction, SpinConfig};

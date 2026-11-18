@@ -419,3 +419,30 @@ not in the corpus. Structural gaps: the worm sector of Secs. II.B/III.B (head an
 `A0 A0^dag` insertion, the Green's-function estimator) -- `loop_root_serial` is only its
 closed-loop limit; the general XXZ parameterisation of Eq. (30); and the linear program
 of Eq. (29) with the six strategies of Sec. VII.A.
+
+### F4-W8 Carleo & Troyer (2017) conformance (2026-11-18)
+
+`docs/ref/md/vmc/carleo-troyer-2017-nqs/carleo-troyer-2017-nqs.md`, checked clause by
+clause in `tests/variational/nqs_lit.rs` (9 tests, 6.9 s):
+
+| clause | implementation | check |
+|---|---|---|
+| RBM amplitude | `exp(Σ a_i s_i) Π_j 2 cosh θ_j` | explicit `2^M` hidden sum, exact |
+| Eqs. (C3)–(C5) | `s_i`, `tanh θ_j`, `s_i tanh θ_j` | central finite differences |
+| Eq. (C6) Metropolis | `A = min(1, \|ψ(s')/ψ(s)\|²)` | exact `\|ψ\|²` histogram, 1 spin/step |
+| Eq. (C7) recurrence | `θ_j(s') = θ_j(s) − 2 W_{ji} s_i` | cached angles vs from-scratch recompute |
+| Eq. (A3) SR update | `W(p+1) = W(p) − γ S^{-1} F` | independent dense solve of `(S+λ diag S)Δ = −γF` |
+| Eqs. (A4)/(A5) | covariance / force | same dense solve |
+| Appendix A schedule | `λ(p) = max(λ0 b^p, λ_min)`, `λ0=100`, `b=0.9`, `λ_min=1e-4` | `DecayingShift::literature()` step by step |
+| singular metric | Moore–Penrose pseudo-inverse | analytic pseudo-inverse update |
+| local energy | TFIM and Heisenberg ansätze | dense Hamiltonian / Marshall form |
+
+The paper reports its benchmarks as figures only (accuracy scale: one part per million
+near `h = 1`, `α ≈ 4`, `N = 80`), so the assertions rest on exact references computed in
+the test itself: free-fermion TFIM closed form verified against dense Lanczos at `N = 8,
+12`, and sparse Lanczos in the `S^z = 0` sector verified against dense diagonalisation at
+`N = 8`. Honest budget statement, kept behind `#[ignore]`: at `M = 8` hidden units and
+150 sweeps × 120 samples the optimiser gives `E = -15.9911111` (exact `-20.0000000`,
+`eps_rel 2.0e-1`) at `h = 0` and `-18.9163962` (exact `-21.2708883`, `1.1e-1`) at `h = 0.5`
+— two orders of magnitude above the paper's figure, which is a statement about `α` and
+`N`, not about the update rules, all of which match.

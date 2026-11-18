@@ -36,13 +36,14 @@ pub use kernel::{
     VMC_CHECKPOINT_FORMAT,
 };
 pub use optimizer::{
-    natural_gradient_minimize, newton_minimize, BlockStats, LinearMethod, NaturalGradientReport,
-    Newton, NewtonModel, NewtonOptions, NewtonReport, Optimizer, ReferenceSample,
-    StochasticReconfiguration, VarianceMinimization, VarianceMinimizationResult, VarianceObjective,
+    natural_gradient_minimize, newton_minimize, BlockStats, DecayingShift, LinearMethod,
+    NaturalGradientReport, Newton, NewtonModel, NewtonOptions, NewtonReport, Optimizer,
+    ReferenceSample, StochasticReconfiguration, VarianceMinimization, VarianceMinimizationResult,
+    VarianceObjective,
 };
 pub use wavefunction::{
     harmonic_closed_shell_electrons, harmonic_closed_shell_energy, harmonic_trap_orbitals,
     Backflow, DeltaLog, GaussianTrap, GradBuffer, GtoOrbital, HarmonicJastrow, McMillanJastrow,
     NqsExactStatistics, OddHarmonicTrap, ParamGradBuffer, Point, Positions, Product, RbmNqs,
-    SlaterDeterminant, WaveFunction, WaveFunctionParams, DIM,
+    RbmSampler, SlaterDeterminant, WaveFunction, WaveFunctionParams, DIM,
 };

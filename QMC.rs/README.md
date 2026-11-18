@@ -3633,6 +3633,32 @@ interaction, and finite-temperature AFQMC at production lattice sizes.
   backends. The genuinely new machinery is wavefunction-gradient
   evaluation and the optimizer outer loop.
 
+#### Carleo & Troyer (2017) conformance (Phase H)
+
+`docs/ref/md/vmc/carleo-troyer-2017-nqs/carleo-troyer-2017-nqs.md` is mapped clause by
+clause in `tests/variational/nqs_lit.rs` (9 tests, 6.9 s): the RBM amplitude
+`Ψ(s) = exp(Σ a_i s_i) Π_j 2 cosh θ_j` against the explicit `2^M` hidden sum; the log
+derivatives Eqs. (C3)–(C5) against central finite differences; the Metropolis rule Eq. (C6)
+`A = min(1, |ψ(s')/ψ(s)|²)` together with the angle recurrence Eq. (C7)
+`θ_j(s') = θ_j(s) − 2 W_{ji} s_i` against the exact `|ψ|²` histogram and a from-scratch
+recomputation of the cached angles; the SR update Eq. (A3) `W(p+1) = W(p) − γ S^{-1} F`
+with the covariance (A4) and force (A5) against an independent dense solve of
+`(S + λ diag S) Δ = −γ F`; the Appendix A schedule `λ(p) = max(λ0 b^p, λ_min)` with
+`λ0 = 100`, `b = 0.9`, `λ_min = 1e-4`, now exposed as `DecayingShift::literature()`
+(`QMC.rs/src/variational/optimizer/sr.rs`), step by step; and the singular-metric branch
+against an analytic Moore–Penrose pseudo-inverse update.
+
+The paper prints its benchmarks as figures only — it quotes no tabulated energy, just the
+accuracy scale (one part per million near `h = 1` with `α ≈ 4` at `N = 80`) — so the
+assertions rest on exact references computed inside the test: the free-fermion closed form
+for the TFIM chain (verified against dense Lanczos at `N = 8, 12`) and a sparse Lanczos
+diagonalisation in the `S^z = 0` sector for Heisenberg (verified against dense
+diagonalisation at `N = 8`). The training comparison is kept honest and `#[ignore]`d: with
+`M = 8` hidden units and 150 sweeps × 120 samples the optimiser reaches `E = -15.9911111`
+against exact `-20.0000000` (`eps_rel 2.0e-1`) at `h = 0` and `-18.9163962` against
+`-21.2708883` (`1.1e-1`) at `h = 0.5` — two orders of magnitude above the paper's figure,
+which is a budget statement about `α` and `N`, not a conformance claim.
+
 ### Configuration-space projection family
 
 - **DMC/GFMC** (fixed-node; the `GfmcKernel` scheduler wrapper exposes the

@@ -46,7 +46,7 @@ pub use newton::{
     natural_gradient_minimize, newton_minimize, NaturalGradientReport, Newton, NewtonModel,
     NewtonOptions, NewtonReport,
 };
-pub use sr::StochasticReconfiguration;
+pub use sr::{DecayingShift, StochasticReconfiguration};
 pub use variance::{
     ReferenceSample, VarianceMinimization, VarianceMinimizationResult, VarianceObjective,
 };

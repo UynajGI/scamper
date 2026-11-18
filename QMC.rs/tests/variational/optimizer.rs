@@ -561,3 +561,9 @@ fn variance_minimization_on_kernel_sampled_configurations() {
         omega / 2.0
     );
 }
+
+// Literature conformance of the RBM neural quantum state and of SR
+// (Carleo–Troyer 2017); kept in its own file and pulled in here because the
+// suite wires its modules from this file.
+#[path = "nqs_lit.rs"]
+mod nqs_lit;
