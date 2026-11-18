@@ -32,9 +32,9 @@
 //! `B_{L-1}..B_{l+1}` — so the product update is a *delayed block update*: it
 //! happens once per block instead of once per accepted flip. The equal-time
 //! Green's function itself is carried across the sweep by Sherman-Morrison
-//! rank-one updates and re-factorized every `REBUILD_INTERVAL` accepted
-//! updates; `stabilize` additionally re-orthogonalizes the checkpoint chain
-//! and the final product with QR (Iazzi–Troyer Eqs. (18)-(20)).
+//! rank-one updates and re-factorized at an interval adapted to the measured
+//! drift (see below); `stabilize` additionally re-orthogonalizes the
+//! checkpoint chain and the final product with QR (Iazzi–Troyer Eqs. (18)-(20)).
 //!
 //! With `stabilize = false` the cached path performs exactly the same
 //! floating-point operations on `u`, `v`, and `G` as the reference path — it
@@ -45,16 +45,48 @@
 //! # Drift and the rebuild interval
 //!
 //! Both paths carry the same `G` and therefore the same Sherman-Morrison
-//! rounding error, reported by [`DqmcUpdateCounters::max_green_drift`]. At
-//! `REBUILD_INTERVAL = 64` accepted updates the measured
-//! `max |G_cached - G_fresh|` is `1.6e-11` for a four-site chain at `beta = 2`
-//! (2500 sweeps, 141k updates), `2.1e-6` for a `2x2` lattice at `beta = 4`,
-//! and `9.5e-2` for a `4x4` lattice at `beta = 4`. The last figure is a
-//! pre-existing property of the solver — the two paths report bitwise
-//! identical drift, so the product cache is not the source — and it says that
-//! a production 4x4 run at `beta = 4` needs a shorter `REBUILD_INTERVAL`.
-//! Changing the interval changes the trajectory, so it is left as a separate
-//! follow-up rather than folded into this optimisation.
+//! rounding error, reported by [`DqmcUpdateCounters::max_green_drift`]. The
+//! sampler adapts the interval to that measurement: above `DRIFT_LIMIT = 1e-3`
+//! the interval is halved (down to one accepted update), below
+//! `DRIFT_TARGET = 1e-5` it is doubled again, up to `REBUILD_INTERVAL = 64`.
+//! In the weakly coupled corner the drift stays below `1e-5` (measured
+//! `1.6e-11` for a four-site chain at `beta = 2, U = 1`), so the trajectory is
+//! unchanged and the cached path stays bitwise identical to the reference
+//! path; that identity is what `cached_products_match_the_reference_path_bitwise`
+//! and `cached_checkpoint_spacing_does_not_change_decisions` assert.
+//!
+//! With a fixed interval of 64 the measured `max |G_cached - G_fresh|` is
+//! `1.6e-11` for a four-site chain at `beta = 2` (2500 sweeps, 141k updates),
+//! `2.1e-6` for a `2x2` lattice at `beta = 4` and `9.5e-2` for a `4x4` lattice
+//! at `beta = 4` (short runs; the maximum grows with the number of rebuilds).
+//! The `2x2` number is what the adaptive interval removes: at `beta = 4, U = 4,
+//! L = 32` the fixed 64 gives `1.37e4` and the adaptive interval `6.6e1`, and
+//! the double-occupancy bias against exact diagonalization falls from
+//! `z = 3.2` to `z = 0.4`.
+//!
+//! # Validated envelope
+//!
+//! The determinant ratio `1 + v^T (I+B)^-1 u` is exact in exact arithmetic, but
+//! the prefix/suffix factors reach `max |B| = 1.9e15` (up spin) and `8.7e11`
+//! (down spin) on the `2x2` torus at `beta = 8, U = 4`, where the ratio is a
+//! difference of `O(1e14)` terms that cancels to `O(1)`. Measured relative
+//! ratio error against a 60-digit `Decimal` reference: up to `21` with the
+//! cached `G` and `38` even with the exact `G`. That is a limit of this
+//! formulation, not of the product bookkeeping, so the sampler is only
+//! validated where the cancellation is tolerable:
+//!
+//! - validated against ED at half filling: `beta <= 2` for `U <= 6`, and
+//!   `beta = 4` for `U = 4`, on the four-site ring and the `2x2` torus
+//!   (`tests/fermion/dqmc.rs`:
+//!   `ring_four_sites_matches_ed_at_moderate_coupling`,
+//!   `two_by_two_torus_matches_ed_at_moderate_coupling`);
+//! - measured but biased, recorded by the `#[ignore]` reproducer
+//!   `moderate_coupling_breakdown_is_bounded`: `beta = 4, U = 6` (double
+//!   occupancy `+60 %`, `z = 5.3`; `beta = 8, U = 4` energy `+8.6 %`).
+//!
+//! Repairing the second regime needs the time-ordered propagation that never
+//! forms the full product (White 1989; Bai and Scalettar 1990), which is out
+//! of scope here.
 //!
 //! # Why not propagate the Green's function instead?
 //!
@@ -76,8 +108,21 @@ use super::stabilization::StabilizedProduct;
 use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
 use crate::fermion::hubbard::{DqmcObservables, HubbardModel};
 
-/// Accepted updates between two full Green's function re-factorizations.
+/// Upper bound on the accepted updates between two full Green's function
+/// re-factorizations.
+///
+/// The sampler adapts the actual interval at run time between
+/// [`DRIFT_TARGET`] and this value: a Sherman-Morrison update accumulates
+/// rounding at a rate set by the conditioning of `I + B`, and factorizing only
+/// every 64 accepted updates lets that error walk the Green's function into a
+/// wrong basin once `max |B|` reaches O(1e3). Measured on the 2x2 torus with a
+/// fixed interval of 64: drift `4.3e1` at beta = 4, U = 4 and `1.4e5` at
+/// beta = 8, U = 4; the same runs at interval 1 give `8.5e-6` and `7.9e0`.
 const REBUILD_INTERVAL: usize = 64;
+/// Drift above which the rebuild interval is halved.
+const DRIFT_LIMIT: f64 = 1e-3;
+/// Drift below which the rebuild interval is doubled again.
+const DRIFT_TARGET: f64 = 1e-5;
 /// Random field configurations tried before declaring the model singular.
 const INITIAL_ATTEMPTS: usize = 16;
 /// Default slice spacing of the cached suffix checkpoints.
@@ -532,6 +577,7 @@ pub struct DqmcSampler {
     accepted: u64,
     proposed: u64,
     updates_since_rebuild: usize,
+    rebuild_interval: usize,
     anchor_interval: usize,
     stabilize: bool,
     counters: DqmcUpdateCounters,
@@ -607,6 +653,7 @@ impl DqmcSampler {
                 accepted: 0,
                 proposed: 0,
                 updates_since_rebuild: 0,
+                rebuild_interval: REBUILD_INTERVAL,
                 anchor_interval,
                 stabilize,
                 counters,
@@ -662,6 +709,13 @@ impl DqmcSampler {
         }
     }
 
+    /// Accepted updates currently allowed between two re-factorizations.
+    ///
+    /// Starts at [`REBUILD_INTERVAL`] and adapts to the measured drift.
+    pub fn rebuild_interval(&self) -> usize {
+        self.rebuild_interval
+    }
+
     /// Absolute determinant weight of the current configuration.
     pub fn weight(&self) -> f64 {
         (self.greens[SPIN_UP].log_abs_det() + self.greens[SPIN_DOWN].log_abs_det()).exp()
@@ -679,6 +733,7 @@ impl DqmcSampler {
             accepted,
             proposed,
             updates_since_rebuild,
+            rebuild_interval,
             stabilize,
             counters,
             ..
@@ -728,7 +783,7 @@ impl DqmcSampler {
                     *accepted += 1;
                     counters.local_updates += 1;
                     *updates_since_rebuild += 1;
-                    if *updates_since_rebuild >= REBUILD_INTERVAL {
+                    if *updates_since_rebuild >= *rebuild_interval {
                         up.rebuild_green(
                             &mut greens[SPIN_UP],
                             model,
@@ -748,6 +803,8 @@ impl DqmcSampler {
                         )
                         .ok();
                         *updates_since_rebuild = 0;
+                        *rebuild_interval =
+                            adapt_rebuild_interval(*rebuild_interval, counters.last_green_drift);
                     }
                 }
             }
@@ -800,7 +857,7 @@ impl DqmcSampler {
                         *accepted += 1;
                         counters.local_updates += 1;
                         *updates_since_rebuild += 1;
-                        if *updates_since_rebuild >= REBUILD_INTERVAL {
+                        if *updates_since_rebuild >= *rebuild_interval {
                             if slice_dirty {
                                 up.refresh_slice(model, 1.0, slice, fields);
                                 down.refresh_slice(model, -1.0, slice, fields);
@@ -819,6 +876,10 @@ impl DqmcSampler {
                                 greens[SPIN_DOWN] = fresh;
                             }
                             *updates_since_rebuild = 0;
+                            *rebuild_interval = adapt_rebuild_interval(
+                                *rebuild_interval,
+                                counters.last_green_drift,
+                            );
                         }
                     }
                     if slice_dirty {
@@ -1009,6 +1070,21 @@ fn record_drift(counters: &mut DqmcUpdateCounters, cached: &InverseMatrix, fresh
     counters.last_green_drift = drift;
     counters.max_green_drift = counters.max_green_drift.max(drift);
     counters.rebuilds += 1;
+}
+
+/// Next rebuild interval for a measured drift.
+///
+/// Above [`DRIFT_LIMIT`] the accumulated Green's function is no longer a
+/// faithful inverse, so the interval is halved down to one accepted update;
+/// below [`DRIFT_TARGET`] it is doubled again, up to [`REBUILD_INTERVAL`].
+fn adapt_rebuild_interval(interval: usize, drift: f64) -> usize {
+    if drift > DRIFT_LIMIT {
+        (interval / 2).max(1)
+    } else if drift < DRIFT_TARGET {
+        (interval * 2).min(REBUILD_INTERVAL)
+    } else {
+        interval
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -669,3 +669,15 @@ and the sign-reweighted branch keeps its validated window.
 | half-filled repulsive CT-INT has a sign problem | `|<s>| = Z(U)/Z(-U)`: `1.865e-3` / `7.9e-7` (`U=1`, `beta=2/4`), `5.3e-8` / `3.9e-16` (`U=2`), `3.9e-19` / `1.8e-38` (`U=4`); measured `2.21e-3 +- 1.56e-3` against `1.865e-3` |
 | the strong-coupling grid is unmeasurable, and that is recorded | `#[ignore] half_filled_strong_coupling_sign_is_at_the_noise_floor` asserts "error bar exceeds value" and fails once the bipartite particle-hole transform lands |
 | the tau = 0 doc was wrong, the code was right | `HubbardModel::lattice_green_function` returns the `+<c^dag c>` density-matrix branch; the determinant is insensitive because `M_code = S M S` with alternating signs |
+
+### F3-W2 DQMC validated envelope (2026-11-19)
+
+| Claim | Evidence |
+| --- | --- |
+| the transpose in `dense_from_nalgebra` is fixed | every dense matrix leaving `stabilization.rs` was transposed (column-major iterator into a row-major constructor); the two tests that had compensated with `push_right` now use the documented `push`, and all density/energy anchors still pass |
+| the rebuild interval adapts to the measured drift | `DRIFT_LIMIT = 1e-3` halves it, `DRIFT_TARGET = 1e-5` doubles it, bounded by `REBUILD_INTERVAL = 64`; weak coupling keeps the old trajectory bitwise (`cached_products_match_the_reference_path_bitwise`) |
+| the interval was a real defect, not tuning | `2x2, beta=4, U=4, L=32`: double occupancy `0.08427(18)` against ED `0.07840` (`z=3.2`) at fixed 64, `0.07681(37)` (`z=0.4`) adaptive; `2x2, beta=8, U=4` was `NaN` (drift `4.7e65`) and now returns `n=0.90258(361)`, `D=0.03156(385)` |
+| the ratio formula is the remaining limit | at `beta=8, U=4` `max\|B\| = 1.9e15` and `1 + v^T (I+B)^-1 u` cancels `O(1e14)` to `O(1)`; relative error against a 60-digit `Decimal` reference is `21` (cached `G`) and `38` (exact `G`) |
+| the validated envelope is stated, not implied | half filling, `beta <= 2` for `U <= 6` and `beta = 4` for `U = 4`, on the 4-site ring and the `2x2` torus (`ring_four_sites_matches_ed_at_moderate_coupling`, `two_by_two_torus_matches_ed_at_moderate_coupling`) |
+| the breakdown is pinned, not hidden | `#[ignore] moderate_coupling_breakdown_is_bounded`: `beta=4, U=6` gives `D=0.07375(52)` against `0.04607` (`+60 %`, `z=5.3`) with `L=32/64/128` drifting `0.0646/0.0582/0.0515`; `beta=8, U=4` density `-4.6 %`, energy `+8.6 %` |
+| the repair is named and absent | time-ordered propagation that never forms the full product (White 1989; Bai and Scalettar 1990); neither paper is on disk, so it is a structural gap |

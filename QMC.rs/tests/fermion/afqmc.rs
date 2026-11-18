@@ -1596,11 +1596,14 @@ fn many_electron_propagator_matches_the_dense_inverse() {
     for spin in [1.0, -1.0] {
         let dense = model.green_function(spin, &fields).expect("dense inverse");
         let mut propagator = ManyElectronPropagator::new(sites, 1).expect("propagator");
-        // `HubbardModel::propagator` right-multiplies the slices, so build the
-        // same product `S_0 S_1 ...` here.
+        // `HubbardModel::propagator` left-multiplies each slice, i.e. it forms
+        // `B = S_{L-1} ... S_0`; `push` is the same left multiplication.  This
+        // test used to `push_right` instead, which only matched the dense
+        // matrix because `dense_from_nalgebra` transposed every result.  With
+        // the transpose fixed the documented convention is the one below.
         for slice in 0..model.slices() {
             propagator
-                .push_right(&model.slice_matrix(spin, slice, &fields))
+                .push(&model.slice_matrix(spin, slice, &fields))
                 .expect("push");
         }
         assert_eq!(propagator.steps(), model.slices());

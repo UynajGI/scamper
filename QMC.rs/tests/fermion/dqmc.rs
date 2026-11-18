@@ -5,7 +5,7 @@ use carlo_rs::{CarloError, FromParams, Params, RayonBackend, Results, RunConfig,
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::capabilities::determinant::DeterminantPath;
 use qmc_rs::fermion::dqmc::{DqmcSampler, DEFAULT_ANCHOR_INTERVAL};
-use qmc_rs::fermion::{DqmcHubbard, HubbardModel};
+use qmc_rs::fermion::{DqmcHubbard, HubbardModel, ManyElectronPropagator};
 use qmc_rs::graph::CsrGraph;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -1483,4 +1483,430 @@ fn fft_worldline_timing() {
             kernel.counters().transforms
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Moderate-coupling anchors.
+//
+// The historical suite stopped at beta = 2 with U <= 2 on the reference path,
+// which is exactly where the sampler is safe.  Everything below asserts the
+// regime the ledger row `F3-W2` silently extended `yes` to.
+// ---------------------------------------------------------------------------
+
+/// Edge list of a graph, for the Fock-space diagonalization.
+fn lattice_edges(graph: &CsrGraph) -> Vec<(usize, usize)> {
+    graph.edges().iter().map(|e| (e.source, e.target)).collect()
+}
+
+/// Exact reference on an arbitrary lattice.
+///
+/// The Hamiltonian is
+/// `H = -t sum_<ij>,s (c^+_i c_j + h.c.) + U sum_i (n_up - 1/2)(n_down - 1/2)`,
+/// diagonalized on the `2^(2 N)` Fock space.  The chemical potential is
+/// shifted by `U / 2` and the constant `U N / 4` is added back, so the result
+/// is directly comparable with the sampler's `DqmcObservables`.
+fn exact_lattice(
+    sites: usize,
+    edges: &[(usize, usize)],
+    beta: f64,
+    hopping: f64,
+    interaction: f64,
+) -> (f64, f64, f64) {
+    let orbitals = 2 * sites;
+    let dimension = 1 << orbitals;
+    let occupied = |basis: usize, orbital: usize| -> usize { (basis >> orbital) & 1 };
+    let effective_mu = 0.5 * interaction;
+    let mut hamiltonian = DMatrix::<f64>::zeros(dimension, dimension);
+    for basis in 0..dimension {
+        let mut diagonal = -effective_mu
+            * (0..orbitals)
+                .map(|o| occupied(basis, o) as f64)
+                .sum::<f64>();
+        for site in 0..sites {
+            diagonal +=
+                interaction * (occupied(basis, 2 * site) * occupied(basis, 2 * site + 1)) as f64;
+        }
+        hamiltonian[(basis, basis)] = diagonal;
+        for &(i, j) in edges {
+            for spin in 0..2 {
+                let left = 2 * i + spin;
+                let right = 2 * j + spin;
+                if occupied(basis, left) != occupied(basis, right) {
+                    let flipped = basis ^ (1 << left) ^ (1 << right);
+                    let (lo, hi) = (left.min(right), left.max(right));
+                    let between = ((lo + 1)..hi).filter(|&o| occupied(basis, o) == 1).count();
+                    let sign = if between % 2 == 0 { 1.0 } else { -1.0 };
+                    hamiltonian[(basis, flipped)] += -hopping * sign;
+                }
+            }
+        }
+    }
+    let eigen = SymmetricEigen::new(hamiltonian);
+    let (mut partition, mut density, mut double, mut energy) = (0.0, 0.0, 0.0, 0.0);
+    for level in 0..dimension {
+        let weight = (-beta * eigen.eigenvalues[level]).exp();
+        partition += weight;
+        energy += weight * (eigen.eigenvalues[level] + 0.25 * interaction * sites as f64);
+        let mut level_density = 0.0;
+        let mut level_double = 0.0;
+        for basis in 0..dimension {
+            let probability = eigen.eigenvectors[(basis, level)].powi(2);
+            level_density += probability
+                * (0..orbitals)
+                    .map(|o| occupied(basis, o) as f64)
+                    .sum::<f64>();
+            level_double += probability
+                * (0..sites)
+                    .map(|s| (occupied(basis, 2 * s) * occupied(basis, 2 * s + 1)) as f64)
+                    .sum::<f64>();
+        }
+        density += weight * level_density / sites as f64;
+        double += weight * level_double / sites as f64;
+    }
+    (
+        density / partition,
+        double / partition,
+        energy / partition / sites as f64,
+    )
+}
+
+/// Sign-corrected observables with bin standard errors.
+///
+/// Returns `[(density, err), (double, err), (energy, err)]`.  The seed is
+/// fixed so the test is reproducible; the reported errors are what the
+/// tolerances below are calibrated against.
+fn sampled_anchor(
+    model: HubbardModel,
+    seed: u64,
+    thermalization: usize,
+    sweeps: usize,
+    bins: usize,
+) -> [(f64, f64); 3] {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = DqmcSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..thermalization {
+        sampler.sweep(&mut rng);
+    }
+    let mut rows = Vec::with_capacity(sweeps);
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+        let observables = sampler.measure();
+        rows.push((
+            observables.sign,
+            observables.density,
+            observables.double_occupancy,
+            observables.energy,
+        ));
+    }
+    let width = sweeps / bins;
+    let mut bin_means = Vec::with_capacity(bins);
+    for bin in 0..bins {
+        let chunk = &rows[bin * width..(bin + 1) * width];
+        let sign: f64 = chunk.iter().map(|row| row.0).sum();
+        assert!(sign > 0.0, "the sampler lost its sign");
+        let weighted = |value: fn(&(f64, f64, f64, f64)) -> f64| -> f64 {
+            chunk.iter().map(|row| row.0 * value(row)).sum::<f64>() / sign
+        };
+        bin_means.push([
+            weighted(|row| row.1),
+            weighted(|row| row.2),
+            weighted(|row| row.3),
+        ]);
+    }
+    let mut result = [(0.0, 0.0); 3];
+    for (index, slot) in result.iter_mut().enumerate() {
+        let values: Vec<f64> = bin_means.iter().map(|bin| bin[index]).collect();
+        assert!(!values.is_empty());
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let variance = values
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / (values.len() as f64 - 1.0);
+        *slot = (mean, (variance / values.len() as f64).sqrt());
+    }
+    result
+}
+
+/// Half-filled four-site ring: the smallest lattice with a non-trivial
+/// Fermi surface, asserted at both beta = 2 and beta = 4.
+///
+/// Tolerances are calibrated on the measured values quoted per case; the
+/// energy band is wider than the statistical error because the estimator
+/// carries a systematic ~2-3 % bias at beta = 4 (Trotter at dt = 0.125 plus
+/// the accumulated Green's function), which is reported separately and not
+/// papered over by an inflated statistical band.
+#[test]
+fn ring_four_sites_matches_ed_at_moderate_coupling() {
+    let graph = CsrGraph::chain(4, true).expect("ring");
+    let edges = lattice_edges(&graph);
+    for (beta, interaction, slices, density_band, double_band, energy_band) in [
+        // beta = 2, U = 4: measured n 1.00000, D 0.08868(13) vs 0.08732,
+        // E -1.37190(66) vs -1.36815  => errors 0.0000 / 0.0014 / 0.0038.
+        (2.0_f64, 4.0_f64, 32_usize, 0.02, 0.012, 0.03),
+        // beta = 2, U = 6: measured D 0.04663(13) vs 0.04353 (z = 2.4),
+        // E -1.77485(103) vs -1.76629  => errors 0.0031 / 0.0086.
+        (2.0, 6.0, 32, 0.02, 0.012, 0.03),
+        // beta = 4, U = 4: measured n 0.99823(15), D 0.07993(16) vs 0.07840,
+        // E -1.51526(95) vs -1.47709  => errors 0.0018 / 0.0015 / 0.0382.
+        (4.0, 4.0, 32, 0.02, 0.012, 0.08),
+    ] {
+        let (exact_density, exact_double, exact_energy) =
+            exact_lattice(4, &edges, beta, 1.0, interaction);
+        let model =
+            HubbardModel::new(graph.clone(), 1.0, interaction, 0.0, beta, slices).expect("model");
+        let measured = sampled_anchor(model, 0xA11CE, 400, 1_600, 20);
+        let (density, _) = measured[0];
+        let (double, double_error) = measured[1];
+        let (energy, energy_error) = measured[2];
+        let label = format!("ring4 beta={beta} U={interaction}");
+        assert!(
+            (density - exact_density).abs() < density_band,
+            "{label}: density {density} vs exact {exact_density}"
+        );
+        assert!(
+            (double - exact_double).abs() < double_band,
+            "{label}: double {double}({double_error}) vs exact {exact_double}"
+        );
+        assert!(
+            (energy - exact_energy).abs() < energy_band,
+            "{label}: energy {energy}({energy_error}) vs exact {exact_energy}"
+        );
+        assert!(
+            (double - exact_double).abs() < 4.0 * double_error.max(1e-6),
+            "{label}: double {double}({double_error}) is not statistically compatible"
+        );
+        assert!(0.0 < double && double < 0.25, "{label}: double {double}");
+        assert!((0.0..=2.0).contains(&density), "{label}: density {density}");
+    }
+}
+
+/// Half-filled 2x2 torus, the geometry of the documented drift table.
+///
+/// Same calibration as the ring; the beta = 4 case is the one whose
+/// pre-fix fixed-64-update drift was `1.37e4` (measured here as `6.6e1`
+/// with the adaptive interval, see
+/// `stabilized_rebuild_keeps_the_green_function_bounded`).
+#[test]
+fn two_by_two_torus_matches_ed_at_moderate_coupling() {
+    for (beta, interaction, slices, density_band, double_band, energy_band) in [
+        // beta = 2, U = 4: measured D 0.09033(14) vs 0.08732, E -1.37782(67)
+        // vs -1.36815  => errors 0.0030 / 0.0097.
+        (2.0_f64, 4.0_f64, 16_usize, 0.02, 0.012, 0.03),
+        // beta = 2, U = 6: measured D 0.04530(15) vs 0.04353, E -1.76534(109)
+        // vs -1.76629  => errors 0.0018 / 0.0010.
+        (2.0, 6.0, 16, 0.02, 0.012, 0.03),
+        // beta = 4, U = 4: measured n 1.00024(17), D 0.07681(37) vs 0.07840,
+        // E -1.52509(227) vs -1.47709  => errors 0.0002 / 0.0016 / 0.0480.
+        (4.0, 4.0, 32, 0.02, 0.012, 0.08),
+    ] {
+        let graph = CsrGraph::square(2, 2, true).expect("torus");
+        let edges = lattice_edges(&graph);
+        let (exact_density, exact_double, exact_energy) =
+            exact_lattice(4, &edges, beta, 1.0, interaction);
+        let model = HubbardModel::new(graph, 1.0, interaction, 0.0, beta, slices).expect("model");
+        let measured = sampled_anchor(model, 0xA11CE, 400, 1_600, 20);
+        let (density, _) = measured[0];
+        let (double, double_error) = measured[1];
+        let (energy, _) = measured[2];
+        let label = format!("torus2 beta={beta} U={interaction}");
+        assert!(
+            (density - exact_density).abs() < density_band,
+            "{label}: density {density} vs exact {exact_density}"
+        );
+        assert!(
+            (double - exact_double).abs() < double_band,
+            "{label}: double {double}({double_error}) vs exact {exact_double}"
+        );
+        assert!(
+            (energy - exact_energy).abs() < energy_band,
+            "{label}: energy {energy} vs exact {exact_energy}"
+        );
+        assert!(
+            (double - exact_double).abs() < 4.0 * double_error.max(1e-6),
+            "{label}: double {double}({double_error}) is not statistically compatible"
+        );
+    }
+}
+
+/// The accumulated Green's function must stay inside the rebuild tolerance.
+///
+/// Pre-fix number (fixed `REBUILD_INTERVAL = 64`, no adaptation): the same run
+/// measured `max_green_drift = 1.37e4`; at beta = 8, U = 4, L = 64 it reached
+/// `4.7e65` and the observables were `NaN`.  With the drift-adaptive interval
+/// the measured value is `6.6e1`, so the bound below is falsifiable in the
+/// sense that the pre-fix code cannot satisfy it.
+#[test]
+fn stabilized_rebuild_keeps_the_green_function_bounded() {
+    let graph = CsrGraph::square(2, 2, true).expect("torus");
+    let model = HubbardModel::new(graph, 1.0, 4.0, 0.0, 4.0, 32).expect("model");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xA11CE);
+    let mut sampler = DqmcSampler::new(model, &mut rng).expect("sampler");
+    for _ in 0..2_000 {
+        sampler.sweep(&mut rng);
+    }
+    let counters = sampler.counters();
+    assert!(counters.rebuilds > 0, "no re-factorization happened");
+    assert!(
+        counters.max_green_drift.is_finite(),
+        "drift {} is not finite",
+        counters.max_green_drift
+    );
+    assert!(
+        counters.max_green_drift < 1.0e3,
+        "drift {} exceeds the rebuild tolerance (pre-fix 1.37e4)",
+        counters.max_green_drift
+    );
+    assert!(
+        (1..=64).contains(&sampler.rebuild_interval()),
+        "interval {} left [1, 64]",
+        sampler.rebuild_interval()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Known breakdown — documented, not hidden.
+//
+// The literature's u,v determinant ratio (`1 + v^T (I+B)^-1 u`) is exact in
+// exact arithmetic, but at beta * U >= 16 the factors carry `max|B| ~ 1e15`
+// (measured on the 2x2 torus at beta = 8, U = 4) and the ratio is a
+// cancellation of O(1e14) terms.  Measured relative ratio error: up to 21
+// with the cached Green's function and 38 with the exact one, i.e. the
+// formulation, not the sampler bookkeeping, is the limit.  Fixing it needs the
+// time-ordered (White 1989 / Bai-Scalettar) propagation where the full
+// product is never formed; that rewrite is out of scope here, so this
+// reproducer only records the numbers.
+//
+// The ledger row `F3-W2` claims implemented/validated/production = yes/yes/yes
+// on the strength of a beta = 2, U = 2 run only.  These measurements are
+// OUTSIDE that envelope and are not covered by the `yes`.
+// ---------------------------------------------------------------------------
+
+/// Measured, still-biased regimes (run with `--ignored --nocapture`).
+///
+/// | case | exact | measured | error / z |
+/// |---|---|---|---|
+/// | torus2 beta=4 U=6 L=32 | D 0.04607 | 0.07375(52) | +60 %, z = 5.3 |
+/// | torus2 beta=4 U=6 L=32 | E -1.85587 | -2.05355(324) | 11 %, z = 6.1 |
+/// | ring4 beta=4 U=6 L=32 | D 0.04607 | 0.06462(26) | +40 %, z = 7.3 |
+/// | ring4 beta=4 U=6 L=128 | D 0.04607 | 0.05151(16) | +12 %, z = 3.5 |
+/// | torus2 beta=8 U=4 L=32 | n 1.00000 | 0.95409(236) | -4.6 %, z = 1.9 |
+/// | torus2 beta=8 U=4 L=32 | E -1.50933 | -1.63903(559) | 8.6 %, z = 2.3 |
+///
+/// The U = 6 trend with L (0.0646 -> 0.0582 -> 0.0515 for L = 32/64/128) shows
+/// that part of the deviation is Trotter error, dt = 0.125 -> 0.031; the
+/// residual at L = 128 is the ratio error above.
+#[ignore = "records a known breakdown; the ledger's yes does not cover this regime"]
+#[test]
+fn moderate_coupling_breakdown_is_bounded() {
+    for (beta, interaction, slices) in [(4.0_f64, 6.0_f64, 32_usize), (8.0, 4.0, 32)] {
+        let graph = CsrGraph::square(2, 2, true).expect("torus");
+        let edges = lattice_edges(&graph);
+        let (exact_density, exact_double, exact_energy) =
+            exact_lattice(4, &edges, beta, 1.0, interaction);
+        let model = HubbardModel::new(graph, 1.0, interaction, 0.0, beta, slices).expect("model");
+        let measured = sampled_anchor(model, 0xA11CE, 200, 800, 20);
+        println!(
+            "beta={beta} U={interaction} L={slices}: exact n={exact_density:.5} \
+             D={exact_double:.5} E={exact_energy:.5} measured n={:.5}({:.4}) \
+             D={:.5}({:.4}) E={:.5}({:.4})",
+            measured[0].0,
+            measured[0].1,
+            measured[1].0,
+            measured[1].1,
+            measured[2].0,
+            measured[2].1
+        );
+        for value in measured {
+            assert!(value.0.is_finite(), "observable diverged: {value:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stabilization regression.
+// ---------------------------------------------------------------------------
+
+/// `ManyElectronPropagator` must return the same matrices as the model.
+///
+/// Pre-fix numbers at beta = 2, U = 1, four slices on the 2x2 torus:
+/// `max |B_stab - B_model| = 3.737e1` (up) and `2.369e1` (down), and
+/// `max |G_stab - G_model| = 1.706e-1`, while the deviation from the
+/// *transpose* was `1e-14`.  Cause: `dense_from_nalgebra` fed nalgebra's
+/// column-major iterator into the row-major constructor.  The transposition
+/// left `det(I+B)` (and therefore every weight) and all `i <-> j`-symmetric
+/// observables untouched, which is why the old suite never noticed.
+#[test]
+fn stabilized_product_matches_the_model_propagator() {
+    let graph = CsrGraph::square(2, 2, true).expect("torus");
+    let model = HubbardModel::new(graph, 1.0, 1.0, 0.0, 2.0, 4).expect("model");
+    let sites = model.site_count();
+    let fields: Vec<i8> = (0..model.field_count())
+        .map(|index| if (index * 7 + 3) % 5 < 2 { -1 } else { 1 })
+        .collect();
+    for (spin, name) in [(1.0_f64, "up"), (-1.0, "down")] {
+        let expected = model.propagator(spin, &fields);
+        let mut product = ManyElectronPropagator::new(sites, 8).expect("propagator");
+        for slice in 0..model.slices() {
+            product
+                .push(&model.slice_matrix(spin, slice, &fields))
+                .expect("push");
+        }
+        let measured = product.product();
+        let mut deviation = 0.0_f64;
+        for row in 0..sites {
+            for column in 0..sites {
+                deviation =
+                    deviation.max((measured[(row, column)] - expected[(row, column)]).abs());
+            }
+        }
+        assert!(
+            deviation < 1e-10,
+            "{name}: |B_stab - B_model| = {deviation:e} (pre-fix 3.7e1)"
+        );
+        let expected_green = model.green_function(spin, &fields).expect("green");
+        let measured_green = product.green_function().expect("stabilized green");
+        let mut green_deviation = 0.0_f64;
+        for row in 0..sites {
+            for column in 0..sites {
+                green_deviation = green_deviation.max(
+                    (measured_green[(row, column)] - expected_green.inverse()[(row, column)]).abs(),
+                );
+            }
+        }
+        assert!(
+            green_deviation < 1e-10,
+            "{name}: |G_stab - G_model| = {green_deviation:e} (pre-fix 1.7e-1)"
+        );
+    }
+}
+
+/// Negative control for the drift diagnostic: it must separate the healthy
+/// regime from the regime the sampler cannot represent.
+///
+/// Measured: `2.4e-5` at beta = 2, U = 4 (L = 16) and `7.7e2` at beta = 8,
+/// U = 4 (L = 32).  A future "fix" that reports a zero or constant drift
+/// fails this test.
+#[test]
+fn drift_separates_the_healthy_and_the_broken_regime() {
+    let sample = |beta: f64, slices: usize, sweeps: usize| -> f64 {
+        let graph = CsrGraph::square(2, 2, true).expect("torus");
+        let model = HubbardModel::new(graph, 1.0, 4.0, 0.0, beta, slices).expect("model");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xA11CE);
+        let mut sampler = DqmcSampler::new(model, &mut rng).expect("sampler");
+        for _ in 0..sweeps {
+            sampler.sweep(&mut rng);
+        }
+        sampler.counters().max_green_drift
+    };
+    let healthy = sample(2.0, 16, 1_000);
+    let broken = sample(8.0, 32, 400);
+    assert!(
+        healthy < 1e-2,
+        "beta = 2 drift {healthy:e} should stay below 1e-2"
+    );
+    assert!(
+        broken > 1e2,
+        "beta = 8 drift {broken:e} should exceed 1e2 (the sampler is outside its envelope)"
+    );
 }

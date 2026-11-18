@@ -370,10 +370,15 @@ fn propagator_scale_curve_against_the_dense_inverse() {
         for spin in [1.0_f64, -1.0] {
             let dense = model.green_function(spin, &fields).expect("dense inverse");
             let mut propagator = ManyElectronPropagator::new(sites, 4).expect("propagator");
+            // `HubbardModel::propagator` left-multiplies the slices
+            // (`B = S_{L-1} ... S_0`), so the matching push is `push`.  This
+            // block used `push_right`, which only agreed with the dense inverse
+            // while `dense_from_nalgebra` transposed its result; the transpose
+            // is fixed now (see `QMC.rs/src/fermion/stabilization.rs`).
             for slice in 0..slices {
                 propagator
-                    .push_right(&model.slice_matrix(spin, slice, &fields))
-                    .expect("push_right");
+                    .push(&model.slice_matrix(spin, slice, &fields))
+                    .expect("push");
             }
             assert_eq!(propagator.steps(), slices);
             let stabilized = propagator.green_function().expect("stabilized inverse");

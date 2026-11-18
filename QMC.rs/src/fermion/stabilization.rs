@@ -338,13 +338,21 @@ impl ManyElectronPropagator {
 }
 
 /// Row-major dense matrix in the crate's own representation.
+///
+/// nalgebra stores and iterates its entries column-major, so they must be
+/// gathered with an explicit `(row, column)` index pair. Feeding `iter()`
+/// straight into [`DenseMatrix::from_row_major`] silently transposes every
+/// matrix that leaves this module: measured at beta = 2, U = 1 on the 2x2
+/// torus that produced `|B - B^T| = 1e-14` instead of `|B - B^T| = 0`.
 fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
-    DenseMatrix::from_row_major(
-        matrix.nrows(),
-        matrix.ncols(),
-        matrix.iter().copied().collect(),
-    )
-    .expect("dimensions are consistent by construction")
+    let mut data = Vec::with_capacity(matrix.nrows() * matrix.ncols());
+    for row in 0..matrix.nrows() {
+        for column in 0..matrix.ncols() {
+            data.push(matrix[(row, column)]);
+        }
+    }
+    DenseMatrix::from_row_major(matrix.nrows(), matrix.ncols(), data)
+        .expect("dimensions are consistent by construction")
 }
 
 /// nalgebra view of a crate matrix, for the QR helpers.

@@ -2748,10 +2748,58 @@ checkpoint-spacing invariance and Green-drift diagnostics live in
 and `149.5x` (4x4, beta=4, L=24). The cached path is opt-in; `DqmcHubbard`
 still runs the reference path until the adapter reads the cache parameters.
 Known limitations: repulsive `U`, the half-filled/bipartite sign is
-monitored but not eliminated, the impurity/optical Green's functions are
-not measured yet, the cached `stabilize=true` arithmetic is not bitwise
-identical to the reference, and a 4x4 `beta=4` run needs a smaller rebuild
-interval (the measured drift is pre-existing and identical on both paths).
+monitored but not eliminated, the impurity/optical Green's functions are not
+measured yet, and the cached `stabilize=true` arithmetic is not bitwise
+identical to the reference.
+
+#### What the validated envelope actually is (Phase H)
+
+The rebuild interval used to be a constant 64 accepted updates, and the drift
+it produced was reported but never asserted.  Measuring it against exact
+diagonalization turned up two separate defects and one real limit.
+
+The first defect was upstream: `dense_from_nalgebra` fed nalgebra's
+column-major iterator into the row-major constructor, so every dense matrix
+that left `stabilization.rs` — `ManyElectronPropagator::product()` and
+`green_function()` included — was transposed.  Nothing caught it because every
+observable in use (`det(I+B)`, density, double occupancy, energy) is invariant
+under `i <-> j`, and two tests actively compensated for it by building the
+product with `push_right` instead of `push`.  Those two call sites now use the
+documented left-multiplication and say why in a comment; no assertion was
+removed.
+
+The second was the interval.  Sherman-Morrison error accumulates at a rate set
+by the conditioning of `I + B`, and at a fixed 64 the Green's function walks
+into a wrong basin once `max |B|` grows past `O(1e3)`: measured drift `4.3e1`
+at `beta = 4, U = 4` and `1.4e5` at `beta = 8, U = 4` on the `2x2` torus.  The
+interval now adapts between one and 64 accepted updates (`DRIFT_LIMIT = 1e-3`
+halves it, `DRIFT_TARGET = 1e-5` doubles it), which keeps weak coupling on the
+old trajectory — the cached path is still bitwise identical to the reference
+there, and `cached_products_match_the_reference_path_bitwise` still passes — and
+shortens it only where the drift says it must.
+
+| point | quantity | ED | fixed 64 | adaptive |
+| --- | --- | --- | --- | --- |
+| 2x2, `beta=4`, `U=4`, `L=32` | `n`, `D` | `1`, `0.07840` | `1.00344(20)`, `0.08427(18)` `z=3.2` | `1.00024(17)`, `0.07681(37)` `z=0.4` |
+| 4-site ring, `beta=4`, `U=4`, `L=32` | `n`, `D` | `1`, `0.07840` | `1.00264(15)`, `0.08424(21)` | `0.99823(15)`, `0.07993(16)` |
+| 2x2, `beta=8`, `U=4`, `L=64` | — | — | `NaN` (drift `4.7e65`) | `n=0.90258(361)`, `D=0.03156(385)` |
+
+The remaining limit is the ratio formula itself, not the bookkeeping: at
+`beta = 8, U = 4` the prefix/suffix factors reach `max |B| = 1.9e15`, so
+`1 + v^T (I+B)^-1 u` is a difference of `O(1e14)` terms cancelling to `O(1)`.
+Against a 60-digit `Decimal` reference the relative error is up to `21` with
+the cached Green's function and `38` even with the exact one.  The sampler is
+therefore validated at half filling for `beta <= 2` at `U <= 6` and for
+`beta = 4` at `U = 4`, and the rest is recorded honestly:
+
+- `beta = 4, U = 6` (`#[ignore] moderate_coupling_breakdown_is_bounded`):
+  `D = 0.07375(52)` against ED `0.04607` (`+60 %`, `z = 5.3`), driven partly by
+  the Trotter step (`L = 32/64/128` gives `D = 0.0646/0.0582/0.0515`);
+- `beta = 8, U = 4`: density `-4.6 %`, energy `+8.6 %`.
+
+Repairing that regime needs the time-ordered propagation that never forms the
+full product (White 1989; Bai and Scalettar 1990).  Neither paper is on disk,
+so this is named as the structural gap rather than claimed as implemented.
 
 ### Determinant-free FFT prototype
 
