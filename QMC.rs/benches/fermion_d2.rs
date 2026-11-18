@@ -20,7 +20,6 @@
 
 use std::hint::black_box;
 
-#[cfg(not(test))]
 use criterion::{criterion_group, criterion_main};
 use criterion::{BenchmarkId, Criterion, Throughput};
 use qmc_rs::capabilities::determinant::DenseMatrix;
@@ -204,7 +203,6 @@ fn extended_hubbard_measurement(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(test))]
 criterion_group!(
     fermion_d2,
     propagator_build,
@@ -213,5 +211,4 @@ criterion_group!(
     extended_hubbard_bond_estimator,
     extended_hubbard_measurement
 );
-#[cfg(not(test))]
 criterion_main!(fermion_d2);

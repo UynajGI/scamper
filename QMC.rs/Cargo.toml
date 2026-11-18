@@ -104,3 +104,19 @@ harness = false
 [[bench]]
 name = "resummation_d1"
 harness = false
+
+[[bench]]
+name = "impurity_diag_d1"
+harness = false
+
+[[bench]]
+name = "fermion_d2"
+harness = false
+
+[[bench]]
+name = "var_d2a"
+harness = false
+
+[[bench]]
+name = "var_d2b"
+harness = false

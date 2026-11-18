@@ -145,8 +145,8 @@ fn staggered_magnetization(sampler: &SseHeisenbergSampler, signs: &[i8]) -> f64 
     let slices = sampler.model().slices();
     let mut total = 0.0;
     for slice in 0..slices {
-        for site in 0..sites {
-            total += f64::from(signs[site] * sampler.spin_at(slice, site));
+        for (site, sign) in signs.iter().enumerate() {
+            total += f64::from(*sign * sampler.spin_at(slice, site));
         }
     }
     total / (sites * slices) as f64
