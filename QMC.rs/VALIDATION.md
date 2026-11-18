@@ -654,3 +654,18 @@ a total count, so the normalisation was never wrong; the real defect is the
 measure. Making the modulus branch physical needs split/merge moves on a real
 kernel and is a rewrite, so it stays a diagnostic with `#[ignore]` reproducers
 and the sign-reweighted branch keeps its validated window.
+
+### Lattice CT-INT measure and estimators (2026-11-19)
+
+| Claim | Evidence |
+| --- | --- |
+| the weight and measure follow Iazzi & Troyer (2015) Eqs. (1)-(9) | insertion ratio reproduces `beta V |U|/(k+1)`, deletion is its inverse, relocation has measure ratio 1; constant-term check `1.26455` vs `1.26305` (`z = -0.6`) |
+| free limit is exact | `U = 1e-8`: `N = 4.00000000`, `K = E = -3.85611032`, `order = 0` |
+| atomic limit matches the closed form | `order 1.26305 +- 0.00252` vs `1.26464`, `P(k=0) 0.36049` vs `0.36039`, `sign 0.20509 +- 0.00154` vs `0.20548` |
+| four-site ring matches finite-temperature ED | three `(beta, U)` points, twelve observables, worst `|z| = 1.62` (`D/site` at `beta=2, U=0.25`) |
+| equal-time Green and energies are consistent | `G = G0 - G0 M^-1 G0`; `N = 2 tr G` within `z <= 0.11`; `K = -4 t sum_edges G_xy` gives `-3.03312 +- 0.09196` against ED `-3.03329` (the first version used `-2t` and was off by exactly a factor of 2, caught by this anchor) |
+| `det_up det_dn = det^2` is exact, not assumed | `HubbardModel` carries one `t` and one `mu`, so `B_up = B_dn`; the limitation (no spin-polarised Hubbard) is documented |
+| the interaction-energy sign is the identity, not a convention | `U <D> = -<s k>/(beta <s>)`, which is what `fermion/mc.rs` implements |
+| half-filled repulsive CT-INT has a sign problem | `|<s>| = Z(U)/Z(-U)`: `1.865e-3` / `7.9e-7` (`U=1`, `beta=2/4`), `5.3e-8` / `3.9e-16` (`U=2`), `3.9e-19` / `1.8e-38` (`U=4`); measured `2.21e-3 +- 1.56e-3` against `1.865e-3` |
+| the strong-coupling grid is unmeasurable, and that is recorded | `#[ignore] half_filled_strong_coupling_sign_is_at_the_noise_floor` asserts "error bar exceeds value" and fails once the bipartite particle-hole transform lands |
+| the tau = 0 doc was wrong, the code was right | `HubbardModel::lattice_green_function` returns the `+<c^dag c>` density-matrix branch; the determinant is insensitive because `M_code = S M S` with alternating signs |

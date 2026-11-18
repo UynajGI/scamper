@@ -262,6 +262,17 @@ fn dqmc_anchor_interval(params: &Params, path: DeterminantPath) -> Result<usize,
 }
 
 /// Runnable lattice CT-INT for the Hubbard model.
+///
+/// Observables (all per measurement, sign weighted where the series is signed):
+///
+/// - `CtintAverageSign` - `(-1)^order`, whose mean is `Z(U, mu) / Z(-U, mu)`;
+/// - `CtintExpansionOrder` - the expansion order `k`;
+/// - `CtintDoubleOccupancySigned` - `-sign * k / (beta U sites)`, i.e. the
+///   double occupancy per site after dividing by `CtintAverageSign`;
+/// - `CtintParticleNumberSigned`, `CtintKineticEnergySigned`,
+///   `CtintEnergySigned` - `sign * <N>`, `sign * <K>`, `sign * <E>` from the
+///   equal-time Green function, again physical after dividing by the mean sign;
+/// - `CtintAcceptance` - accepted / proposed moves.
 pub struct CtintHubbard {
     sampler: CtintLatticeSampler,
 }
@@ -296,6 +307,20 @@ impl MonteCarlo for CtintHubbard {
             "CtintDoubleOccupancySigned",
             -sign * self.sampler.double_occupancy(),
         );
+        // The Dyson inversion fails only for a numerically singular vertex
+        // matrix, which has zero weight and is therefore never accepted; skip
+        // the derived columns instead of recording a fabricated value.
+        if let Some(observables) = self.sampler.observables() {
+            ctx.measure(
+                "CtintParticleNumberSigned",
+                sign * observables.particle_number,
+            );
+            ctx.measure(
+                "CtintKineticEnergySigned",
+                sign * observables.kinetic_energy,
+            );
+            ctx.measure("CtintEnergySigned", sign * observables.energy);
+        }
         ctx.measure("CtintAcceptance", self.sampler.acceptance());
     }
 

@@ -23,7 +23,9 @@ pub mod stabilization;
 
 pub use afqmc::AfqmcSampler;
 pub use ctaux::{LatticeAuxSampler, LatticeAuxSweepReport, LatticeAuxVertex};
-pub use ctint::{CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex};
+pub use ctint::{
+    CtintLatticeObservables, CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex,
+};
 pub use dqmc::{DqmcSampler, DqmcSweepReport};
 pub use fft::{
     canonical_sector_weight, FftError, FourierKernel, MessageScratch, MomentumGrid, SectorWeight,

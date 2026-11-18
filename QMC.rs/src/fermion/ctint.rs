@@ -5,6 +5,18 @@
 //! The expansion order is the interaction-energy estimator
 //! `<n> = beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
 //! `order / (beta U sites)` after sign correction.
+//!
+//! `det[G0]^2` (rather than `det[G0^up] det[G0^dn]`) is exact because the
+//! [`HubbardModel`] API exposes a single `t` and `mu`, so both spin sectors
+//! share one propagator; the reported sign `(-1)^n` is therefore the entire
+//! sign of the configuration weight, and every physical value is the
+//! sign-weighted average `sum(sign*O) / sum(sign)`. A spin-imbalanced model
+//! (spin-dependent hopping or chemical potential) would break the square and
+//! is not representable through this API; such a model needs one determinant
+//! per spin sector and a signed ratio rather than a squared one.
+//!
+//! Equal-time observables come from the Dyson equation in
+//! [`CtintLatticeSampler::equal_time_green_function`].
 
 use rand::{Rng, RngExt};
 
@@ -32,6 +44,20 @@ pub struct CtintLatticeSweepReport {
     pub accepted: u64,
     /// Proposed moves in this sweep.
     pub proposed: u64,
+}
+
+/// Per-configuration equal-time observables, total (not per site) and spin
+/// summed, in the convention `H = -t sum_<xy>,s (c^dag c + h.c.) - mu N
+/// + U sum_x n_up n_down`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CtintLatticeObservables {
+    /// Total particle number `<N>`.
+    pub particle_number: f64,
+    /// Total kinetic energy `<-t sum_<xy>,s (c^dag_x c_y + h.c.)>`.
+    pub kinetic_energy: f64,
+    /// Total energy `K - mu <N> + U <D>` with the CT-INT interaction
+    /// estimator `U <D> = -order / beta` for the current configuration.
+    pub energy: f64,
 }
 
 /// Lattice CT-INT configuration and sampler.
@@ -90,6 +116,89 @@ impl CtintLatticeSampler {
     pub fn double_occupancy(&self) -> f64 {
         self.vertices.len() as f64
             / (self.model.beta() * self.model.interaction() * self.model.site_count() as f64)
+    }
+
+    /// Equal-time Green function `G_xy = <c^dag_{y sigma} c_{x sigma}>` of one
+    /// spin species for the current configuration, row-major `sites x sites`.
+    ///
+    /// The estimator is the lattice Dyson equation `G = G0 - G0 M^-1 G0` with
+    /// the vertex matrix `M_ij = G0(x_i, tau_i; x_j, tau_j)` and the equal-time
+    /// `<c^dag c>` branch on its diagonal (Gull, Millis, Lichtenstein, Troyer
+    /// and Werner, Rev. Mod. Phys. 83, 349 (2011), Eqs. (58)-(60)). The two
+    /// spin sectors coincide, so one matrix covers both.
+    ///
+    /// Returns `None` when the vertex matrix is numerically singular. A
+    /// singular vertex matrix has zero weight, so Metropolis never accepts one
+    /// from a regular configuration; only determinant underflow can produce it.
+    ///
+    /// Cost is `O(sites^2 order^2 + order^3)` per configuration, so this is a
+    /// measurement-time estimator, not a per-proposal one.
+    pub fn equal_time_green_function(&self) -> Option<Vec<f64>> {
+        let sites = self.model.site_count();
+        let order = self.vertices.len();
+        let mut green = Vec::with_capacity(sites * sites);
+        for row in 0..sites {
+            for column in 0..sites {
+                green.push(self.model.lattice_green_function(row, column, 0.0));
+            }
+        }
+        if order == 0 {
+            return Some(green);
+        }
+        let inverse = self.vertex_matrix().inverse().ok()?;
+        // `head[left * sites + row] = G0(row, x_left, -tau_left)` and
+        // `tail[right * sites + column] = G0(x_right, column, tau_right)`.
+        let mut head = vec![0.0; order * sites];
+        let mut tail = vec![0.0; order * sites];
+        for (index, vertex) in self.vertices.iter().enumerate() {
+            for site in 0..sites {
+                head[index * sites + site] = self.kernel(site, vertex.site, -vertex.time);
+                tail[index * sites + site] = self.kernel(vertex.site, site, vertex.time);
+            }
+        }
+        for row in 0..sites {
+            for column in 0..sites {
+                let mut correction = 0.0;
+                for left in 0..order {
+                    for right in 0..order {
+                        correction += head[left * sites + row]
+                            * inverse[(left, right)]
+                            * tail[right * sites + column];
+                    }
+                }
+                green[row * sites + column] -= correction;
+            }
+        }
+        Some(green)
+    }
+
+    /// Per-configuration equal-time observables, see
+    /// [`CtintLatticeObservables`]. `None` mirrors
+    /// [`Self::equal_time_green_function`].
+    pub fn observables(&self) -> Option<CtintLatticeObservables> {
+        let sites = self.model.site_count();
+        let green = self.equal_time_green_function()?;
+        let mut particle_number = 0.0;
+        for site in 0..sites {
+            particle_number += 2.0 * green[site * sites + site];
+        }
+        // `G` is real and symmetric, so `<c^dag_x c_y> = <c^dag_y c_x> = G_xy`
+        // and each undirected edge carries both hopping directions. The graph
+        // stores one entry per undirected edge with `source < target`.
+        let mut kinetic_energy = 0.0;
+        for edge in self.model.graph().edges() {
+            // One hop term per undirected edge, summed over both directions
+            // and both spin species: `-2 t (G_xy + G_yx) = -4 t G_xy`.
+            kinetic_energy -= 4.0 * self.model.hopping() * green[edge.source * sites + edge.target];
+        }
+        let energy = kinetic_energy
+            - self.model.chemical_potential() * particle_number
+            - self.vertices.len() as f64 / self.model.beta();
+        Some(CtintLatticeObservables {
+            particle_number,
+            kinetic_energy,
+            energy,
+        })
     }
 
     /// Overall acceptance rate.
@@ -200,15 +309,43 @@ impl CtintLatticeSampler {
         }
     }
 
-    fn determinant(&self, vertices: &[CtintLatticeVertex]) -> f64 {
-        let order = vertices.len();
-        if order == 0 {
-            return 1.0;
-        }
+    /// Vertex matrix `M_ij = G0(x_i, tau_i; x_j, tau_j)` in the equal-time
+    /// convention used by the sampler.
+    fn vertex_matrix(&self) -> DenseMatrix {
+        let order = self.vertices.len();
         let mut matrix = DenseMatrix::zeros(order, order);
         for row in 0..order {
             for column in 0..order {
-                matrix[(row, column)] = self.model.lattice_green_function(
+                matrix[(row, column)] = self.kernel(
+                    self.vertices[row].site,
+                    self.vertices[column].site,
+                    self.vertices[row].time - self.vertices[column].time,
+                );
+            }
+        }
+        matrix
+    }
+
+    /// `G0` with the equal-time branch pinned at `tau = 0`. The raw
+    /// [`HubbardModel::lattice_green_function`] resolves a tiny negative `tau`
+    /// through `rem_euclid`, which lands on the `tau -> beta` branch; the
+    /// vertex matrix and the Dyson sum need one unambiguous `0^-` entry.
+    fn kernel(&self, site_i: usize, site_j: usize, tau: f64) -> f64 {
+        if tau.abs() < 1e-12 {
+            self.model.lattice_green_function(site_i, site_j, 0.0)
+        } else {
+            self.model.lattice_green_function(site_i, site_j, tau)
+        }
+    }
+
+    fn determinant(&self, vertices: &[CtintLatticeVertex]) -> f64 {
+        if vertices.is_empty() {
+            return 1.0;
+        }
+        let mut matrix = DenseMatrix::zeros(vertices.len(), vertices.len());
+        for row in 0..vertices.len() {
+            for column in 0..vertices.len() {
+                matrix[(row, column)] = self.kernel(
                     vertices[row].site,
                     vertices[column].site,
                     vertices[row].time - vertices[column].time,

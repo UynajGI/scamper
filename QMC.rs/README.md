@@ -2840,9 +2840,61 @@ Observables: `CtintAverageSign`, `CtintExpansionOrder`,
 `CtintDoubleOccupancySigned`, `CtintAcceptance`. The physical double
 occupancy is the signed column divided by `CtintAverageSign`.
 
+The estimator layer gained equal-time Green functions and the derived energies
+in Phase H: `CtintLatticeObservables` carries `N = 2 tr G`, the kinetic energy
+`K = -4 t sum_edges G_xy`, the interaction energy from the order and the total
+`E = K - mu N - order/beta`, exposed through `CtintParticleNumberSigned`,
+`CtintKineticEnergySigned` and `CtintEnergySigned`.  The equal-time Green
+function follows the Dyson form `G = G0 - G0 M^-1 G0` of Gull et al. (2011)
+Eqs. (58)-(60); the kinetic estimator needs the factor of two from the two
+spin sums, and the first version of it was wrong by exactly that factor until
+ED caught it (`K = -1.5086` against `-3.03329`, now `-3.03312 +- 0.09196`).
+The identity `U <D> = -<s k> / (beta <s>)` is what fixes the sign convention in
+`fermion/mc.rs`, and it is asserted rather than assumed.
+
+`det_up det_dn = det^2` holds **exactly** for this sampler, not by assumption:
+`HubbardModel` carries a single `t` and a single `mu`, so `B_up = B_dn` and the
+two determinants are equal.  The consequence is a real limitation -- a
+spin-polarised Hubbard model cannot be represented here at all -- and it is now
+stated in the module documentation.
+
+### Lattice CT-INT: what the sign actually does
+
 Validated on two- and four-site half-filled Hubbard chains against exact
-diagonalization. The CT-INT sign `(-1)^n` is measured and reported; the sign
-problem grows with lattice size, lower temperature, and stronger coupling.
+diagonalization, and in Phase H against a finite-temperature ED built from the
+same edge list (`exact_thermal` in `tests/fermion/ctint.rs`), the free-gas
+propagator, and the closed-form atomic limit:
+
+| point | quantity | sampler | ED / closed form | z |
+| --- | --- | --- | --- | --- |
+| free, 4-site ring, `U=1e-8`, `beta=2` | `N`, `K`, `order` | `4.00000000`, `-3.85611032`, `0` | `4`, `-3.856110` | absolute `1e-3` |
+| atomic, `V=2`, `t=0`, `beta=1`, `U=1` | `order`, `sign`, `N`, `E` | `1.26305 +- 0.00252`, `0.20509 +- 0.00154`, `1.99497 +- 0.02369`, `-0.61263 +- 0.02429` | `1.26464`, `0.20548`, `2`, `-0.62246` | `-0.6`, `-0.3`, `-0.2`, `+0.4` |
+| 4-site ring, `beta=1`, `U=0.5`, `mu=0.25` | `sign`, `N`, `D/site`, `K`, `E` | `0.30880 +- 0.00669`, `4.00973 +- 0.13699`, `0.22393 +- 0.01481`, `-3.03312 +- 0.09196`, `-3.58769 +- 0.13598` | `0.30358`, `4`, `0.23058`, `-3.03329`, `-3.57213` | `0.78`, `0.07`, `-0.45`, `0.00`, `-0.11` |
+| 4-site ring, `beta=2`, `U=0.25` | `sign`, `D/site`, `K`, `E` | `0.32440 +- 0.00660`, `0.21871 +- 0.01235`, `-3.84298 +- 0.11094`, `-4.12605 +- 0.12964` | `0.31940`, `0.23870`, `-3.85172`, `-4.11303` | `0.76`, `-1.62`, `0.08`, `-0.10` |
+
+The sign is the part that does not behave the way the old note claimed.  At
+half filling `(-U)^k` is not sign free, and the measured average sign is
+`Z(U)/Z(-U)`:
+
+| `U` \ `beta` | 2 | 4 |
+| --- | --- | --- |
+| 1 | `1.865e-3` | `7.9e-7` |
+| 2 | `5.3e-8` | `3.9e-16` |
+| 4 | `3.9e-19` | `1.8e-38` |
+
+So a half-filled repulsive lattice CT-INT run at `U >= 1, beta >= 2` is not a
+matter of more sweeps: it has no usable statistics at any budget.  The standard
+cure is the bipartite particle-hole transform on one spin,
+`c_{x,down} -> (-1)^x c^dag_{x,down}`, which turns the weight positive by
+simulating the attractive model and mapping the observables back; this sampler
+does not implement it, which is a functional gap rather than a tolerance
+question.  `half_filled_strong_coupling_sign_is_at_the_noise_floor` is an
+`#[ignore]`d canary that asserts "error bar exceeds value" -- it fails the
+moment the transform lands, and that failure is the signal to promote the point
+into the asserted grid.
+
+The sign problem grows with lattice size, lower temperature, and stronger
+coupling, as the table says quantitatively.
 
 ### Lattice CT-AUX
 
