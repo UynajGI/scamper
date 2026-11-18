@@ -126,6 +126,8 @@
 //! one of the two that scales; the price is the constraint, whose bias is
 //! exactly what the diagnostics above quantify.
 
+use std::sync::Arc;
+
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use rand::{Rng, RngExt};
 
@@ -165,11 +167,43 @@ pub struct AfqmcObservables {
     pub effective_samples: f64,
 }
 
+/// Paired mixed and back-propagated estimates of one walker population.
+///
+/// Both are evaluated on the same walkers and weights, so the difference is
+/// purely the estimator: `mixed` contracts the trial determinant against each
+/// final walker, `back_propagated` first carries the trial bra through the
+/// recorded fields back to the ancestor the block started from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfqmcBackPropagated {
+    /// Mixed estimator of the final walkers.
+    pub mixed: AfqmcObservables,
+    /// Back-propagated (pure) estimator of the same walkers.
+    pub back_propagated: AfqmcObservables,
+}
+
+/// A block starts with one right determinant per walker. Branching shares
+/// that determinant and the recorded fields with every surviving child.
+#[derive(Debug, Clone)]
+struct BackPath<T, F> {
+    right: Arc<(DMatrix<T>, DMatrix<T>)>,
+    fields: Vec<Arc<[F]>>,
+}
+
+impl<T: nalgebra::Scalar, F> BackPath<T, F> {
+    fn start(up: &DMatrix<T>, down: &DMatrix<T>) -> Self {
+        Self {
+            right: Arc::new((up.clone(), down.clone())),
+            fields: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Walker {
     up: DMatrix<f64>,
     down: DMatrix<f64>,
     weight: f64,
+    back_path: Option<BackPath<f64, i8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +211,7 @@ struct PhaseWalker {
     up: DMatrix<C>,
     down: DMatrix<C>,
     weight: f64,
+    back_path: Option<BackPath<C, f64>>,
 }
 
 /// Auxiliary-field QMC sampler for the Hubbard model.
@@ -282,11 +317,13 @@ impl AfqmcSampler {
             up: trial_up.clone(),
             down: trial_down.clone(),
             weight: 1.0,
+            back_path: None,
         };
         let phase_template = PhaseWalker {
             up: as_complex(&trial_up),
             down: as_complex(&trial_down),
             weight: 1.0,
+            back_path: None,
         };
         let (walkers, phase_walkers) = match constraint {
             Constraint::Path => (vec![template; walkers], Vec::new()),
@@ -511,6 +548,201 @@ impl AfqmcSampler {
         curvature
     }
 
+    /// Advance `depth` sweeps and report both estimators of the same population.
+    ///
+    /// Every walker keeps the fields it accepted and the ancestor ket those
+    /// fields started from. Replaying the fields from the last one back to the
+    /// first carries the trial bra to that ancestor, so `back_propagated` is the
+    /// pure estimator `<T_bp|O|Phi_ancestor>/<T_bp|Phi_ancestor>` while `mixed`
+    /// is the usual `<T|O|Phi_final>/<T|Phi_final>`. Rejected path proposals
+    /// record no field and replay as identity steps.
+    ///
+    /// Returns an error for zero depth, invalid pairs, or a singular
+    /// contraction. In the last case the sampler has already advanced by
+    /// `depth` sweeps.
+    pub fn sample_back_propagated(
+        &mut self,
+        rng: &mut impl Rng,
+        depth: usize,
+        pairs: &[(usize, usize)],
+    ) -> Result<AfqmcBackPropagated, String> {
+        let sites = self.model.site_count();
+        if depth == 0 {
+            return Err("back-propagation depth must be positive".into());
+        }
+        if pairs
+            .iter()
+            .any(|&(left, right)| left == right || left >= sites || right >= sites)
+        {
+            return Err("back-propagation requires distinct, in-range site pairs".into());
+        }
+        for walker in &mut self.walkers {
+            walker.back_path = Some(BackPath::start(&walker.up, &walker.down));
+        }
+        for walker in &mut self.phase_walkers {
+            walker.back_path = Some(BackPath::start(&walker.up, &walker.down));
+        }
+        for _ in 0..depth {
+            self.sweep(rng);
+        }
+        let mixed = self.current_observables(pairs);
+        let result = self
+            .back_propagated_observables(pairs)
+            .map(|back_propagated| AfqmcBackPropagated {
+                mixed,
+                back_propagated,
+            });
+        for walker in &mut self.walkers {
+            walker.back_path = None;
+        }
+        for walker in &mut self.phase_walkers {
+            walker.back_path = None;
+        }
+        result
+    }
+
+    /// Back-propagated (pure) estimators for the current population.
+    ///
+    /// The bra absorbs the recorded slices from the last to the first, which is
+    /// the transpose of the product the ket applied: with
+    /// `Phi_final = B_n ... B_1 Phi_ancestor`, the bra that carries the same
+    /// projection is `T_bp = B_1^T ... B_n^T T`, so `B_n^T` multiplies `T`
+    /// first. The bra is rescaled by its largest entry after every factor,
+    /// which only guards against overflow: a QR factorisation would be wrong
+    /// here, because the contraction with the ancestor is exactly the forward
+    /// overlap and an arbitrary right factor makes it singular.
+    fn back_propagated_observables(
+        &self,
+        pairs: &[(usize, usize)],
+    ) -> Result<AfqmcObservables, String> {
+        let sites = self.model.site_count();
+        let mut total = AfqmcObservables {
+            energy: 0.0,
+            density: 0.0,
+            double_occupancy: 0.0,
+            correlations: vec![0.0; pairs.len()],
+            cos_phase: self.mean_cos_phase(),
+            effective_samples: self.effective_samples(),
+        };
+        let mut norm = 0.0;
+        let mut dropped = 0usize;
+        let mut largest = 0.0_f64;
+        for walker in &self.walkers {
+            largest = largest.max(walker.weight.abs());
+        }
+        for walker in &self.phase_walkers {
+            largest = largest.max(walker.weight.abs());
+        }
+        // A walker below this share of the population cannot move the estimate,
+        // while its back-propagated contraction can underflow to a singular
+        // matrix even though its forward overlap is merely small.
+        let negligible = largest * 1e-12;
+        for walker in &self.walkers {
+            let weight = if self.free_projection {
+                walker.weight
+            } else {
+                walker.weight.max(0.0)
+            };
+            if weight.abs() <= negligible {
+                continue;
+            }
+            let path = walker
+                .back_path
+                .as_ref()
+                .ok_or("missing back-propagation ancestry")?;
+            let mut up = self.trial_up.clone();
+            let mut down = self.trial_down.clone();
+            for fields in path.fields.iter().rev() {
+                let slice = slice_matrix(&self.model, 1.0, fields);
+                up = slice.transpose() * up;
+                rescale_bra(&mut up);
+                let slice = slice_matrix(&self.model, -1.0, fields);
+                down = slice.transpose() * down;
+                rescale_bra(&mut down);
+            }
+            let (Some(up), Some(down)) = (
+                mixed_green(&up, &path.right.0),
+                mixed_green(&down, &path.right.1),
+            ) else {
+                dropped += 1;
+                continue;
+            };
+            norm += weight;
+            total.energy += weight * self.mixed_energy(&up, &down);
+            total.density += weight * total_density(&up, &down, sites);
+            total.double_occupancy += weight * double_occupancy(&up, &down, sites);
+            for (slot, &(left, right)) in total.correlations.iter_mut().zip(pairs) {
+                *slot += weight * real_correlation(&up, &down, left, right);
+            }
+        }
+        for walker in &self.phase_walkers {
+            let weight = walker.weight.max(0.0);
+            if weight.abs() <= negligible {
+                continue;
+            }
+            let path = walker
+                .back_path
+                .as_ref()
+                .ok_or("missing back-propagation ancestry")?;
+            let mut up = self.adjoint_up.clone();
+            let mut down = self.adjoint_down.clone();
+            for fields in path.fields.iter().rev() {
+                let slice = self.phase_slice(fields);
+                up = &up * &slice;
+                rescale_bra_complex(&mut up);
+                down = &down * &slice;
+                rescale_bra_complex(&mut down);
+            }
+            let (Some(up), Some(down)) = (
+                mixed_green_phase(&up, &path.right.0),
+                mixed_green_phase(&down, &path.right.1),
+            ) else {
+                dropped += 1;
+                continue;
+            };
+            norm += weight;
+            total.energy += weight * self.mixed_energy_phase(&up, &down);
+            total.density += weight * total_density_phase(&up, &down, sites).re;
+            total.double_occupancy += weight * double_occupancy_phase(&up, &down, sites).re;
+            for (slot, &(left, right)) in total.correlations.iter_mut().zip(pairs) {
+                *slot += weight * correlation(&up, &down, left, right).re;
+            }
+        }
+        // A walker whose back-propagated contraction is exactly singular carries
+        // no usable pure estimator. The mixed estimator skips those walkers too,
+        // so the two stay comparable, but an estimate dominated by dropouts is
+        // refused instead of being silently biased.
+        if dropped * 2 > self.walkers.len() + self.phase_walkers.len() {
+            return Err(format!(
+                "{dropped} of {} walkers have a singular back-propagated contraction",
+                self.walkers.len() + self.phase_walkers.len()
+            ));
+        }
+        let normalizable = if self.free_projection {
+            norm != 0.0 && norm.is_finite()
+        } else {
+            norm > 0.0
+        };
+        if !normalizable {
+            return Err("no walker carries weight in the back-propagated estimate".into());
+        }
+        total.energy /= norm;
+        total.density /= norm;
+        total.double_occupancy /= norm;
+        for slot in &mut total.correlations {
+            *slot /= norm;
+        }
+        if [total.energy, total.density, total.double_occupancy]
+            .iter()
+            .chain(&total.correlations)
+            .all(|value| value.is_finite())
+        {
+            Ok(total)
+        } else {
+            Err("non-finite back-propagated estimate".into())
+        }
+    }
+
     /// Weighted mixed estimators, computed with one Green's function per walker.
     ///
     /// `pairs` is the list of site pairs whose `<n_left n_right>` is wanted;
@@ -660,6 +892,9 @@ impl AfqmcSampler {
                 continue;
             }
             walker.weight *= new_overlap / old_overlap;
+            if let Some(path) = &mut walker.back_path {
+                path.fields.push(fields.into());
+            }
             walker.up = new_up;
             walker.down = new_down;
             renormalise(&mut walker.up, &mut walker.down);
@@ -686,7 +921,7 @@ impl AfqmcSampler {
             return;
         };
         let sample = self.phase_sample(&moments, rng, sites);
-        self.phase_apply(index, &sample);
+        self.phase_apply(index, sample);
     }
 
     /// Gaussian moment matching of `exp(-|phi|^2/2) |O(phi)|` at `phi = 0`.
@@ -794,7 +1029,7 @@ impl AfqmcSampler {
         }
     }
 
-    fn phase_apply(&mut self, index: usize, sample: &PhaseSample) {
+    fn phase_apply(&mut self, index: usize, sample: PhaseSample) {
         let walker = &self.phase_walkers[index];
         let old_overlap = self.phase_overlap(&walker.up, &walker.down);
         let slice = self.phase_slice(&sample.fields);
@@ -829,6 +1064,9 @@ impl AfqmcSampler {
         walker.up = new_up * gauge;
         walker.down = new_down * gauge;
         walker.weight *= scaled * cosine;
+        if let Some(path) = &mut walker.back_path {
+            path.fields.push(sample.fields.into());
+        }
         renormalise_complex(&mut walker.up, &mut walker.down);
     }
 
@@ -932,6 +1170,7 @@ impl AfqmcSampler {
                 up: self.trial_up.clone(),
                 down: self.trial_down.clone(),
                 weight: 1.0,
+                back_path: None,
             };
             self.walkers = vec![template; count];
             return;
@@ -975,6 +1214,7 @@ impl AfqmcSampler {
                 up: self.adjoint_up.adjoint(),
                 down: self.adjoint_down.adjoint(),
                 weight: 1.0,
+                back_path: None,
             };
             self.phase_walkers = vec![template; count];
             return;
@@ -1011,6 +1251,28 @@ struct PhaseSample {
     fields: Vec<f64>,
     /// `-|phi|^2/2 + (phi-mu)^T P (phi-mu)/2 - ln det P / 2`.
     log_gaussian: f64,
+}
+
+/// Rescale a back-propagated bra to unit largest entry.
+///
+/// The estimator is invariant under a scalar multiple of the bra, so this only
+/// guards against overflow. A QR factorisation would be wrong here: it
+/// multiplies the bra by an arbitrary invertible right factor, which leaves the
+/// span alone but makes the overlap with the ancestor numerically singular,
+/// because the contraction with that ancestor is exactly the forward overlap.
+fn rescale_bra(bra: &mut DMatrix<f64>) {
+    let scale = bra.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
+    if scale > 0.0 && scale.is_finite() {
+        bra.apply(|value| *value /= scale);
+    }
+}
+
+/// Complex counterpart of [`rescale_bra`].
+fn rescale_bra_complex(bra: &mut DMatrix<C>) {
+    let scale = bra.iter().fold(0.0_f64, |acc, value| acc.max(value.norm()));
+    if scale > 0.0 && scale.is_finite() {
+        bra.apply(|value| *value /= scale);
+    }
 }
 
 /// Rescale a spin pair by an exact power of two when the largest entry leaves
@@ -1108,8 +1370,7 @@ fn overlap(trial: &DMatrix<f64>, walker: &DMatrix<f64>) -> f64 {
 }
 
 fn mixed_green(trial: &DMatrix<f64>, walker: &DMatrix<f64>) -> Option<DMatrix<f64>> {
-    let overlap = trial.transpose() * walker;
-    let inverse = overlap.try_inverse()?;
+    let inverse = (trial.transpose() * walker).try_inverse()?;
     Some(walker * inverse * trial.transpose())
 }
 

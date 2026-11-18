@@ -2173,8 +2173,8 @@ Limitations, measured rather than assumed. The four-site `U = 2` ring does
 independent of `dt` (`0.05` vs `0.025` differ by `6e-5`) and of the projection
 window — this is the intrinsic constrained-path/constrained-phase bias, not
 statistics or Trotter error. The mixed two-body estimator keeps its bias
-(`<n_0 n_1>` is `+500 sigma` on `Path`), which back-propagation would fix and
-this module does not do. The phase constraint discards walkers: about 45 % of
+(`<n_0 n_1>` is `+500 sigma` on `Path`); the back-propagated pure estimator
+added in Phase G removes most of it (next subsection). The phase constraint discards walkers: about 45 % of
 the four-site `U = 2` slices are dropped by `cos <= 0`, and the survival rate is
 asserted in the tests. The usable criterion is `dt * U <~ 1` (equivalently a
 long-run `mean_cos_phase > 0.5`), not a fixed `U`; on a doped four-site ring
@@ -2186,6 +2186,47 @@ determinants, so `tau >~ 30` overflowed `f64` and every move was silently
 rejected as sign-changing; and the test-side Jordan–Wigner string used an empty
 interval on the closing bond of a ring, which made a free four-site ring read
 `-4.9932` instead of `-4.0`.
+
+### Back-propagated pure estimator (Phase G)
+
+`sample_back_propagated(rng, depth, pairs)` advances `depth` sweeps while every
+walker records the fields it accepted together with the ancestor ket those
+fields started from, then returns `AfqmcBackPropagated { mixed, back_propagated }`
+for the same population. The bra replays the recorded slices from the last one
+back to the first (`T_bp = B_1^T ... B_n^T T`), so it contracts against the
+block's ancestor instead of the trial determinant — the symmetric pure estimator
+at the block midpoint. Rejected path proposals record no field and replay as
+identity steps, and the bra is rescaled by its largest entry after every factor;
+a QR factorisation would be wrong there, because the contraction with the
+ancestor is exactly the forward overlap, so an arbitrary right factor makes it
+singular. Walkers whose mixed Gram matrix is singular carry no usable pure
+estimator: they are skipped exactly like the mixed estimator skips them, and the
+call refuses the result when more than half the population dropped out.
+
+Measured on the four-site `U = 2` ring (`dt = 0.025`, 200 walkers,
+`tau = 2.5..12.5`, depth 20, five seeds): the mixed double occupancy is
+`0.150..0.157` against ED `0.113270460`, and the back-propagated one is
+`0.117..0.123`, a four- to fivefold error reduction that
+`back_propagation_reduces_the_two_body_trial_bias` pins with a fixed `0.02`
+absolute tolerance plus a threefold error-reduction requirement. The energy does
+not improve the same way (`-1.193 +- 0.006` back-propagated against `-1.207107`
+ED), so `F3-W3` stays `partial`: the two-body measurement is fixed, the energy
+offset is not.
+
+That offset is now attributed rather than assumed. A 16-seed rerun of the
+original configuration gives `+0.01478 +- 0.00162` above ED (`z = 9.1`) instead
+of the previously reported `+0.020042` (`z = 41.3`), whose error bar was about
+`4.5x` too small; constrained and free-projection trajectories are bit-identical
+up to `tau = 10`. Three scans bound the mechanism: `dt = 0.05/0.025/0.0125/0.00625`
+gives `+0.0077/+0.0111/+0.0103/+0.0138` (no Trotter trend), the mixed estimator
+tracks the exact ED mixed curve to `tau ~ 2` and then plateaus about `+0.011`
+above it, and `200/800/3200` walkers give `+0.0161/+0.0140/+0.0115` with `N_eff`
+equal to the nominal population. Resampling is the remaining suspect: resampling
+every sweep with the weight reset discards the `|det(T^dag Psi)|` measure, and
+resampling only when `N_eff < N/2` cuts the offset to `+0.0053 +- 0.0018`. That
+variant is off by default because it changes the frozen `Path` bit fingerprints
+and lowers the phase-branch effective sample count below its asserted threshold,
+so it is a named follow-up instead of a silent behaviour change.
 
 ## Constrained-path AFQMC for the Hubbard model
 
@@ -3260,9 +3301,16 @@ Closes the ten `validated=partial` packages. Eight gained independent anchors; t
 - **F3-W1** — the coupled FFT sampler is still sign-limited, but the window is now stated
   as a law: `amplification ≥ 60·sqrt(β)·U²` and `N(3σ) = 9·amplification` for
   sites ∈ {4,6}, β ∈ {0.25,0.5}, U ∈ {0.5,1,2}.
-- **F3-W3** — the 4-ring `U=2` bias `+0.020042` (z = +41.26) is bit-identical with the
-  constraint switched off, so it is not constraint-induced: it lives in the mixed
-  estimator/propagator (ring6 `U=1` is unbiased, z = −0.76).
+- **F3-W3** — the 4-ring `U=2` bias is `+0.01478 ± 0.00162` (z = 9.1) on a 16-seed
+  rerun, not `+0.020042` (z = 41.26): that error bar was ~4.5× too small. It is
+  bit-identical with the constraint switched off, has no `dt` trend
+  (`+0.0077/+0.0111/+0.0103/+0.0138` at `dt = 0.05..0.00625`), and does not scale as
+  `1/N` (`200/800/3200` walkers → `+0.0161/+0.0140/+0.0115`), so resampling — which
+  discards the trial-overlap measure every sweep — is the remaining suspect
+  (`N_eff < N/2` adaptive resampling gives `+0.0053 ± 0.0018` but breaks the frozen
+  `Path` fingerprints). Back propagation is implemented and fixes the two-body
+  estimator: mixed double occupancy `0.150..0.157` → back-propagated `0.117..0.123`
+  vs ED `0.113270460`; the energy offset is unchanged, so the package stays partial.
 - **F3-W5/F3-W6** — many-electron propagator against the dense inverse and the free
   partition function; extended Hubbard (V terms) 4-ring ED and two-site analytic.
 - **F4-W5/F4-W6** — block power recovers the three lowest states of n = 4/6/8 rings with

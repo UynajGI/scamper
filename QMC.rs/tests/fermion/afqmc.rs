@@ -248,13 +248,82 @@ fn mixed_observables_match_ed() {
         "density {density} vs ED {exact_density}"
     );
     // The mixed two-body estimator inherits a large trial-state bias from
-    // the noninteracting determinant; keep it as a finite diagnostic rather
-    // than a tight ED assertion (back-propagation is future work).
+    // the noninteracting determinant, so this stays a loose diagnostic; the
+    // ED-anchored assertion lives in
+    // `back_propagation_reduces_the_two_body_trial_bias`.
     assert!(double.is_finite(), "double occupancy {double}");
     assert!(
         double > 0.5 * exact_double && double < 2.0 * exact_double,
         "double {double} vs ED {exact_double}"
     );
+}
+
+/// Back propagation removes the trial-state bias of the two-body estimator.
+///
+/// The mixed double occupancy is dominated by the noninteracting trial
+/// determinant. Back propagation replays each walker's accepted fields in
+/// reverse onto the trial bra, so the bra contracts against the block's
+/// ancestor ket instead of the trial, and the resulting pure estimator tracks
+/// the exact value. Measured over five seeds (200 walkers, `tau = 2.5..12.5`,
+/// depth 20): mixed `0.150..0.157`, back-propagated `0.117..0.123`, ED
+/// `0.113270460`. The fixed `0.02` tolerance and the threefold error-reduction
+/// requirement both fail if either estimator regresses.
+#[test]
+fn back_propagation_reduces_the_two_body_trial_bias() {
+    let model = model(4, 2.0);
+    let (exact_density, exact_double) = exact_observables(4, 2.0);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(53);
+    let mut sampler = AfqmcSampler::new(model, 200).expect("sampler");
+    for _ in 0..100 {
+        sampler.sweep(&mut rng);
+    }
+    let blocks = 20;
+    let mut mixed = 0.0;
+    let mut pure = 0.0;
+    let mut density = 0.0;
+    for _ in 0..blocks {
+        let estimate = sampler
+            .sample_back_propagated(&mut rng, 20, &[])
+            .expect("back propagation");
+        mixed += estimate.mixed.double_occupancy;
+        pure += estimate.back_propagated.double_occupancy;
+        density += estimate.back_propagated.density;
+    }
+    let mixed = mixed / blocks as f64;
+    let pure = pure / blocks as f64;
+    let density = density / blocks as f64;
+    assert!(
+        (density - exact_density).abs() < 0.01,
+        "back-propagated density {density} vs ED {exact_density}"
+    );
+    let mixed_error = (mixed - exact_double).abs();
+    let pure_error = (pure - exact_double).abs();
+    assert!(
+        pure_error < 0.02,
+        "back-propagated double occupancy {pure} vs ED {exact_double}"
+    );
+    assert!(
+        mixed_error > 3.0 * pure_error,
+        "mixed double occupancy {mixed} (error {mixed_error}) is not three times \
+         worse than the back-propagated {pure} (error {pure_error})"
+    );
+}
+
+/// Requests the estimator cannot honour are refused instead of silently
+/// returning an empty average.
+#[test]
+fn back_propagation_rejects_invalid_requests() {
+    let model = model(4, 2.0);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(53);
+    let mut sampler = AfqmcSampler::new(model, 200).expect("sampler");
+    assert!(sampler.sample_back_propagated(&mut rng, 0, &[]).is_err());
+    assert!(sampler
+        .sample_back_propagated(&mut rng, 2, &[(1, 1)])
+        .is_err());
+    assert!(sampler
+        .sample_back_propagated(&mut rng, 2, &[(0, 4)])
+        .is_err());
+    assert!(sampler.sample_back_propagated(&mut rng, 2, &[]).is_ok());
 }
 
 /// Periodic `sites`-site ring, `t = 1`, `delta_tau = 0.05`.

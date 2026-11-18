@@ -235,7 +235,7 @@ Closes the ten `validated=partial` packages: eight now carry independent anchors
 |---|---|---|
 | F2-W6 sign/determinant | validated | Shared `sign_stabilization` for CT-INT/CT-AUX/CT-HYB/multiorbital; schedule on/off bit-identical trajectories; atomic limit `⟨sgn⟩(βU=8)=1.2513e-5`, amplification `7.9917e4`, 1% cost `6.3867e13` samples, growth `e^{3βU}` (×1.5→`1.6792e5`, ×2→`2.7444e10`, 5%); finite-bath ED sign; 6 replicas scatter 0.4-2.0× the reported error |
 | F3-W1 coupled FFT | partial (bounded) | `amplification ≥ 60√β·U²` over sites∈{4,6}, β∈{0.25,0.5}, U∈{0.5,1,2}; `N_3σ = 9·amplification`. Outside the window the sign still dominates — the bound, not a tolerance, is the deliverable |
-| F3-W3 constrained-phase AFQMC | partial (diagnosed) | 4-ring U=2 bias `+0.020042` (z=+41.26) is bit-identical with the constraint switched off ⇒ not constraint-induced; ring6 U=1 unbiased (z=−0.76); Phase variant `+0.115344` (z=+200) |
+| F3-W3 constrained-phase AFQMC | partial (diagnosed) | 4-ring U=2 bias `+0.01478±0.00162` (z=9.1, 16 seeds; the earlier `+0.020042`/z=41.26 had an error bar ~4.5× too small) is bit-identical with the constraint switched off ⇒ not constraint-induced; ring6 U=1 unbiased (z=−0.76); Phase variant `+0.115344` (z=+200) |
 | F3-W5 many-electron propagator | validated | Dense-inverse agreement, free partition function, long-projection survival (3 anchors) |
 | F3-W6 extended Hubbard | validated | 4-ring ED and two-site analytic (V terms) |
 | F4-W5 excited states | validated | Block power on n=4/6/8 rings: lowest three states, orthogonality `2.7e-17/1.4e-16/1.1e-16`, energies to ED |
@@ -259,3 +259,21 @@ scale anchor, a physical check against the validated reference, and a cost curve
 | F4-W7 reptation | 1e5 decorrelated samples (stride 32, 3.2e6 proposals) against exact `|ψ|²`: six rows, χ² z∈[−0.95,1.09], max|p̂−p| ≤6σ; the local-move control is `9167.7×/94.8×/52.7×` worse; `94.8/209.8/935.1 ns` per proposal |
 | F4-W8 NQS gradients | Analytic vs central differences: rel `1.69e-8/3.62e-8/6.87e-8/1.44e-7` for n=8/10/12/14; autodiff speedup 192× (`5.21e-3` vs `1/(2p)=5.10e-3`); SR 300 steps gives gap `2.1e-5` at n=8 (asserted), `3.2e-4`/`2.3e-2` at n=10/12 printed |
 | F5-W1 DiagMC | Order distribution cold/hot `1.576` vs `0.91285` (cold overshoot, direction and magnitude asserted); exact configuration-space comparison `|Δ|<1.01e-3`; tadpole residual grows monotonically with g while `residual/g²` falls `0.50→0.40`; `0.5/0.8/1.3/1.8 ms` per sweep for max_order 2/4/6/8 |
+
+## Phase G anchors (2026-11-18)
+
+F3-W3 was attacked as a mixed-estimator/back-propagation work package. The propagator,
+the discrete-Hirsch coupling and the local energy are exonerated; the two-body
+measurement is fixed; the energy offset is bounded and attributed. The package stays
+`partial` because the energy does not reach `|z| < 3`.
+
+| Claim | Evidence (measured) |
+|---|---|
+| The estimator is exact at zero projection | Fresh population, `tau = 0`: `E/site = -1.0` (trial kinetic `2(-2) + 2(0)` per four sites) and double occupancy `0.25/site` (`G_ii = 1/2` per spin), both matching hand computation; the same per-walker formula then reproduces ED double occupancy through back propagation |
+| The propagator is not the source | `slice_matrix = H D H` with `cosh(lambda) = exp(dt U / 2)` (`hubbard.rs:67-69`), i.e. the exact discrete Hirsch transform; fixed-window `dt` scan `0.05/0.025/0.0125/0.00625` → `+0.0077/+0.0111/+0.0103/+0.0138` above the exact ED mixed value `-1.204372751`, no trend |
+| The constraint is not the source | Constrained and free-projection trajectories are bit-identical to `tau = 10`; they differ only once free-projection sign noise appears (`sign -0.15` at `tau = 20`) |
+| The estimator window is not the source | Mixed estimator tracks the exact ED mixed curve (`-1.0228/-1.0835/-1.1148/-1.1469/-1.1759/-1.1943/-1.1951/-1.1961` at `tau = 0.05..12.5`) to `tau ~ 2`, then plateaus `+0.011` above it |
+| Population collapse is not the source | `N_eff = 186.31/744.45/2975.23` for 200/800/3200 walkers, i.e. equal to the nominal population; bias `+0.01605±0.00257/+0.01403±0.00120/+0.01150±0.00153` |
+| Resampling is the remaining suspect | Per-sweep resampling with weight reset discards the `|det(T^dag Psi)|` measure: resample every 1/50 sweeps → `+0.0111/+0.0077`; never → `-0.0221±0.0272`, consistent with the exact mixed value within `0.8 sigma`; adaptive (`N_eff < N/2`) → `+0.0053±0.0018`. Adaptive is **not** enabled: it changes the frozen `Path` bit fingerprints and drops the phase-branch effective sample count below its asserted threshold |
+| Back propagation fixes the two-body estimator | `AfqmcBackPropagated`/`sample_back_propagated`/`back_propagated_observables`; bra `T_bp = B_1^T...B_n^T T` replayed in reverse onto the ancestor. Four-site `U=2`, `dt = 0.025`, `tau = 2.5..12.5`, depth 20, five seeds: mixed double occupancy `0.150..0.157`, back-propagated `0.117..0.123`, ED `0.113270460` (4-5× error reduction); gated by `back_propagation_reduces_the_two_body_trial_bias` with a fixed `0.02` tolerance and a threefold error-reduction requirement |
+| The energy offset survives back propagation | Back-propagated `E/site = -1.193 +- 0.006` vs ED `-1.207107` — no improvement over the mixed estimator, so the energy boundary is honest and `F3-W3` stays `partial` |
