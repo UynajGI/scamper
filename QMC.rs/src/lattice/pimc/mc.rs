@@ -73,6 +73,7 @@ impl MonteCarlo for PimcTfim {
         ctx.measure("PimcAbsMagnetizationZ", observables.abs_magnetization_z);
         ctx.measure("PimcM2Z", observables.magnetization_z_squared);
         ctx.measure("PimcNearestNeighborZ", observables.nearest_neighbor_z);
+        ctx.measure("PimcExchangeEnergy", observables.exchange_energy);
         ctx.measure("PimcClusterFraction", observables.cluster_fraction);
         ctx.measure("PimcSlices", self.model.slices() as f64);
         ctx.measure("PimcDeltaTau", self.model.delta_tau());

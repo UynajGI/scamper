@@ -77,22 +77,27 @@ impl WormTfimSampler {
             }
         }
         let temporal_bonds = vertices;
-        let spatial_activation = model.space_coupling().tanh();
+        let spatial_activations: Vec<f64> = model
+            .space_couplings()
+            .iter()
+            .map(|coupling| coupling.tanh())
+            .collect();
         let edges = model.graph().edge_count();
         for slice in 0..slices {
             for (edge_index, edge) in model.graph().edges().iter().enumerate() {
                 let id = temporal_bonds + slice * edges + edge_index;
+                let activation = spatial_activations[edge_index];
                 let source = slice * sites + edge.source;
                 let target = slice * sites + edge.target;
                 incidence[source].push(Bond {
                     neighbor: target,
                     id,
-                    activation: spatial_activation,
+                    activation,
                 });
                 incidence[target].push(Bond {
                     neighbor: source,
                     id,
-                    activation: spatial_activation,
+                    activation,
                 });
             }
         }

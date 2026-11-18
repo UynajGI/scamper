@@ -22,7 +22,9 @@ pub struct WolffUpdater {
     cluster: Vec<usize>,
     site_count: usize,
     slices: usize,
-    space_probability: f64,
+    /// Wolff activation probability of every spatial bond, indexed by graph
+    /// edge (`p_b = 1 - exp(-2 K_s,b)`).
+    space_probabilities: Vec<f64>,
     time_probability: f64,
 }
 
@@ -36,7 +38,9 @@ impl WolffUpdater {
             cluster: Vec::new(),
             site_count: model.site_count(),
             slices: model.slices(),
-            space_probability: model.space_probability(),
+            space_probabilities: (0..model.graph().edge_count())
+                .map(|bond| model.space_probability_for(bond))
+                .collect(),
             time_probability: model.time_probability(),
         }
     }
@@ -66,7 +70,7 @@ impl WolffUpdater {
                 let neighbor_index = slice * self.site_count + neighbor.site;
                 if !self.visited[neighbor_index]
                     && state.spins()[neighbor_index] == seed_spin
-                    && rng.random::<f64>() < self.space_probability
+                    && rng.random::<f64>() < self.space_probabilities[neighbor.edge]
                 {
                     self.visited[neighbor_index] = true;
                     self.stack.push(neighbor_index);

@@ -3,8 +3,8 @@
 //! Three independent references are used:
 //!
 //! 1. brute-force enumeration of the `slices x sites` Ising model built from
-//!    [`PimcTfimModel::space_coupling`] / [`PimcTfimModel::time_coupling`]
-//!    (small `4^slices`);
+//!    the per-bond [`PimcTfimModel::space_couplings`] and
+//!    [`PimcTfimModel::time_coupling`] (small `4^slices`);
 //! 2. the row transfer matrix `T = W B` of that same model, which evaluates the
 //!    same correlations exactly for any slice count;
 //! 3. dense diagonalisation of the quantum Hamiltonian
@@ -38,7 +38,7 @@ fn exact_classical_correlation(
         "exhaustive enumeration needs a small lattice"
     );
     let tail = tail_slice * sites + tail_site;
-    let space = model.space_coupling();
+    let space = model.space_couplings();
     let time = model.time_coupling();
     let mut partition = 0.0;
     let mut correlations = vec![0.0; vertices];
@@ -52,8 +52,10 @@ fn exact_classical_correlation(
         };
         let mut spatial = 0.0;
         for slice in 0..slices {
-            for edge in model.graph().edges() {
-                spatial += spin(slice * sites + edge.source) * spin(slice * sites + edge.target);
+            for (bond, edge) in model.graph().edges().iter().enumerate() {
+                spatial += space[bond]
+                    * spin(slice * sites + edge.source)
+                    * spin(slice * sites + edge.target);
             }
         }
         let mut temporal = 0.0;
@@ -63,7 +65,7 @@ fn exact_classical_correlation(
                     spin(slice * sites + site) * spin(((slice + 1) % slices) * sites + site);
             }
         }
-        let weight = (space * spatial + time * temporal).exp();
+        let weight = (spatial + time * temporal).exp();
         partition += weight;
         let tail_spin = spin(tail);
         for (vertex, correlation) in correlations.iter_mut().enumerate() {
@@ -99,17 +101,17 @@ impl TransferMatrix {
         let sites = model.site_count();
         let dim = 1usize << sites;
         assert!(dim <= 256, "transfer matrix keeps 2^N <= 256");
-        let space = model.space_coupling();
+        let space = model.space_couplings();
         let time = model.time_coupling();
         assert!(time.is_finite(), "h = 0 has no finite transfer matrix");
         let diagonal: Vec<f64> = (0..dim)
             .map(|state| {
                 let spin = |site: usize| if (state >> site) & 1 == 1 { 1.0 } else { -1.0 };
                 let mut energy = 0.0;
-                for edge in model.graph().edges() {
-                    energy += spin(edge.source) * spin(edge.target);
+                for (bond, edge) in model.graph().edges().iter().enumerate() {
+                    energy += space[bond] * spin(edge.source) * spin(edge.target);
                 }
-                (space * energy).exp()
+                energy.exp()
             })
             .collect();
         let root: Vec<f64> = diagonal.iter().map(|value| value.sqrt()).collect();
@@ -652,15 +654,21 @@ fn tfim_ring_energy_matches_the_free_fermion_solution() {
     );
 }
 
-/// Koziol et al. Eq. (1) couple every distance with `J / |i - j|^(d + sigma)`,
-/// and their whole programme is the sigma dependence of `h_c`. The
-/// Trotterized model here carries a single scalar `J`, so a graph built with
-/// per-edge `weight`s is sampled as if every bond had unit weight.
+/// Long-range TFIM anchor (Koziol et al. 2021, Eq. (1) with Eq. (18)): the
+/// three-site chain of the `sigma = 2.5` geometry carries the bond table
+/// `J_ij = J / |i - j|^(1 + sigma)`, so the `|0 - 2|` bond is
+/// `2^-3.5 = 0.088388` instead of one.
 ///
-/// Reproducer: it asserts the physically required behaviour (a weighted graph
-/// is reproduced), so it fails until per-bond couplings reach the sampler.
+/// This is the regression anchor for the silent per-bond drop this module used
+/// to have: the graph `weight` field never reached the sampler, the weighted
+/// graph was sampled as if every bond had unit weight, and its measured row
+/// was bit-identical to the unit-weight row `[1.0, 0.7001, 0.7014]` while
+/// dense diagonalisation of the same bond table gives `G(0, 1) = 0.5160`.
+/// The test was an `#[ignore]`d failing reproducer until `PimcTfimModel` grew
+/// its per-bond table; it now asserts the weighted values, so the drop cannot
+/// come back silently. Measured after the fix: `G(0, 1) = 0.5196` against the
+/// weighted `0.5160` (the unit-weight row stays at `1.0, 0.7001, 0.7014`).
 #[test]
-#[ignore = "Koziol 2021 Eq. (1)/(18): PimcTfimModel 只有标量 J。sigma=2.5 时远键 |i-j|^-3.5=0.0884 被忽略：实测 worm G(0,1)=0.7001，按权重精确对角化为 0.5160，且 worm 结果与全单位权重图逐位相同 [1.0, 0.7001, 0.7014]"]
 fn long_range_edge_weights_reach_the_worm() {
     let sigma = 2.5;
     let far = 1.0 / 2.0_f64.powf(1.0 + sigma);
@@ -692,6 +700,14 @@ fn long_range_edge_weights_reach_the_worm() {
     println!("weighted graph, worm  : {measured:?}");
     println!("weighted graph, exact : {:?}", exact.sz0_sz);
     println!("unit-weight graph, worm: {flat:?}");
+    assert_eq!(model.couplings(), &[1.0, far, 1.0][..]);
+    assert!(
+        (measured[1] - flat[1]).abs() > 0.05,
+        "the weak bond must move G(0, 1) off the unit-weight value: weighted \
+         {:.4} vs unit {:.4}",
+        measured[1],
+        flat[1]
+    );
     for site in 1..3 {
         assert!(
             (measured[site] - exact.sz0_sz[site]).abs() < 0.02,
@@ -701,6 +717,116 @@ fn long_range_edge_weights_reach_the_worm() {
             flat[site]
         );
     }
+}
+
+/// Long-range TFIM on a K_{3,3} bond table: six sites in a chain, bipartition
+/// `{0, 2, 4} / {1, 3, 5}`, every cross pair coupled with
+/// `J_ij = |i - j|^-alpha` (Koziol et al. Eq. (1); no periodic folding, so the
+/// distances are 1, 3 and 5). The table is handed over through the graph
+/// weights (`PimcTfimModel::new`) and the worm row is compared with dense
+/// diagonalisation of exactly that table.
+///
+/// `alpha = 1` and `alpha = 2` differ only in the bond table, so a sampler that
+/// collapsed the weights onto one scalar would match neither row: before the
+/// per-bond fix both cases were sampled as the unit-weight K_{3,3}. Measured
+/// worst `|dG|` after the fix: `0.0107` (`alpha = 1`) and `0.0063`
+/// (`alpha = 2`), against a `0.02` tolerance.
+#[test]
+fn long_range_k33_bond_table_matches_weighted_ed() {
+    for alpha in [1.0_f64, 2.0] {
+        let sites = 6;
+        let mut edges = Vec::new();
+        for left in [0usize, 2, 4] {
+            for right in [1usize, 3, 5] {
+                let (source, target) = if left < right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let distance = left.abs_diff(right) as f64;
+                edges.push(EdgeSpec::typed(source, target, 0, distance.powf(-alpha)));
+            }
+        }
+        let graph = CsrGraph::from_edges(sites, edges).expect("graph");
+        let model = PimcTfimModel::new(graph.clone(), 1.0, 1.0, 4.0, 32).expect("model");
+        assert_eq!(model.couplings().len(), 9);
+        let measured = worm_row(&model, 200, 8_000, &[11, 13, 17]);
+        let exact = QuantumEd::with_couplings(&graph, model.couplings(), 1.0, 4.0);
+        let worst = measured
+            .iter()
+            .zip(&exact.sz0_sz)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0_f64, f64::max);
+        println!(
+            "K33 alpha = {alpha}: worm {measured:?}, weighted ED {:?}, worst |dG| = {worst:.4}",
+            exact.sz0_sz
+        );
+        for (site, (measured, exact)) in measured.iter().zip(&exact.sz0_sz).enumerate() {
+            assert!(
+                (measured - exact).abs() < 0.02,
+                "alpha = {alpha}: G(0, {site}) = {measured} vs weighted ED {exact}"
+            );
+        }
+    }
+}
+
+/// A unit weight is the identity of the coupling scale, so the scalar
+/// constructor must not move by a single bit: `J_b = J * 1` is the same float,
+/// the per-bond arrays must reproduce the legacy scalars exactly, and with the
+/// same seed the worm must consume the random number stream identically (the
+/// same trajectory, not merely the same distribution).
+#[test]
+fn unit_weights_reproduce_the_scalar_constructor_bitwise() {
+    let graph = CsrGraph::chain(4, true).expect("graph");
+    let scalar = PimcTfimModel::new(graph.clone(), 0.7, 0.9, 2.0, 8).expect("model");
+    let explicit = PimcTfimModel::with_couplings(graph, vec![0.7; 4], 0.9, 2.0, 8).expect("model");
+    assert_eq!(scalar.coupling().to_bits(), 0.7_f64.to_bits());
+    assert_eq!(
+        scalar.space_coupling().to_bits(),
+        explicit.space_coupling().to_bits()
+    );
+    assert_eq!(
+        scalar.time_coupling().to_bits(),
+        explicit.time_coupling().to_bits()
+    );
+    for (left, right) in scalar.couplings().iter().zip(explicit.couplings()) {
+        assert_eq!(left.to_bits(), right.to_bits());
+    }
+    for (left, right) in scalar
+        .space_couplings()
+        .iter()
+        .zip(explicit.space_couplings())
+    {
+        assert_eq!(left.to_bits(), right.to_bits());
+    }
+    for bond in 0..scalar.graph().edge_count() {
+        let probability = scalar.space_probability_for(bond);
+        assert_eq!(
+            probability.to_bits(),
+            explicit.space_probability_for(bond).to_bits()
+        );
+        assert_eq!(probability.to_bits(), scalar.space_probability().to_bits());
+    }
+    let mut left_rng = Xoshiro256PlusPlus::seed_from_u64(31);
+    let mut right_rng = Xoshiro256PlusPlus::seed_from_u64(31);
+    let mut left = WormTfimSampler::new(scalar, 0, 0).expect("sampler");
+    let mut right = WormTfimSampler::new(explicit, 0, 0).expect("sampler");
+    for _ in 0..2_000 {
+        left.sweep(&mut left_rng);
+        right.sweep(&mut right_rng);
+    }
+    for site in 0..4 {
+        assert_eq!(
+            left.green(0, site).to_bits(),
+            right.green(0, site).to_bits(),
+            "G(0, {site}) moved for a unit weight"
+        );
+    }
+    assert_eq!(
+        left.closed_fraction().to_bits(),
+        right.closed_fraction().to_bits()
+    );
+    assert_eq!(left.acceptance().to_bits(), right.acceptance().to_bits());
 }
 
 /// Koziol et al. keep the sign of the exchange in Eq. (1); on a bipartite

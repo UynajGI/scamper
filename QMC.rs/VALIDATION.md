@@ -600,3 +600,40 @@ Anchors: `g = 0.5, beta = 2` gives `n = 1.552743 +- 0.005367` vs Fock ED
 in the fast set and `2.36` in the release-only strong-coupling grid. The Fock
 cutoff must resolve `langle N rangle = n_B + (g n/w0)^2`, otherwise the ED
 reference itself is wrong (cutoff 24 gives `14.42` against the true `16.15`).
+
+### F1-W8 per-bond TFIM couplings (2026-11-19)
+
+Blöte–Deng (2002) writes the spatial Boltzmann weight bond by bond,
+`K_s,b = Delta_tau J_b`, and Koziol et al. (2021) put a bond-dependent
+`J_ij = J |i-j|^-(d+sigma)` into exactly that slot. The crate instead took one
+scalar `J` and never read `CsrGraph`'s `weight`, so a weighted graph was sampled
+as a uniform one. The geometry that exposed it (three-site chain, weights
+`1, 1, 2^-3.5`, `beta = 4`, `h = 1`, `M = 32`) gave `G(0,1) = 0.700062`,
+bit-identical to the unit-weight graph, against the weighted ED `0.516036`.
+
+| Check | Before | After | Reference |
+| --- | --- | --- | --- |
+| `G(0,1)`, weight `0.0884` edge | `0.700062` | `0.519553` | `0.516036` (weighted ED) |
+| `G(0,2)`, same graph | `0.701450` | `0.360281` | `0.359329` |
+| `m^2`, single bond `J_b = 0.3` | `0.6439` | `0.4404` | `0.4377` |
+| nearest-neighbour `sz sz`, same | `0.7833` | `0.3132` | `0.3100` |
+| exchange energy, same | `-0.3917` | `-0.0470` | `-0.0465` |
+| `K_{3,3}`, `alpha = 1`, worst `|dG|` | identical to `alpha = 2` | `0.0107` | ED |
+| `K_{3,3}`, `alpha = 2`, worst `|dG|` | identical to `alpha = 1` | `0.0063` | ED |
+
+`PimcTfimModel::new` keeps `J_b = J * w_b` and stays bit-identical on unit-weight
+graphs; `with_couplings` accepts an explicit table; a negative or non-finite
+`J_b` is rejected with the bond index; `coupling()` and `space_coupling()`
+return `NaN` on a non-uniform table so the bonds cannot be averaged away. The
+Wolff probability is `1 - exp(-2 K_s,b)` per bond, the worm activation is
+`tanh(K_s,b)`, and `PimcExchangeEnergy` publishes
+`-(1/(M N)) sum_s sum_b J_b sigma sigma`. No pre-existing test could see the
+defect: every physics test used a unit-weight topology, and the in-repo
+"exact" references called the same scalar accessor, so reference and sampler
+shared the same wrong Hamiltonian.
+
+Gates: `cargo test -p qmc-rs --lib lattice -j 8` 27 passed; `--test suite
+lattice` 186 passed / 1 ignored; `--test suite pimc` 25 passed. The single
+`#[ignore]` is the antiferromagnetic reproducer, which records the ferromagnetic
+reference values (`E0 = -4.758770483`, `<sz0 sz1> = 0.494818`,
+`<sx> = 0.810095`) next to the rejection message.

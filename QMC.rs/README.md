@@ -205,12 +205,44 @@ Parameters: `beta` (required), `J`, `h`, `slices` (at least 2),
 `L`/`Lx`/`Ly`, `pbc`, `edges`, `adjacency`).
 
 Observables: `PimcMagnetizationZ`, `PimcAbsMagnetizationZ`, `PimcM2Z`,
-`PimcNearestNeighborZ`, `PimcClusterFraction`, `PimcSlices`, `PimcDeltaTau`.
+`PimcNearestNeighborZ`, `PimcExchangeEnergy`, `PimcClusterFraction`,
+`PimcSlices`, `PimcDeltaTau`.
+
+### Per-bond couplings (Phase H)
+
+The model is `H = -sum_b J_b sz_i sz_j - h sum_i sx_i` with one `J_b` per bond.
+`CsrGraph`'s `weight` is the multiplicative coupling scale used everywhere else
+in the crate, so `PimcTfimModel::new(graph, J, h, beta, slices)` now takes
+`J_b = J * w_b`, which is bit-identical on unit-weight graphs, and
+`PimcTfimModel::with_couplings(graph, couplings, h, beta, slices)` accepts an
+explicit table the way `WormHeisenberg::with_couplings` already did. The Wolff
+probability is per bond, `p_b = 1 - exp(-2 K_s,b)` with `K_s,b = Delta_tau J_b`;
+the worm's spatial-bond activation is `tanh(K_s,b)`; and the energy estimator is
+`-(1/(M N)) sum_s sum_b J_b sigma sigma`. A non-finite or negative `J_b` is
+rejected with the bond index in the message rather than taken in absolute
+value, and `coupling()` / `space_coupling()` return `NaN` on a non-uniform table
+so a caller cannot silently average the bonds away.
+
+Measured on the geometry that exposed the old behaviour (three-site chain,
+weights `1, 1, 2^-3.5`, `beta = 4`, `h = 1`, `M = 32`): the worm returned
+`G(0,1) = 0.700062`, bit-identical to the unit-weight graph, against the
+weighted ED value `0.516036`; it now returns `0.519553`, and `G(0,2)` moves from
+`0.701450` to `0.360281` against ED `0.359329`. A two-site bond of weight `0.3`
+(`J_b = 0.3`, `beta = 2`, `M = 2`) gives `m^2 0.4404`, `nn 0.3132` and exchange
+energy `-0.0470` against ED `0.4377 / 0.3100 / -0.0465`, where the old code
+produced `0.6439 / 0.7833 / -0.3917` by sampling `J_b = 1`. On `K_{3,3}` with
+`J_ij = |i-j|^-alpha` the worst correlation deviation is `0.0107` (`alpha = 1`)
+and `0.0063` (`alpha = 2`); before the fix `alpha = 1` and `alpha = 2` gave the
+same result because both were sampled at unit weight.
 
 Validated against exact Boltzmann enumeration of the `2 x 2` space-time model
-and exact diagonalization of the two-site TFIM at fine Trotter step.
-Limitations: ferromagnetic `J >= 0`, `h >= 0`; Trotter error is controlled by
-`slices`; there is no transverse-energy estimator yet.
+and exact diagonalization of the two-site TFIM at fine Trotter step, plus the
+weighted-ED anchors above.
+Limitations: ferromagnetic `J_b >= 0`, `h >= 0` (an antiferromagnetic bond
+changes the sign of the bond-expansion weight and is rejected with an
+`#[ignore]` reproducer recording the ferromagnetic reference values);
+Trotter error is controlled by `slices`; there is no transverse-energy estimator
+yet.
 
 ## TFIM worm (bond-expansion worldline)
 

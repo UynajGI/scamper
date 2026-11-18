@@ -1,14 +1,19 @@
 //! Validation for the Trotterized TFIM path-integral solver.
 //!
-//! Two independent references:
+//! Three independent references:
 //! - exact enumeration of the `2 x 2` space-time Ising model (validates the
 //!   Wolff sampler against its own Boltzmann distribution);
 //! - exact diagonalization of the two-site TFIM (validates the Trotter
-//!   mapping and the `M -> infinity` limit).
+//!   mapping and the `M -> infinity` limit);
+//! - exact enumeration over a *non-uniform* bond table (validates that the
+//!   per-bond couplings, not a single scalar, reach the Wolff measure and the
+//!   energy estimator).
 
 use carlo_rs::{FromParams, Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
-use qmc_rs::graph::CsrGraph;
+use qmc_rs::graph::{CsrGraph, EdgeSpec};
+use qmc_rs::lattice::pimc::observables::measure_observables;
+use qmc_rs::lattice::pimc::{PimcState, WolffUpdater};
 use qmc_rs::lattice::{PimcTfim, PimcTfimModel};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -37,16 +42,22 @@ fn run(params: &Params, seed: u64) -> Results {
     Scheduler::new(RayonBackend::new(1), config).run_one::<PimcTfim>(params)
 }
 
-/// Exact expectation values of the `2 x 2` space-time Ising model.
-fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64) {
+/// Exact expectation values of a small `slices x sites` space-time Ising model.
+///
+/// Returns the squared magnetization, the unweighted nearest-neighbour
+/// correlation and the exchange energy `-(1 / (M N)) sum_s sum_b J_b sz sz`.
+/// The last one carries the bond table `J_b` explicitly, so it is the quantity
+/// that a scalar-only model cannot get right once the bonds differ.
+fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64, f64) {
     let slices = model.slices();
     let sites = model.site_count();
-    let space = model.space_coupling();
+    let space = model.space_couplings();
     let time = model.time_coupling();
     let total = (slices * sites) as f64;
     let mut partition = 0.0;
     let mut m2 = 0.0;
     let mut nn = 0.0;
+    let mut exchange = 0.0;
     for bits in 0..(1_u32 << (slices * sites)) {
         let spin = |slice: usize, site: usize| -> f64 {
             if (bits >> (slice * sites + site)) & 1 == 0 {
@@ -57,8 +68,8 @@ fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64) {
         };
         let mut spatial = 0.0;
         for slice in 0..slices {
-            for edge in model.graph().edges() {
-                spatial += spin(slice, edge.source) * spin(slice, edge.target);
+            for (bond, edge) in model.graph().edges().iter().enumerate() {
+                spatial += space[bond] * spin(slice, edge.source) * spin(slice, edge.target);
             }
         }
         let mut temporal = 0.0;
@@ -67,7 +78,7 @@ fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64) {
                 temporal += spin(slice, site) * spin((slice + 1) % slices, site);
             }
         }
-        let weight = (space * spatial + time * temporal).exp();
+        let weight = (spatial + time * temporal).exp();
         let mut magnetization = 0.0;
         for slice in 0..slices {
             for site in 0..sites {
@@ -77,9 +88,12 @@ fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64) {
         magnetization /= total;
         let mut correlation = 0.0;
         let mut bonds = 0;
+        let mut bond_energy = 0.0;
         for slice in 0..slices {
-            for edge in model.graph().edges() {
-                correlation += spin(slice, edge.source) * spin(slice, edge.target);
+            for (bond, edge) in model.graph().edges().iter().enumerate() {
+                let product = spin(slice, edge.source) * spin(slice, edge.target);
+                correlation += product;
+                bond_energy += model.coupling_for(bond) * product;
                 bonds += 1;
             }
         }
@@ -91,8 +105,13 @@ fn exact_two_by_two(model: &PimcTfimModel) -> (f64, f64) {
         partition += weight;
         m2 += weight * magnetization * magnetization;
         nn += weight * correlation;
+        exchange += weight * bond_energy;
     }
-    (m2 / partition, nn / partition)
+    (
+        m2 / partition,
+        nn / partition,
+        -exchange / (partition * total),
+    )
 }
 
 /// Exact equal-time `<sz_1 sz_2>` of `H = -J sz sz - h(sx + sx)`.
@@ -133,20 +152,80 @@ fn exact_two_site_correlation(beta: f64, coupling: f64, field: f64) -> f64 {
 fn wolff_matches_exact_two_by_two_boltzmann_weights() {
     let model = PimcTfimModel::new(CsrGraph::chain(2, false).expect("graph"), 1.0, 1.0, 2.0, 2)
         .expect("model");
-    let (exact_m2, exact_nn) = exact_two_by_two(&model);
+    let (exact_m2, exact_nn, exact_exchange) = exact_two_by_two(&model);
     let results = run(&params(2), 2026);
     let m2 = results.get("PimcM2Z").expect("PimcM2Z").mean;
     let nn = results
         .get("PimcNearestNeighborZ")
         .expect("PimcNearestNeighborZ")
         .mean;
+    let exchange = results
+        .get("PimcExchangeEnergy")
+        .expect("PimcExchangeEnergy")
+        .mean;
     assert!((m2 - exact_m2).abs() < 0.02, "m2 {m2} vs exact {exact_m2}");
     assert!((nn - exact_nn).abs() < 0.02, "nn {nn} vs exact {exact_nn}");
+    assert!(
+        (exchange - exact_exchange).abs() < 0.02,
+        "exchange energy {exchange} vs exact {exact_exchange}"
+    );
     let magnetization = results
         .get("PimcMagnetizationZ")
         .expect("PimcMagnetizationZ")
         .mean;
     assert!(magnetization.abs() < 0.05, "magnetization {magnetization}");
+}
+
+/// One bond of weight `0.3`, i.e. `J_b = 0.3`, sampled by the Wolff cluster
+/// update directly and compared with the enumeration of the weighted
+/// space-time model.
+///
+/// This is the regression anchor for the silent drop: the graph weight used to
+/// be ignored, `K_s = Delta_tau * J` sampled the graph as if `J_b = 1`, and the
+/// nearest-neighbour correlation and the exchange energy came out as the
+/// unit-weight values (`nn` moves by about 0.4 between the two bond tables).
+#[test]
+fn wolff_matches_exact_weighted_boltzmann_weights() {
+    let graph = CsrGraph::from_edges(2, [EdgeSpec::typed(0, 1, 0, 0.3)]).expect("graph");
+    let model = PimcTfimModel::new(graph, 1.0, 1.0, 2.0, 2).expect("model");
+    assert_eq!(model.couplings(), &[0.3][..]);
+    let (exact_m2, exact_nn, exact_exchange) = exact_two_by_two(&model);
+    let unit = PimcTfimModel::new(CsrGraph::chain(2, false).expect("graph"), 1.0, 1.0, 2.0, 2)
+        .expect("model");
+    let (_, unit_nn, unit_exchange) = exact_two_by_two(&unit);
+    assert!(
+        (unit_nn - exact_nn).abs() > 0.05 && (unit_exchange - exact_exchange).abs() > 0.05,
+        "the bond table must move the target: weighted nn {exact_nn}, exchange {exact_exchange}; \
+         unit nn {unit_nn}, exchange {unit_exchange}"
+    );
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4_242);
+    let mut state = PimcState::random(&model, &mut rng);
+    let mut updater = WolffUpdater::new(&model);
+    for _ in 0..2_000 {
+        updater.update(&model, &mut state, &mut rng);
+    }
+    let samples = 40_000;
+    let mut m2 = 0.0;
+    let mut nn = 0.0;
+    let mut exchange = 0.0;
+    for _ in 0..samples {
+        let report = updater.update(&model, &mut state, &mut rng);
+        let measured = measure_observables(&model, &state, report.cluster_size);
+        m2 += measured.magnetization_z_squared;
+        nn += measured.nearest_neighbor_z;
+        exchange += measured.exchange_energy;
+    }
+    let count = samples as f64;
+    let (m2, nn, exchange) = (m2 / count, nn / count, exchange / count);
+    println!("weighted Wolff: m2 {m2:.4}, nn {nn:.4}, exchange {exchange:.4}");
+    println!("weighted exact: m2 {exact_m2:.4}, nn {exact_nn:.4}, exchange {exact_exchange:.4}");
+    assert!((m2 - exact_m2).abs() < 0.03, "m2 {m2} vs exact {exact_m2}");
+    assert!((nn - exact_nn).abs() < 0.03, "nn {nn} vs exact {exact_nn}");
+    assert!(
+        (exchange - exact_exchange).abs() < 0.03,
+        "exchange energy {exchange} vs exact {exact_exchange}"
+    );
 }
 
 #[test]
@@ -179,6 +258,7 @@ fn same_seed_is_bitwise_reproducible() {
         "PimcMagnetizationZ",
         "PimcM2Z",
         "PimcNearestNeighborZ",
+        "PimcExchangeEnergy",
         "PimcClusterFraction",
     ] {
         let left = first.get(name).expect("first run");
@@ -209,4 +289,43 @@ fn invalid_parameters_are_rejected() {
     params.set("slices", 1);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
     assert!(PimcTfim::from_params(&params, &mut rng).is_err());
+}
+
+/// The bond table is the only way a non-uniform graph enters the model, so it
+/// is validated where it is built: wrong length, a negative coupling (the
+/// Trotterized kernel cannot sign it away) and a negative edge weight all have
+/// to be rejected with a named parameter instead of being folded silently.
+#[test]
+fn invalid_bond_tables_are_rejected() {
+    let graph = CsrGraph::chain(3, false).expect("graph");
+    let error = PimcTfimModel::with_couplings(graph.clone(), vec![1.0], 1.0, 2.0, 8)
+        .expect_err("wrong number of bonds");
+    assert!(format!("{error}").contains("couplings"), "{error}");
+    let error = PimcTfimModel::with_couplings(graph.clone(), vec![1.0, -0.1], 1.0, 2.0, 8)
+        .expect_err("antiferromagnetic bond");
+    assert!(format!("{error}").contains("couplings"), "{error}");
+
+    let graph = CsrGraph::from_edges(
+        3,
+        [
+            EdgeSpec::typed(0, 1, 0, 1.0),
+            EdgeSpec::typed(1, 2, 0, -0.5),
+        ],
+    )
+    .expect("graph");
+    let error = PimcTfimModel::new(graph, 1.0, 1.0, 2.0, 8).expect_err("negative weight");
+    assert!(format!("{error}").contains("topology"), "{error}");
+
+    let graph = CsrGraph::from_edges(
+        3,
+        [EdgeSpec::typed(0, 1, 0, 1.0), EdgeSpec::typed(1, 2, 0, 0.5)],
+    )
+    .expect("graph");
+    let model = PimcTfimModel::new(graph, 2.0, 1.0, 2.0, 8).expect("model");
+    assert_eq!(model.couplings(), &[2.0, 1.0][..]);
+    assert_eq!(model.coupling_for(0), 2.0);
+    assert_eq!(model.coupling_for(1), 1.0);
+    assert!(model.coupling().is_nan());
+    assert!(model.space_coupling().is_nan());
+    assert!(model.space_probability_for(0) > model.space_probability_for(1));
 }
