@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::capabilities::determinant::DenseMatrix;
-use qmc_rs::fermion::afqmc::Constraint;
+use qmc_rs::fermion::afqmc::{Constraint, PopulationControl};
 use qmc_rs::fermion::{
     AfqmcHubbard, AfqmcSampler, ExtendedHubbardModel, HubbardModel, ManyElectronPropagator,
 };
@@ -43,14 +43,23 @@ fn hop_string(basis: usize, low: usize, high: usize) -> usize {
     ((low + 1)..high).map(occupied).sum()
 }
 
-/// Diagonalise the Hubbard model on `sites` sites in a fixed filling sector.
-fn exact_state(
+/// Fixed-filling Fock sector and its Hamiltonian matrix.
+///
+/// Shared by the ED observables and by the exact mixed-estimator reference, so
+/// both use literally the same basis ordering, Jordan-Wigner signs and
+/// `U (n - 1/2)^2` convention as the Monte Carlo sampler's model.
+struct Sector {
+    states: Vec<usize>,
+    hamiltonian: DMatrix<f64>,
+}
+
+fn hubbard_sector(
     sites: usize,
     graph: &CsrGraph,
     interaction: f64,
     occupied_up: usize,
     occupied_down: usize,
-) -> ExactState {
+) -> Sector {
     let orbitals = 2 * sites;
     let occupied = |basis: usize, orbital: usize| -> usize { (basis >> orbital) & 1 };
     let states: Vec<usize> = (0..(1 << orbitals))
@@ -104,7 +113,25 @@ fn exact_state(
         (&hamiltonian - hamiltonian.transpose()).amax() < 1e-12,
         "the sector Hamiltonian must be symmetric"
     );
-    let eigen = SymmetricEigen::new(hamiltonian);
+    Sector {
+        states,
+        hamiltonian,
+    }
+}
+
+/// Diagonalise the Hubbard model on `sites` sites in a fixed filling sector.
+fn exact_state(
+    sites: usize,
+    graph: &CsrGraph,
+    interaction: f64,
+    occupied_up: usize,
+    occupied_down: usize,
+) -> ExactState {
+    let sector = hubbard_sector(sites, graph, interaction, occupied_up, occupied_down);
+    let states = &sector.states;
+    let hamiltonian = &sector.hamiltonian;
+    let occupied = |basis: usize, orbital: usize| -> usize { (basis >> orbital) & 1 };
+    let eigen = SymmetricEigen::new(hamiltonian.clone());
     let ground = (0..states.len())
         .min_by(|&left, &right| eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right]))
         .expect("levels");
@@ -326,7 +353,12 @@ fn back_propagation_rejects_invalid_requests() {
     assert!(sampler.sample_back_propagated(&mut rng, 2, &[]).is_ok());
 }
 
-/// Periodic `sites`-site ring, `t = 1`, `delta_tau = 0.05`.
+/// Periodic `sites`-site ring, `t = 1`, two slices of `beta = 0.05`.
+///
+/// `HubbardModel::new(graph, t, u, v, beta, slices)` takes the *total* imaginary
+/// time, so the two slices make the real step `delta_tau = 0.025`. The argument
+/// below is the beta, not the step: a `tau` of `12.5` therefore needs `500`
+/// sweeps, not `250`.
 fn ring(sites: usize, interaction: f64) -> HubbardModel {
     ring_dt(sites, interaction, 0.05)
 }
@@ -1669,4 +1701,424 @@ fn many_electron_propagator_survives_a_long_projection() {
         .determinant()
         .expect("dense determinant");
     println!("beta={beta}: dense det(I+B) = {dense:.6e}");
+}
+
+/// The noninteracting trial determinant [`AfqmcSampler::with_filling`] builds.
+///
+/// Both spin channels use the same spatial orbitals: the lowest `occupied`
+/// eigenvectors of the kinetic matrix `K = -t A - mu I`.
+fn trial_determinant(
+    sites: usize,
+    graph: &CsrGraph,
+    occupied: usize,
+    hopping: f64,
+    chemical_potential: f64,
+) -> DMatrix<f64> {
+    let mut kinetic = DMatrix::<f64>::zeros(sites, sites);
+    for edge in graph.edges() {
+        kinetic[(edge.source, edge.target)] = -hopping;
+        kinetic[(edge.target, edge.source)] = -hopping;
+    }
+    for site in 0..sites {
+        kinetic[(site, site)] = -chemical_potential;
+    }
+    let eigen = SymmetricEigen::new(kinetic);
+    let mut order: Vec<usize> = (0..sites).collect();
+    order.sort_by(|&left, &right| eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right]));
+    DMatrix::from_fn(sites, occupied, |site, column| {
+        eigen.eigenvectors[(site, order[column])]
+    })
+}
+
+/// Amplitude of the trial determinant in every sector basis state.
+///
+/// The amplitude is the determinant of the submatrix whose rows are the
+/// occupied spin orbitals in ascending order and whose columns are the
+/// orbitals `(0,up), (1,up), (0,down), (1,down)`. Taking the rows in the
+/// ascending spin-orbital order is what reproduces the Jordan-Wigner parity of
+/// the sector basis, so the vector is the same state the sampler propagates,
+/// not a product of two spin determinants up to a configuration-dependent
+/// sign.
+fn trial_vector(sector: &Sector, sites: usize, up: &DMatrix<f64>, down: &DMatrix<f64>) -> Vec<f64> {
+    let occupied_up = up.ncols();
+    let occupied_down = down.ncols();
+    let columns = occupied_up + occupied_down;
+    let mut vector = vec![0.0; sector.states.len()];
+    for (row, &basis) in sector.states.iter().enumerate() {
+        let orbitals: Vec<usize> = (0..2 * sites)
+            .filter(|&orbital| (basis >> orbital) & 1 == 1)
+            .collect();
+        assert_eq!(orbitals.len(), columns, "basis state outside the filling");
+        let mut block = DMatrix::<f64>::zeros(columns, columns);
+        for (position, &orbital) in orbitals.iter().enumerate() {
+            let site = orbital / 2;
+            if orbital % 2 == 0 {
+                for column in 0..occupied_up {
+                    block[(position, column)] = up[(site, column)];
+                }
+            } else {
+                for column in 0..occupied_down {
+                    block[(position, occupied_up + column)] = down[(site, column)];
+                }
+            }
+        }
+        vector[row] = block.determinant();
+    }
+    vector
+}
+
+/// Exact mixed estimators of the sector Hamiltonian at projection `beta`.
+struct MixedReference {
+    energy: f64,
+    density: f64,
+    double_occupancy: f64,
+}
+
+/// `<T|A e^{-beta H}|T> / <T|e^{-beta H}|T>` for the trial determinant.
+///
+/// `beta = 0` is the trial expectation value; as `beta` grows the estimator
+/// tends to `<T|A|Psi_0> / <T|Psi_0>`, which is exactly what a converged
+/// walker population measures. The energy therefore converges to `E_0`, while
+/// a two-body observable keeps a finite, trial-dependent mixed bias -- there
+/// is no reason for it to converge to the exact ground-state value.
+fn exact_mixed_observables(
+    sector: &Sector,
+    sites: usize,
+    trial: &[f64],
+    beta: f64,
+) -> MixedReference {
+    let eigen = SymmetricEigen::new(sector.hamiltonian.clone());
+    let levels = eigen.eigenvalues.len();
+    let ground = eigen
+        .eigenvalues
+        .iter()
+        .cloned()
+        .fold(f64::INFINITY, f64::min);
+    // coefficient[k] = <k|T>; energies are measured from the ground level so
+    // that a converged beta does not overflow the exponential.
+    let mut coefficient = vec![0.0; levels];
+    for (level, coefficient) in coefficient.iter_mut().enumerate() {
+        *coefficient = (0..trial.len())
+            .map(|basis| eigen.eigenvectors[(basis, level)] * trial[basis])
+            .sum();
+    }
+    let mut propagated = vec![0.0; trial.len()];
+    let mut norm = 0.0;
+    let mut energy = 0.0;
+    for (level, &coefficient) in coefficient.iter().enumerate() {
+        let weight = (-beta * (eigen.eigenvalues[level] - ground)).exp() * coefficient;
+        norm += weight * coefficient;
+        energy += weight * coefficient * eigen.eigenvalues[level];
+        for (basis, propagated) in propagated.iter_mut().enumerate() {
+            *propagated += weight * eigen.eigenvectors[(basis, level)];
+        }
+    }
+    let mut density = 0.0;
+    let mut double_occupancy = 0.0;
+    for (basis, &state) in sector.states.iter().enumerate() {
+        let mut occupation = 0.0;
+        let mut pairs = 0.0;
+        for site in 0..sites {
+            let up = ((state >> (2 * site)) & 1) as f64;
+            let down = ((state >> (2 * site + 1)) & 1) as f64;
+            occupation += up + down;
+            pairs += up * down;
+        }
+        let weight = trial[basis] * propagated[basis];
+        density += weight * occupation;
+        double_occupancy += weight * pairs;
+    }
+    MixedReference {
+        energy: energy / norm,
+        density: density / norm / sites as f64,
+        double_occupancy: double_occupancy / norm / sites as f64,
+    }
+}
+
+/// Mixed estimator versus the exact mixed reference along the projection.
+///
+/// The mixed estimator is the walker average of QMCPACK/Kim 2018, Eq. 21,
+/// `sum_i w_i A_i / sum_i w_i`, so its target is the Boltzmann-projected trial
+/// `<T|A exp(-beta H)|T> / <T|exp(-beta H)|T>` -- the *exact mixed* value -- and
+/// not the ground-state expectation. On the half-filled four-site ring the two
+/// differ strongly for the double occupancy: `0.146446609` (mixed) versus
+/// `0.113270460` (exact) at `U = 2`, and `0.118578220` versus `0.071831343` at
+/// `U = 4`. The reference is exact diagonalisation in the fixed-filling sector
+/// with the same trial determinant the sampler builds, so this test pins the
+/// estimator definition, while the constraint bias is the separate `+0.02`
+/// energy offset documented on `ring_four_half_filled_energy`.
+#[test]
+fn mixed_estimator_tracks_the_exact_mixed_reference() {
+    let graph = ring_graph(4);
+    for (interaction, exact_mixed) in [(2.0_f64, 0.146446609_f64), (4.0, 0.118578220)] {
+        let sector = hubbard_sector(4, &graph, interaction, 2, 2);
+        let trial_up = trial_determinant(4, &graph, 2, 1.0, 0.0);
+        let trial = trial_vector(&sector, 4, &trial_up, &trial_up);
+        // Self-check of the reference: at beta = 0 it is the trial determinant,
+        // whose energy is the free-ring value and whose double occupancy is
+        // 1/4 (two occupied orbitals with a uniform projector diagonal).
+        let at_zero = exact_mixed_observables(&sector, 4, &trial, 0.0);
+        assert!((at_zero.energy / 4.0 + 1.0).abs() < 1e-9);
+        assert!((at_zero.double_occupancy - 0.25).abs() < 1e-9);
+        let converged = exact_mixed_observables(&sector, 4, &trial, 40.0);
+        assert!((converged.double_occupancy - exact_mixed).abs() < 1e-8);
+        // Half filling survives the projection: the mixed density is exactly
+        // one particle per site, so a density drift cannot be blamed on the
+        // reference values used below.
+        assert!((converged.density - 1.0).abs() < 1e-8);
+        let exact = exact_state(4, &graph, interaction, 2, 2);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+        let mut sampler =
+            AfqmcSampler::with_constraint(ring(4, interaction), 200, Constraint::Path)
+                .expect("sampler");
+        // Cumulative (time-averaged) mixed estimator from the trial state: the
+        // projection length only grows along the chain, so each row is what a
+        // production run reports after that `beta`.
+        let mut energy = Accumulator::default();
+        let mut double_occupancy = Accumulator::default();
+        let mut sweeps = 0;
+        let mut first_gap = f64::NAN;
+        let mut last_gap = f64::NAN;
+        // Real projection times: the sampler's mixed estimator degrades once
+        // `tau` runs far past `12.5` (population collapse), so the scan stops
+        // where the estimator is still defined.
+        for tau in [1.25_f64, 2.5, 3.75, 5.0, 6.25, 12.5] {
+            // `ring` uses two slices of `beta = 0.05`, so one sweep advances
+            // the projection by `0.025`, not by `0.05`.
+            let target = (tau / 0.025).round() as usize;
+            while sweeps < target {
+                sampler.sweep(&mut rng);
+                sweeps += 1;
+                let observables = sampler.current_observables(&[]);
+                energy.push(observables.energy / 4.0);
+                double_occupancy.push(observables.double_occupancy);
+            }
+            let energy = energy.estimate();
+            let double_occupancy = double_occupancy.estimate();
+            let gap = (double_occupancy.mean - exact_mixed).abs();
+            if first_gap.is_nan() {
+                first_gap = gap;
+            }
+            last_gap = gap;
+            println!(
+                "U={interaction} tau={tau:5.1} E/site={:+.6}+-{:.6} z(ED)={:+.2} D={:.6}+-{:.6} z(mixed)={:+.2} z(ED)={:+.2} ess={:.0}",
+                energy.mean,
+                energy.error,
+                energy.z(exact.energy / 4.0),
+                double_occupancy.mean,
+                double_occupancy.error,
+                double_occupancy.z(exact_mixed),
+                double_occupancy.z(exact.double_occupancy),
+                sampler.mean_effective_samples()
+            );
+        }
+        let energy = energy.estimate();
+        let double_occupancy = double_occupancy.estimate();
+        // The cumulative window still contains the start-up transient of the
+        // trial state, so this is deliberately looser than the equilibrated
+        // `+0.02` constraint bias measured on `ring_four_half_filled_energy`.
+        assert!(
+            (energy.mean - exact.energy / 4.0).abs() < 0.05,
+            "U={interaction}: mixed energy/site {} vs ED {}",
+            energy.mean,
+            exact.energy / 4.0
+        );
+        assert!(
+            (double_occupancy.mean - exact_mixed).abs() < 0.02,
+            "U={interaction}: mixed double occupancy {} vs exact mixed {exact_mixed}",
+            double_occupancy.mean
+        );
+        assert!(
+            (double_occupancy.mean - exact.double_occupancy).abs()
+                > 2.0 * (double_occupancy.mean - exact_mixed).abs(),
+            "U={interaction}: mixed double occupancy {} is not clearly closer to the \
+             mixed value {exact_mixed} than to the pure one {}",
+            double_occupancy.mean,
+            exact.double_occupancy
+        );
+        // The transient of the trial state has to die out: the first window is
+        // far from the mixed value, the last one sits at the constraint-bias
+        // plateau above it.
+        assert!(
+            first_gap > 2.0 * last_gap,
+            "U={interaction}: the mixed gap does not shrink along the projection \
+             ({first_gap} then {last_gap})"
+        );
+    }
+}
+
+/// Back propagation turns the mixed double occupancy into the pure one.
+///
+/// The trial bra is carried back to the block's ancestor, which is the
+/// back-propagation prescription of QMCPACK/Kent 2020, Sec. V: expectation
+/// values of operators that do not commute with the Hamiltonian are evaluated
+/// with the bra projected back along the walker's own auxiliary fields. On the
+/// half-filled four-site ring the mixed value sits near the exact mixed
+/// reference (`0.1565` at `U = 2`, `0.1239` at `U = 4`) while the pure value
+/// moves most of the way to the ground-state double occupancy (`0.113270460`,
+/// `0.071831343`), and the pure density stays at one particle per site.
+#[test]
+fn back_propagation_purifies_the_double_occupancy() {
+    let graph = ring_graph(4);
+    for (interaction, exact_mixed) in [(2.0_f64, 0.146446609_f64), (4.0, 0.118578220)] {
+        let exact = exact_state(4, &graph, interaction, 2, 2);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+        let mut sampler =
+            AfqmcSampler::with_constraint(ring(4, interaction), 200, Constraint::Path)
+                .expect("sampler");
+        for _ in 0..100 {
+            sampler.sweep(&mut rng);
+        }
+        let mut mixed_double = Accumulator::default();
+        let mut pure_double = Accumulator::default();
+        let mut pure_energy = Accumulator::default();
+        let mut pure_density = Accumulator::default();
+        for _ in 0..20 {
+            let estimate = sampler
+                .sample_back_propagated(&mut rng, 20, &[])
+                .expect("back propagation");
+            mixed_double.push(estimate.mixed.double_occupancy);
+            pure_double.push(estimate.back_propagated.double_occupancy);
+            pure_energy.push(estimate.back_propagated.energy / 4.0);
+            pure_density.push(estimate.back_propagated.density);
+        }
+        let mixed_double = mixed_double.estimate();
+        let pure_double = pure_double.estimate();
+        let pure_energy = pure_energy.estimate();
+        let pure_density = pure_density.estimate();
+        println!(
+            "U={interaction} BP: mixed D={:.6}+-{:.6} z(mixed)={:+.2} | pure D={:.6}+-{:.6} z(ED)={:+.2} | pure E/site={:+.6}+-{:.6} z(ED)={:+.2} | pure density={:.6}+-{:.6}",
+            mixed_double.mean,
+            mixed_double.error,
+            mixed_double.z(exact_mixed),
+            pure_double.mean,
+            pure_double.error,
+            pure_double.z(exact.double_occupancy),
+            pure_energy.mean,
+            pure_energy.error,
+            pure_energy.z(exact.energy / 4.0),
+            pure_density.mean,
+            pure_density.error
+        );
+        assert!(
+            (mixed_double.mean - exact_mixed).abs() < 0.02,
+            "U={interaction}: mixed double occupancy {} vs exact mixed {exact_mixed}",
+            mixed_double.mean
+        );
+        assert!(
+            (pure_double.mean - exact.double_occupancy).abs() < 0.02,
+            "U={interaction}: pure double occupancy {} vs ED {}",
+            pure_double.mean,
+            exact.double_occupancy
+        );
+        assert!(
+            (pure_double.mean - exact.double_occupancy).abs()
+                < (mixed_double.mean - exact.double_occupancy).abs(),
+            "U={interaction}: back propagation did not move the double occupancy \
+             toward ED (mixed {}, pure {}, ED {})",
+            mixed_double.mean,
+            pure_double.mean,
+            exact.double_occupancy
+        );
+        assert!(
+            (pure_density.mean - 1.0).abs() < 0.01,
+            "U={interaction}: pure density {} is not one particle per site",
+            pure_density.mean
+        );
+        assert!(
+            (pure_energy.mean - exact.energy / 4.0).abs() < 0.05,
+            "U={interaction}: pure energy/site {} vs ED {}",
+            pure_energy.mean,
+            exact.energy / 4.0
+        );
+    }
+}
+
+/// Population control does not change the measurement measure.
+///
+/// [`PopulationControl::Resample`] is the frozen fixed-`N` systematic scheme:
+/// its integer multiplicities already realise the importance-weighted measure,
+/// `sum_i m_i A_i / sum_i m_i` with `E[m_i] = N p_i`. The comb rule of
+/// QMCPACK/Kim 2018, Sec. 6.1 (`M_i = INT(N p_i + xi_i)`, copy weights
+/// renormalised to one) is the same measure with a fluctuating population, so
+/// the two must agree within their error bars on the same seed, and the comb
+/// population must stay in a band around its nominal size instead of drifting.
+/// Kim 2018 warns that either scheme can carry a population-control bias for
+/// small populations; this test is where that warning is checked numerically.
+/// The default stays `Resample`, which the constrained-path bit pattern pins.
+#[test]
+fn comb_population_control_agrees_with_the_frozen_scheme() {
+    let graph = ring_graph(4);
+    for (interaction, exact_mixed) in [(2.0_f64, 0.146446609_f64), (4.0, 0.118578220)] {
+        let exact = exact_state(4, &graph, interaction, 2, 2);
+        let mut measured = Vec::new();
+        for control in [PopulationControl::Resample, PopulationControl::Comb] {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+            let mut sampler =
+                AfqmcSampler::with_constraint(ring(4, interaction), 200, Constraint::Path)
+                    .expect("sampler")
+                    .with_population_control(control);
+            assert_eq!(sampler.population_control(), control);
+            for _ in 0..100 {
+                sampler.sweep(&mut rng);
+            }
+            let mut energy = Accumulator::default();
+            let mut double_occupancy = Accumulator::default();
+            let mut low = usize::MAX;
+            let mut high = 0;
+            for _ in 0..400 {
+                sampler.sweep(&mut rng);
+                low = low.min(sampler.population());
+                high = high.max(sampler.population());
+                let observables = sampler.current_observables(&[]);
+                energy.push(observables.energy / 4.0);
+                double_occupancy.push(observables.double_occupancy);
+            }
+            let energy = energy.estimate();
+            let double_occupancy = double_occupancy.estimate();
+            println!(
+                "U={interaction} {control:?}: E/site={:+.6}+-{:.6} z(ED)={:+.2} D={:.6}+-{:.6} z(mixed)={:+.2} population {low}..{high}",
+                energy.mean,
+                energy.error,
+                energy.z(exact.energy / 4.0),
+                double_occupancy.mean,
+                double_occupancy.error,
+                double_occupancy.z(exact_mixed)
+            );
+            measured.push((energy.mean, double_occupancy.mean, low, high));
+            if control == PopulationControl::Resample {
+                assert_eq!(low, 200, "the frozen scheme must keep a fixed population");
+                assert_eq!(high, 200, "the frozen scheme must keep a fixed population");
+            } else {
+                assert!(
+                    low > 100 && high < 320,
+                    "comb population drifted out of its band: {low}..{high}"
+                );
+                assert!(
+                    low < 200 && high > 200,
+                    "comb population did not fluctuate around its nominal size: {low}..{high}"
+                );
+            }
+        }
+        let (resample_energy, resample_double, _, _) = measured[0];
+        let (comb_energy, comb_double, _, _) = measured[1];
+        assert!(
+            (comb_energy - resample_energy).abs() < 0.03,
+            "U={interaction}: the two population-control schemes disagree on the energy \
+             ({resample_energy} vs {comb_energy})"
+        );
+        assert!(
+            (comb_double - resample_double).abs() < 0.008,
+            "U={interaction}: the two population-control schemes disagree on the double \
+             occupancy ({resample_double} vs {comb_double})"
+        );
+    }
+    // The default must be the frozen scheme: the constrained-path regression
+    // test pins its bit pattern.
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+    let mut sampler = AfqmcSampler::new(ring(4, 2.0), 200).expect("sampler");
+    assert_eq!(sampler.population_control(), PopulationControl::Resample);
+    sampler.sweep(&mut rng);
+    assert_eq!(sampler.population(), 200);
 }

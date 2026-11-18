@@ -2217,30 +2217,53 @@ singular. Walkers whose mixed Gram matrix is singular carry no usable pure
 estimator: they are skipped exactly like the mixed estimator skips them, and the
 call refuses the result when more than half the population dropped out.
 
-Measured on the four-site `U = 2` ring (`dt = 0.025`, 200 walkers,
-`tau = 2.5..12.5`, depth 20, five seeds): the mixed double occupancy is
-`0.150..0.157` against ED `0.113270460`, and the back-propagated one is
-`0.117..0.123`, a four- to fivefold error reduction that
+The mixed estimator's own target is the *exact mixed* value, not the ground
+state, and `exact_mixed_observables` now computes it in-repo by diagonalising the
+fixed-filling sector with the sampler's own trial determinant (self-checked at
+`beta = 0` against the trial values `E/site = -1.0`, `D = 0.25`). On the
+half-filled four-site ring that reference is `E/site = -1.207106781` (equal to
+`E0`, because `H|Psi0> = E0|Psi0>`) and `D = 0.146446609 = (2 - sqrt 2)/4` at
+`U = 2`, `0.118578220` at `U = 4`; the ground-state double occupancy is
+`0.113270460` / `0.071831343`. Measured with 200 walkers, seed 13, 100
+equilibration sweeps and 20 blocks of depth 20: the mixed double occupancy is
+`0.157427 +- 0.001105` at `U = 2` (`z = +9.9` against the mixed reference,
+`z = +45` against ED) and `0.126174 +- 0.001347` at `U = 4` (`z = +5.6`), while
+the back-propagated value is `0.122792 +- 0.001406` (`z = +6.8` against ED) and
+`0.073469 +- 0.002114` (`z = +0.8` against ED `0.071831343`). Back propagation
+therefore moves the two-body estimator most of the way to the ground-state value
+- fully so at `U = 4`, within `0.01` at `U = 2` - which
 `back_propagation_reduces_the_two_body_trial_bias` pins with a fixed `0.02`
-absolute tolerance plus a threefold error-reduction requirement. The energy does
-not improve the same way (`-1.193 +- 0.006` back-propagated against `-1.207107`
-ED), so `F3-W3` stays `partial`: the two-body measurement is fixed, the energy
-offset is not.
+absolute tolerance plus a threefold error-reduction requirement, and
+`back_propagation_purifies_the_double_occupancy` pins against the exact mixed
+reference. The energy central value stays `+0.012` above ED
+(`-1.195451 +- 0.005895`, `z = +2.0`) with a fivefold larger error bar than the
+mixed estimator, so the energy boundary is *unresolved* by back propagation
+rather than fixed: `F3-W3` stays `partial`.
 
-That offset is now attributed rather than assumed. A 16-seed rerun of the
-original configuration gives `+0.01478 +- 0.00162` above ED (`z = 9.1`) instead
-of the previously reported `+0.020042` (`z = 41.3`), whose error bar was about
-`4.5x` too small; constrained and free-projection trajectories are bit-identical
-up to `tau = 10`. Three scans bound the mechanism: `dt = 0.05/0.025/0.0125/0.00625`
-gives `+0.0077/+0.0111/+0.0103/+0.0138` (no Trotter trend), the mixed estimator
-tracks the exact ED mixed curve to `tau ~ 2` and then plateaus about `+0.011`
-above it, and `200/800/3200` walkers give `+0.0161/+0.0140/+0.0115` with `N_eff`
-equal to the nominal population. Resampling is the remaining suspect: resampling
-every sweep with the weight reset discards the `|det(T^dag Psi)|` measure, and
-resampling only when `N_eff < N/2` cuts the offset to `+0.0053 +- 0.0018`. That
-variant is off by default because it changes the frozen `Path` bit fingerprints
-and lowers the phase-branch effective sample count below its asserted threshold,
-so it is a named follow-up instead of a silent behaviour change.
+That offset is measured and bounded, and its mechanism is *not* established. A
+16-seed rerun of the original configuration gives `+0.01478 +- 0.00162` above ED
+(`z = 9.1`) instead of the previously reported `+0.020042` (`z = 41.3`), whose
+error bar was about `4.5x` too small. The scans that rule things out: `dt =
+0.05/0.025/0.0125/0.00625` gives `+0.0077/+0.0111/+0.0103/+0.0138` (no Trotter
+trend); constrained and free-projection trajectories are bit-identical to
+`tau = 10` and the path acceptance is `1.0`, so no sign-changing proposal is
+being rejected in this window and the offset is not constraint rejection;
+`200/800/3200` walkers give `+0.0161/+0.0140/+0.0115` with `N_eff` equal to the
+nominal population, so it is not population collapse, though the slow drift with
+`N` leaves finite-`N` population control as the leading candidate. Two
+population-control schemes were measured against each other at fixed seed:
+fixed-`N` systematic resampling (the default) gives `E/site = -1.187065 +- 0.000486`
+and `D = 0.156463 +- 0.000243`, the Kim 2018 integer comb gives
+`-1.194687 +- 0.000584` and `0.152656 +- 0.000292` - the comb is closer but still
+`z = +21` above ED, so the scheme is not the whole story. An earlier reading of
+this data attributed the offset to resampling destroying the trial-overlap
+measure; that argument rested on a wrong reference value for the mixed double
+occupancy (`0.5` instead of the correct `0.146446609`) and is withdrawn.
+Resampling only when `N_eff < N/2` does cut the offset to `+0.0053 +- 0.0018`,
+but that variant stays off by default because it changes the frozen `Path` bit
+fingerprints and lowers the phase-branch effective sample count below its
+asserted threshold, so it is a named follow-up instead of a silent behaviour
+change.
 
 ## Constrained-path AFQMC for the Hubbard model
 

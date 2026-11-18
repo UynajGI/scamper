@@ -7,6 +7,21 @@
 //! the mixed one-body density matrix `G = O (T^dag O)^-1 T^dag`; two-body
 //! operators are factorized with Wick's theorem on `G`.
 //!
+//! # Population control
+//!
+//! Every sweep ends with a population-control step. [`PopulationControl::Resample`],
+//! the default and the frozen one, is fixed-`N` systematic resampling: each
+//! survivor carries unit weight and the measurements are the weighted average
+//! `sum w A / sum w` of Kim 2018, Sec. 6.1 (Eq. 21), which is the mixed
+//! estimator the tests pin. [`PopulationControl::Comb`] instead draws
+//! `M_i = INT(N p_i + xi_i)` integer copies per walker with renormalised
+//! weights, so the multiplicity is the measure and the population fluctuates.
+//! Kim 2018 warns that either scheme can introduce a population-control bias
+//! for small populations, which is what the `population_control_*` tests check
+//! at fixed seed: the two schemes must agree on the mixed estimator within
+//! their statistical error, and their residual shifts are reported rather than
+//! hidden.
+//!
 //! [`Constraint`] selects the HS channel and therefore the constraint.
 //!
 //! # Constrained path ([`Constraint::Path`])
@@ -149,6 +164,26 @@ pub enum Constraint {
     Phase,
 }
 
+/// Population-control scheme applied at the end of every sweep.
+///
+/// [`PopulationControl::Resample`] is the frozen scheme: a fixed number of
+/// walkers, systematic resampling proportional to the importance weight, and
+/// unit weight carried into the next sweep. [`PopulationControl::Comb`] is the
+/// integer-weight branching rule of Kim 2018, Sec. 6.1 (`M_i = INT(w_i + xi_i)`,
+/// "The weights of these `M_i` walkers are renormalized"); it keeps the
+/// population near its nominal size in expectation while letting it fluctuate.
+/// Kim 2018 warns that either scheme can carry a population-control bias that
+/// has to be checked for small populations, so the comb scheme is opt-in and
+/// the tests compare the two at fixed seed and parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopulationControl {
+    /// Fixed population systematic resampling (frozen default).
+    #[default]
+    Resample,
+    /// Integer-weight comb resampling with a fluctuating population.
+    Comb,
+}
+
 /// Weighted mixed estimators of one sampler state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AfqmcObservables {
@@ -222,6 +257,9 @@ pub struct AfqmcSampler {
     trial_down: DMatrix<f64>,
     kinetic: DMatrix<f64>,
     constraint: Constraint,
+    population_control: PopulationControl,
+    /// Nominal walker count: the target of the comb scheme's branching.
+    population_target: usize,
     /// `true` when the sign constraint is switched off: every finite move is
     /// accepted and the sign it carries stays in the walker weight.
     free_projection: bool,
@@ -325,6 +363,7 @@ impl AfqmcSampler {
             weight: 1.0,
             back_path: None,
         };
+        let population_target = walkers;
         let (walkers, phase_walkers) = match constraint {
             Constraint::Path => (vec![template; walkers], Vec::new()),
             Constraint::Phase => (Vec::new(), vec![phase_template; walkers]),
@@ -336,6 +375,8 @@ impl AfqmcSampler {
             trial_down,
             kinetic,
             constraint,
+            population_control: PopulationControl::Resample,
+            population_target,
             free_projection: false,
             walkers,
             phase_walkers,
@@ -382,6 +423,23 @@ impl AfqmcSampler {
         }
         self.free_projection = true;
         Ok(self)
+    }
+
+    /// Choose the population-control scheme applied after every sweep.
+    ///
+    /// The default, [`PopulationControl::Resample`], is bit-frozen for the
+    /// constrained-path branch, and [`PopulationControl::Comb`] consumes a
+    /// different random-number stream, so switching schemes is opt-in.
+    /// [`Self::mean_effective_samples`] is still the pre-resampling diagnostic
+    /// in both schemes.
+    pub fn with_population_control(mut self, control: PopulationControl) -> Self {
+        self.population_control = control;
+        self
+    }
+
+    /// Active population-control scheme.
+    pub const fn population_control(&self) -> PopulationControl {
+        self.population_control
     }
 
     /// Whether the sign constraint is switched off.
@@ -560,6 +618,12 @@ impl AfqmcSampler {
     /// Returns an error for zero depth, invalid pairs, or a singular
     /// contraction. In the last case the sampler has already advanced by
     /// `depth` sweeps.
+    ///
+    /// QMCPACK/Kent 2020, Sec. V: "QMCPACK also permits the evaluation of
+    /// expectation values of operators that do not commute with the Hamiltonian
+    /// using the back propagation method." That is the estimator computed here:
+    /// the bra is the trial state carried back to the ancestor, not the trial
+    /// state at the final time.
     pub fn sample_back_propagated(
         &mut self,
         rng: &mut impl Rng,
@@ -748,6 +812,11 @@ impl AfqmcSampler {
     /// `pairs` is the list of site pairs whose `<n_left n_right>` is wanted;
     /// `left == right` is rejected because that is the double occupancy, where
     /// the factorization used here would silently drop single-particle terms.
+    ///
+    /// QMCPACK/Kim 2018, Eq. 21: the weighted average of a walker observable is
+    /// `sum_i w_i A_i / sum_i w_i`, which is exactly the normalisation applied
+    /// at the end of this method (`w_i = max(0, weight_i)` for the constrained
+    /// path, where a rejected move carries no weight).
     pub fn current_observables(&self, pairs: &[(usize, usize)]) -> AfqmcObservables {
         let sites = self.model.site_count();
         for &(left, right) in pairs {
@@ -900,7 +969,7 @@ impl AfqmcSampler {
             renormalise(&mut walker.up, &mut walker.down);
         }
         self.record_effective(self.effective_samples());
-        self.resample(rng);
+        self.control_population(rng);
     }
 
     fn sweep_phase(&mut self, rng: &mut impl Rng) {
@@ -912,7 +981,7 @@ impl AfqmcSampler {
             self.phase_step(index, sites, rng);
         }
         self.record_effective(self.effective_samples());
-        self.resample_phase(rng);
+        self.control_population_phase(rng);
     }
 
     fn phase_step(&mut self, index: usize, sites: usize, rng: &mut impl Rng) {
@@ -1029,6 +1098,12 @@ impl AfqmcSampler {
         }
     }
 
+    /// One phaseless (constrained-phase) step, QMCPACK/Kim 2018, Sec. 6.1:
+    /// "QMCPACK implements the constrained-path algorithm of Zhang and Krakauer
+    /// with the phaseless approximation". The importance ratio `R` of the move
+    /// enters as `|R| max(0, cos dtheta)`: the modulus multiplies the weight,
+    /// the cosine is the phaseless constraint, and `dtheta` is the phase of
+    /// `R` (after the gauge fixing below, that phase is the only one left).
     fn phase_apply(&mut self, index: usize, sample: PhaseSample) {
         let walker = &self.phase_walkers[index];
         let old_overlap = self.phase_overlap(&walker.up, &walker.down);
@@ -1106,6 +1181,11 @@ impl AfqmcSampler {
         }
     }
 
+    /// Local energy of the trial state at this walker, `E_T = Psi_T^{-1} H
+    /// Psi_T` in the QMCPACK/Kim 2018 sense (Eq. 5): the kinetic trace plus the
+    /// on-site `U (n_up n_down - (n_up + n_down)/2 + 1/4)` terms, evaluated with
+    /// the mixed Green's function of the walker. It is the same estimator for
+    /// every walker, so its weighted average is the mixed energy.
     fn mixed_energy(&self, up: &DMatrix<f64>, down: &DMatrix<f64>) -> f64 {
         let sites = self.model.site_count();
         let mut energy = 0.0;
@@ -1151,6 +1231,143 @@ impl AfqmcSampler {
         }
     }
 
+    /// Apply the configured population-control scheme.
+    fn control_population(&mut self, rng: &mut impl Rng) {
+        match self.population_control {
+            PopulationControl::Resample => self.resample(rng),
+            PopulationControl::Comb => self.comb(rng),
+        }
+    }
+
+    fn control_population_phase(&mut self, rng: &mut impl Rng) {
+        match self.population_control {
+            PopulationControl::Resample => self.resample_phase(rng),
+            PopulationControl::Comb => self.comb_phase(rng),
+        }
+    }
+
+    /// Comb (integer-weight) population control for the constrained path.
+    ///
+    /// Kim 2018, Sec. 6.1: a walker with weight `w_i` is replaced by
+    /// `M_i = INT(N p_i + xi_i)` copies, `p_i = w_i / sum w` and `xi_i`
+    /// uniform in `[0, 1)`, and "the weights of these `M_i` walkers are
+    /// renormalized" -- here to unit weight. The multiplicity is itself the
+    /// measurement measure, so no unit-weight approximation enters it, and the
+    /// population is allowed to fluctuate: the same section warns that a
+    /// fixed population can bias the estimate, which is why this scheme is
+    /// compared against [`Self::resample`] rather than replacing it.
+    fn comb(&mut self, rng: &mut impl Rng) {
+        let target = self.population_target;
+        let weights: Vec<f64> = self
+            .walkers
+            .iter()
+            .map(|walker| {
+                if self.free_projection {
+                    walker.weight.abs()
+                } else {
+                    walker.weight.max(0.0)
+                }
+            })
+            .collect();
+        let total: f64 = weights.iter().sum();
+        if !total.is_finite() || total <= 0.0 {
+            let template = Walker {
+                up: self.trial_up.clone(),
+                down: self.trial_down.clone(),
+                weight: 1.0,
+                back_path: None,
+            };
+            self.walkers = vec![template; target];
+            return;
+        }
+        let mut next = Vec::with_capacity(target);
+        for (walker, weight) in self.walkers.iter().zip(&weights) {
+            let expected = target as f64 * weight / total;
+            let copies = (expected + rng.random::<f64>()).floor() as usize;
+            let sign = if self.free_projection {
+                let sign = walker.weight.signum();
+                if sign == 0.0 {
+                    1.0
+                } else {
+                    sign
+                }
+            } else {
+                1.0
+            };
+            for _ in 0..copies {
+                let mut clone = walker.clone();
+                clone.weight = sign;
+                next.push(clone);
+            }
+        }
+        if next.is_empty() {
+            // Every expectation value fell below one: keep the heaviest walker
+            // instead of collapsing the population to nothing.
+            let heaviest = weights
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let mut clone = self.walkers[heaviest].clone();
+            clone.weight = 1.0;
+            next.push(clone);
+        }
+        self.walkers = next;
+    }
+
+    /// Comb population control for the phase branch; same rule, with the
+    /// phase template as the fallback when every weight collapses.
+    fn comb_phase(&mut self, rng: &mut impl Rng) {
+        let target = self.population_target;
+        let weights: Vec<f64> = self
+            .phase_walkers
+            .iter()
+            .map(|walker| walker.weight.max(0.0))
+            .collect();
+        let total: f64 = weights.iter().sum();
+        if !total.is_finite() || total <= 0.0 {
+            let template = PhaseWalker {
+                up: self.adjoint_up.adjoint(),
+                down: self.adjoint_down.adjoint(),
+                weight: 1.0,
+                back_path: None,
+            };
+            self.phase_walkers = vec![template; target];
+            return;
+        }
+        let mut next = Vec::with_capacity(target);
+        for (walker, weight) in self.phase_walkers.iter().zip(&weights) {
+            let expected = target as f64 * weight / total;
+            let copies = (expected + rng.random::<f64>()).floor() as usize;
+            for _ in 0..copies {
+                let mut clone = walker.clone();
+                clone.weight = 1.0;
+                next.push(clone);
+            }
+        }
+        if next.is_empty() {
+            let heaviest = weights
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let mut clone = self.phase_walkers[heaviest].clone();
+            clone.weight = 1.0;
+            next.push(clone);
+        }
+        self.phase_walkers = next;
+    }
+
+    /// Fixed-population systematic resampling (the frozen default).
+    ///
+    /// `count` pointers are placed on the cumulative weight axis at
+    /// `shift + k/count`; a walker whose interval holds `m` pointers is copied
+    /// `m` times and carries unit weight, so `sum m = count` and
+    /// `E[m_i] = count p_i`: the multiplicities are integers distributed like
+    /// the importance weight, which is the comb measure of QMCPACK/Kim 2018,
+    /// Eq. 21, with the population held fixed instead of fluctuating.
     fn resample(&mut self, rng: &mut impl Rng) {
         let count = self.walkers.len();
         let weights: Vec<f64> = self
