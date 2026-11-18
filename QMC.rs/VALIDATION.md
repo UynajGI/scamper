@@ -553,3 +553,19 @@ Clause-by-clause re-check of the weak-measurement sampler against the source tex
 | Appendix B non-uniform time grid | deliberately absent | same ensemble, different cost |
 
 Anchors: four-site ring at `beta = 2`, `J = 1` gives `<H> = -1.547652` (`mu = 0`), the intermediate minimum `-1.583800` at `mu = 0.5`, and `-1.266027` at `mu = 40` with `<S^z_0 S^z_1> = -0.250000`. The 2x2 torus (eight unit edges) gives `-3.887006` / `-2.928086` and the singlet factorisation `1.5 + 6*(-0.238014) = 0.071916` against `<S^2> = 0.071914`. `p^0` monotone up, `<S^2>` monotone down, energy non-monotone; the `Delta mu = 2` steps stay inside the `0.5 Delta mu` Lipschitz bound. QMC torus check (`mu = 1`, seed 181, 40 000 sweeps): `-0.21013 / -0.20339` vs ED `-0.21112 / -0.20443`, sign `+1`, acceptance `1.0000`. Test-side corrections: `weak_kraus` had `w_0`/`w_1` swapped (`w_0 = N e^{-3 mu/8}`, `w_1 = N e^{-mu/8}`).
+
+### F1-W8 Blote & Deng (2002) / Koziol et al. (2021) conformance (2026-11-18)
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Blote-Deng Eq. (2) self-dual line `sinh 2K_x sinh 2K_y = 1` at `h = J` | `pimc/model.rs` split `K_s = Delta tau J`, `K_t = -ln tanh(Delta tau h)/2` | `< 1e-12` on `slices = 2..64`; `h = 0.5` deviates `> 0.1` (non-vacuous) |
+| Blote-Deng Eq. (3) `exp(-2K_y) = eps` | same lines | pinned to `1e-13` |
+| Blote-Deng Eq. (6) transfer matrix | `TransferMatrix` in `tests/lattice/worm.rs` | `< 1e-9` vs `2^V` enumeration |
+| Blote-Deng Eq. (12) `K^(n)`, `tanh K_z^(n)` | `Delta tau = beta/n` | consistent |
+| Blote-Deng Sec. III FK bond probability | `WolffUpdater` (different updater from the worm) | consistent |
+| Koziol Eq. (1) long-range couplings | nearest-neighbour single scalar `J`; `Edge::weight` ignored | **not implemented**, `#[ignore]` reproducer |
+| Koziol Eq. (1) coupling sign | `J < 0` rejected | **deviation**, `#[ignore]` reproducer |
+| Koziol Eq. (17) cluster update, (18)/(20) Ewald, (21) `S(q)`, (22) Binder, (4)/(5) exponents | -- | not implemented |
+| De Oliveira & Chiappin Eqs. (2)-(17) | -- | algorithm family not implemented |
+
+Measured: the split is the Blote-Deng Hamiltonian-limit form, not a symmetric Trotter one, and its `O(Delta tau^2)` bias is `8.383e-2 / 2.415e-2 / 6.283e-3 / 1.590e-3` at `Delta tau = 0.5 / 0.25 / 0.125 / 0.0625` (ratios `3.47/3.85/3.95`). Equal-time correlations `[1, 0.716513, 0.673542, 0.713380]` vs ED `[1, 0.713190, 0.677423, 0.713190]` (max `3.9e-3`, tolerance tightened from `0.06` to `0.015`). Ring energies match the Jordan-Wigner solution at nine `(N, h)` points to `< 1e-9`, with `E0(8, h=J)/N = -1.281457724` vs `-4/pi = -1.273239545`. Correlation length `389.5 / 28.73 / 2.716` at `h = 0.5 / 1 / 2`. Long-range reproducer: one edge of weight `0.0884` leaves `G(0,1) = 0.7001` bit-identical to the unit-weight graph against the weighted ED `0.5160`; antiferromagnetic reproducer: `J = -1` rejected with `invalid parameter J: must be finite and non-negative, got -1`.

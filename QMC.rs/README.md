@@ -246,6 +246,49 @@ degree-ratio acceptance on an open chain. The `WormTfim` adapter reports
 `WormTfimAverageGreen`, `WormTfimClosedFraction`, `WormTfimBondDensity`, and
 `WormTfimAcceptance`.
 
+### Blote & Deng (2002) conformance (Phase H)
+
+The corpus papers for this package are Blote & Deng (PRE **66**, 066110), the
+cluster algorithm for the transverse Ising model, Koziol et al. (PRB **103**,
+245135), the long-range TFIM, and De Oliveira & Chiappin (1997), the
+zero-temperature transfer-matrix Metropolis. Clause by clause:
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Blote-Deng Eqs. (1)/(7): TIM maps to a `(d+1)`-dimensional anisotropic Ising model | `pimc/model.rs`: `K_s = Delta tau J`, `K_t = -ln tanh(Delta tau h)/2` | consistent |
+| Blote-Deng Eq. (3) Hamiltonian limit `exp(-2 K_y) = eps` | same two lines | consistent; a new test pins `exp(-2K_t) = tanh(Delta tau h)` to `1e-13` |
+| Blote-Deng Eq. (2): self-dual line `sinh 2K_x sinh 2K_y = 1` at `h = J` | follows from the same split for any `Delta tau` | consistent to `< 1e-12` on `slices = 2/4/8/16/64`; `h = 0.5` deviates by `> 0.1`, so the check is not vacuous |
+| Blote-Deng Eq. (6): transfer matrix `W^{1/2} B W^{1/2}` | `tests/lattice/worm.rs` `TransferMatrix` | elementwise `< 1e-9` against brute-force `2^V` enumeration |
+| Blote-Deng Eq. (9): `M = beta t / eps` | `slices = beta / Delta tau` | consistent |
+| Blote-Deng Eq. (12): `K^(n) = K/n`, `tanh K_z^(n) = [tanh K_z]^{1/n}` | the same `Delta tau = beta/n` split | consistent |
+| Blote-Deng Sec. III: bond probability `p = 1 - exp(-2K)` (FK/Wolff) | `pimc/model.rs` `space_probability`/`time_probability` + `WolffUpdater` | consistent, but that is a different updater from the worm |
+| Koziol Eq. (1): long-range `J/|i-j|^{d+sigma}` couplings | only nearest-neighbour with a single scalar `J`; `Edge::weight` is ignored | **not implemented**; `#[ignore]` reproducer |
+| Koziol Eq. (1): the sign of `J` (ferro/antiferro) | `pimc/model.rs` rejects `J < 0` | **deviation**: the antiferromagnetic branch is unreachable; `#[ignore]` reproducer |
+| Koziol Eq. (17): multi-bond quantum cluster update | the worm here is a single-bond directed move | deviation (different algorithm family) |
+| Koziol Eqs. (18)/(20) Ewald sums, Eq. (21) structure factor, Eq. (22) Binder cumulant, Eqs. (4)/(5) exponents | -- | not implemented |
+| De Oliveira & Chiappin Eqs. (2)-(17): zero-temperature transfer-matrix product with Metropolis | -- | not implemented (algorithm family) |
+
+The corrected module docs now say the split is the Blote-Deng Hamiltonian-limit
+one (`exp(-2K_t) = tanh(Delta tau h)`), not a symmetric Trotter form; the
+resulting `O(Delta tau^2)` bias is measured, not assumed: `8.383e-2 / 2.415e-2 /
+6.283e-3 / 1.590e-3` at `Delta tau = 0.5 / 0.25 / 0.125 / 0.0625` (ratios
+`3.47 / 3.85 / 3.95`).
+
+Anchors: equal-time worm correlations `[1, 0.716513, 0.673542, 0.713380]`
+against ED `[1, 0.713190, 0.677423, 0.713190]` (max deviation `3.9e-3`), with
+the old `0.06` tolerance now tightened to `0.015` rather than left loose; the
+ring energy matches the Jordan-Wigner free-fermion solution at all nine
+`N in {4,6,8} x h in {0.5,1,2}` points to `12` digits (`< 1e-9`, and
+`E0(8, h=J)/N = -1.281457724` against `-4/pi = -1.273239545`, a 0.64 % finite-size
+correction in the right direction); the correlation length falls
+monotonically through the critical field (`389.5 / 28.73 / 2.716` at
+`h = 0.5 / 1 / 2` on the six-ring at `beta = 4`). The two `#[ignore]`
+reproducers record real gaps rather than tolerance problems: with one long-range
+edge of weight `0.0884` the worm returns `G(0,1) = 0.7001`, bit-identical to the
+all-unit-weight graph and against the weighted ED value `0.5160`, i.e. the edge
+weight is silently dropped; and `J = -1` is rejected with
+`invalid parameter J: must be finite and non-negative, got -1`.
+
 ## Continuous-time TFIM worldline QMC
 
 `qmc_rs::lattice::tfim_ct` is the continuous-time sibling of the PIMC and

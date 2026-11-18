@@ -1,6 +1,7 @@
 //! Path-integral QMC for the transverse-field Ising model.
 //!
-//! The symmetric Trotter decomposition maps the quantum model onto a
+//! The Hamiltonian-limit Trotter decomposition of Blote and Deng, with
+//! `exp(-2 K_t) = tanh(Delta_tau h)`, maps the quantum model onto a
 //! ferromagnetic Ising model on the `slices x sites` space-time lattice;
 //! [`updates::WolffUpdater`] samples it with cluster updates. The solver is a
 //! sibling representation inside the lattice family: it shares
