@@ -1,5 +1,13 @@
 //! Stochastic reconfiguration / natural gradient (Sorella 1998).
 //!
+//! The natural-gradient idea is Sorella's; the concrete VMC update below --
+//! the `S_kk'`/`F_k` covariance definitions, the regularised solve and the
+//! `lambda(p) = max(lambda0 b^p, lambda_min)` schedule -- follows Eqs. (A3)-(A5)
+//! and Appendix A of Carleo & Troyer (2017). Sorella's own paper in the corpus
+//! (`docs/ref/md/vmc/sorella-1998-sr/`) is a reconfiguring-GFMC construction
+//! whose `S alpha = f` system with the fixed reference ensemble is not
+//! implemented here; see README for the clause-by-clause table.
+//!
 //! The covariant energy gradient is `∇_k E = 2 S_k` with
 //! `S = ⟨(E_L − E)(O − ⟨O⟩)⟩` (integration by parts for a real trial
 //! state sampled at `|ψ_T|²`); the SR metric `G = ⟨Ȯ Ȯᵀ⟩` is the
