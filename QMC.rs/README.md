@@ -2778,6 +2778,30 @@ interaction-energy/double-occupancy estimator; 4x4 timing is ignored. This
 is a foundation for F3-W1, not a replacement for DQMC, and no `O(N log N)`
 total-sampler claim is made.
 
+What each branch actually samples is now written down at the call sites.
+`CoupledWorldlineSampler` with the sign-reweighted branch targets the Kong
+Eq. (13) measure (`P_HS * sgn(P_up) sgn(P_dn) * prod T`) and its `n_k` is the
+Eq. (22) functional; the **modulus branch targets `prod_l |T_l|` over labelled
+worldlines with identity closure**, i.e. a diagonal, non-antisymmetrised
+measure. Its `momentum_histogram` sums to `particles` per spin by construction
+(4x4 half filling gives 8 per spin, 16 in total), which is exactly why that sum
+cannot detect the defect, and its `n(0,0)` reaches `6.03-6.06` summed over spin
+(`3.03` for a single spin) against the Pauli bound of 2: measured on the 4-site
+ring at `U = 0.5, beta = 2` it gives `3.5740` where ED gives `1.9768`, the
+`z = 144` that `shipped_coupled_sampler_status_quo` had been printing without
+asserting. The exact modulus marginal for a 4-site ring at `U = 2, beta = 2,
+L = 8` peaks at `1.076-1.630` per spin where a fermionic distribution is bounded
+by 1, and FFBS on this measure is biased by `+0.118..+0.388` in the `k = 0`
+component (8 of 8 seeds positive) because the forward messages are complex and
+the sampler takes their modulus. None of `D`, `langle S^2 rangle` or `n_k` from
+that branch is a canonical observable; the `28.6` and `-42.2` quoted by an
+earlier audit were inverted out of `n_k` (note `0.75 (1 - 2 * 28.6) = -42.15`)
+and are not computed anywhere in `fft.rs`. Making the modulus branch physical
+needs a split/merge move set on a real kernel, which is a rewrite; until then
+it is a diagnostic, and `#[ignore]` reproducers pin the numbers. The
+sign-reweighted branch is unaffected and keeps its ED agreement in the window
+`U/t <= 1, beta <= 0.5` where `|langle s rangle| >~ 0.05`.
+
 ### Lattice CT-INT
 
 `qmc_rs::fermion::CtintHubbard` is the interaction-expansion sibling for the

@@ -617,6 +617,17 @@ fn references_agree_up_to_the_trotter_bias() {
 
 /// Status quo of the shipped coupled sampler: the numbers the ledger must
 /// replace must be reproducible before anything is changed.
+/// Records what the shipped [`WorldlineSampler`] produces against the exact
+/// canonical ensemble on the four-site ring at `beta = 2`.
+///
+/// This test deliberately asserts nothing: it is the ledger entry for the
+/// modulus branch, whose target is `prod_l |T_l|` with identity closure, not
+/// the canonical measure (see the "Modulus-branch anchors" block at the end of
+/// this file). The measured disagreement is `z = 144` at `U = 0.5`; the
+/// ignored reproducer
+/// `modulus_branch_at_strong_coupling_is_not_the_canonical_ensemble` keeps the
+/// numbers, and `reweighted_momentum_occupation_obeys_the_pauli_bound` checks
+/// the branch that is physical inside the validated window.
 #[test]
 fn shipped_coupled_sampler_status_quo() {
     for interaction in [0.5, 1.0, 2.0] {
@@ -2202,5 +2213,511 @@ fn gibbs_and_metropolis_field_sweeps_agree_on_the_same_target() {
         *gibbs_rate < *metropolis_rate,
         "a Gibbs pass should change fewer sites than a Metropolis pass at this acceptance: \
          {gibbs_rate:.3} vs {metropolis_rate:.3}"
+    );
+}
+// ---------------------------------------------------------------------------
+// Modulus-branch anchors
+//
+// The audit of 2026-10-30 measured, on the 4x4 torus at half filling
+// (`U = 4`, `beta = 2`, 16 electrons), `n(0,0) ~ 5.0`, `sum_k n_k = 8`,
+// double occupancy `D = 28.6` and `<S^2> = -42.2`. This block pins down what
+// each of those numbers is, and adds the anchors that were missing:
+//
+// * `sum_k n_k = 8` is *one spin's* sum. `momentum_histogram` counts the
+//   labelled worldlines of a single spin, so its entries sum to `particles`
+//   by construction; the spin-summed total on the 4x4 torus is exactly 16 and
+//   is asserted in `half_filled_square_torus_reports_sixteen_particles`.
+// * `n_k > 1` per spin (5.0 spin-summed, 3.0 per spin) is real and is a
+//   property of the sampled *target*, not of the histogram. The modulus
+//   branch samples `prod_l |T_l(k_{l+1}, k_l)|` with identity closure, i.e.
+//   labelled particles without antisymmetrisation, and its exact marginal
+//   already exceeds one particle per momentum state
+//   (`modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded`).
+// * `D` and `<S^2>` are not functions of any configuration in this module:
+//   `fft.rs` exposes no double-occupancy estimator, and the momentum-only
+//   representation cannot reconstruct the equal-time Green's function of a
+//   given site. The audit's values also violate the exact bounds for this
+//   Hamiltonian (`D in [0, 1/2]`, `<S^2> in [0, 3/4]`), which
+//   `exact_references_bound_the_canonical_observables` asserts. The
+//   `<S^2> = 0.75 (1 - 2 D)` identity used by
+//   `tests/fermion_fft_literature.rs:449` maps `D = 28.6` onto
+//   `<S^2> = -42.15`, so the pair is one artefact, not two.
+// * The physical estimator is the permutation-resolved, sign-reweighted one
+//   (`coupled_sampler_reproduces_the_exact_canonical_ensemble` and
+//   `reweighted_momentum_occupation_obeys_the_pauli_bound`). On the 4-site
+//   ring at `beta = 2`, `U = 0.5` the modulus chain gives `n_0 = 3.574`
+//   against the exact `1.977` (`z = 144`, the ledger row); the ignored
+//   reproducer at the end of this block keeps that measurement.
+// ---------------------------------------------------------------------------
+
+/// A `width x width` periodic square lattice with `t = 1`, `mu = 0`.
+fn square_model(width: usize, interaction: f64, beta: f64, slices: usize) -> HubbardModel {
+    HubbardModel::new(
+        CsrGraph::square(width, width, true).expect("torus graph"),
+        1.0,
+        interaction,
+        0.0,
+        beta,
+        slices,
+    )
+    .expect("valid model")
+}
+
+fn square_kernel(width: usize, model: &HubbardModel) -> FourierKernel {
+    FourierKernel::from_hubbard(model, MomentumGrid::square(width, width).expect("grid"))
+        .expect("kernel")
+}
+
+/// Entrywise modulus of `kernel.matrix(slice, spin)`, row-major `[k' * sites + k]`.
+fn abs_kernel_matrix(kernel: &FourierKernel, slice: usize, spin: usize) -> Vec<f64> {
+    kernel
+        .matrix(slice, spin)
+        .iter()
+        .map(|value| value.abs())
+        .collect()
+}
+
+/// Row-major `n x n` matrix product.
+fn matrix_product(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+    let mut product = vec![0.0; n * n];
+    for row in 0..n {
+        for column in 0..n {
+            let mut sum = 0.0;
+            for inner in 0..n {
+                sum += a[row * n + inner] * b[inner * n + column];
+            }
+            product[row * n + column] = sum;
+        }
+    }
+    product
+}
+
+/// Exact single-slice marginal of the closed-worldline modulus target,
+/// normalised to one.
+///
+/// A closed worldline of the modulus chain has weight
+/// `prod_l |T_l(k_{l+1}, k_l)|` with `k_L = k_0`. Summing every other node
+/// leaves the `k_j`-diagonal of the cyclic product of the entrywise-absolute
+/// one-slice kernels, `A_{j-1} A_{j-2} ... A_j`; averaging over `j` gives the
+/// single-worldline histogram. Multiply by `particles` for
+/// [`WorldlineSampler::momentum_histogram`].
+fn modulus_marginal(kernel: &FourierKernel, spin: usize) -> Vec<f64> {
+    let sites = kernel.site_count();
+    let slices = kernel.slices();
+    let mut marginal = vec![0.0; sites];
+    for start in 0..slices {
+        let mut product = abs_kernel_matrix(kernel, start, spin);
+        for step in 1..slices {
+            let slice = (start + slices - step) % slices;
+            product = matrix_product(&abs_kernel_matrix(kernel, slice, spin), &product, sites);
+        }
+        let trace: f64 = (0..sites).map(|k| product[k * sites + k]).sum();
+        for k in 0..sites {
+            marginal[k] += product[k * sites + k] / trace;
+        }
+    }
+    for value in &mut marginal {
+        *value /= slices as f64;
+    }
+    marginal
+}
+
+/// The same marginal by brute-force enumeration of every closed path.
+#[allow(clippy::needless_range_loop)]
+fn enumerate_closed_paths(kernel: &FourierKernel, spin: usize) -> Vec<f64> {
+    let sites = kernel.site_count();
+    let slices = kernel.slices();
+    let weights: Vec<Vec<f64>> = (0..slices)
+        .map(|slice| abs_kernel_matrix(kernel, slice, spin))
+        .collect();
+    let mut histograms = vec![vec![0.0; sites]; slices];
+    let mut total = 0.0;
+    let mut path = vec![0usize; slices];
+    loop {
+        let mut weight = 1.0;
+        for slice in 0..slices {
+            let next = path[(slice + 1) % slices];
+            weight *= weights[slice][next * sites + path[slice]];
+        }
+        if weight > 0.0 {
+            total += weight;
+            for slice in 0..slices {
+                histograms[slice][path[slice]] += weight;
+            }
+        }
+        let mut position = 0;
+        while position < slices {
+            path[position] += 1;
+            if path[position] < sites {
+                break;
+            }
+            path[position] = 0;
+            position += 1;
+        }
+        if position == slices {
+            break;
+        }
+    }
+    let mut marginal = vec![0.0; sites];
+    for histogram in &histograms {
+        for k in 0..sites {
+            marginal[k] += histogram[k] / total;
+        }
+    }
+    for value in &mut marginal {
+        *value /= slices as f64;
+    }
+    marginal
+}
+
+/// The exact modulus marginal is the cyclic-matrix-product formula, not a
+/// guess: it must reproduce closed-path enumeration to round-off. That makes
+/// the following anchors exact statements about the sampled target.
+#[test]
+fn modulus_marginal_formula_matches_closed_path_enumeration() {
+    let model = ring_model(2.0, 2.0, 8);
+    let kernel = ring_kernel(&model);
+    for spin in 0..SPINS {
+        let cyclic = modulus_marginal(&kernel, spin);
+        let enumerated = enumerate_closed_paths(&kernel, spin);
+        let worst = cyclic
+            .iter()
+            .zip(&enumerated)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            worst < 1e-11,
+            "cyclic product and path enumeration disagree by {worst:.3e} (spin {spin})"
+        );
+        let normalisation: f64 = cyclic.iter().sum();
+        assert!(
+            (normalisation - 1.0).abs() < 1e-12,
+            "modulus marginal is not normalised: {normalisation:.15}"
+        );
+    }
+}
+
+/// The modulus target has no antisymmetry: with labelled worldlines and
+/// identity closure the exact marginal can put more than one particle in the
+/// same momentum state. Measured on the four-site ring at `U = 2`, `beta = 2`,
+/// `L = 8` (exact, no sampling): per-spin `n_0 = 1.289` (spin up) and
+/// `1.331` (spin down), i.e. `1.29 / 1.33` particles out of two in `k = 0`.
+/// Across four field configurations the per-spin maximum ranges over
+/// `1.08 .. 1.63`; the sampler itself reaches `1.57 / 1.62`
+/// (`modulus_chain_is_biased_towards_k_zero`).
+#[test]
+fn modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded() {
+    let slices = 8;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xC0FFEE);
+    let model = ring_model(2.0, 2.0, slices);
+    let sampler =
+        WorldlineSampler::new(ring_kernel(&model), PARTICLES, FieldUpdate::Fixed, &mut rng)
+            .expect("sampler");
+    let mut maxima = Vec::new();
+    for spin in 0..SPINS {
+        let marginal = modulus_marginal(sampler.kernel(), spin);
+        let normalisation: f64 = marginal.iter().sum();
+        assert!(
+            (normalisation - 1.0).abs() < 1e-12,
+            "marginal is not normalised: {normalisation:.15}"
+        );
+        let per_spin = marginal
+            .iter()
+            .map(|value| value * PARTICLES as f64)
+            .collect::<Vec<_>>();
+        let total: f64 = per_spin.iter().sum();
+        assert!(
+            (total - PARTICLES as f64).abs() < 1e-12,
+            "the modulus marginal must carry exactly {PARTICLES} particles per spin, got {total}"
+        );
+        let maximum = per_spin.iter().cloned().fold(0.0, f64::max);
+        assert!(
+            maximum > 1.2,
+            "the exact modulus target no longer exceeds one particle per momentum state \
+             (spin {spin}, max {maximum:.4}); the Pauli-violation argument in the module docs \
+             depends on this"
+        );
+        maxima.push(maximum);
+    }
+    // The two spins see different field configurations through the potential
+    // transform, so they need not agree; the audit's 5.0 spin-summed value is
+    // about `2 x 1.3 + 2 x 1.1`, not a single spin's 5.
+    assert!(
+        maxima.iter().sum::<f64>() > 2.4,
+        "spin-summed modulus maximum collapsed: {maxima:?}"
+    );
+}
+
+/// The shipped FFBS pass is not a Gibbs step for the modulus target either.
+///
+/// With the fields held fixed the target above is exact, so any difference is
+/// sampler bias, not field dynamics. `sample_segment` builds its backward
+/// weights from `|alpha|` of the *complex* forward messages; that is the
+/// documented approximation in [`FourierKernel::modulus_element`]
+/// (`src/fermion/fft.rs`), and it shows up as a systematic over-population of
+/// `k = 0`: over four field configurations the sampler puts `+0.12 .. +0.38`
+/// more particles into `k = 0` than the exact target, with the same sign every
+/// time. A 500 + 2000 sweep run at `L = 8` is used here; at `L = 4` the same
+/// comparison is within `0.02`, so the deviation grows with the segment
+/// length that the forward-backward pass has to bridge.
+#[test]
+fn modulus_chain_is_biased_towards_k_zero() {
+    let slices = 8;
+    let mut smallest_gap = f64::INFINITY;
+    for seed in 0..4u64 {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xC0FFEE + 97 * seed);
+        let model = ring_model(2.0, 2.0, slices);
+        let mut sampler =
+            WorldlineSampler::new(ring_kernel(&model), PARTICLES, FieldUpdate::Fixed, &mut rng)
+                .expect("sampler");
+        for _ in 0..500 {
+            sampler.sweep(&mut rng);
+        }
+        let sweeps = 2000;
+        let mut totals = vec![vec![0.0; SITES]; SPINS];
+        for _ in 0..sweeps {
+            sampler.sweep(&mut rng);
+            for (spin, row) in totals.iter_mut().enumerate() {
+                let histogram = sampler.momentum_histogram(spin);
+                for (total, value) in row.iter_mut().zip(histogram) {
+                    *total += value;
+                }
+            }
+        }
+        for (spin, row) in totals.iter().enumerate() {
+            let sampled: Vec<f64> = row.iter().map(|value| value / sweeps as f64).collect();
+            let exact: Vec<f64> = modulus_marginal(sampler.kernel(), spin)
+                .iter()
+                .map(|value| value * PARTICLES as f64)
+                .collect();
+            let sampled_total: f64 = sampled.iter().sum();
+            assert!(
+                (sampled_total - PARTICLES as f64).abs() < 1e-12,
+                "sampled histogram does not carry {PARTICLES} particles per spin: {sampled_total}"
+            );
+            assert!(
+                (sampled[0] - exact[0]) > 0.05,
+                "seed {seed} spin {spin}: the modulus chain no longer over-populates k = 0 \
+                 (sampled {:.4} vs exact {:.4}); the sampler may have been fixed, in which case \
+                 this negative control must be re-derived",
+                sampled[0],
+                exact[0]
+            );
+            smallest_gap = smallest_gap.min(sampled[0] - exact[0]);
+        }
+    }
+    assert!(
+        smallest_gap > 0.05,
+        "the k = 0 bias is not systematic: smallest gap {smallest_gap:.4}"
+    );
+}
+
+/// Half-filled 4x4 torus, modulus branch: 16 electrons, 8 per spin, and
+/// `momentum_histogram` sums to exactly `particles` per spin.
+///
+/// This is the anchor for the audit's "sum_k n_k = 8": that is one spin, not
+/// the whole system. The other audit numbers are reproduced here too -- the
+/// per-spin maximum reaches `3.03` and `n(0,0)` is `6.03` spin-summed, i.e.
+/// the `~5.0` row is the same quantity at slightly different statistics.
+#[test]
+fn half_filled_square_torus_reports_sixteen_particles() {
+    let width = 4;
+    let slices = 8;
+    let particles = width * width / 2;
+    let model = square_model(width, 4.0, 2.0, slices);
+    let kernel = square_kernel(width, &model);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51DE);
+    let mut sampler = WorldlineSampler::new(kernel, particles, FieldUpdate::Metropolis, &mut rng)
+        .expect("sampler");
+    for _ in 0..200 {
+        sampler.sweep(&mut rng);
+    }
+    let sweeps = 400;
+    let mut totals = vec![vec![0.0; width * width]; SPINS];
+    for _ in 0..sweeps {
+        sampler.sweep(&mut rng);
+        for (spin, row) in totals.iter_mut().enumerate() {
+            let histogram = sampler.momentum_histogram(spin);
+            for (total, value) in row.iter_mut().zip(histogram) {
+                *total += value;
+            }
+        }
+    }
+    let mut spin_sums = [0.0; SPINS];
+    let mut maxima = [0.0; SPINS];
+    for (spin, row) in totals.iter().enumerate() {
+        let mean: Vec<f64> = row.iter().map(|value| value / sweeps as f64).collect();
+        let total: f64 = mean.iter().sum();
+        assert!(
+            (total - particles as f64).abs() < 1e-9,
+            "spin {spin} carries {total} particles, expected {particles}"
+        );
+        let maximum = mean.iter().cloned().fold(0.0, f64::max);
+        assert!(
+            maximum > 2.0,
+            "spin {spin} momentum occupation max {maximum:.3} is unexpectedly physical; \
+             the modulus branch has no Pauli bound"
+        );
+        spin_sums[spin] = total;
+        maxima[spin] = maximum;
+    }
+    let total: f64 = spin_sums.iter().sum();
+    assert!(
+        (total - 2.0 * particles as f64).abs() < 1e-9,
+        "half-filled 4x4 torus must carry {} electrons, histogram sums to {total}",
+        2 * particles
+    );
+    let zero_momentum = totals[0][0] / sweeps as f64 + totals[1][0] / sweeps as f64;
+    assert!(
+        zero_momentum > 3.0,
+        "n(0,0) = {zero_momentum:.3} is smaller than the audit's ~5; the modulus chain \
+         concentrates at k = 0 and this anchor expects that"
+    );
+}
+
+/// Exact references bracket the canonical observables, and the audit's `D`
+/// and `<S^2>` fall outside those bounds.
+///
+/// `ed_reference` is the canonical `N_up = N_down = 2` sector (`dim = 36`);
+/// `ed_grand_canonical_reference` is the full `2^8 = 256`-state Fock space
+/// that the committed DQMC samples. Both are checked because the 4-site ring
+/// at `mu = 0` has orbitals at the Fermi level, so canonical and
+/// grand-canonical averages differ slightly. The Hamiltonian bounds are exact:
+/// `D = <n_up n_down> in [0, 1/2]` on a half-filled site and
+/// `<S^2> = (3/4)(n_up + n_down) - (3/2) n_up n_down in [0, 3/4]`, with
+/// `<S^2> = 0.75 (1 - 2 D)` at half filling.
+#[test]
+fn exact_references_bound_the_canonical_observables() {
+    for interaction in [0.5, 1.0, 2.0] {
+        let reference = ed_reference(interaction, 2.0);
+        assert!(
+            (reference.density - 1.0).abs() < 1e-12,
+            "the canonical reference is not at half filling: {}",
+            reference.density
+        );
+        let total: f64 = reference.momentum_occupation.iter().sum();
+        assert!(
+            (total - SITES as f64).abs() < 1e-9,
+            "canonical n_k sums to {total}, expected {} (two electrons per site)",
+            SITES
+        );
+        for value in &reference.momentum_occupation {
+            assert!(
+                *value <= 2.0 + 1e-9,
+                "canonical n_k = {value} exceeds the spin-summed Pauli bound 2"
+            );
+        }
+        assert!(
+            (0.0..=0.5).contains(&reference.double_occupancy),
+            "canonical D = {} is outside [0, 1/2]",
+            reference.double_occupancy
+        );
+        let moment = 0.75 * (1.0 - 2.0 * reference.double_occupancy);
+        assert!(
+            (0.0..=0.75).contains(&moment),
+            "canonical <S^2> = {moment} is outside [0, 3/4]"
+        );
+
+        let grand = ed_grand_canonical_reference(interaction, 2.0);
+        assert!(
+            (grand.density - 1.0).abs() < 1e-9,
+            "the 256-state reference is not particle-hole symmetric: density {}",
+            grand.density
+        );
+        let grand_total: f64 = grand.momentum_occupation.iter().sum();
+        assert!(
+            (grand_total - SITES as f64).abs() < 1e-6,
+            "grand-canonical n_k sums to {grand_total}, expected {SITES}"
+        );
+        assert!(
+            (0.0..=0.5).contains(&grand.double_occupancy),
+            "grand-canonical D = {} is outside [0, 1/2]",
+            grand.double_occupancy
+        );
+    }
+
+    // The audit's pair is outside the exact range of this Hamiltonian by two
+    // orders of magnitude, so it cannot be a functional of a sampled
+    // configuration. This is the negative control for the D / <S^2> clause.
+    let audited_double_occupancy = 28.6_f64;
+    let audited_moment: f64 = 0.75 * (1.0 - 2.0 * audited_double_occupancy);
+    assert!(
+        audited_double_occupancy > 0.5,
+        "the audit value is not outside the exact D range"
+    );
+    assert!(
+        audited_moment < 0.0,
+        "the audit <S^2> = {audited_moment} is not outside the exact range"
+    );
+    assert!(
+        (audited_moment + 42.15).abs() < 1e-7,
+        "the <S^2> = 0.75 (1 - 2 D) identity no longer maps D = 28.6 onto -42.15"
+    );
+}
+
+/// The sign-reweighted estimator, inside the validated window, obeys the Pauli
+/// bound and the particle-number sum.
+///
+/// `beta = 0.25`, `U = 0.5`, `L = 8`: mean phase `0.0856`, amplification
+/// `137`, so the 20000 sweeps are worth about 146 independent configurations
+/// per observable. Measured `n_k = 1.329 +- 0.070, 1.096 +- 0.059,
+/// 0.635 +- 0.051, 0.939 +- 0.053`, spin-summed, total exactly 4.
+#[test]
+fn reweighted_momentum_occupation_obeys_the_pauli_bound() {
+    let run = coupled_run(0.5, 0.25, 8, 300, 20_000, 0xC0FFEE, 8);
+    let mut total = 0.0;
+    for (k, estimate) in run.momentum_occupation.iter().enumerate() {
+        assert!(
+            estimate.mean + 3.0 * estimate.error <= 2.0 + 0.02,
+            "k = {k}: reweighted n_k = {:.4} +- {:.4} violates the spin-summed Pauli bound 2",
+            estimate.mean,
+            estimate.error
+        );
+        total += estimate.mean;
+    }
+    assert!(
+        (total - 2.0 * PARTICLES as f64).abs() < 1e-6,
+        "reweighted n_k sums to {total}, expected {} (two electrons per spin)",
+        2 * PARTICLES
+    );
+    assert!(
+        run.phase_efficiency > 0.05,
+        "phase efficiency {:.4} left the validated window; this test assumes beta <= 0.5, U <= 1",
+        run.phase_efficiency
+    );
+}
+
+/// Reproducer for the ledger row (`shipped_coupled_sampler_status_quo`,
+/// `z = 144`): at `beta = 2` the modulus chain's `n_0` is `3.574` on the
+/// four-site ring against the exact `1.977`, i.e. the sampler is not the
+/// canonical ensemble at this temperature, and no amount of statistics fixes
+/// it. Ignored because the modulus branch is documented (module header,
+/// README F3-W1) as unvalidated; this test is the measured boundary, not a
+/// gate.
+#[test]
+#[ignore = "modulus branch is outside its validated window (beta = 2); keeps the measured z = 144 row"]
+fn modulus_branch_at_strong_coupling_is_not_the_canonical_ensemble() {
+    let measured = status_quo(0.5, 2.0, 8, 200, 4000, 0x51DE);
+    let reference = ed_reference(0.5, 2.0);
+    let zero = measured.momentum_occupation[0].mean;
+    let exact = reference.momentum_occupation[0];
+    assert!(
+        (zero - 3.574).abs() < 0.35,
+        "the measured n(0) changed: {zero:.4} (documented 3.574)"
+    );
+    assert!(
+        (exact - 1.9768).abs() < 1e-4,
+        "the exact n(0) changed: {exact:.6} (documented 1.9768)"
+    );
+    let z = measured.momentum_occupation[0].z(exact);
+    println!(
+        "modulus chain, 4-site ring, U = 0.5, beta = 2: n(0) = {zero:.4} vs exact {exact:.4}, \
+         z = {z:.1}; exact D = {:.5}, <S^2> = {:.5}",
+        reference.double_occupancy,
+        0.75 * (1.0 - 2.0 * reference.double_occupancy)
+    );
+    assert!(
+        z.abs() > 20.0,
+        "z = {z:.1} no longer reproduces the ledger's 144-row disagreement"
     );
 }

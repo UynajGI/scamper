@@ -637,3 +637,20 @@ lattice` 186 passed / 1 ignored; `--test suite pimc` 25 passed. The single
 `#[ignore]` is the antiferromagnetic reproducer, which records the ferromagnetic
 reference values (`E0 = -4.758770483`, `<sz0 sz1> = 0.494818`,
 `<sx> = 0.810095`) next to the rejection message.
+
+### F3-W1 worldline measure audit (2026-11-19)
+
+| Claim | Evidence |
+| --- | --- |
+| sign-reweighted branch targets Kong Eq. (13) | `coupled_weight_enumeration_is_exactly_canonical` against `canonical_sector_weight`; `n_k` matches ED in the window where `|langle s rangle| >~ 0.05` |
+| modulus branch samples `prod_l |T_l|` over labelled worldlines | `momentum_histogram` sums to `particles` per spin by construction (8 per spin, 16 total on 4x4), so that sum is insensitive to the defect |
+| modulus `n(0,0)` violates Pauli | `6.03-6.06` summed over spin, `3.03` single spin, against the bound 2; 4-site ring `U = 0.5, beta = 2` gives `3.5740` where ED gives `1.9768` (`z = 144`) |
+| exact modulus marginal exceeds the fermionic bound | `1.076-1.630` per spin on the 4-site ring (`U = 2, beta = 2, L = 8`) where the fermionic value is bounded by 1 |
+| FFBS on the modulus measure is biased | `k = 0` off by `+0.118..+0.388`, 8 of 8 seeds positive, because the complex forward messages are reduced with `|.|` |
+| `D` and `langle S^2 rangle` are not available from that branch | neither is computed in `fft.rs`; the `28.6` and `-42.2` of an earlier audit were inverted out of `n_k` (`0.75 (1 - 2 * 28.6) = -42.15`) |
+
+The audit's "sum n_k = 8 against 16 particles" was a per-spin sum compared with
+a total count, so the normalisation was never wrong; the real defect is the
+measure. Making the modulus branch physical needs split/merge moves on a real
+kernel and is a rewrite, so it stays a diagnostic with `#[ignore]` reproducers
+and the sign-reweighted branch keeps its validated window.

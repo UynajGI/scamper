@@ -1691,6 +1691,32 @@ impl WorldlineSweepReport {
 /// determinant-free formulation needs for the fermionic parity, are *not*
 /// sampled here; [`canonical_sector_weight`] evaluates their weights exactly
 /// but no split/merge move is implemented.
+///
+/// # What measure this samples
+///
+/// The target is the *modulus* functional `exp(sum_l ln |T_l|)`, not the
+/// antisymmetrised determinant measure: the worldlines are labelled, the
+/// closure is the identity, and no parity is carried. The two agree only
+/// where the kernel is non-negative, which the plane-wave kernel of a Hubbard
+/// model is not once the potential transform is complex. Two consequences are
+/// exact, not statistical:
+///
+/// * [`Self::momentum_histogram`] counts `particles` labelled worldlines, so
+///   its entries sum to `particles` per spin and can exceed one particle per
+///   momentum state. Nothing here forbids `n_k > 1`: the exact modulus
+///   marginal on a four-site ring at `U = 2`, `beta = 2`, `L = 8` already
+///   reaches `n_0 = 1.29` per spin (see
+///   `modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded` in
+///   `tests/fermion_fft_coupled.rs`).
+/// * The forward-backward pass feeds `|alpha|` from the *complex* messages,
+///   which is not a Gibbs step for `prod |T_l|` either (see
+///   [`FourierKernel::modulus_element`]), so the sampled marginal differs
+///   from the exact modulus marginal by `O(0.3)` on the same ring.
+///
+/// For the physical `n_k` of Kong et al. Eq. (22) use
+/// [`CoupledWorldlineSampler`], which samples the same modulus distribution
+/// with a closure permutation and reweights by
+/// [`CoupledWeight::signed_phase`].
 #[derive(Debug, Clone)]
 pub struct WorldlineSampler {
     kernel: FourierKernel,
@@ -1776,9 +1802,17 @@ impl WorldlineSampler {
         self.field_update
     }
 
-    /// Momentum occupation `n_k` for one spin: the fraction of imaginary time
-    /// each worldline spends in each momentum state, so the entries sum to
-    /// `particles`.
+    /// Momentum occupation `n_k` for one spin on the *modulus* measure: the
+    /// fraction of imaginary time each worldline spends in each momentum
+    /// state, so the entries sum to `particles` exactly.
+    ///
+    /// This is a histogram of labelled worldlines, not the fermionic
+    /// `n_k = <c^dag_k c_k>`: the closure is the identity and nothing is
+    /// antisymmetrised, so the entries are bounded by `particles` rather than
+    /// by one and do not estimate a canonical observable. See the
+    /// [`WorldlineSampler`] docs for the measured violation, and
+    /// [`CoupledWorldlineSampler::momentum_histogram`] for the sign-reweighted
+    /// estimator.
     pub fn momentum_histogram(&self, spin: usize) -> Vec<f64> {
         let sites = self.kernel.site_count();
         let mut histogram = vec![0.0; sites];
@@ -1997,6 +2031,14 @@ pub struct CoupledWeight {
 
 impl CoupledWeight {
     /// `parity * phase`, the factor the reweighted estimator needs.
+    ///
+    /// Observables are averaged over a run as `sum_i s_i O_i / sum_i s_i`
+    /// with `s_i = signed_phase()`, the sign reweighting of Kong et al.
+    /// Eq. (21). `O_i` must be a functional of the sampled worldline;
+    /// momentum occupations come from
+    /// [`CoupledWorldlineSampler::momentum_histogram`], and
+    /// [`Self::signed_phase`] is zero-mean when the phase cancels, which is
+    /// what [`phase_amplification`] measures.
     pub fn signed_phase(&self) -> C64 {
         self.phase.scale(self.parity)
     }
@@ -2239,10 +2281,17 @@ impl CoupledWorldlineSampler {
         }
     }
 
-    /// Momentum occupation `n_k` of one spin: the fraction of imaginary time
-    /// each worldline spends in each momentum state. Inserting `n_k` is the
-    /// same on every slice by cyclicity, so averaging over slices is exact and
-    /// costs nothing beyond the configuration itself.
+    /// Momentum occupation `n_k` of one spin on the *modulus* measure: the
+    /// fraction of imaginary time each worldline spends in each momentum
+    /// state. Inserting `n_k` is the same on every slice by cyclicity, so
+    /// averaging over slices is exact and costs nothing beyond the
+    /// configuration itself.
+    ///
+    /// Like [`WorldlineSampler::momentum_histogram`] the entries sum to
+    /// `particles` and are not Pauli bounded. This is the numerator of the
+    /// reweighted estimator: average it with [`CoupledWeight::signed_phase`]
+    /// and divide by the mean phase. Only that reweighted result estimates the
+    /// canonical `n_k` of Kong et al. Eq. (22).
     pub fn momentum_histogram(&self, spin: usize) -> Vec<f64> {
         let sites = self.kernel.site_count();
         let mut histogram = vec![0.0; sites];
