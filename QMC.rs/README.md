@@ -289,6 +289,11 @@ all-unit-weight graph and against the weighted ED value `0.5160`, i.e. the edge
 weight is silently dropped; and `J = -1` is rejected with
 `invalid parameter J: must be finite and non-negative, got -1`.
 
+Scope note: the `yes` on this row covers the nearest-neighbour ferromagnetic
+TFIM bond-expansion worm. Long-range couplings live in the Heisenberg worm of
+F1-W6, which does carry a per-edge `J_b`; the antiferromagnetic TFIM would need
+a gauge transform, not a sign flip in `v = tanh(Delta tau J)`.
+
 ## Continuous-time TFIM worldline QMC
 
 `qmc_rs::lattice::tfim_ct` is the continuous-time sibling of the PIMC and
