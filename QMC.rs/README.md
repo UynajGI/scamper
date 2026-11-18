@@ -3274,6 +3274,32 @@ Closes the ten `validated=partial` packages. Eight gained independent anchors; t
 - **F5-W1** — `zero_returns`/`exact_irreducible_split` classify the second-order
   topologies, and the tadpole chain reproduces the exact g⁴ imaginary part.
 
+## Phase F anchors (release only)
+
+The eight packages closed in Phase E are now `production`: each has a release-only scale
+anchor, a check against its validated reference, and a cost curve.
+
+- **F2-W6** — amplification `1/⟨sgn⟩` measured for βU = 2…10 against an independent Fock
+  trace (`<1e-12`), with `ln(amp)/βU → 3/2`; a 1% estimate costs `6.3864e13` samples at
+  βU=8 and `2.6360e16` at βU=10. `Interval(1)`, `Interval(128)` and `Recompute`
+  stabilization give bit-identical trajectories, so the schedule only saves work.
+- **F3-W5** — the many-electron propagator stays within `1.7e-15` of a dense LU inverse
+  for N=4…64, is 19.3× faster than the dense inverse at N=64, and reproduces the free
+  `ln Z` to `1.008e-13`; the `Singular` wall above β≈18 is measured and printed.
+- **F3-W6** — extended-Hubbard ED for L=4/6 with V=0…2, density and
+  `⟨n0n0⟩ = 1 + 2⟨n0n1⟩` to `1e-10`; on a Slater determinant the Wick bond energy agrees
+  with ED to `3.2e-15` (bond correlation `7/9`), and the V-term measurement costs
+  `0.047/0.071 µs`.
+- **F4-W5/F4-W6** — block power reaches the three lowest states of n=6/8/10 rings to
+  `1.7e-14` with orthogonality `3.4e-16` at `2.45/9.98/72.9 µs` per step; Newton needs
+  9/4/6 steps where natural gradient needs 69/71/75, to the same energy within `1.6e-14`.
+- **F4-W7/F4-W8** — reptation matches exact `|ψ|²` histograms over 1e5 decorrelated
+  samples (χ² z∈[−0.95,1.09]) while the local-move control is 52–9168× worse; analytic
+  NQS gradients agree with finite differences to `1.4e-7` at n=14 and are 192× cheaper.
+- **F5-W1** — the topology sampler reproduces the exact order distribution (`|Δ|<1e-3`),
+  starts from cold configurations overshoot (1.576 vs 0.913), and the tadpole chain has a
+  residual that grows with g while `residual/g²` falls from 0.50 to 0.40.
+
 ## Verification commands
 
 With a Rust toolchain installed at the workspace root:

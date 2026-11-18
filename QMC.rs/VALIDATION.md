@@ -1,15 +1,15 @@
 # QMC.rs — Physics Validation Task Tracker
 
-> Updated 2026-11-18 (HEAD `1cf6fed`, the Phase E validated-partial closure). Branch: `feat/qmc-federated-families`.
+> Updated 2026-11-18 (HEAD `dabfdbe`, the Phase F production anchors). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
 
 | Layer | Tests | Runtime |
 |-------|-------|---------|
 | Default (`cargo test --all-features`) | 894 passed, 0 failed, 14 ignored | ~1740s (slowest binary ~1163s) |
-| Release scale anchors (`--release --test scale_*`, not in default count) | 82 passed, 0 failed | ~510 s total |
+| Release scale anchors (`--release --test scale_*`, not in default count) | 105 passed, 0 failed | ~520 s total |
 | Ignored (`--ignored`) | 14 | not re-run in this round (~3 min) |
-| **Total** | **908** | |
+| **Total** | **931** | |
 
 ## Incremental validation (2026-10-31)
 
@@ -243,3 +243,19 @@ Closes the ten `validated=partial` packages: eight now carry independent anchors
 | F4-W7 reptation | validated | Histograms vs exact `|ψ|²`: RVB4 `χ²=12.78/df5` (z=2.46), MPS6 `χ²=22.02/df19` (z=0.49); local-move negative control `χ²=4.4e5/1.65e5` |
 | F4-W8 NQS gradients | validated | Analytic vs finite difference `rel=1.607e-8`; n=8/10/12 chains `−3.651078/−4.515175/−5.364192` (n=8 ED `−3.651093`) |
 | F5-W1 DiagMC topology | validated | `zero_returns` separates nested/crossed/sequential; `exact_irreducible_split`; tadpole chain reproduces the exact g⁴ imaginary part |
+
+## Phase F anchors (2026-11-18)
+
+Pushes the eight packages closed in Phase E to `production`: each gets a release-only
+scale anchor, a physical check against the validated reference, and a cost curve.
+
+| Package | Anchor (measured) |
+|---|---|
+| F2-W6 sign boundary | Amplification `1/⟨sgn⟩` over βU=2..10 against an independent Fock trace (<1e-12); `ln(amp)/βU → 1.5`; 1% cost `6.3864e13` at βU=8 and `2.6360e16` at βU=10; the three stabilization schedules give bit-identical trajectories (`0x4eb25b1d6d0ede3a`); replica scatter `2.8194e-3` vs reported `2.8365e-3`; 1/√N ratio `0.4906` |
+| F3-W5 propagator | N=4..64: max element difference to a dense LU inverse ≤`1.7e-15`; stabilized inverse 19.3× faster (N=64 `156.57` vs `3018.92 µs`); free `ln Z` rel ≤`1.008e-13`; sign stays +1 to β=16, relative error <1e-9 to β=4, and the `Singular` wall at β≳18 is printed rather than hidden |
+| F3-W6 extended Hubbard | ED for L=4/6, V=0..2 (E/site `−1.2071→−1.9327` and `−1.4016→−2.0061`); density and `<n0n0>=1+2<n0n1>` to `1e-10`; free limits exact; the Slater-determinant Wick bond energy matches ED to `3.2e-15` (bond correlation `7/9`); V-term measurement overhead `0.047/0.071 µs` |
+| F4-W5 block power | n=6/8/10 rings, three lowest states, `|dE|≤1.7e-14`, orthogonality ≤`3.4e-16`; 1024-step cost `2.510/10.215/74.675 ms` (`2.451/9.976/72.925 µs/step`), strictly increasing |
+| F4-W6 Newton | 9/4/6 steps vs natural gradient 69/71/75 (ratios `0.090/0.056/0.080`), final energies equal to ≤`1.6e-14`; per-step `2.97/15.56/536.11 ms` vs `12.12/131.95/4269.70 ms`; both solvers fail on the ill-conditioned start (κ=`2.303e2`) and the test asserts the error instead of a silent wrong value |
+| F4-W7 reptation | 1e5 decorrelated samples (stride 32, 3.2e6 proposals) against exact `|ψ|²`: six rows, χ² z∈[−0.95,1.09], max|p̂−p| ≤6σ; the local-move control is `9167.7×/94.8×/52.7×` worse; `94.8/209.8/935.1 ns` per proposal |
+| F4-W8 NQS gradients | Analytic vs central differences: rel `1.69e-8/3.62e-8/6.87e-8/1.44e-7` for n=8/10/12/14; autodiff speedup 192× (`5.21e-3` vs `1/(2p)=5.10e-3`); SR 300 steps gives gap `2.1e-5` at n=8 (asserted), `3.2e-4`/`2.3e-2` at n=10/12 printed |
+| F5-W1 DiagMC | Order distribution cold/hot `1.576` vs `0.91285` (cold overshoot, direction and magnitude asserted); exact configuration-space comparison `|Δ|<1.01e-3`; tadpole residual grows monotonically with g while `residual/g²` falls `0.50→0.40`; `0.5/0.8/1.3/1.8 ms` per sweep for max_order 2/4/6/8 |
