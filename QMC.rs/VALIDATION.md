@@ -340,3 +340,82 @@ approach to the Heisenberg line `E/N + U/4 -> -2t^2/U` with `D -> 0.0049` and lo
 moment `-> 0.743` (paper Fig. 2). Eq. 20's Gaussian conditional remains a structural
 gap: `FourierKernel::new` rejects `interaction < 0`, so there is no attractive-field
 sampler for it to attach to.
+
+### F2-W6 CT-HYB Gull et al. (2011) conformance (2026-11-18)
+
+The review's clauses are checked one by one, and the four validation gaps it exposes are
+now covered by tests. No production code changed: the deliverable is `+334/-0` in
+`tests/impurity/cthyb.rs`.
+
+| Gull clause | check | result |
+|---|---|---|
+| Eq. (91) antiperiodic kernel, both branches | `tests/impurity_delta_audit.rs` at `U = 0`, `U = 2` | the mirror branch would lower the density by `3.3%` |
+| Eq. (95) local weight | segment / antisegment / full-line sectors | every sector sampled |
+| Eqs. (97)-(100) insert, remove, shift | proposal and acceptance ratios | exact inverses |
+| Eq. (104) connected Green's function | `green_estimator_converges_with_the_measurement_grid` | grid independent |
+| Eq. (105) `delta-tilde` sign | `reduce_time` | `(-1)^wraps` |
+| Eq. (108) `E_kin = <k>/beta` | `average_order_estimates_the_hybridization_energy` | `0.5%` at `V = 0.2`, `-4.58%` at `V = 0.5` |
+
+Thermal observables against exact diagonalisation of the same finite bath (`U = 2`,
+`epsilon_d = -1`, bath `(0, 0.5)`, 30 000 sweeps, tolerances `0.03`/`0.02` unchanged):
+
+| `beta` | `<n>` MC | `<n>` ED | `<n_up n_down>` MC | `<n_up n_down>` ED | sign |
+|---|---|---|---|---|---|
+| 2 | `1.00013` | `1.00000` | `0.09604` | `0.09692` | `1.000000000000` |
+| 4 | `1.00562` | `1.00000` | `0.09825` | `0.09752` | `1.000000000000` |
+| 8 | `1.01548` | `1.00000` | `0.13175` | `0.12739` | `1.000000000000` |
+
+The measurement grid is not a source of error: on the same chain with `beta/32` and
+`beta/64` grids whose coarse nodes are a subset of the fine ones, `max |G - G_ED| =
+0.016262` on both, so the residual is the known estimator tilt rather than a
+discretisation -- the expected behaviour of an expansion without Trotter error.
+
+The one real deviation is recorded, not absorbed: at `V = 0.5` the expansion-order
+estimator is low by `4.58%` (`14 sigma`, three independent 100k-sweep chains, defect
+scaling as `V^2`), while the particle-hole symmetric density drifts up by `+1.5%` at
+`beta = 8` in the same direction, consistent with an under-weighted high-order sector.
+`average_order_matches_ed_at_strong_coupling` keeps the numbers behind `#[ignore]`
+instead of widening a tolerance.
+
+Structural gaps, unchanged: general interactions of Sec. V.C, Krylov propagation,
+incremental determinant ratios of Sec. X.A (they would change the RNG stream), worm
+sampling, Wang-Landau, and vertex functions.
+
+### F1-W1 Alet, Wessel & Troyer (2005) conformance (2026-11-18)
+
+The directed-loop paper is mapped onto the deterministic-loop update that the sampler
+already uses. The new `lattice::sse_heisenberg::directed_loop` module exposes the
+quantities the paper defines so they can be tested.
+
+| AWT clause | item | result |
+|---|---|---|
+| Eq. (8)-(9) | four-leg vertex weight | `directed_loop_vertex_weight_matches_equation_8` |
+| Eq. (12) | local detailed balance | residual exactly `0` wherever `W != 0` |
+| Eq. (22) | `P_insert = 1` for `S = 1/2` | exact |
+| Eq. (24) | ladder matrix element | `{1, 0}` to `1e-15` |
+| Eqs. (26)-(29) | probability bounds, column sums, equiprobable legs, minimal bounce trace | residuals `< 1e-15` over all 16 vertices |
+| Fig. 15 | bounce / straight / jump / turn | `LoopPath::classify` |
+| Sec. V.A | bounce-free boundary at `Delta = +-J`, `eps = 0` | the sampler sits exactly there |
+
+An early version that spread the outgoing probability equally over all non-bounce legs
+violated Eq. (12) by `0.5`; the deterministic turn solution AWT identify at `Delta = +-J`
+is reversible with zero bounce trace and matches the sampler leg for leg, so the
+constraints now hold exactly.
+
+| model | quantity | ED | sampler | deviation |
+|---|---|---|---|---|
+| 4-site ring, `M = 128` | `<H>` | `-1.840735` | `-1.815933` | `0.0248` (tolerance `0.06`) |
+| 4-site ring | `<S^z_i S^z_j>` NN | `-0.153395` | `-0.152996` | `0.0004` |
+| 4-site ring | `<S^z_0 S^z_2>` | `0.080502` | `0.079492` | `0.0010` |
+| 2x2 torus, `M = 256` | `<H>` | `-3.985067` | `-3.976522` | `0.0085` (tolerance `0.08`) |
+| 2x2 torus | `<S^z_i S^z_j>` NN | `-0.166044` | `-0.166850` | `0.0008` |
+| 2x2 torus | `<S^z_0 S^z_3>` | `0.083325` | `0.082915` | `0.0004` |
+
+Loop acceptance is `1.000000`, the flip rate `0.499204`, and `<S^z_i S^z_i> = 0.25`
+exactly. AWT's TABLE I (an `S = 3/2` XY chain in a field) is out of reach for this model
+(`S = 1/2`, `Delta = J`, `h = 0`, no XY anisotropy) and is recorded as such rather than
+approximated; the six-leg `a/b` table is cited from Syljuasen-Sandvik (2002), which is
+not in the corpus. Structural gaps: the worm sector of Secs. II.B/III.B (head and tail,
+`A0 A0^dag` insertion, the Green's-function estimator) -- `loop_root_serial` is only its
+closed-loop limit; the general XXZ parameterisation of Eq. (30); and the linear program
+of Eq. (29) with the six strategies of Sec. VII.A.

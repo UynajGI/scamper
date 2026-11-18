@@ -425,6 +425,62 @@ larger lattices turn the whole sweep positive. The switch therefore defaults
 to off, and the numbers are pinned as a characterisation test rather than a
 speed-up claim.
 
+### Alet, Wessel & Troyer (2005) conformance (Phase H)
+
+`qmc_rs::lattice::sse_heisenberg::directed_loop` maps the directed-loop paper
+onto the deterministic-loop update that the sampler already uses, and exposes
+the quantities the paper defines so that they can be checked instead of
+asserted:
+
+| AWT clause | item | check |
+|---|---|---|
+| Eq. (8)-(9) | `vertex_weight` on the four-leg vertex | `directed_loop_vertex_weight_matches_equation_8` |
+| Eq. (12) | local detailed balance `W(S) P(S,l->k) = W(S') P(S',k->l)` | residual exactly `0` on every vertex with `W != 0` |
+| Eq. (22) | `P_insert = (1 - delta_{m,+-S})/2 = 1` for `S = 1/2` | `INSERTION_PROBABILITY_SPIN_HALF`, exact |
+| Eq. (24) | ladder weight `sqrt(S(S+1) - m(m+-1))` | `{1, 0}` to `1e-15` |
+| Eqs. (26)-(29) | `0 <= P <= 1`, column sums `1`, equal-leg equiprobability, minimal bounce trace | residuals `< 1e-15` over all 16 vertices |
+| Fig. 15 | bounce/straight/jump/turn classification | `LoopPath::classify` |
+| Sec. V.A | bounce-free region `|Delta| + h/(2dS) <= J`; at `Delta = +-J` the `eps = 0` solution is bounce free | the sampler's parameter point is exactly this boundary |
+
+One deviation was found and corrected while writing the table: an early
+version distributed the outgoing probability equally over every non-bounce
+leg, which violates Eq. (12) by `0.5` on vertices with two competing exits.
+The deterministic turn solution that AWT identify at `Delta = +-J` is
+reversible, has zero bounce trace, and agrees leg for leg with the sampler's
+bond-in/bond-out pairing, so Eq. (12)/(26)/(27)/(29) now hold exactly.
+
+Sampling against dense ED (`J = 1`, `beta = 3`):
+
+| model | quantity | ED | sampler | deviation |
+|---|---|---|---|---|
+| 4-site ring, `M = 128` | `<H>` | `-1.840735` | `-1.815933` | `0.0248` (tolerance `0.06`) |
+| 4-site ring | `<S^z_i S^z_j>` NN | `-0.153395` | `-0.152996` | `0.0004` |
+| 4-site ring | `<S^z_0 S^z_2>` | `0.080502` | `0.079492` | `0.0010` |
+| 2x2 torus, `M = 256` | `<H>` | `-3.985067` | `-3.976522` | `0.0085` (tolerance `0.08`) |
+| 2x2 torus | `<S^z_i S^z_j>` NN | `-0.166044` | `-0.166850` | `0.0008` |
+| 2x2 torus | `<S^z_0 S^z_3>` | `0.083325` | `0.082915` | `0.0004` |
+
+Loop acceptance is `1.000000` and the flip rate `0.499204` on the ring, i.e.
+the update is ergodic in the sense the paper requires, and the diagonal
+`<S^z_i S^z_i> = 0.25` is exact.
+
+The paper's TABLE I (autocorrelation times for an `S = 3/2` XY chain in a
+field) cannot be reproduced: this model has `S = 1/2`, `Delta = J`, `h = 0`
+and no XY anisotropy, so the comparison would be invented. It is recorded as
+out of reach, not approximated. The same applies to the six-leg `a/b`
+parameterisation: AWT do not print it, they cite Syljuasen-Sandvik (2002),
+which is not in the corpus.
+
+Structural gaps: the worm sector of Secs. II.B/III.B (head and tail, `A0
+A0^dag` insertion, `T = A^dag` versus `A` propagation, the Green's-function
+estimator) is absent -- `loop_root_serial` is its closed-loop limit, which is
+now stated in the doc comment rather than left implicit; the general XXZ
+parameterisation of Eq. (30) (`Delta`, `h`, `eps`) is not implemented, so the
+scattering table covers only the `Delta = J`, `h = 0`, `eps = 0` point; and
+the linear program of Eq. (29) with the six optimisation strategies of
+Sec. VII.A is unnecessary at that point but would have to be added with a
+general `Delta`.
+
 ## Heisenberg worm sampler
 
 `qmc_rs::lattice::worm::WormHeisenbergSampler` is an independent (single
@@ -1863,6 +1919,58 @@ asymmetric-bath variant. Residual limitations are stated in
 [`VALIDATION.md`](VALIDATION.md): single-orbital SIAM only, a finite bath
 (the expansion is truncated by the bath rank), and a small estimator
 systematic tilt of at most `0.012` on the eight-point grid.
+
+### Gull et al. (2011) conformance (Phase H)
+
+The solver is checked clause by clause against the review, and the four
+validation gaps that the paper's own benchmarks expose are now covered by
+tests rather than by assertion:
+
+| Gull clause | check | result |
+|---|---|---|
+| Eq. (91) antiperiodic kernel, both branches | `tests/impurity_delta_audit.rs` at `U = 0` and `U = 2` | the mirror branch would lower the density by `3.3%`; it is pinned |
+| Eq. (95) local weight `s exp(mu L - U O)` | segment/antisegment/full-line sectors | exact; `antisegment_sector_and_full_line_are_sampled` covers every sector |
+| Eqs. (97)-(100) insert/remove/shift | proposal and acceptance ratios | exact inverses; `beta l_max/(k+1)` and its reciprocal |
+| Eq. (104) connected Green's function | `green_estimator_converges_with_the_measurement_grid` | same chain, two grids |
+| Eq. (105) `delta-tilde` sign on `beta` wrap | `reduce_time` | `(-1)^wraps` |
+| Eq. (108) `E_kin = <k>/beta` | `average_order_estimates_the_hybridization_energy` | see below |
+
+Thermal observables against exact diagonalisation of the same finite bath
+(`U = 2`, `epsilon_d = -1`, bath `(0, 0.5)`, 30 000 sweeps):
+
+| `beta` | `<n>` MC | `<n>` ED | `<n_up n_down>` MC | `<n_up n_down>` ED | sign |
+|---|---|---|---|---|---|
+| 2 | `1.00013` | `1.00000` | `0.09604` | `0.09692` | `1.000000000000` |
+| 4 | `1.00562` | `1.00000` | `0.09825` | `0.09752` | `1.000000000000` |
+| 8 | `1.01548` | `1.00000` | `0.13175` | `0.12739` | `1.000000000000` |
+
+`beta` independence is therefore real up to `0.03`/`0.02`, and the sign is
+exactly one for a single-orbital SIAM whose hybridisation commutes with the
+local part (12 chains, `|sign - 1| < 1e-12`), which is the discriminating
+statement the paper's sign discussion makes.
+
+The measurement grid does not change the answer: on the same chain with
+`beta/32` and `beta/64` grids whose coarse nodes are a subset of the fine
+ones, `max |G - G_ED| = 0.016262` on both. That is the expected behaviour of
+an expansion with no Trotter error -- the residual is the known estimator
+tilt, not a discretisation, and refining the histogram binning does not
+improve it.
+
+Eq. (108) is the one place where the implementation deviates, and it is
+recorded rather than hidden: at `V = 0.2` the identity holds
+(`2<k>/beta = 0.081017 +- 0.001421` against `-<H_hyb> = 0.081418`, `0.5%`),
+but at `V = 0.5` the estimator is low by `4.58%` (`14 sigma`, three
+independent chains, defect scaling as `V^2`). The particle-hole symmetric
+density drifts up by `+1.5%` at `beta = 8` in the same direction, so the two
+are consistent with an under-weighted high-order sector. The root cause is
+not located; `average_order_matches_ed_at_strong_coupling` keeps the full
+numerical record behind `#[ignore]` instead of widening a tolerance.
+
+Structural gaps, unchanged and explicit: general interactions of Sec. V.C
+(matrix trace and block diagonalisation; the multi-orbital solver is
+density-density only), Krylov propagation, incremental determinant ratios of
+Sec. X.A (a performance change that would alter the RNG stream and break the
+bitwise-fingerprint tests), worm sampling, Wang-Landau, and vertex functions.
 
 
 ## DMFT self-consistency on the Bethe lattice

@@ -24,6 +24,7 @@ use rayon::prelude::*;
 
 use crate::lattice::error::LatticeQmcError;
 
+use super::directed_loop::ScatteringMatrix;
 use super::model::SseHeisenbergModel;
 use super::on_the_fly::{OnTheFlyOperators, Operator};
 
@@ -436,6 +437,13 @@ impl SseHeisenbergSampler {
 
     /// Reference loop decomposition: one serial union-find over every
     /// space-time edge, slot by slot. This is the default path.
+    ///
+    /// The edge set below is the closed-loop limit of the generalized directed
+    /// loop of Alet, Wessel & Troyer 2005. At this model's parameter point
+    /// (`Delta = +-J`, `h = 0`, `epsilon = 0`) the scattering table of
+    /// [`ScatteringMatrix`] is bounce-free and turn-only, so its two turn
+    /// pairs are exactly the **bond-in** and **bond-out** segments unioned
+    /// here (AWT Sec. VII A and Fig. 15).
     fn loop_root_serial(&self) -> Vec<usize> {
         let slices = self.model.slices();
         let sites = self.model.sites();
@@ -701,6 +709,30 @@ impl SseHeisenbergSampler {
                 Operator::OffDiagonal { bond } => (2, bond),
             })
             .collect()
+    }
+
+    /// Directed-loop scattering matrix of the vertex in `slot` (AWT Eqs. 7-9
+    /// and Sec. IV), or `None` for a unit slot.
+    ///
+    /// The four legs are read off the current configuration in AWT's order:
+    /// legs 1, 2 carry `(source, target)` of the bond at this propagation
+    /// level, legs 3, 4 the same two sites one level later. This is a
+    /// diagnostic for tests and analysis; the loop update itself works on the
+    /// space-time connectivity, whose bond-in and bond-out segments are the
+    /// turn pairs of this table.
+    pub fn directed_loop_table(&self, slot: usize) -> Option<ScatteringMatrix> {
+        let bond = self.operators.get(slot).bond()?;
+        let next = (slot + 1) % self.model.slices();
+        let edge = self.model.graph().edge(bond);
+        Some(ScatteringMatrix::build(
+            self.model.coupling(),
+            [
+                self.spins[slot][edge.source],
+                self.spins[slot][edge.target],
+                self.spins[next][edge.source],
+                self.spins[next][edge.target],
+            ],
+        ))
     }
 }
 

@@ -3324,3 +3324,296 @@ fn rotated_post_measurement_reproduces_ed_on_a_two_bond_povm() {
     );
     assert!(z < 2.0, "two-bond POVM singlet branch z = {z:.2}");
 }
+
+// ---------------------------------------------------------------------------
+// Generalized directed loop (Alet, Wessel & Troyer, Phys. Rev. E 71, 036706).
+//
+// Every clause asserted below is cited by equation or section number in
+// `qmc_rs::lattice::sse_heisenberg::directed_loop`. The paper states formulas,
+// phase-diagram boundaries and figures, not the numbers checked here; the
+// numeric anchors are our own exact diagonalization of the same graph, and the
+// tolerances are the ones the existing anchors use for the same model size and
+// temperature, with every seed fixed.
+// ---------------------------------------------------------------------------
+
+use qmc_rs::lattice::sse_heisenberg::directed_loop::{
+    ladder_matrix_element, loop_pairs, vertex_weight, LoopPath, ScatteringMatrix, VertexState,
+    INSERTION_PROBABILITY_SPIN_HALF, LEGS,
+};
+
+/// The vertex whose leg `i` is up when bit `i` of `code` is set.
+fn vertex_state(code: u32) -> VertexState {
+    let leg = |shift: u32| {
+        if code & (1 << shift) != 0 {
+            1_i8
+        } else {
+            -1_i8
+        }
+    };
+    [leg(0), leg(1), leg(2), leg(3)]
+}
+
+/// Thermal `<S^z_i S^z_j>` table of the sampler against the exact diagonalization.
+fn assert_z_correlation_table(
+    model: &SseHeisenbergModel,
+    seed: u64,
+    exact_table: &DMatrix<f64>,
+    tolerance: f64,
+) {
+    let sites = model.sites();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut sampler = SseHeisenbergSampler::new(model.clone(), &mut rng).expect("sampler");
+    for _ in 0..5_000 {
+        sampler.sweep(&mut rng);
+    }
+    let samples = 60_000;
+    let mut accumulated = vec![0.0; sites * sites];
+    for _ in 0..samples {
+        sampler.sweep(&mut rng);
+        for site_a in 0..sites {
+            for site_b in 0..sites {
+                accumulated[site_a * sites + site_b] += sampler.z_correlation(site_a, site_b);
+            }
+        }
+    }
+    for site_a in 0..sites {
+        for site_b in 0..sites {
+            let measured = accumulated[site_a * sites + site_b] / samples as f64;
+            let expected = exact_table[(site_a, site_b)];
+            assert!(
+                (measured - expected).abs() < tolerance,
+                "<Sz_{site_a} Sz_{site_b}> = {measured} vs ED {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn directed_loop_vertex_weight_matches_equation_8() {
+    let coupling = 1.7_f64;
+    let mut nonzero = 0;
+    for code in 0..16_u32 {
+        let vertex = vertex_state(code);
+        let weight = vertex_weight(coupling, vertex);
+        let both_levels_antiparallel = vertex[0] != vertex[1] && vertex[2] != vertex[3];
+        assert_eq!(both_levels_antiparallel, weight > 0.0, "vertex {code:04b}");
+        if both_levels_antiparallel {
+            assert!((weight - 0.5 * coupling).abs() < 1e-15, "vertex {code:04b}");
+            nonzero += 1;
+        } else {
+            assert_eq!(weight, 0.0, "vertex {code:04b}");
+        }
+    }
+    assert_eq!(
+        nonzero, 4,
+        "AWT Eq. (8): four of sixteen vertices carry weight"
+    );
+}
+
+#[test]
+fn directed_loop_ladder_weights_match_equation_24() {
+    // Eq. (24): sqrt(S(S+1) - m(m +- 1)) at S = 1/2 with m = 2 S^z = -1, +1.
+    for &m in &[-1_i8, 1_i8] {
+        let mz = 0.5 * f64::from(m);
+        let expected_up = (0.5 * 1.5 - mz * (mz + 1.0)).max(0.0).sqrt();
+        let expected_down = (0.5 * 1.5 - mz * (mz - 1.0)).max(0.0).sqrt();
+        assert!((ladder_matrix_element(true, m) - expected_up).abs() < 1e-15);
+        assert!((ladder_matrix_element(false, m) - expected_down).abs() < 1e-15);
+    }
+    // S^+|down> = |up>, S^+|up> = 0, S^-|up> = |down>, S^-|down> = 0.
+    assert_eq!(ladder_matrix_element(true, -1), 1.0);
+    assert_eq!(ladder_matrix_element(true, 1), 0.0);
+    assert_eq!(ladder_matrix_element(false, 1), 1.0);
+    assert_eq!(ladder_matrix_element(false, -1), 0.0);
+    // Eq. (22) at S = 1/2: the insertion probability is one.
+    assert_eq!(INSERTION_PROBABILITY_SPIN_HALF, 1.0);
+}
+
+#[test]
+fn directed_loop_scattering_table_satisfies_equations_26_to_29() {
+    let coupling = 1.0_f64;
+    let mut built = 0;
+    for code in 0..16_u32 {
+        let vertex = vertex_state(code);
+        let table = ScatteringMatrix::build(coupling, vertex);
+        built += 1;
+        assert!(
+            table.max_range_error() < 1e-15,
+            "Eq. (26), vertex {code:04b}"
+        );
+        assert!(
+            table.max_column_sum_error() < 1e-15,
+            "Eq. (27), vertex {code:04b}"
+        );
+        assert!(
+            table.max_detailed_balance_error() < 1e-15,
+            "Eq. (12), vertex {code:04b}"
+        );
+        if table.weight() == 0.0 {
+            continue;
+        }
+        // Eq. (29): the bounce trace vanishes -- each entrance leg has a
+        // single non-bounce exit, its turn partner.
+        assert!(table.bounce_free(), "Eq. (29), vertex {code:04b}");
+        assert_eq!(table.bounce_probability(), 0.0);
+        for entrance in 0..LEGS {
+            let exit = table
+                .deterministic_exit(entrance)
+                .expect("deterministic scattering");
+            assert_eq!(
+                LoopPath::classify(entrance, exit),
+                LoopPath::Turn,
+                "Fig. 15"
+            );
+            assert!((table.probability(entrance, exit) - 1.0).abs() < 1e-15);
+        }
+        assert_eq!(table.loop_pairs(), [(0, 1), (2, 3)]);
+        assert_eq!(loop_pairs(vertex), [(0, 1), (2, 3)]);
+    }
+    assert_eq!(built, 16);
+}
+
+#[test]
+fn directed_loop_path_classes_match_figure_15() {
+    use LoopPath::{Bounce, Jump, Straight, Turn};
+    // AWT Fig. 15 index sets, one-based there and zero-based here: jump
+    // P14, P41, P23, P32; straight P13, P31, P24, P42; turn P12, P21, P34, P43.
+    for (entrance, exit) in [(0, 3), (3, 0), (1, 2), (2, 1)] {
+        assert_eq!(LoopPath::classify(entrance, exit), Jump);
+    }
+    for (entrance, exit) in [(0, 2), (2, 0), (1, 3), (3, 1)] {
+        assert_eq!(LoopPath::classify(entrance, exit), Straight);
+    }
+    for (entrance, exit) in [(0, 1), (1, 0), (2, 3), (3, 2)] {
+        assert_eq!(LoopPath::classify(entrance, exit), Turn);
+    }
+    for leg in 0..LEGS {
+        assert_eq!(LoopPath::classify(leg, leg), Bounce);
+        assert!(LoopPath::classify(leg, leg).is_bounce());
+    }
+    let mut counts = [0_usize; 4];
+    for entrance in 0..LEGS {
+        for exit in 0..LEGS {
+            let index = match LoopPath::classify(entrance, exit) {
+                Bounce => 0,
+                Jump => 1,
+                Straight => 2,
+                Turn => 3,
+            };
+            counts[index] += 1;
+        }
+    }
+    assert_eq!(counts, [4, 4, 4, 4]);
+}
+
+#[test]
+fn sampler_loops_realize_the_directed_loop_turn_pairs() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
+    let sites = model.sites();
+    let slices = model.slices();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(29);
+    let mut sampler = SseHeisenbergSampler::new(model.clone(), &mut rng).expect("sampler");
+    let mut visited = 0;
+    for _ in 0..200 {
+        sampler.sweep(&mut rng);
+        let labels = sampler.loop_labels();
+        let kinds = sampler.operator_kinds();
+        for slot in 0..slices {
+            let (kind, bond) = kinds[slot];
+            if kind == 0 {
+                assert!(sampler.directed_loop_table(slot).is_none());
+                continue;
+            }
+            let table = sampler.directed_loop_table(slot).expect("bond vertex");
+            assert!(table.bounce_free(), "the sampled vertex is bounce-free");
+            assert_eq!(table.loop_pairs(), [(0, 1), (2, 3)]);
+            for entrance in 0..LEGS {
+                let exit = table
+                    .deterministic_exit(entrance)
+                    .expect("deterministic scattering");
+                assert_eq!(LoopPath::classify(entrance, exit), LoopPath::Turn);
+            }
+            let edge = model.graph().edge(bond);
+            let next = (slot + 1) % slices;
+            // Bond-in and bond-out segments: the loop joins the two sites on
+            // the incoming level and the two sites on the outgoing level,
+            // which are the turn pairs (1, 2) and (3, 4) of AWT Fig. 15.
+            assert_eq!(
+                labels[slot * sites + edge.source],
+                labels[slot * sites + edge.target]
+            );
+            assert_eq!(
+                labels[next * sites + edge.source],
+                labels[next * sites + edge.target]
+            );
+            visited += 1;
+        }
+    }
+    assert!(visited > 0, "no bond vertex was sampled");
+}
+
+#[test]
+fn four_site_ring_matches_ed() {
+    // Periodic four-site chain: a 4-cycle, i.e. the smallest closed version
+    // of the geometry the loop update of AWT Sec. VII A is meant for.
+    // Tolerances 0.06 on energy and nearest-neighbour correlation are the
+    // bound of `four_site_chain_matches_ed`, which uses the same model size,
+    // temperature, slice count and number of samples.
+    let graph = CsrGraph::chain(4, true).expect("ring");
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 128).expect("model");
+    let (exact_energy, exact_correlation, exact_table, _, _) = exact(&model);
+    let (energy, correlation, _, loop_acceptance, flip_rate) =
+        run_sampler(model.clone(), 31, 5_000, 30_000);
+    assert!(
+        (energy - exact_energy).abs() < 0.06,
+        "energy {energy} vs ED {exact_energy}"
+    );
+    assert!(
+        (correlation - exact_correlation).abs() < 0.06,
+        "correlation {correlation} vs ED {exact_correlation}"
+    );
+    assert!(loop_acceptance > 0.99, "loop acceptance {loop_acceptance}");
+    assert!((0.3..0.7).contains(&flip_rate), "flip rate {flip_rate}");
+    assert_z_correlation_table(&model, 32, &exact_table, 0.05);
+}
+
+#[test]
+fn two_by_two_heisenberg_torus_matches_ed() {
+    // Physical 2x2 periodic square: every nearest-neighbour pair carries two
+    // bonds (the two wrap directions), which `CsrGraph::from_edges` keeps
+    // apart by bond kind. `CsrGraph::hypercubic` collapses the two length-2
+    // bonds of a periodic dimension into a single weighted edge, and the
+    // model ignores edge weights, so it would halve the coupling; the torus is
+    // therefore built explicitly here.
+    let mut specs = Vec::new();
+    for (copy, &(source, target)) in [(0_usize, 1_usize), (0, 2), (1, 3), (2, 3)]
+        .iter()
+        .enumerate()
+    {
+        specs.push(EdgeSpec::typed(source, target, (2 * copy) as u16, 1.0));
+        specs.push(EdgeSpec::typed(source, target, (2 * copy + 1) as u16, 1.0));
+    }
+    let graph = CsrGraph::from_edges(4, specs).expect("torus");
+    assert_eq!(graph.edge_count(), 8, "eight bonds, two per pair");
+    for site in 0..4 {
+        assert_eq!(graph.neighbors(site).len(), 4, "four bonds per site");
+    }
+    let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 256).expect("model");
+    let (exact_energy, exact_correlation, exact_table, _, _) = exact(&model);
+    let (energy, correlation, _, loop_acceptance, _) =
+        run_sampler(model.clone(), 37, 5_000, 30_000);
+    // The energy scale is two bonds per pair, i.e. 2 J, so 0.08 is 4% of it
+    // and roughly five standard errors at 30 000 samples. The correlation
+    // bound is the one used for the 4-ring.
+    assert!(
+        (energy - exact_energy).abs() < 0.08,
+        "energy {energy} vs ED {exact_energy}"
+    );
+    assert!(
+        (correlation - exact_correlation).abs() < 0.08,
+        "correlation {correlation} vs ED {exact_correlation}"
+    );
+    assert!(loop_acceptance > 0.99, "loop acceptance {loop_acceptance}");
+    assert_z_correlation_table(&model, 38, &exact_table, 0.05);
+}
