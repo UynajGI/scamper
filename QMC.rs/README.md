@@ -481,6 +481,40 @@ the linear program of Eq. (29) with the six optimisation strategies of
 Sec. VII.A is unnecessary at that point but would have to be added with a
 general `Delta`.
 
+### Evertz (2003) loop-algorithm conformance (Phase H)
+
+`docs/ref/md/monte-carlo/Evertz - 2003 - The loop algorithm.md` is the canonical
+description of the fixed-length SSE loop algorithm, and the sampler follows it
+clause by clause. Eq. (3.18) (fixed `L`, empty unit operators, weight
+`beta^n (L-n)!/L!`): the operator string is exactly `slices` slots of
+`Operator::{Null, Diagonal, OffDiagonal}`, so `L - n` is `slices - order()`.
+Eq. (3.19) is `diagonal_update`, including the asymmetric denominators
+`(L - n)` for insertion and `(L - n + 1)` for removal, and the acceptance it
+reports is `acceptance()`. Eq. (3.22) `E = n/beta` is the sampler's `energy()`
+(`-<n>/beta + J N_b/4` with the constant shift), and the heat-capacity
+identity `C_V = <n^2> - <n>^2 - <n>` is the formula
+`specific_heat_and_susceptibility_match_ed` asserts against ED. The loop step
+follows Secs. 2.2 and 3.6: each loop is flipped with probability `1/2`
+(`rng.random::<bool>()` per root), which `loop_flip_rate()` reports and
+`four_site_chain_matches_ed` pins to `0.3..0.7`; the decomposition itself is
+`loop_root_serial`, the deterministic operator-loop construction of Sec. 2.6;
+ergodicity (Sec. 2.9) shows up as the ensemble averages of
+`two_by_two_heisenberg_torus_matches_ed` and
+`z_correlations_and_structure_factor_match_ed`; and the general directed-loop
+generalisation of Sec. 5.3 is the AWT conformance block above.
+
+Structural gaps, stated rather than approximated: the single-cluster variant
+of Sec. 2.11 (construction starts at a random leg and stops when the loop
+closes) is not implemented -- `loop_root` always builds the multi-cluster
+decomposition; the continuous-time limit of Sec. 2.13 is a separate module,
+not a mode of this sampler; the heat-bath breakup probabilities Eqs. (3.20)
+and (3.21) only matter away from `Delta = +-J`, where the deterministic
+turn-only table is exact, so the general `Delta` anisotropy of Sec. 3.3 is
+absent; and Sec. 4.2 bond disorder is not reachable because
+`SseHeisenbergModel::new` takes one coupling for every bond -- the diagonal
+update draws the bond uniformly after `beta * sum_b w_b / (L - n)`, which is
+only detailed-balance-correct while the `w_b` are equal.
+
 ## Heisenberg worm sampler
 
 `qmc_rs::lattice::worm::WormHeisenbergSampler` is an independent (single
@@ -2135,8 +2169,10 @@ claim an order-by-order bound; only the slice refinement is monotone.
 An optional one-crossing (OCA) channel exists
 (`InchwormConfig::oca`, off by default). It replaces exactly one bubble in
 the ladder chain by the crossed bubble `Pi_x(tau) = G(tau) G(tau)`; at half
-filling `Pi_x = -Pi_ph`, so the single-crossing `U^3` term cancels 96.2% of
-the ladder bubble. Measured honestly: the channel does **not** improve the
+filling `Pi_x = -Pi_ph`, so the single-crossing `U^3` term cancels 99.85% of
+the ladder bubble (the `96.2%` quoted here before the Phase H equal-time fix was
+wrong: the bubble diagonals were built from `G(0^+)^2` instead of the one-sided
+`G(0^+)G(0^-)` and the cell-averaged crossed bubble). Measured honestly: the channel does **not** improve the
 Green's function (`3.833e-2 -> 3.839e-2` relative error at `U = 1`,
 `beta = 2`), which is why it stays off by default, but it does fix the local
 moment — the double occupancy moves from NCA `0.20466` to OCA `0.19090`
@@ -2153,6 +2189,42 @@ than the full hybridization expansion; the double-occupancy estimator is
 validated only for the half-filled single-orbital model; the segment advance
 is deterministic (no worm sampling of the undetermined region); imaginary
 time only.
+
+### Chen, Cohen & Reichman (2017) conformance (Phase H)
+
+`docs/ref/md/monte-carlo/Chen - 2017 - Inchworm Monte Carlo I Theory and algorithms.md`
+is the source for the time organisation. The restricted propagator of Sec. II.3
+is `extended_kernel` with its three branches (both rungs inside the determined
+region, one, none); the proper-diagram criterion of Sec. III.C is
+`is_inchworm_proper` (`max(vertices) >= split`, the single-cluster degeneration
+of the crossing rule); Eqs. (40)/(41) are `restricted_dyson` and
+`ladder_self_energy`/`oca_self_energy`, and Eq. (38) is the equal-time row of
+`dressed_kernel` (`<n> - 1/2`).
+
+Two real defects were found by this audit and fixed. The bubble kernels used
+`G(0^+)^2` on their diagonal, but the physics is the one-sided pair
+`Pi_ph(0) = G(0^+) G(0^-) = n(n-1)` (continuous, `-0.25` at half filling) and the
+cell average `Pi_x(0) = ((n-1)^2 + n^2)/2` (a jump, `+0.25` at half filling).
+With the equal-time diagonals the one-crossing channel cancels `99.85%` of the
+spurious third-order ladder bubble instead of `96.2%`. The advance window count is
+now capped at `slices / MINIMUM_SLICES`, so a small grid reports every window as
+strictly growing instead of repeating an endpoint. The measurements quoted in the
+section above were taken before this fix.
+
+The paper prints no tables, so the literature side is recorded as
+"figures only". Local anchors: free impurity `max |G - G0| < 1e-13` and
+`n = 0.247871040` against `0.247870889`; resonant two-level model,
+`V = 0.8`, `beta = 4`: eigenvalues `+-V` with weight `1/2` to `1e-13` and
+`n = 0.500000277`; `U = 1`, `beta = 2` symmetric SIAM: relative Green's-function
+error `3.764e-3` (default, one rung), `1.330e-2` (four-rung ladder),
+`5.128e-3` (four-rung OCA) against exact diagonalisation. The error does *not*
+fall with the rung count, because what is truncated is the ladder family, not the
+diagram order the paper counts; that is stated in the module docs and is why the
+default stays at one rung. Not reachable from this module: the real-time/Keldysh
+version of Eqs. (2), (6)-(16) (this sampler is imaginary time only), the
+per-diagram enumeration of `Q'_m` with an explicit update kernel `K(s',s)`, the
+`i^m` weight of Eq. (35), and any error bar (the solver is deterministic).
+
 
 ## Multi-orbital CT-HYB (density–density interactions, F2-W4)
 
@@ -2704,6 +2776,37 @@ at `U = 0.05`, about 7 percent high in magnitude); there is no self-energy,
 no self-consistent bath update, and no analytic continuation; spin
 degeneracy is assumed; each update rebuilds a `k x k` determinant at
 `O(k^3)`; and there is no inchworm or bold resummation.
+
+### Cohen, Gull, Reichman & Millis (2015) conformance (Phase H)
+
+`docs/ref/md/monte-carlo/Cohen - 2015 - Taming the dynamical sign problem.md` sets
+the contour and the inchworm organisation this module follows: the restricted
+propagator of Eq. (1) is `ContourPropagator` (exact at `U = 0`, `max |dG^<| =
+1.63e-15`), the advance loop of Sec. II.D is `layer_advance` with the `t_upper`
+frontier, and the truncation-order statement of Sec. III (NCA/OCA/2CA) maps onto
+`n = 1` and the `oca` flag. Both qualitative claims of the paper hold locally:
+the truncation error is a plateau, `dn = +9.58e-4 / +9.15e-4 / +8.62e-4` at
+`T_max = 2/3/4` with `max |dG^<| = 2.87e-3`, and the inchworm phase does not
+degrade with time (`0.980 -> 0.966` while bare CT-INT goes `0.294 -> 0.203`). The
+`dt -> 0` series: `n = 0.583017 / 0.582940 / 0.582881` at `dt = 0.2/0.1/0.05`,
+Richardson `0.582821` against exact `0.582026`.
+
+One real defect was found and fixed here: the Dyson solve weighted only the inner
+contraction index while `layer_advance` weights both, so the discrete equation was
+`G = G0 + G0 W Sigma G` instead of `G = G0 + G0 W Sigma W G`. At `U = 0.2` the
+density moves from `0.577075` (`dn = -4.9e-3`) to `0.582906` (`dn = +8.8e-4`), the
+`G^<` residual from `9.16e-3` to `2.86e-3`, and the `dt`-halving drift from `1.70%`
+to `0.02%`.
+
+Known limits, with reproducers under `tests/steady/keldysh_literature.rs`: the
+fixed point closes on `G(t,t)` at `probe.origin()`, so an incommensurate grid makes
+the converged density origin-dependent (`0.4097 / 0.5829 / 0.3522` for origins
+`0.5 / 0.8 / 1.0` at `steps = 98`; `2e-4` spread on commensurate grids); and the
+CT-INT `G^<` estimator carries an equal-time/parity defect (`4.8e-2 / 6.2e-2 /
+7.7e-2` norm deviation at `dt = 0/0.5/1.0`, real part already `1.96e-2` at
+`U = 0.05`) although its density is right to `5.4e-3`. Both are recorded as
+`#[ignore]` reproductions, not relaxed tolerances.
+
 
 ## Steady-state Keldysh inchworm (F6-W2)
 

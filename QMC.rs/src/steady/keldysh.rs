@@ -223,12 +223,26 @@
 //!   statistical error, mean phase `0.76`, mean order `0.188`) and
 //!   `n = 0.58599` against `0.58203` at `U = 0.20` (`|d| = 4.0e-3`, mean phase
 //!   `0.31`, mean order `0.902`), so the equal-time kernel and the occupation
-//!   are reproduced non-perturbatively. The longer time differences are not
-//!   yet quantitatively right: at `U = 0.05` the real part of `G^<(0.6)` is
-//!   `-0.3194` against the exact `-0.2998`.
+//!   are reproduced non-perturbatively. The Green-function estimator itself
+//!   is biased, however, and the bias is already present at small `U`: at
+//!   `U = 0.05` the real part of `G^<(0.6)` is `-0.3194` against the exact
+//!   `-0.2998` (`|d| = 1.96e-2`, about fourteen times the `1.4e-3` statistical
+//!   error). At `U = 0.2`, `T_max = 4` and `20000` measurements the norm
+//!   deviation at `dt = 0, 0.5, 1.0` is `4.8e-2, 6.2e-2, 7.7e-2`: the
+//!   equal-time value carries a spurious real part `5.5e-3` and an imaginary
+//!   part `0.6302` against the exact `0.5820`, while the density is still off
+//!   by only `5.4e-3`. The cause is the extended-determinant estimator on the
+//!   closed contour (equal-time and parity handling), not the weights. It is
+//!   not repaired here; the reproducer is
+//!   `tests/steady/keldysh_literature.rs::ctint_lesser_green_matches_exact_diagonalisation`
+//!   (`#[ignore]`), and the acceptance tests therefore judge `G^<` against
+//!   exact diagonalisation rather than against this sampler.
 //! * **Phase window.** On that bath the mean phase is `0.75` at `U = 0.05` and
 //!   `0.31` at `U = 0.2`; at `U >= 0.5` it falls below `0.02` and the estimate
-//!   is noise. Only `U <= 0.2` sits comfortably inside the window.
+//!   is noise. Only `U <= 0.2` sits comfortably inside the window. The phase
+//!   also falls when the contour is lengthened (`0.294` at `T_max = 2` against
+//!   `0.203` at `T_max = 4` at `U = 0.2`), which is the dynamical sign problem
+//!   the deterministic solver avoids.
 //! * **Contour insensitivity** is verified at `U = 0.05`: extending `T_max`
 //!   from `2` to `4` moves `n` by `3.4e-4` and every `G^<` point by at most
 //!   `1.6e-3`, i.e. within the statistical error.

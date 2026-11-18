@@ -60,6 +60,13 @@
 //! particle-particle bubble `Pi_p(s, s') = G(s, s') G(s, s')`. `W` is the
 //! contour quadrature weight of the contracted vertex.
 //!
+//! The contour-ordered Dyson equation is discretised with the trapezoid weight
+//! on *both* contracted indices, `G = G0 + G0 W Sigma W G`, the same measure
+//! that [`Self::layer_advance`] uses. Weighting only the inner index (the
+//! earlier form) is not the discretisation of the convolution: it shifted the
+//! `U = 0.2` calibration from `n = 0.5829` (`dn = +8.8e-4`) to `0.5771`
+//! (`dn = -4.9e-3`) and inflated the `dt`-halving drift from `0.02%` to `1.7%`.
+//!
 //! The static Hartree vertex is *not* a skeleton of the expansion above; it is
 //! folded into the propagator as the level shift `eps_0 -> eps_0 + U n`
 //! (note §7 initialises the self-consistency from the lower orders). This keeps
@@ -76,6 +83,23 @@
 //! truncation is visible. The module is a truncation of the exact theory, not
 //! an exact method: it converges to the exact answer as the order and `1/dt`
 //! grow, and both knobs are measured by the tests.
+//!
+//! # Known limitations
+//!
+//! * The self-consistency closes on `G(t, t)` evaluated at `probe.origin()`
+//!   ([`InchwormKeldysh::solve`]). On a grid whose forward spacing divides
+//!   neither `T_max` nor `beta` the converged fixed point can depend on that
+//!   choice: at `U = 0.2`, `T_max = 4`, `steps = 98` the density is
+//!   `0.4097 / 0.5829 / 0.3522` for origin `0.5 / 0.8 / 1.0` (spread `2.3e-1`),
+//!   although the exact contour has `G(t, t) = <n>` at every `t`. On
+//!   commensurate grids (`dt = 0.1` with `beta = 5`, `T_max = 2, 3, 4`) the
+//!   spread is `2e-4`. Reproducer:
+//!   `tests/steady/keldysh_literature.rs::density_is_independent_of_the_probe_origin`.
+//! * The skeleton is truncated, not enumerated: there is no explicit
+//!   inchworm-proper predicate, no Wang-Landau normalisation and no stochastic
+//!   error bar, so "every diagram counted exactly once" (note §5) is only
+//!   tested through its consequences (`U = 0` exactness, the third-order
+//!   family and the plateau in time).
 //!
 //! [`super::keldysh`]: super::keldysh
 
@@ -841,7 +865,15 @@ impl InchwormKeldysh {
             for column in 0..points {
                 let mut accumulator = C::new(0.0, 0.0);
                 for middle in 0..points {
-                    accumulator += bare[row * points + middle] * sigma[middle * points + column];
+                    // Both contraction points carry the trapezoid weight: the
+                    // continuum convolution is ∫∫ G0(i,m) Sigma(m,n) G(n,j).
+                    // Dropping the weight on the inner index made the Dyson
+                    // solution dependent on the contour position, so that the
+                    // fixed point closed at `probe.origin()` differed from the
+                    // one closed elsewhere (see the literature audit).
+                    accumulator += bare[row * points + middle]
+                        * sigma[middle * points + column]
+                        * weights[middle];
                 }
                 let entry = accumulator * weights[column];
                 lhs[(row, column)] = if row == column {

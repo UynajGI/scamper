@@ -139,6 +139,11 @@ mod steady_keldysh;
 #[path = "steady/trajectory.rs"]
 mod steady_trajectory;
 
+// Release-only: the literature audit solves full contours and needs an
+// optimised build; debug runs of this file are compiled out.
+#[path = "steady/keldysh_literature.rs"]
+mod steady_keldysh_literature;
+
 // ── Variational — continuum VMC (L0) ─────────────────────────────────────
 
 #[path = "variational/correlated.rs"]

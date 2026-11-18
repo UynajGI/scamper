@@ -18,9 +18,11 @@
 //!    + sum_{k sigma} (V_k c^dag_{k sigma} d_sigma + h.c.)`,
 //!
 //! and the bath enters the solver only through the antiperiodic hybridization
-//! function of [`Hybridization`] (Eq. (91) of the review cited below, i.e.
-//! `Delta(tau) = sum_k V_k^2 exp(-eps_k tau) / (1 + exp(-beta eps_k))` for
-//! `0 < tau < beta`, continued antiperiodically). The impurity Green's function
+//! function of [`Hybridization`] (Eq. (91) of Gull, Millis, Lichtenstein,
+//! Rubtsov, Troyer and Werner, Rev. Mod. Phys. 83, 349 (2011), i.e.
+//! `Delta(tau > 0) = sum_k V_k^2 exp(-eps_k tau) (n_k - 1)` with
+//! `n_k = 1 / (1 + exp(beta eps_k))`, and `Delta(0^-) = sum_k V_k^2 n_k`,
+//! continued antiperiodically). The impurity Green's function
 //! is `G(tau) = -<T d(tau) d^dag(0)>` with `G(0^+) = <n> - 1`, `G(0^-) = <n>`
 //! and `G(tau + beta) = -G(tau)`; the density is extracted with
 //! [`equal_time_density`].
@@ -45,10 +47,10 @@
 //!    circle `[0, beta)`. With one rung the self-energy *is* the
 //!    second-order one of [`super::dressed_second_order`] -- a unit test checks
 //!    the closed form pointwise on that module's own propagator -- while the
-//!    propagators of the two modules differ by 0.6%, the residue of the two
+//!    two propagators agree to `2.6e-11` (absolute), the residue of the two
 //!    different iteration paths. The default is one rung -- the dressed second
 //!    Born (NCA) self-energy -- because the measured error *grows* with the
-//!    ladder depth at `U = 1` (`3.764e-3` at one rung, `1.322e-2` at four).
+//!    ladder depth at `U = 1` (`3.764e-3` at one rung, `1.330e-2` at four).
 //!
 //! The inchworm content is the *time organization*, and it is observable from
 //! the solution rather than only from the documentation:
@@ -77,7 +79,7 @@
 //! # What is *not* inchworm here
 //!
 //! The determinant of the hybridization expansion, Eq. (93) of the review
-//! below, is summed analytically into `G0` rather than sampled, so this solver
+//! cited above, is summed analytically into `G0` rather than sampled, so this solver
 //! has no Monte Carlo sign problem and no `det Delta`; and the diagram family is
 //! the ladder family, not the complete set of the hybridization expansion. A
 //! bare-hybridization-expansion truncation (NCA/OCA pseudo-particle
@@ -126,9 +128,9 @@
 //! sign convention is fixed by that anchor). The estimator is a prediction of
 //! the same diagram sum that produced `G`, not a separate measurement: the
 //! default (one rung) gives `0.19426` at `U = 1`, `beta = 2` against `0.19013`
-//! exact, the four-rung ladder gives `0.20702`, and the one-crossing channel,
+//! exact, the four-rung ladder gives `0.20716`, and the one-crossing channel,
 //! which largely cancels the spurious third-order bubble at this symmetric
-//! point, moves it to `0.19591`.
+//! point, moves it to `0.19605`.
 //!
 //! # Measured accuracy
 //!
@@ -143,17 +145,17 @@
 //! | probe | non-crossing | OCA (`config.oca`) | reference | budget |
 //! | --- | --- | --- | --- | --- |
 //! | `U = 0`, `beta = 2` | `2.8e-15` | `2.8e-15` | analytic `G0` | `1e-9` |
-//! | `U = 0.5`, `beta = 1`, relative (ladder, 4 rungs) | `6.334e-4` | `1.286e-4` | exact diagonalization | `5e-3` |
-//! | `U = 0.5`, `beta = 1`, worst `z` (ladder) | `0.91` | `1.03` | CT-INT (sign 0.73) | `20` |
+//! | `U = 0.5`, `beta = 1`, relative (ladder, 4 rungs) | `6.376e-4` | `1.336e-4` | exact diagonalization | `5e-3` |
+//! | `U = 0.5`, `beta = 1`, worst `z` (ladder) | `0.91` | `1.02` | CT-INT (sign 0.73) | `20` |
 //! | `U = 1`, `beta = 2`, relative, **default** (1 rung) | `3.764e-3` | -- | exact diagonalization | `2e-2` |
-//! | `U = 1`, `beta = 2`, relative, ladder (4 rungs) | `1.322e-2` | `5.057e-3` | exact diagonalization | `1e-2` |
+//! | `U = 1`, `beta = 2`, relative, ladder (4 rungs) | `1.330e-2` | `5.128e-3` | exact diagonalization | `1e-2` |
 //! | density, `beta = 1` / `beta = 2` | `0.50000` / `0.50000` | same | `0.5` (particle-hole exact) | `1e-3` |
-//! | `<n_up n_down>`, `U = 0.5`, `beta = 1` | `0.22773` | `0.22553` | ED `0.22504` | `2e-2` |
+//! | `<n_up n_down>`, `U = 0.5`, `beta = 1` | `0.22775` | `0.22555` | ED `0.22504` | `2e-2` |
 //! | `<n_up n_down>`, `U = 1`, **default** (1 rung) | `0.19426` | -- | ED `0.19013` | `2e-2` |
-//! | `<n_up n_down>`, `U = 1`, ladder / OCA (4 rungs) | `0.20702` | `0.19591` | ED `0.19013` | `2e-2` |
-//! | `32 -> 256` slices, `U = 1` (ladder) | `1.302e-2 -> 1.322e-2` | `4.892e-3 -> 5.057e-3` | exact diagonalization | plateau |
-//! | rungs `1 -> 4`, `U = 1` | `max|dSigma|/max|Sigma| = 0.150` | -- | -- | reported |
-//! | rungs `1 -> 4`, `U = 1` | `max|dG|/max|G| = 9.4e-3` | -- | -- | reported |
+//! | `<n_up n_down>`, `U = 1`, ladder / OCA (4 rungs) | `0.20716` | `0.19605` | ED `0.19013` | `2e-2` |
+//! | `32 -> 256` slices, `U = 1` (ladder) | `1.363e-2 -> 1.330e-2` | `5.470e-3 -> 5.128e-3` | exact diagonalization | plateau |
+//! | rungs `1 -> 4`, `U = 1` | `max|dSigma|/max|Sigma| = 0.154` | -- | -- | reported |
+//! | rungs `1 -> 4`, `U = 1` | `max|dG|/max|G| = 9.5e-3` | -- | -- | reported |
 //!
 //! The "default" rows are `InchwormConfig::default()` (256 slices, one rung,
 //! `oca = false`). "ladder" is `max_rungs = 4` with `oca = false` and "OCA" is
@@ -169,7 +171,7 @@
 //!    Dyson solve used a single convolution instead of `G0 * Sigma * G`. The two
 //!    mistakes nearly cancelled, so the solver behaved like a Hartree-shifted
 //!    bare propagator. Fixing both moves `U = 1`, `beta = 2` from `3.833e-2` to
-//!    `3.764e-3` (default), `1.322e-2` (four-rung ladder) and `5.057e-3` (OCA).
+//!    `3.764e-3` (default), `1.330e-2` (four-rung ladder) and `5.128e-3` (OCA).
 //!    The sign is arbitrated by exact diagonalization, not by preference: at
 //!    `U = 0.25`, `beta = 1` the inchworm sign gives a relative error of
 //!    `6.4e-6` against `2.8e-3` for the opposite one. `dressed_second_order`
@@ -177,23 +179,24 @@
 //!    two modules now tabulate the same array up to the density they use.
 //! 2. The `1e-2` budget at `U = 1`, `beta = 2` is met by the **default** path:
 //!    `3.764e-3` in 19 closure iterations on 256 slices. The four-rung ladder
-//!    that earlier waves used is *worse* here (`1.322e-2`, 32% over budget) and
-//!    the one-crossing channel at four rungs (`5.057e-3`) does not beat the
+//!    that earlier waves used is *worse* here (`1.330e-2`, 33% over budget) and
+//!    the one-crossing channel at four rungs (`5.128e-3`) does not beat the
 //!    default either. `InchwormConfig::max_rungs` therefore stays at `1`: it is
 //!    both the most accurate and the cheapest configuration measured.
-//! 3. The residual is truncation, and the grid cannot remove it: across
-//!    `32 -> 256` slices the four-rung ladder's error *drifts up*
-//!    (`1.302e-2 -> 1.322e-2`), because a coarse grid partially cancels its
-//!    `O(Delta^2)` quadrature error against the truncation error. The
-//!    refinement test therefore asserts a plateau, not monotone improvement.
+//! 3. The residual is truncation, and the grid barely moves it: across
+//!    `32 -> 256` slices the four-rung ladder's error falls from `1.363e-2`
+//!    to `1.330e-2` and flattens out. The `2.4%` drift is the `O(Delta^2)`
+//!    quadrature tail being removed; what remains is the truncation. The
+//!    refinement test therefore asserts that no level gets worse by more than
+//!    `2%` and that the last step is a plateau, not monotone improvement.
 //! 4. The RPA-style rung chain *overshoots* here: with the sign corrected,
-//!    going from one rung to four moves `G` by `9.4e-3` relative and *away* from
-//!    exact diagonalization (`3.764e-3 -> 1.322e-2`). At half filling the OCA
+//!    going from one rung to four moves `G` by `9.5e-3` relative and *away* from
+//!    exact diagonalization (`3.764e-3 -> 1.330e-2`). At half filling the OCA
 //!    vertex largely cancels the third-order ladder bubble, which is why
-//!    `max_rungs = 2, oca = true` lands back at `3.649e-3` rather than
-//!    improving on the default. None of these is a reason to raise the default.
+//!    `max_rungs = 2, oca = true` lands back at `3.765e-3`, i.e. no better than
+//!    the default. None of these is a reason to raise the default.
 //! 5. `<n_up n_down>` inherits the same story: the default gives `0.19426`, the
-//!    four-rung ladder `0.20702` and OCA `0.19591`, against `0.19013` exact
+//!    four-rung ladder `0.20716` and OCA `0.19605`, against `0.19013` exact
 //!    (the CT-HYB value is `0.18823 +- 0.00219`, i.e. `z = 0.87` from ED, so it
 //!    is information only). With the sign fixed the identity
 //!    `U (<n_up n_down> - <n>^2) = int dtau Sigma_c(-tau) G(tau)` holds with the
@@ -222,14 +225,18 @@
 //! unit-tested:
 //!
 //! * [`InchwormSolver::extended_kernel`] is the extended propagator `Gbar` of
-//!   Chen, Cohen and Gull, Eq. (39): both endpoints above the split use `G0`,
+//!   Chen, Cohen and Reichman, J. Chem. Phys. 146, 054105 (2017), Sec. III.C,
+//!   Eq. (39): both endpoints above the split use `G0`,
 //!   both below use the dressed `G`, and an endpoint above with one below uses
 //!   `G0(s_k, s_up) G(s_up, s_j)`. The fourth quadrant vanishes (a later
 //!   operator cannot propagate backwards into the determined region).
-//! * [`is_inchworm_proper`] is the Sec. 5 properness test. With an instantaneous
-//!   interaction every vertex lies in one cluster, so "some cluster has no vertex
-//!   in the undetermined cell" collapses to "the topmost vertex is below the
-//!   split".
+//! * [`is_inchworm_proper`] is the properness test of Sec. III.C. With an
+//!   instantaneous interaction a connected self-energy diagram has a single
+//!   cluster, so "some cluster has no vertex in the undetermined cell"
+//!   collapses to "the topmost vertex is below the split". Sec. IV warns that
+//!   the cluster criterion is model-dependent, so the real-time pair-crossing
+//!   rule is not transplanted; the predicate documents the layer bookkeeping
+//!   and is not called by the solver.
 //! * [`InchwormSolver::advance`] marches the determined region forward in
 //!   layers: each window grows the known interval by one block, seeds the layer
 //!   with `Gbar` at the previous split, and raises the order ceiling as the
@@ -264,7 +271,7 @@
 //!    vertex corrections beyond the one-crossing chain are absent, so the
 //!    diagram family saturates well below the full hybridization expansion.
 //! 3. **Where the accuracy comes from.** The measured `3.764e-3` (default) and
-//!    `5.057e-3` (OCA) at `U = 1`, `beta = 2` are the truncation error of the
+//!    `5.128e-3` (OCA) at `U = 1`, `beta = 2` are the truncation error of the
 //!    *corrected* second-order / one-crossing family: the second Born
 //!    self-energy with the physical sign, `G0 * Sigma * G` in the restricted
 //!    Dyson equation, and the particle-hole ladder with the right parity. They
@@ -507,7 +514,9 @@ impl InchwormSolution {
         self.double_occupancy
     }
 
-    /// Hartree shift `U <n> / 2` used by the final pass.
+    /// Hartree shift `hartree_fraction * U * <n>` used by the closure pass,
+    /// with `<n>` the per-spin density: the physical value
+    /// (`hartree_fraction = 1`) is `U <n>`.
     pub fn hartree_shift(&self) -> f64 {
         self.hartree_shift
     }
@@ -694,19 +703,22 @@ fn second_born_self_energy(green: &[f64], interaction: f64) -> Vec<f64> {
 ///
 /// `vertices` are the time-slice indices of the interaction vertices of a
 /// diagram, `split` the last determined slice (so `[0, split)` is determined and
-/// `[split, ..)` is the cell being added). That is the criterion of
-/// Cohen, Gull and Reichman and of Boag, Gull and Cohen: a diagram is *proper*
-/// if it has at least one vertex in the undetermined cell, i.e. if it cannot be
+/// `[split, ..)` is the cell being added). That is the criterion of Chen, Cohen
+/// and Reichman, Sec. III.C (see also Cohen, Gull and Reichman, and Boag, Gull
+/// and Cohen, for the k-connected generalization): a diagram is *proper* if it
+/// has at least one vertex in the undetermined cell, i.e. if it cannot be
 /// evaluated with the propagator that is already known. In this expansion the
-/// interaction is instantaneous, so every vertex is connected to every other one
-/// by an interaction line and the crossing rule of Chen, Cohen and Gull Sec. 5
-/// has a single cluster: the criterion is
+/// interaction is instantaneous, so a connected self-energy diagram has a single
+/// cluster and the crossing rule collapses: the criterion is
 ///
 /// ```text
 /// proper(vertices, split) <=> max(vertices) >= split
 /// ```
 ///
 /// and an empty vertex set (the bare propagator) is proper by convention.
+/// Sec. IV of the paper warns that the cluster criterion is model-dependent, so
+/// the real-time pair-crossing rule is not transplanted here; the predicate
+/// documents the layer bookkeeping and is not called by [`InchwormSolver`].
 #[must_use]
 pub fn is_inchworm_proper(vertices: &[usize], split: usize) -> bool {
     match vertices.iter().max() {
@@ -849,7 +861,7 @@ impl<H: Hybridization> InchwormSolver<H> {
     }
 
     /// Extended propagator `G_bar` of the restricted sum, Eq. (39) of
-    /// Chen, Cohen and Gull, Phys. Rev. B 95, 245123 (2017).
+    /// Chen, Cohen and Reichman, J. Chem. Phys. 146, 054105 (2017), Sec. III.C.
     ///
     /// The determined region is `[0, split)`; `split` is the largest time at
     /// which the propagator is known. The string that multiplies a diagram has
@@ -888,14 +900,20 @@ impl<H: Hybridization> InchwormSolver<H> {
 
     /// Particle-hole bubble kernel `Pi(tau_row - tau_column) = G G(-)`.
     ///
-    /// `Pi` is continuous at `tau = 0` (`Pi(0) = -<n>(<n> - 1)`), so the
-    /// diagonal needs no cell average; it is the same one-sided value.
+    /// `Pi` is continuous at `tau = 0`: the two one-sided limits coincide,
+    /// `G(0^+) G(0^-) = <n>(<n> - 1)`, so the diagonal carries that limit
+    /// rather than `G(0^+)^2`.
     fn bubble_kernel(&self, green: &[f64]) -> Vec<f64> {
         let slices = green.len();
+        let density = equal_time_density(green);
         midpoint_kernel(slices, |row, column| {
-            let forward = sample_at(green, row as i64 - column as i64);
-            let backward = sample_at(green, column as i64 - row as i64);
-            forward * backward
+            if row == column {
+                density * (density - 1.0)
+            } else {
+                let forward = sample_at(green, row as i64 - column as i64);
+                let backward = sample_at(green, column as i64 - row as i64);
+                forward * backward
+            }
         })
     }
 
@@ -937,9 +955,18 @@ impl<H: Hybridization> InchwormSolver<H> {
     /// makes the one-crossing rung cancel the ladder rung at third order.
     fn crossed_bubble_kernel(&self, green: &[f64]) -> Vec<f64> {
         let slices = green.len();
+        let density = equal_time_density(green);
+        // `Pi_x` jumps at `tau = 0` between `(<n> - 1)^2` and `<n>^2`, so the
+        // diagonal is the cell average of the two one-sided limits, exactly as
+        // in `self_energy_kernel`.
+        let diagonal = 0.5 * ((density - 1.0) * (density - 1.0) + density * density);
         midpoint_kernel(slices, |row, column| {
-            let forward = sample_at(green, row as i64 - column as i64);
-            forward * forward
+            if row == column {
+                diagonal
+            } else {
+                let forward = sample_at(green, row as i64 - column as i64);
+                forward * forward
+            }
         })
     }
 
@@ -1079,10 +1106,16 @@ impl<H: Hybridization> InchwormSolver<H> {
     /// fixed point and leaves its propagator in `green`; the next window starts
     /// from it, so the region a later window covers is built on an already
     /// determined propagator, never on the bare one, and the rung ceiling rises
-    /// with the window index.
+    /// with the window index. The request is capped at `slices / MINIMUM_SLICES`
+    /// windows so that every window adds at least `MINIMUM_SLICES` slices;
+    /// otherwise a small grid would report the same end point several times.
     fn advance(&self, green: &mut [f64]) -> Result<Vec<InchwormWindow>, ImpurityError> {
         let slices = self.taus.len();
-        let windows = self.config.advance_segments.max(1).min(slices);
+        let windows = self
+            .config
+            .advance_segments
+            .max(1)
+            .min((slices / MINIMUM_SLICES).max(1));
         let step = (slices / windows).max(MINIMUM_SLICES).min(slices);
         let mut report = Vec::with_capacity(windows);
         let mut split = 0;
@@ -1200,7 +1233,7 @@ mod tests {
 
     #[test]
     fn extended_kernel_splits_at_the_determined_boundary() {
-        // Eq. (39) of Chen, Cohen and Gull: three branches, one split.
+        // Eq. (39) of Chen, Cohen and Reichman: three branches, one split.
         let solver = InchwormSolver::new(model(1.0, 2.0), 1.0, inch_config(16)).unwrap();
         let slices = solver.taus().len();
         let mut green = solver.bare_green_function().to_vec();
@@ -1241,10 +1274,11 @@ mod tests {
 
     #[test]
     fn properness_requires_a_vertex_in_the_undetermined_cell() {
-        // Sec. 5 of Chen, Cohen and Gull: a diagram is improper when all of its
-        // vertices are already determined. With an instantaneous interaction all
-        // vertices sit in one cluster, so the crossing rule collapses to the
-        // position of the topmost vertex.
+        // Sec. III.C of Chen, Cohen and Reichman: a diagram is improper when all
+        // of its vertices are already determined. With an instantaneous
+        // interaction all vertices sit in one cluster, so the crossing rule
+        // collapses to the position of the topmost vertex (Sec. IV warns that
+        // the criterion is model-dependent).
         assert!(is_inchworm_proper(&[], 4), "the bare propagator is proper");
         assert!(!is_inchworm_proper(&[0, 1, 2, 3], 4));
         assert!(is_inchworm_proper(&[0, 1, 2, 4], 4));
@@ -1459,9 +1493,11 @@ mod tests {
             worst_crossed / worst_ladder
         );
         assert!(worst_ladder > 1e-6, "the ladder rung must not vanish");
-        // The residual is the particle-hole asymmetry of the converged solution
-        // (the closure lands at `n = 0.5003`, not at exactly `1/2`), which is why
-        // the cancellation is 96% rather than exact.
+        // The residual is the particle-hole asymmetry left by the closure
+        // (`n` differs from `1/2` by `2.4e-6`) plus the cell average of the
+        // crossed bubble; with the equal-time diagonal of the kernels the
+        // cancellation is `99.85%` (it was `96%` with the old `G(0^+)^2`
+        // diagonal).
         assert!(
             worst_crossed < 5e-2 * worst_ladder,
             "the crossed rung must cancel the third-order bubble at half filling,              got {worst_crossed:e} against a rung of {worst_ladder:e}"
@@ -1488,5 +1524,68 @@ mod tests {
         // `0.25` to a few times `1e-6`.
         assert!((double - density * density).abs() < 1e-12);
         assert!((double - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bubble_diagonals_use_the_equal_time_limits() {
+        let solver = InchwormSolver::new(model(1.0, 2.0), 1.0, InchwormConfig::default()).unwrap();
+        let solution = solver.solve().unwrap();
+        let green = solution.green_function();
+        let slices = green.len();
+        let density = equal_time_density(green);
+        let pi = solver.bubble_kernel(green);
+        let crossed = solver.crossed_bubble_kernel(green);
+        // `Pi_ph(tau) = G(tau) G(-tau)` is continuous at `tau = 0`: both
+        // one-sided limits are `G(0^+) G(0^-) = <n> (<n> - 1)`.
+        assert!((pi[0] - density * (density - 1.0)).abs() < 1e-12);
+        assert!(
+            (pi[0] - pi[slices]).abs() < 1e-2,
+            "Pi must be continuous at tau = 0, got {} then {}",
+            pi[0],
+            pi[slices]
+        );
+        // `Pi_x(tau) = G(tau)^2` jumps there; the kernel carries the cell
+        // average `((<n> - 1)^2 + <n>^2) / 2`, as `self_energy_kernel` does.
+        let expected_crossed = 0.5 * ((density - 1.0) * (density - 1.0) + density * density);
+        assert!((crossed[0] - expected_crossed).abs() < 1e-12);
+        assert!(
+            (crossed[0] - 0.25).abs() < 1e-6,
+            "at half filling the crossed diagonal is n^2 - n + 1/2 = 1/4, got {}",
+            crossed[0]
+        );
+        // The particle-hole sign: away from the diagonal, `Pi_x = -Pi_ph` at
+        // half filling, which is what cancels the third-order ladder rung.
+        assert!((crossed[slices] + pi[slices]).abs() < 1e-2);
+        println!(
+            "n = {density:.9}, pi(0,0) = {:.9}, crossed(0,0) = {:.9}, pi(1,0) = {:.9}, crossed(1,0) = {:.9}",
+            pi[0], crossed[0], pi[slices], crossed[slices]
+        );
+    }
+
+    #[test]
+    fn advance_windows_grow_on_small_grids() {
+        // `advance_segments = 8` on 16 slices cannot give eight strictly growing
+        // windows: the request is reduced to `16 / MINIMUM_SLICES = 4`, so every
+        // window adds at least one block.
+        let solver = InchwormSolver::new(
+            model(1.0, 2.0),
+            1.0,
+            InchwormConfig::default()
+                .with_slices(16)
+                .with_max_rungs(4)
+                .with_advance_segments(8),
+        )
+        .unwrap();
+        let solution = solver.solve().unwrap();
+        let windows = solution.advance();
+        assert_eq!(windows.len(), 4);
+        let mut previous = 0;
+        for window in windows {
+            assert!(window.slices > previous, "determined region must grow");
+            previous = window.slices;
+        }
+        assert_eq!(previous, 16);
+        assert_eq!(windows.last().unwrap().max_rungs, 4);
+        println!("small-grid windows: {windows:?}");
     }
 }

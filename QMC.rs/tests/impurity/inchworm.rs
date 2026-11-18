@@ -16,6 +16,10 @@
 //!   gate there is exact diagonalization;
 //! - refinement in the rung ceiling and in the grid is measured as a monotone
 //!   error table (at least three levels each);
+//! - the hybridization conventions are anchored analytically: a bathless level
+//!   (`G0(tau > 0) = -exp(-eps tau) (1 - n(eps))`) and the resonant two-level
+//!   dimer (eigenvalues `+-V`, weights `1/2`) are checked against closed forms
+//!   and, for the dimer, against exact diagonalization of the same model;
 //! - the solver is deterministic, and two runs are asserted bitwise equal.
 //!
 //! The exact-diagonalization reference is itself validated: at `U = 0` it
@@ -656,7 +660,7 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
     //
     // Budgets: NCA (the default one-rung, i.e. dressed second-Born,
     // self-energy) `<= 2e-2`; OCA (one-crossing ladder, four rungs) `<= 1e-2`.
-    // Measured here: `3.764e-3` and `5.057e-3`.
+    // Measured here: `3.764e-3` and `5.128e-3`.
     let (interaction, beta, level, coupling) = (1.0, 2.0, 0.5, 0.6);
     let bath = bath_levels(level, coupling);
     let taus = comparison_taus(beta);
@@ -749,7 +753,7 @@ fn intermediate_coupling_matches_cthyb_and_exact_diagonalization() {
         reference.average_sign
     );
     // The gate. The four-rung *ladder* (the configuration the earlier waves
-    // validated) sits at 1.322e-2 here, i.e. over this budget, which is
+    // validated) sits at 1.330e-2 here, i.e. over this budget, which is
     // characterised separately in
     // `rung_resummation_changes_the_self_energy_but_not_yet_the_propagator`.
     for (index, (label, budget)) in [("NCA", 2e-2), ("OCA", 1e-2)].into_iter().enumerate() {
@@ -993,4 +997,162 @@ fn repeated_runs_are_bitwise_identical() {
         crossed_second.double_occupancy().to_bits()
     );
     assert!(crossed_first.converged());
+}
+
+/// A bathless level is the exact free-impurity anchor:
+/// `G0(tau > 0) = -exp(-eps tau) (1 - n(eps))` with
+/// `n = 1/(1 + exp(beta eps))`, and the `U = 0` solver must return it.
+#[test]
+fn free_impurity_green_function_is_analytic() {
+    let (beta, epsilon, slices) = (3.0, 0.37, 128);
+    let model = SiamModel::new(epsilon, 1e-12, beta, Vec::new()).expect("bathless model");
+    let solver = InchwormSolver::new(
+        model.clone(),
+        0.0,
+        InchwormConfig::default()
+            .with_slices(slices)
+            .with_max_rungs(3),
+    )
+    .expect("solver");
+    let solution = solver.solve().expect("solution");
+    let delta = beta / slices as f64;
+    let occupation = 1.0 / (1.0 + (beta * epsilon).exp());
+    let taus: Vec<f64> = (0..slices)
+        .map(|index| (index as f64 + 0.5) * delta)
+        .collect();
+    let analytic: Vec<f64> = taus
+        .iter()
+        .map(|&tau| -(1.0 - occupation) * (-epsilon * tau).exp())
+        .collect();
+    let from_model: Vec<f64> = taus.iter().map(|&tau| model.green_function(tau)).collect();
+    let from_solver = solution.green_function();
+    let norm = analytic
+        .iter()
+        .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
+    let model_error = max_error(&from_model, &analytic) / norm;
+    let solver_error = max_error(from_solver, &analytic) / norm;
+    let bare_error = max_error(from_solver, solver.bare_green_function());
+    println!(
+        "free level: eps={epsilon}, beta={beta}, n={occupation:.9}; model {model_error:.3e}, solver {solver_error:.3e}, density {:.9}, max|G-G0|={bare_error:.3e}",
+        solution.density()
+    );
+    assert!(
+        model_error < 1e-13,
+        "SiamModel must return the analytic free propagator, got {model_error:e}"
+    );
+    assert!(
+        solver_error < 1e-12,
+        "the U = 0 solver must return the analytic free propagator, got {solver_error:e}"
+    );
+    assert!(bare_error < 1e-13);
+    assert!(
+        (solution.density() - occupation).abs() < 1e-4,
+        "U = 0 density must be the level occupation {occupation}, got {}",
+        solution.density()
+    );
+}
+
+/// The tight-binding dimer: impurity and one bath level, both at zero energy.
+/// The single-particle spectrum is `+-V` with weight `1/2` each, so
+/// `G0(tau) = -(1/2) sum_{E = +-V} exp(-E tau) (1 - n(E))`; the finite-bath
+/// exact diagonalization of the same model must reproduce the same closed form.
+#[test]
+fn two_level_resonance_matches_the_analytic_doublet() {
+    let (beta, coupling, slices) = (4.0, 0.8, 256);
+    let model = SiamModel::new(
+        0.0,
+        1e-12,
+        beta,
+        vec![BathLevel::new(0.0, coupling).expect("level")],
+    )
+    .expect("resonant model");
+    let delta = beta / slices as f64;
+    let taus: Vec<f64> = (0..slices)
+        .map(|index| (index as f64 + 0.5) * delta)
+        .collect();
+    let fermi = |energy: f64| 1.0 / (1.0 + (beta * energy).exp());
+    let analytic: Vec<f64> = taus
+        .iter()
+        .map(|&tau| {
+            let upper = -0.5 * (-coupling * tau).exp() * (1.0 - fermi(coupling));
+            let lower = -0.5 * (coupling * tau).exp() * (1.0 - fermi(-coupling));
+            upper + lower
+        })
+        .collect();
+    let from_model: Vec<f64> = taus.iter().map(|&tau| model.green_function(tau)).collect();
+    let exact = exact_green(beta, 0.0, 0.0, &[(0.0, coupling)], &taus);
+    let solver = InchwormSolver::new(
+        model.clone(),
+        0.0,
+        InchwormConfig::default()
+            .with_slices(slices)
+            .with_max_rungs(3),
+    )
+    .expect("solver");
+    let solution = solver.solve().expect("solution");
+    let from_solver = solution.green_function();
+    let norm = analytic
+        .iter()
+        .fold(0.0_f64, |value, &entry| value.max(entry.abs()));
+    let model_error = max_error(&from_model, &analytic) / norm;
+    let ed_error = max_error(&exact, &analytic) / norm;
+    let solver_error = max_error(from_solver, &analytic) / norm;
+    println!(
+        "resonant dimer: V={coupling}, beta={beta}; model {model_error:.3e}, ED {ed_error:.3e}, solver {solver_error:.3e}, density {:.9}",
+        solution.density()
+    );
+    assert!(
+        model_error < 1e-13,
+        "SiamModel must return the analytic dimer propagator, got {model_error:e}"
+    );
+    assert!(
+        ed_error < 1e-12,
+        "exact diagonalization must return the analytic dimer propagator, got {ed_error:e}"
+    );
+    assert!(
+        solver_error < 1e-12,
+        "the U = 0 solver must return the analytic dimer propagator, got {solver_error:e}"
+    );
+    assert!(
+        (solution.density() - 0.5).abs() < 1e-4,
+        "the dimer is particle-hole symmetric, got density {}",
+        solution.density()
+    );
+}
+
+/// The advance march is an initial guess and an order schedule, not part of
+/// the answer: one window and eight windows solve the same closure equation,
+/// and the converged propagators must agree far below the truncation error.
+#[test]
+fn advance_segments_change_the_guess_not_the_answer() {
+    let (interaction, beta, level, coupling, slices) = (1.0, 2.0, 0.5, 0.6, 96);
+    let make = |segments: usize| {
+        InchwormSolver::new(
+            symmetric_model(interaction, beta, level, coupling),
+            interaction,
+            InchwormConfig::default()
+                .with_slices(slices)
+                .with_max_rungs(3)
+                .with_advance_segments(segments),
+        )
+        .expect("solver")
+        .solve()
+        .expect("solution")
+    };
+    let single = make(1);
+    let layered = make(8);
+    assert_eq!(single.advance().len(), 1);
+    assert_eq!(layered.advance().len(), 8);
+    assert!(single.advance().iter().all(|window| window.max_rungs == 3));
+    assert!(layered.advance().iter().any(|window| window.max_rungs < 3));
+    let difference = max_error(single.green_function(), layered.green_function());
+    println!(
+        "advance 1 vs 8: max|dG| = {difference:e}, density {:.10} vs {:.10}",
+        single.density(),
+        layered.density()
+    );
+    assert!(
+        difference < 1e-8,
+        "the march must only seed the closure, got max|dG| = {difference:e}"
+    );
 }

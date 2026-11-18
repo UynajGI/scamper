@@ -105,7 +105,7 @@ two that could not are pinned with the reason instead of a weaker assertion.
 | F4-W2 MPS bond dimension | `scale_variational_w5.rs` | N=8 needs D=16 (1.332e-15), N=10 needs D=32 (4.441e-15), N=12 centre-cut rank 64 (D=8 leaves +4.635e-5, D=64 reaches -9.770e-15); amplitude cost ~O(N D^2) | 24.5x at N=16 D=64 vs D=2 |
 | F4-W3 power-method projection | `scale_variational_w5.rs` | N=4 and N=8 rings reach the dense ED ground state; per-row matvec 37-41 ns | Gram-Schmidt dominated when retaining levels |
 | F5-W4 resummation at length | `scale_resummation_d1.rs` | diagonal Pade exact to 1e-8 through 20 terms (e^z at [9/9]: error 0.0e0) then a loud `SingularSystem` at [11/11] (pivot 7.9e-13) and [14/14]; a degree-one Borel transform must be fitted at [0/1] (over-fitting [9/9] is rank deficient); Wynn epsilon reaches ln 2 to 3.3e-15 at order 9 and reports its own degeneracy at 13/19 | build 0.47-1.15 us, evaluate 35-59 ns |
-| F6-W2 Keldysh contour scaling | `scale_steady_w7.rs` | U=0 density is the closed form exactly on every grid; U=0.2 holds the strict windows only where spacing >= 0.09 and T_max <= 4 (density -3.3e-3..-7.5e-3, `G^<` 7.6e-3..1.2e-2, CT-INT z 2.30/2.90); dt=0.05 (10.2 s/solve) and T_max=6 are characterisation rows because the segment bookkeeping bias grows like 1/dt (the same 1.70% measured between dt 0.2667 and 0.1333) | 10.2 s/solve at dt=0.05 |
+| F6-W2 Keldysh contour scaling | `scale_steady_w7.rs` | U=0 density is the closed form exactly on every grid; U=0.2 holds the strict windows only where spacing >= 0.09 and T_max <= 4 (density -3.3e-3..-7.5e-3, `G^<` 7.6e-3..1.2e-2, CT-INT z 2.30/2.90); dt=0.05 (10.2 s/solve) and T_max=6 are characterisation rows because the segment bookkeeping bias grows like 1/dt (the same 1.70% measured between dt 0.2667 and 0.1333 -- that drift was the Dyson-weighting defect fixed in Phase H; the post-fix rows hold dn at +8.91e-4/+8.34e-4/+8.22e-4 for dt 0.2000/0.1026/0.0506 (spread 0.07%) with max|dG^<| 3.92e-3 -> 2.72e-3 -> 2.85e-3) | 10.2 s/solve at dt=0.05 |
 | F6-W3 weak-measurement scan | `scale_steady_w7.rs` | energy moves monotonically from -1.54425 +/- 0.00360 (mu=0) to -1.26610 +/- 0.01424 (mu=40), sign exactly +1 at every mu, loop acceptance >0.99 | — |
 | F6-W4 NNN triplet at scale | `scale_steady_w7.rs` | beta=2: `<H>` -1.62092 +/- 0.00160 vs ED -1.624609 (z 2.31), `<Sz0 Sz2>` 0.07071 vs 0.070902 (z 0.39), sign 1; beta=4: `<H>` -1.93886 +/- 0.00774 vs -1.945973 (z 0.92) | — |
 | F6-W7 trace-state energy estimator | `scale_steady_w7.rs` | at mu=0 the estimator and `-d ln Z/d beta` agree to 4.4e-16; the finite-beta gap is printed (`gap*beta`, `gap*beta^2`) rather than assumed to scale, because the two quantities differ at finite beta | — |
@@ -446,3 +446,80 @@ the test itself: free-fermion TFIM closed form verified against dense Lanczos at
 `eps_rel 2.0e-1`) at `h = 0` and `-18.9163962` (exact `-21.2708883`, `1.1e-1`) at `h = 0.5`
 — two orders of magnitude above the paper's figure, which is a statement about `α` and
 `N`, not about the update rules, all of which match.
+
+### F1-W1 Evertz (2003) loop-algorithm conformance (2026-11-18)
+
+`docs/ref/md/monte-carlo/Evertz - 2003 - The loop algorithm.md`, mapped onto the
+existing sampler and its tests (no new assertions were needed; every clause was
+already pinned by a named test):
+
+| clause | implementation | pinned by |
+|---|---|---|
+| Eq. (3.18) fixed `L`, empty operators, `beta^n (L-n)!/L!` | `slices` slots of `Operator::{Null,Diagonal,OffDiagonal}`, `order()` = `n` | `four_site_chain_matches_ed` |
+| Eq. (3.19) diagonal update, denominators `L-n` / `L-n+1` | `diagonal_update`, reported as `acceptance()` | `four_site_chain_matches_ed` |
+| Eq. (3.22) `E = n/beta` | `energy()` = `-<n>/beta + J N_b/4` | `four_site_chain_matches_ed` |
+| Eq. (3.22) `C_V = <n^2> - <n>^2 - <n>` | the same formula in the test | `specific_heat_and_susceptibility_match_ed` |
+| Secs. 2.2/3.6 loop flipped with probability `1/2` | `loop_update`, `loop_flip_rate()` | `four_site_chain_matches_ed` (`0.3..0.7`) |
+| Sec. 2.6 deterministic operator loops | `loop_root_serial` | `sampler_loops_realize_the_directed_loop_turn_pairs` |
+| Sec. 2.9 ergodicity | ensemble averages | `two_by_two_heisenberg_torus_matches_ed`, `z_correlations_and_structure_factor_match_ed` |
+| Sec. 5.3 directed loops | `directed_loop.rs` | the AWT block above |
+
+Structural gaps: the single-cluster variant of Sec. 2.11 (start at a random leg,
+stop when the loop closes); the continuous-time limit of Sec. 2.13 (separate
+module, not a mode); the heat-bath breakup probabilities Eqs. (3.20)/(3.21),
+which only differ from the deterministic turn solution away from `Delta = +-J`;
+and Sec. 4.2 bond disorder, unreachable because the model takes a single coupling
+-- the diagonal update draws the bond uniformly after `beta * sum_b w_b / (L-n)`,
+which is detailed-balance-correct only while the `w_b` are equal.
+
+### F2-W1 Chen, Cohen & Reichman (2017) conformance (2026-11-18)
+
+Paper: `docs/ref/md/monte-carlo/Chen - 2017 - Inchworm Monte Carlo I Theory and algorithms.md`.
+It numbers Eqs. (1)-(16) and (32)-(41) and prints **no numeric table**, so every
+literature row below is qualitative and the quantitative anchors are analytic or
+ED.
+
+| paper clause | local object | status |
+| --- | --- | --- |
+| Eq. (1) `Tr e^{-beta H}` as a contour-ordered series | `InchwormSolver` expansion measure | conformant (the `U = 0` limit is exact to 1e-13) |
+| Sec. II.3 restricted propagator, three branches | `extended_kernel` | conformant (`controlled_region_matches_brute_force` theory-side test) |
+| Sec. III.C proper diagrams, `max(vertices) >= split` | `is_inchworm_proper` | conformant |
+| Eq. (38) equal-time row `<n> - 1/2` | `dressed_kernel` row | **defect fixed**: bubbles used `G(0^+)^2`; now `Pi_ph(0) = n(n-1)` and `Pi_x(0)` cell average |
+| Eqs. (40)/(41) Dyson with the restricted kernel | `restricted_dyson` | conformant |
+| ladder / crossed self-energy | `ladder_self_energy`, `oca_self_energy` | conformant after the diagonal fix (OCA cancels 99.85% of the third-order ladder bubble, was 96.2%) |
+| advance windows grow monotonically | `advance` | **defect fixed**: count capped at `slices / MINIMUM_SLICES`; 16 slices with `advance_segments = 8` now gives 4 growing windows instead of repeating an endpoint |
+| Eqs. (2), (6)-(16) real-time/Keldysh | none | out of scope: this sampler is imaginary time only |
+| Eq. (35) `i^m` weight, per-diagram `Q'_m` with kernel `K(s',s)`, error bars | none | not implemented (deterministic solver, no stochastic error bar) |
+
+Anchors: free impurity `max |G - G0| < 1e-13`, `n = 0.247871040` vs `0.247870889`;
+resonant two-level `V = 0.8`, `beta = 4` -> eigenvalues `+-V` with weight `1/2` to
+`1e-13`, `n = 0.500000277`; `U = 1`, `beta = 2` symmetric SIAM -> relative
+Green's-function error `3.764e-3` (default), `1.330e-2` (four-rung ladder),
+`5.128e-3` (four-rung OCA) vs ED. The error does not fall with the rung count
+because the truncated object is the ladder family, not the diagram order the paper
+counts, so the default stays at one rung.
+
+### F6-W1/F6-W2 Cohen, Gull, Reichman & Millis (2015) conformance (2026-11-18)
+
+Paper: `docs/ref/md/monte-carlo/Cohen - 2015 - Taming the dynamical sign problem.md`
+(only Eqs. 1-3 numbered, results are figures). Anchors live in
+`QMC.rs/tests/steady/keldysh_literature.rs` (release-only, 6 tests, 2 ignored
+reproducers).
+
+| claim | local evidence | status |
+| --- | --- | --- |
+| Eq. (1) restricted propagator | `ContourPropagator` exact at `U = 0`, `max abs dG^< = 1.63e-15` | conformant |
+| Sec. II.D inchworm advance with `t_upper` frontier | `layer_advance` | conformant |
+| Sec. III truncation orders (NCA/OCA/2CA) | `n = 1` and the `oca` flag; 2CA absent | partial: 2CA and multi-crossing not implemented |
+| truncation error is a plateau in `T_max` | `dn = +9.58e-4/+9.15e-4/+8.62e-4` at `T_max = 2/3/4`, `max abs dG^< = 2.87e-3` | conformant |
+| the sign problem does not grow with time | inchworm phase `0.980 -> 0.966` vs bare CT-INT `0.294 -> 0.203` | conformant |
+| `dt -> 0` controllable | `n = 0.583017/0.582940/0.582881` at `dt = 0.2/0.1/0.05`, Richardson `0.582821` vs exact `0.582026` | conformant |
+| Dyson convolution measure | **defect fixed**: `G = G0 + G0 W Sigma G` -> `G = G0 + G0 W Sigma W G`; at `U = 0.2` `dn` `-4.9e-3 -> +8.8e-4`, `max abs dG^<` `9.16e-3 -> 2.86e-3`, `dt`-halving drift `1.70% -> 0.02%` | fixed |
+| origin independence of the fixed point | density `0.4097/0.5829/0.3522` for origins `0.5/0.8/1.0` at `steps = 98` (`2e-4` on commensurate grids) | **not fixed**, `#[ignore]` reproducer |
+| CT-INT `G^<` equal-time/parity estimator | norm deviation `4.8e-2/6.2e-2/7.7e-2` at `dt = 0/0.5/1.0`; density still right to `5.4e-3` | **not fixed**, `#[ignore]` reproducer |
+
+Release-scale re-measurement after the Dyson fix (`cargo test --release -p qmc-rs
+--test scale_steady_w7`, 6 passed, 15.76 s): the `U = 0.2, T_max = 4` rows give
+`dn = +8.91e-4 / +8.34e-4 / +8.22e-4` and `max abs dG^< = 3.92e-3 / 2.72e-3 /
+2.85e-3` at `dt = 0.2000 / 0.1026 / 0.0506`, i.e. the dt drift that the earlier
+record attributed to "segment bookkeeping" was this weighting error.
