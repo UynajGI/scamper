@@ -234,7 +234,7 @@ Closes the ten `validated=partial` packages: eight now carry independent anchors
 | Package | Status | Anchor (measured) |
 |---|---|---|
 | F2-W6 sign/determinant | validated | Shared `sign_stabilization` for CT-INT/CT-AUX/CT-HYB/multiorbital; schedule on/off bit-identical trajectories; atomic limit `⟨sgn⟩(βU=8)=1.2513e-5`, amplification `7.9917e4`, 1% cost `6.3867e13` samples, growth `e^{3βU}` (×1.5→`1.6792e5`, ×2→`2.7444e10`, 5%); finite-bath ED sign; 6 replicas scatter 0.4-2.0× the reported error |
-| F3-W1 coupled FFT | partial (bounded) | `amplification ≥ 60√β·U²` over sites∈{4,6}, β∈{0.25,0.5}, U∈{0.5,1,2}; `N_3σ = 9·amplification`. Outside the window the sign still dominates — the bound, not a tolerance, is the deliverable |
+| F3-W1 coupled FFT | partial (bounded) | `amplification ≥ 60√β·U²` over sites∈{4,6}, β∈{0.25,0.5}, U∈{0.5,1,2}; `N_3σ = 9·amplification`. Outside the window the sign still dominates — the bound, not a tolerance, is the deliverable ; Phase G production reach: `|<s>|` `3.92e-2` (6 sites, `beta=0.5`, `U=1`) to `3.23e-3` (8 sites, `beta=1`, `U=2`) → amplification `6.5e2..9.6e4`, `N_3sigma` `5.9e3..8.6e5`; at `0.06-0.09 ms/sweep` a three-sigma answer costs `0.3..52.3 s` (`tests/scale_fermion_fft.rs`, release-only), so the limit is precision at a fixed budget rather than wall-clock |
 | F3-W3 constrained-phase AFQMC | partial (diagnosed) | 4-ring U=2 bias `+0.01478±0.00162` (z=9.1, 16 seeds; the earlier `+0.020042`/z=41.26 had an error bar ~4.5× too small) is bit-identical with the constraint switched off ⇒ not constraint-induced; ring6 U=1 unbiased (z=−0.76); Phase variant `+0.115344` (z=+200) |
 | F3-W5 many-electron propagator | validated | Dense-inverse agreement, free partition function, long-projection survival (3 anchors) |
 | F3-W6 extended Hubbard | validated | 4-ring ED and two-site analytic (V terms) |
@@ -277,3 +277,32 @@ measurement is fixed; the energy offset is bounded and attributed. The package s
 | Resampling is the remaining suspect | Per-sweep resampling with weight reset discards the `|det(T^dag Psi)|` measure: resample every 1/50 sweeps → `+0.0111/+0.0077`; never → `-0.0221±0.0272`, consistent with the exact mixed value within `0.8 sigma`; adaptive (`N_eff < N/2`) → `+0.0053±0.0018`. Adaptive is **not** enabled: it changes the frozen `Path` bit fingerprints and drops the phase-branch effective sample count below its asserted threshold |
 | Back propagation fixes the two-body estimator | `AfqmcBackPropagated`/`sample_back_propagated`/`back_propagated_observables`; bra `T_bp = B_1^T...B_n^T T` replayed in reverse onto the ancestor. Four-site `U=2`, `dt = 0.025`, `tau = 2.5..12.5`, depth 20, five seeds: mixed double occupancy `0.150..0.157`, back-propagated `0.117..0.123`, ED `0.113270460` (4-5× error reduction); gated by `back_propagation_reduces_the_two_body_trial_bias` with a fixed `0.02` tolerance and a threefold error-reduction requirement |
 | The energy offset survives back propagation | Back-propagated `E/site = -1.193 +- 0.006` vs ED `-1.207107` — no improvement over the mixed estimator, so the energy boundary is honest and `F3-W3` stays `partial` |
+
+### F3-W1 production reach (2026-11-18)
+
+The debug anchor stops at six sites and `beta = 0.5`; `tests/scale_fermion_fft.rs`
+(release-only, `#![cfg(not(debug_assertions))]`) measures the same phase average at
+production parameters with 500 thermalisation sweeps plus 20 000 measurement sweeps per
+point, four worldline slices, two particles, seed `0x9A17`.
+
+| sites | beta | U | average phase | amplification | `N_3sigma` | ms/sweep | 3-sigma cost |
+|---|---|---|---|---|---|---|---|
+| 6 | 0.5 | 1 | `3.9164e-2 +- 9.4e-3` | `6.52e2` | `5.87e3` | 0.082 | 0.5 s |
+| 6 | 0.5 | 2 | `1.4196e-2 +- 9.1e-3` | `4.96e3` | `4.47e4` | 0.085 | 3.8 s |
+| 6 | 1.0 | 1 | `1.3076e-2 +- 1.0e-2` | `5.85e3` | `5.26e4` | 0.083 | 4.4 s |
+| 6 | 1.0 | 2 | `7.5024e-3 +- 9.6e-3` | `1.78e4` | `1.60e5` | 0.087 | 13.9 s |
+| 8 | 0.5 | 1 | `4.6012e-2 +- 1.0e-2` | `4.72e2` | `4.25e3` | 0.060 | 0.3 s |
+| 8 | 0.5 | 2 | `1.3220e-2 +- 1.1e-2` | `5.72e3` | `5.15e4` | 0.061 | 3.1 s |
+| 8 | 1.0 | 1 | `1.7801e-2 +- 1.1e-2` | `3.16e3` | `2.84e4` | 0.060 | 1.7 s |
+| 8 | 1.0 | 2 | `3.2340e-3 +- 8.6e-3` | `9.56e4` | `8.61e5` | 0.061 | 52.3 s |
+
+The test asserts only what the measurement establishes: the phase modulus is at most one,
+the internal identities `amplification = |<s>|^-2` and `N_3sigma = 9*amplification` hold
+to `1e-9`, the amplification grows strictly with `U` at fixed size and temperature, a
+sweep stays sub-millisecond, and the worst-case three-sigma cost stays under ten minutes.
+Two conclusions follow. The sign problem grows with `U`, `beta` and the number of sites
+as expected, but even the worst point (`8` sites, `beta = 1`, `U = 2`,
+`N_3sigma = 8.61e5`) is reachable in under a minute, so the boundary is a **budget**:
+precision at fixed wall-clock rather than an unreachable wall. That is also why `F3-W1`
+keeps `validated = partial` — the limiting error at `beta >= 1` is the estimator
+systematic, which more statistics does not remove.

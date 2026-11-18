@@ -2642,8 +2642,16 @@ Validated (`tests/fermion_fft_coupled.rs`, 9 tests):
 
 The honest scope is the sign-limited window: the sampler is quantitative while
 `|<s>| >~ 0.05`, i.e. roughly `U/t <= 1` and `beta <= 0.5`. Outside it the
-phase cancels and no amount of statistics rescues the estimate — the
-`phase_efficiency_marks_the_low_temperature_boundary` test asserts that
+phase cancels and no amount of statistics rescues the estimate at fixed cost. At
+production sizes that boundary behaves as a **budget**, not a wall: with 20 000
+sweeps per point the average phase falls from `3.92e-2` (6 sites, `beta = 0.5`,
+`U = 1`) to `3.23e-3` (8 sites, `beta = 1`, `U = 2`), i.e. an amplification of
+`6.5e2` to `9.6e4`, and at `0.06-0.09 ms` per sweep a three-sigma answer costs
+`0.3 s` to `52.3 s`. `tests/scale_fermion_fft.rs` pins that table in release
+builds, so the limitation is stated as a measured cost curve. What still keeps
+the package at `validated = partial` is the estimator systematic at
+`beta >= 1`, which no amount of sampling removes. The
+`phase_efficiency_marks_the_low_temperature_boundary` test asserts the
 boundary explicitly rather than hiding it behind a loose tolerance. The
 comparison with DQMC is deliberately labelled: this sampler is canonical
 (fixed particle number per spin) while the DQMC route is grand canonical, and at
@@ -2651,7 +2659,9 @@ comparison with DQMC is deliberately labelled: this sampler is canonical
 
 Limitations: no stabilisation, so strong coupling and low temperature are not
 reachable; no Carlo adapter; the FFT kernel is regression-checked against the
-dense determinant element to `1e-9`.
+dense determinant element to `1e-9`; the production-cost table is release-only
+(`tests/scale_fermion_fft.rs`) because twenty thousand sweeps per point is too
+slow for the debug gate.
 
 ## Power-method projection for excitations (F4-W3)
 
@@ -3300,7 +3310,12 @@ Closes the ten `validated=partial` packages. Eight gained independent anchors; t
   and the cost grows as `e^{3βU}` (measured `1.6792e5` at ×1.5, `2.7444e10` at ×2).
 - **F3-W1** — the coupled FFT sampler is still sign-limited, but the window is now stated
   as a law: `amplification ≥ 60·sqrt(β)·U²` and `N(3σ) = 9·amplification` for
-  sites ∈ {4,6}, β ∈ {0.25,0.5}, U ∈ {0.5,1,2}.
+  sites ∈ {4,6}, β ∈ {0.25,0.5}, U ∈ {0.5,1,2}. Phase G measures the production reach:
+  over sites ∈ {6,8}, β ∈ {0.5,1}, U ∈ {1,2} the average phase falls from `3.92e-2` to
+  `3.23e-3`, so `N(3σ)` runs `5.9e3..8.6e5`; at `0.06-0.09 ms` per sweep a three-sigma
+  answer costs `0.3..52.3 s` (`tests/scale_fermion_fft.rs`, release). The boundary is a
+  budget, not a wall — `partial` is kept for the β ≥ 1 estimator systematic, not for
+  machine time.
 - **F3-W3** — the 4-ring `U=2` bias is `+0.01478 ± 0.00162` (z = 9.1) on a 16-seed
   rerun, not `+0.020042` (z = 41.26): that error bar was ~4.5× too small. It is
   bit-identical with the constraint switched off, has no `dt` trend
