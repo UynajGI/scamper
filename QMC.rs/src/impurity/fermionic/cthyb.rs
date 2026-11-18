@@ -837,15 +837,27 @@ impl CthybSampler {
         distance
     }
 
-    /// Maximal occupied length starting at `time`, or `None` in a gap.
+    /// Remaining *cyclic* occupation from `time` to the end of the occupied
+    /// stretch that contains it, or `None` in a gap.
+    ///
+    /// The stretch is resolved on the segment list rather than on the split
+    /// pattern intervals: a segment that wraps around `beta` is one stretch,
+    /// so a hole carved out of its trailing piece may legitimately straddle
+    /// `tau = 0`.  Truncating at `beta` (which is what the interval list
+    /// encodes) would leave the wrap gap fillable by
+    /// `remove_antisegment`/`insert_segment` but *not* carvable by
+    /// `insert_antisegment`, and that one-sided transition biases the chain
+    /// towards configurations that carry occupation across `tau = 0`.
     fn occupation_from(&self, spin: usize, time: f64) -> Option<f64> {
         let beta = self.model.beta();
         if self.full[spin] {
             return Some(beta);
         }
-        for (start, end) in self.occupied_intervals(spin) {
-            if time >= start - TIME_EPS && time < end - TIME_EPS {
-                return Some(end - time);
+        for segment in &self.segments[spin] {
+            let offset = (time - segment.start).rem_euclid(beta);
+            let length = segment.length();
+            if offset < length - TIME_EPS {
+                return Some(length - offset);
             }
         }
         None
@@ -1088,4 +1100,69 @@ fn split_interval(start: f64, end: f64, beta: f64) -> Vec<(f64, f64)> {
 
 fn accept(log_alpha: f64, rng: &mut impl Rng) -> bool {
     log_alpha >= 0.0 || rng.random::<f64>() < log_alpha.exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impurity::fermionic::siam::BathLevel;
+
+    fn sampler(beta: f64) -> CthybSampler {
+        let model = SiamModel::new(-1.0, 2.0, beta, vec![BathLevel::new(0.0, 0.5).unwrap()])
+            .expect("model");
+        CthybSampler::new(model, 16).expect("sampler")
+    }
+
+    /// A segment that wraps around `beta` is *one* occupied stretch, so the
+    /// occupation that starts inside its trailing piece continues through
+    /// `tau = 0` into the leading piece.
+    ///
+    /// This is the regression anchor for the wrap bias of the
+    /// segment/antisegment pair: resolving the stretch on the split pattern
+    /// intervals instead truncates it at `beta` and reports only `beta - time`
+    /// (0.25 instead of 0.75 below), which makes the wrap gap fillable by
+    /// `remove_antisegment` but not carvable by `insert_antisegment` and
+    /// biases the chain towards configurations with occupation across
+    /// `tau = 0` (measured as a 4.6 % deficit of `2<k>/beta` at `V = 0.5`).
+    #[test]
+    fn occupation_from_spans_a_wrapping_segment() {
+        let beta = 8.0;
+        let mut sampler = sampler(beta);
+        sampler.segments[0] = vec![Segment {
+            start: beta - 0.5,
+            end: beta + 0.5,
+        }];
+        // Leading piece: [0, 0.5) is occupied.
+        assert!((sampler.occupation_from(0, 0.0).unwrap() - 0.5).abs() < 1e-12);
+        assert!((sampler.occupation_from(0, 0.25).unwrap() - 0.25).abs() < 1e-12);
+        // Trailing piece: from `beta - 0.25` the stretch runs through the wrap
+        // boundary to `0.5`, i.e. 0.75 and not the truncated 0.25.
+        assert!((sampler.occupation_from(0, beta - 0.25).unwrap() - 0.75).abs() < 1e-12);
+        assert!((sampler.occupation_from(0, beta - 0.5).unwrap() - 1.0).abs() < 1e-12);
+        // A point in the empty part of the line is not occupied.
+        assert_eq!(sampler.occupation_from(0, 2.0), None);
+        // A full line is occupied everywhere for `beta`.
+        sampler.segments[0].clear();
+        sampler.full[0] = true;
+        assert!((sampler.occupation_from(0, 0.3).unwrap() - beta).abs() < 1e-12);
+    }
+
+    /// Carving a hole out of a wrapping segment and filling it again restores
+    /// the pattern, including a hole that straddles `tau = 0`.
+    #[test]
+    fn antisegment_pair_round_trips_across_the_wrap() {
+        let beta = 8.0;
+        let mut sampler = sampler(beta);
+        sampler.segments[0] = vec![Segment {
+            start: beta - 0.5,
+            end: beta + 0.5,
+        }];
+        let before = sampler.occupied_intervals(0);
+        let start = beta - 0.25;
+        let length = sampler.occupation_from(0, start).unwrap();
+        sampler.carve(0, start, start + length);
+        assert_eq!(sampler.gap_count(0), 1);
+        sampler.add_occupied(0, start, start + length);
+        assert_eq!(sampler.occupied_intervals(0), before);
+    }
 }

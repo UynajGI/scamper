@@ -2155,6 +2155,51 @@ asymmetric-bath variant. Residual limitations are stated in
 (the expansion is truncated by the bath rank), and a small estimator
 systematic tilt of at most `0.012` on the eight-point grid.
 
+#### The wrapping segment and the hybridization-order identity (Phase H)
+
+`-<H_hyb> = 2<k>/beta` is the identity Gull et al. (2011) Eq. (108) states, with
+one convention to keep straight: our `k` counts *pairs* of hybridisation
+vertices (each segment is one `d^dag d` and one `d d^dag`, so it carries `V^2`),
+whereas the review counts vertices.  Expanding `Z(lambda) = sum_k lambda^{2k}
+Z_k` gives `lambda d ln Z/d lambda = 2<k> = -beta <H_hyb>`, so the factor of two
+is the pair convention, not a fudge.
+
+That identity was violated by up to 8 % in the sampler.  `occupation_from`
+returned the remaining occupancy for the segment containing `time`, but for a
+segment that wraps past `beta` it worked from the split interval list
+`(start, beta), (0, end - beta)` and therefore truncated at `beta`.  Since the
+same helper supplies `length_max` for both `insert_antisegment` and
+`remove_antisegment`, a wrapping gap could be filled but never re-opened: a
+one-way transition that changes no sign.  The chain over-sampled boundary
+configurations, pushing the order distribution low (-4.8 % at `beta = 4,
+V = 0.5`) and the particle-hole symmetric density above one (+4.1 % per spin at
+`beta = 4, V = 1.0`, double occupancy +10 %).
+
+The fix is one function, computed on the segment list with `rem_euclid`.  After
+it, `2<k>/beta` agrees with `-<H_hyb>` to 0.2-0.8 % across `beta = 2/4` and
+`V = 0.2/0.5/1.0`, the `beta = 4, V = 1.0` density lands on `0.4999` against
+`0.5`, and the strong-coupling order anchor (`average_order_matches_ed_at_strong_coupling`)
+is un-ignored with the measured deviation `|dev| <= 0.0032` where it used to be
+`0.5466`.
+
+The cause was pinned by exclusion rather than by guessing: the kernel is not
+responsible (both mirror branches give the same `+-V^2/2` for the symmetric
+bath), `weight()` is not responsible (an independent reimplementation with
+algebraic-complement determinants matches every configuration to 0), and the
+decisive test is mask invariance -- `{insert, remove, shift, flip}` reproduces
+the exact `<k>` to 0.9 %, while adding the two anti-segment moves drops it by
+4.8 %.  A carve/add round-trip audit (3923 random configurations, pattern,
+weight and segment count all restored) cleared the set algebra, and the
+`occupation_from` truncation was the only remaining candidate.
+
+Two limits stay on the record.  At `beta = 8` two equally balanced mixtures
+differ by 2 % with error bars of 0.0006, so that point is mixing-limited and its
+0.4-0.6 % agreement is not claimed as accuracy.  For a strongly asymmetric
+kernel (`beta = 6, epsilon_b = 0.3, U = 3`) there is a ~1 % residual that has not
+been separated from the kernel-convention error; the mirror/hole branch is still
+far better than the pre-`9479210` kernel (+4 % vs +85 % in double occupancy) and
+must not be reverted.
+
 ### Gull et al. (2011) conformance (Phase H)
 
 The solver is checked clause by clause against the review, and the four

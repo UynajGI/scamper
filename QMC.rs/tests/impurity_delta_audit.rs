@@ -1,13 +1,20 @@
 //! task-38 audit: does the CT-HYB hybridisation kernel reproduce the exact
 //! `U = 0` density of a single-impurity single-bath-level Anderson model?
 //!
-//! The kernel used by the segment sampler is
-//! `Delta(tau > 0) = sum_k V_k^2 (1 - n_F(eps_k)) exp(-eps_k tau)` with the
-//! antiperiodic extension `Delta(tau + beta) = -Delta(tau)`.  This file pins
-//! the *observable* consequence: the exact density of the non-interacting
-//! model is a closed-form function of `(eps_d, eps_b, V, beta)`, so any
-//! systematic offset in the sampler's density at `U = 0` is a kernel (or
-//! operator-pairing) defect rather than Monte Carlo noise.
+//! The kernel used by the segment sampler evaluates, for a time difference
+//! reduced to `0 < t < beta`, the *hole* branch
+//! `Delta(t) = sum_k V_k^2 (1 - n_F(eps_k)) exp(-eps_k (beta - t))`
+//! (equivalently `sum_k V_k^2 n_F(eps_k) exp(+eps_k t)`) with the antiperiodic
+//! extension `Delta(t + beta) = -Delta(t)`.  The time-reversed branch
+//! `exp(-eps_k t)` was tried and rejected: at `eps_b = 0.3, beta = 6` it moves
+//! the density by `-2 %` and the double occupancy by `+85 %` relative to exact
+//! diagonalisation, whereas the branch above reproduces them to `1 %` or
+//! better.  This file pins the *observable* consequence: the exact density of
+//! the non-interacting model is a closed-form function of
+//! `(eps_d, eps_b, V, beta)`, so any systematic offset in the sampler's density
+//! at `U = 0` is a kernel (or operator-pairing) defect rather than Monte Carlo
+//! noise.  (The audit only prints; the asserted anchors live in
+//! `tests/impurity/cthyb.rs`.)
 
 use carlo_rs::{Params, RayonBackend, Results, RunConfig, Scheduler};
 use nalgebra::{DMatrix, SymmetricEigen};

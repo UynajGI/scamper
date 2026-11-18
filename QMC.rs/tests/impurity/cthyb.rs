@@ -41,6 +41,25 @@ fn run(params: &Params, seed: u64) -> Results {
     Scheduler::new(RayonBackend::new(1), config).run_one::<CthybSiam>(params)
 }
 
+/// Longer companion of [`run`] for the expansion-order anchors.
+///
+/// The order estimator is autocorrelation-limited: at the default 30 000
+/// sweeps the binned error `0.005` understates the seed-to-seed scatter of
+/// about `1 %`, which is the same size as the effect the anchors have to
+/// resolve.  These runs spend the budget on sweeps and proposals instead
+/// (binned error `0.002`), so a tolerance can be derived from measured
+/// statistics rather than widened to absorb noise.
+fn run_order_anchor(params: &Params, seed: u64) -> Results {
+    let config = RunConfig {
+        thermalization_sweeps: 5_000,
+        measurement_sweeps: 100_000,
+        binsize: 500,
+        base_seed: seed,
+        ..Default::default()
+    };
+    Scheduler::new(RayonBackend::new(1), config).run_one::<CthybSiam>(params)
+}
+
 /// Exact thermal `(total density, <n_up n_down>)` for a finite SIAM.
 fn exact_observables(
     beta: f64,
@@ -873,22 +892,21 @@ fn average_sign_is_one_for_a_commuting_hybridization() {
 }
 
 /// Gull et al. (2011) Eq. (108): the average expansion order estimates the
-/// kinetic energy, `E_kin = <k>/beta`.
+/// hybridization energy, `-<H_hyb> = 2 <k> / beta`.
 ///
 /// In the segment picture `k` counts `d†d` *pairs* (one segment per pair),
 /// while `H_hyb = sum_k sigma V_k (d†_k c_k + c†_k d)` contains both orderings
-/// of each pair, so the operator identity verified here is
-/// `-<H_hyb> = 2 <k> / beta`. The factor of two is the standard pair-versus-
-/// vertex bookkeeping; it is checked against exact diagonalization rather than
-/// assumed.
+/// of each pair.  The Dyson expansion therefore carries `V^{2k}`, and sourcing
+/// the coupling as `H_hyb -> lambda H_hyb` gives
+/// `lambda d ln Z / d lambda = 2 <k> = -beta <H_hyb>` at `lambda = 1`.  The
+/// factor of two is the standard pair-versus-vertex bookkeeping; it is checked
+/// against exact diagonalization rather than assumed.
 ///
-/// Tolerance: `0.02` on `2<k>/beta`, against a standard error of `0.003` and a
-/// measured deviation of `0.003` at `V = 0.2` (two chains of 60 000 sweeps with
-/// 1.1 % relative agreement). The identity is *not* exact in the current
-/// sampler at larger coupling: the same measurement gives a deficit of `2.4 %`
-/// at `V = 0.35` and `4.6 %` at `V = 0.5` (see the ignored companion test
-/// `average_order_matches_ed_at_strong_coupling`); this anchor therefore pins
-/// the identity and the factor of two in the regime where it holds.
+/// Statistics: these anchors use [`run_order_anchor`] (100 000 sweeps,
+/// binsize 500, 32 proposals per sweep) because the order estimator is
+/// autocorrelation-limited.  At `V = 0.2` the measured deviation over four
+/// seeds is `0.0002 .. 0.0013` with a binned error of `0.0005`, so the `0.005`
+/// tolerance is about four times the largest observed deviation.
 #[test]
 fn average_order_estimates_the_hybridization_energy() {
     let beta = 4.0;
@@ -896,7 +914,9 @@ fn average_order_estimates_the_hybridization_energy() {
     let impurity_energy = -1.0;
     let bath = [(0.0, 0.2)];
     let reference = exact_hybridization_energy(beta, interaction, impurity_energy, &bath);
-    let results = run(&params(beta, interaction, impurity_energy, &bath), 71);
+    let mut model = params(beta, interaction, impurity_energy, &bath);
+    model.set("proposals_per_sweep", 32);
+    let results = run_order_anchor(&model, 71);
     let order = results.get("CthybExpansionOrder").expect("order");
     let measured = 2.0 * order.mean / beta;
     println!(
@@ -909,7 +929,7 @@ fn average_order_estimates_the_hybridization_energy() {
         "the hybridization energy must be negative: {reference}"
     );
     assert!(
-        (measured + reference).abs() < 0.02,
+        (measured + reference).abs() < 0.005,
         "2<k>/beta = {measured} vs -<H_hyb> = {}",
         -reference
     );
@@ -919,25 +939,39 @@ fn average_order_estimates_the_hybridization_energy() {
 /// [`average_order_estimates_the_hybridization_energy`]: the same identity at
 /// the coupling used by the density anchors.
 ///
-/// Ignored because the sampler currently undershoots the identity by `4.6 %`
-/// there (`2<k>/beta = 0.5400 +- 0.0046` against `-<H_hyb> = 0.5737`, i.e. a
-/// `7 sigma` deficit, reproduced by three independent chains of 100 000 sweeps
-/// as `<k> = 1.0926, 1.0950, 1.0965` against the exact `1.14732`). The deficit
-/// scales with the coupling (`-0.7 %` at `V = 0.2`, `-2.4 %` at `V = 0.35`,
-/// `-4.6 %` at `V = 0.5`), so it lives in the higher-order sector of the
-/// sampled measure and is invisible in the density and the double occupancy at
-/// the `1e-3` level; it is recorded as a deviation in the conformance report.
+/// This test used to be `#[ignore]`d: the sampler undershot the identity by
+/// `4.6 %` here (`2<k>/beta = 0.5400 +- 0.0046` against
+/// `-<H_hyb> = 0.5737`, a `7 sigma` deficit, reproduced by three independent
+/// 100 000-sweep chains as `<k> = 1.0926, 1.0950, 1.0965` against the exact
+/// `1.14732`).  The deficit was the wrap bias of the segment/antisegment pair:
+/// a segment crossing `tau = 0` was resolved as two split pattern intervals,
+/// so its wrap gap could be filled but not carved and the chain over-sampled
+/// configurations with occupation across the boundary.  The regression anchor
+/// for that mechanism is the unit test
+/// `cthyb::tests::occupation_from_spans_a_wrapping_segment`, which fails on
+/// the pre-fix code.
+///
+/// After the fix the measured deviation is `0.0002 .. 0.0032` over four seeds
+/// (binned error `0.002`); the `0.01` tolerance is about three times the
+/// largest observed deviation, while the pre-fix value (`0.5466`) is far
+/// outside it.
 #[test]
-#[ignore = "documented sampler deviation: <k> undershoots Eq. (108) by 4.6 % at V = 0.5"]
 fn average_order_matches_ed_at_strong_coupling() {
     let beta = 4.0;
     let interaction = 2.0;
     let impurity_energy = -1.0;
     let bath = [(0.0, 0.5)];
     let reference = exact_hybridization_energy(beta, interaction, impurity_energy, &bath);
-    let results = run(&params(beta, interaction, impurity_energy, &bath), 71);
+    let mut model = params(beta, interaction, impurity_energy, &bath);
+    model.set("proposals_per_sweep", 32);
+    let results = run_order_anchor(&model, 71);
     let order = results.get("CthybExpansionOrder").expect("order");
     let measured = 2.0 * order.mean / beta;
+    println!(
+        "V = 0.5: 2<k>/beta = {measured:.6} +- {:.6} vs -<H_hyb> = {:.6}",
+        2.0 * order.stderr / beta,
+        -reference
+    );
     assert!(
         (measured + reference).abs() < 0.01,
         "2<k>/beta = {measured} vs -<H_hyb> = {}",

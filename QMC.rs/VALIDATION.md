@@ -695,3 +695,18 @@ and the sign-reweighted branch keeps its validated window.
 | `nearest_neighbor_z` normalises by `sum_b J_b` | checked against the `J`-weighted expectation `(1*C0 + 0.25*C1 + 2*C2)/3.25 = 0.722632`; the old `J * bonds` divisor is wrong for a non-uniform table |
 | the uniform case is unchanged | `uniform_weights_are_bit_identical` reproduces the pre-change `to_bits` fingerprints (chain 2, `J=1, h=0.5, beta=2, seed=7`: `E = 0xbfe8494cce743d42`, `NN = 0xbfcedaccc62f0af8`, order 2, acceptance `0x3fc281b4e81b4e82`) and `uniform_table_matches_new_bitwise` matches an explicit `vec![1.0; 3]` table |
 | negative couplings are refused, not absolutised | `LatticeQmcError::parameter("couplings", "bond {b} has coupling {c}: ...")`; folding to `\|J\|` would silently flip the sign of `nearest_neighbor_z` |
+
+### F2-W6 CT-HYB wrapping-segment defect (2026-11-19)
+
+| Claim | Evidence |
+| --- | --- |
+| `-<H_hyb> = 2<k>/beta` is the pair-convention form of Gull Eq. (108) | `Z(lambda) = sum_k lambda^{2k} Z_k` gives `lambda d ln Z/d lambda = 2<k> = -beta <H_hyb>`; ED at `beta=2, V=0.2` gives `0.061009` for both, and the factor 1 is off by exactly two |
+| the sampler violated it before the fix | ratio `2<k>/beta / -<H_hyb>` was `0.951/0.947/0.950` at `beta=2, V=1.0`, `0.920/0.917/0.918` at `beta=4, V=1.0`, `0.914/0.918/0.914` at `beta=8, V=0.5` (three seeds, 200k sweeps) |
+| the defect is `occupation_from` on a wrapping segment | it truncated at `beta` when the segment was split into `(start, beta), (0, end-beta)`, so a wrapping gap could be filled by `insert_antisegment` but never re-opened by `remove_antisegment` |
+| the kernel and the weight are not responsible | both mirror branches give `+-V^2/2` on the symmetric bath and the defect persists; an independent reimplementation (own kernel, algebraic-complement determinant, breakpoint-scan overlap) matches every configuration at `k=1..6` with `diff = 0.000000` |
+| the mask-invariance test decides it | `{insert, remove, shift, flip}` gives `<k>` within 0.9 % of exact `1.1473`; adding the two anti-segment moves gives `-4.8 %` |
+| the fix restores the identity | ratio after the fix `0.990-1.003` over all nine `(beta, V)` points, with `beta=8` stated as mixing-limited (two balanced mixtures differ by 2 % at error bars of 0.0006) |
+| the physical anchors move onto ED | `beta=4, V=1.0` density `0.5207 -> 0.4999` (ED `0.5`), double occupancy `0.2025 -> 0.18490/0.18556/0.18420` (ED `0.18411`); `beta=8, V=0.5` density `0.5084 -> 0.4995`, double occupancy `0.1324 -> 0.1282-0.1287` (ED `0.12739`) |
+| the previously ignored anchor is now asserted | `average_order_matches_ed_at_strong_coupling` lost its `#[ignore]`: measured `\|dev\| <= 0.0032` where the pre-fix value was `0.5466` |
+| the order distribution itself is exact | Cauchy-integral extraction of `Z_k` from `Z(V)` at three radii agrees to `1e-8`; predicted `[0.638, 0.297, 0.058, 0.0063]` against sampled `[0.6399, 0.2949, 0.0585, 0.0065]` |
+| the fix is protected against regression | the two new unit tests fail immediately when the old `occupation_from` is restored (`assertion failed: (sampler.occupation_from(0, beta - 0.25).unwrap() - 0.75).abs() < 1e-12`) |
