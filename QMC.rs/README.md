@@ -759,7 +759,8 @@ or improved estimator.
 
 `qmc_rs::diagrammatic` starts the F5 diagrammatic family with the
 single-site Holstein model. At `g^2` the self-energy is the polaron
-tadpole `-g^2/Omega` plus the sunset diagram
+tadpole `-g^2 coth(beta Omega/2)/Omega` (the `-g^2/Omega` zero-temperature
+value times the equal-time thermal factor) plus the sunset diagram
 
 ```text
 Sigma_sunset(iw_n) = -g^2 (1/beta) sum_m D(i nu_m) G0(iw_n - i nu_m),
@@ -958,6 +959,46 @@ pure Holstein coupling (no Hubbard `U`, no bond charge, no long range); a
 single Einstein mode (a general `W''` only replaces the kernel `D`); and no
 sign-curing transformation — `average_sign` was `1.000000` at every measured
 point and is reported only as a diagnostic, not as a claim of sign freedom.
+
+#### Otsuki (2013) and Gull et al. (2011) electron-phonon conformance (Phase H)
+
+The local corpus paper for this package is
+`docs/ref/md/monte-carlo/Otsuki - 2013 - Spin-boson coupling in continuous-time quantum monte carlo.md`
+(spin-boson rather than charge Holstein, so the mapping is methodological); the
+kernel itself is checked against Gull et al. Sec. VI-VIII.
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Gull Eqs. (131)/(143) retarded kernel | `diagrammatic/ep_ctint.rs` phonon propagator | `int e^{i nu Delta} D(Delta) = g^2 2 w/(nu^2 + w^2)` to `< 1e-7` |
+| `1/m!` symmetry factor | order distribution `p_m = x^m/(m!(1+e^x))` | exact order by order |
+| `det_up det_dn` weight, sign reweighting | `measure()` | sign `1.00000` at every measured point |
+| Otsuki Sec. II coupling placement | `-g (a + a^dag) n` enters the weight as `g^m` | consistent |
+| Hubbard `U` | -- | **absent** (U = 0 only), so Gull Eq. (148)'s `delta(tau - tau')` term has no partner |
+| second Einstein mode, `flavors > 2`, rank-one updates, `chi` estimator | -- | not implemented |
+
+The module documentation carried concrete wrong formulas
+(`electron_phonon_energy = -2 m/(beta g sites)`, `d ln Z/dg = 2<m>/g`) that
+contradicted `measure()`'s `-2m/(beta sites)` and the Pfaffian identity
+`g d ln Z/dg = 2<m> = -beta <H_eph>`; both were corrected to the
+implementation's form.
+
+Anchors: single site, two flavors, `w0 = 1`, cutoff 16. At `g = 0.5, beta = 2`
+the sampler gives `n = 1.552743 +- 0.005367`, `D = 0.636173`, `E = -0.559152`
+against Fock ED `1.546704 / 0.632273 / -0.546295`; at `g = 1, beta = 2`
+`n = 1.995347` vs `1.994394` and `E = -3.827201` vs `-3.829319`; worst
+`|z| = 1.71`. A release-only strong-coupling grid of eight points stays inside
+`|z| = 2.36`.
+
+The Fock cutoff is part of the measurement: ED has to resolve the displaced
+oscillator, `langle N rangle = n_B + (g n/w0)^2`. At `g = 2, n = 2` a cutoff of
+24 truncates `N_ph` to `14.42` against the true `16.15` and fabricates an
+MC/ED disagreement; cutoff 40 removes it.
+
+The equal-time tadpole in the neighbouring `diagrammatic::holstein` module was
+fixed in the same pass: it returned the zero-temperature `-g^2/Omega` where the
+finite-temperature contraction is `-g^2 coth(beta Omega/2)/Omega`. The error
+`2 g^2/(Omega (e^{beta Omega} - 1))` had been invisible because a `2e-3`
+tolerance at `g = 0.1, beta = 4` hides `3.7e-4`.
 
 ## Zero-temperature projector QMC (F3-W4, partial)
 
@@ -2418,6 +2459,43 @@ implemented — density–density, the intra-orbital double occupancy and the
 `with_interaction` (`InvalidParameter`, field `j_hund`, naming both operators)
 rather than silently dropped; a matrix/Krylov algorithm (Gull 2011 §V C) is the
 named follow-up.
+
+#### Gull et al. (2011) Kanamori conformance (Phase H)
+
+`docs/ref/md/monte-carlo/Gull 等 - 2011 - Continuous-time monte carlo methods for quantum impurity models.md`
+Sec. V.A-V.C is the reference for `impurity::fermionic::interaction`.
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Eq. (10) `U n_up n_dn`, Eq. (12) `U' n_a n_b`, Eq. (13) `-J m m'` sums | `KanamoriInteraction::new(u, u_prime, j_hund, j_pair)`, `has_non_diagonal()` | density-diagonal part exact |
+| Eq. (13) `m != m'` exchange and pair hopping | `multiorbital.rs` rejects them and records `dropped_terms` | **not implemented**, counted truthfully |
+| Sec. V.C matrix-trace / block-diagonalised interaction | -- | not implemented |
+| Atomic limit `Z = sum over Fock states` | `kanamori_low_temperature.rs` enumerates the Fock space | `2.414329153914181e6` (beta = 8), `3.643910387900665e14` (beta = 20) to `1e-10` |
+
+One real defect was fixed: the guard was `orbitals > 1 || non_diagonal`, so a
+single-orbital `j_hund > 0` construction was refused while claiming that two
+exchange terms were dropped -- for one orbital the `m != m'` sums are empty and
+the operator is identically zero. The guard is now
+`orbitals > 1 && interaction.has_non_diagonal()`, so `J = 0.5` on one orbital
+builds with no dropped terms.
+
+The truncation error of the density-density projection is measured, not
+asserted away (ED, projected vs full Hamiltonian, occupancy bias):
+
+| parameters | beta = 4 | beta = 8 | beta = 20 |
+| --- | --- | --- | --- |
+| `U = 2, J = 0.3` | `0.022010` | `0.020022` | `0.015209` |
+| `U = 4, J = 0.7` | `0.050199` | `0.055401` | `0.047790` |
+| `U = 2, J = 0` (control) | `0` | `0` | `0` |
+
+So the 1.5-5 % bias is the projection, not the sampler, and `dropped_terms` is
+informational only. Monte Carlo against the 256-dimensional ED: at `beta = 4`
+all three parameter points pass with worst `|z| = 3.25`; for three orbitals all
+ten observables stay at `|z| <= 2.22`. At `beta = 8` the densities are
+`+1.8 %/+2.3 %` inside the 3 % band while the coincidence correlators read
+`+9.5 %/-6.3 %`, and the two-orbital `beta = 20` density is `+4.2 %`; both are
+printed only and are reproduced as
+`#[ignore] low_temperature_double_occupancy_bias`.
 
 ## Constrained-phase AFQMC: phase constraint and diagnostics (F3-W3, partial)
 

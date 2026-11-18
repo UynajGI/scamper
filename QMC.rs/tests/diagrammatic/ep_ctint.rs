@@ -584,7 +584,7 @@ fn average_sign_is_reported() {
         let model = single_site(coupling, omega, beta);
         let mut sampler = EpCtintSampler::new(model, 20).expect("sampler");
         let mut rng = seeded(41);
-        let run = sampler.run(500, 4_000, &mut rng);
+        let run = sampler.run(1_000, 6_000, &mut rng);
         println!(
             "sign: 1 site g {coupling} omega {omega} beta {beta} -> {:.6} (order {:.3})",
             run.average_sign, run.average_order
@@ -878,7 +878,7 @@ fn periodic_ring_second_order_coefficient_is_unchanged() {
             .expect("ring model");
     let mut sampler = EpCtintSampler::new(model, 16).expect("sampler");
     let mut rng = seeded(59);
-    let run = sampler.run(500, 4_000, &mut rng);
+    let run = sampler.run(1_000, 6_000, &mut rng);
     // <m> = M beta g^2 <n^2>_0 / omega with <n^2>_0 = 3/2 at half filling.
     let expected = sites as f64 * beta * coupling * coupling * 1.5 / omega;
     println!(
@@ -930,4 +930,122 @@ fn invalid_matrices_are_rejected() {
         "coupling",
     );
     expect_parameter(HolsteinLattice::from_matrix(good, 1, 1.0, 0.0, 0.0), "beta");
+}
+
+// ── Anchor: a wider coupling/temperature grid against Fock ED ────────────
+
+#[test]
+fn single_site_wide_coupling_grid_matches_fock_ed() {
+    let omega = 1.0;
+    // The g = 1, beta >= 4 points are fully occupied (density = 2 to
+    // machine precision); they live in the release-mode reproducer below
+    // because the O(m^3) determinant rebuild makes them slow in debug.
+    for &(coupling, beta) in &[
+        (0.5f64, 2.0f64),
+        (0.5, 4.0),
+        (0.5, 6.0),
+        (0.5, 8.0),
+        (0.5, 10.0),
+        (1.0, 2.0),
+    ] {
+        let reference = fock_exact(1, 2, 0.0, 0.0, omega, coupling, beta, 16);
+        let model = single_site(coupling, omega, beta);
+        let mut sampler = EpCtintSampler::new(model, 16).expect("sampler");
+        let mut rng = seeded(101 + (10.0 * beta) as u64 + (100.0 * coupling) as u64);
+        let run = sampler.run(1_000, 10_000, &mut rng);
+        println!(
+            "grid g={coupling} beta={beta}: order {:.3} sign {:.5}",
+            run.average_order, run.average_sign
+        );
+        report(
+            "grid density",
+            run.density,
+            run.density_error,
+            reference.density,
+            5.0 * run.density_error + 2.0e-3,
+        );
+        report(
+            "grid double",
+            run.double_occupancy,
+            run.double_occupancy_error,
+            reference.double_occupancy,
+            5.0 * run.double_occupancy_error + 2.0e-3,
+        );
+        report(
+            "grid energy",
+            run.energy,
+            run.energy_error,
+            reference.energy,
+            5.0 * run.energy_error + 3.0e-3,
+        );
+        report(
+            "grid phonons",
+            run.phonon_number,
+            run.phonon_number_error,
+            reference.phonon_number,
+            5.0 * run.phonon_number_error + 3.0e-3,
+        );
+        assert!(run.average_sign > 0.0);
+    }
+}
+
+/// Release-mode reproducer for the `g = 1.5-2` corner, where the mean
+/// expansion order reaches O(10^2) and the O(m^3) determinant rebuild
+/// makes this too slow for the default debug test run.
+#[test]
+#[ignore = "release-only: O(m^3) determinant cost at g=2, beta<=6"]
+fn strong_coupling_grid_matches_fock_ed_release() {
+    let omega = 1.0;
+    // The Fock cutoff must cover the displaced oscillator: alpha = g n/omega
+    // and <N> = n_B + alpha^2.  At g=2, n=2 this is <N> = 16, so cutoff 8-16
+    // is NOT converged (cutoff 24 still biases <N> by ~10%); we use 40.
+    // At g=1, <N> = 4, so cutoff 20 is safe.
+    for &(sites, coupling, beta, cutoff) in &[
+        (1usize, 1.0f64, 4.0f64, 20usize),
+        (1, 1.0, 6.0, 20),
+        (1, 1.0, 10.0, 20),
+        (1, 2.0, 2.0, 40),
+        (1, 2.0, 4.0, 40),
+        (1, 2.0, 6.0, 40),
+        (2, 0.6, 4.0, 10),
+        (2, 1.0, 4.0, 16),
+    ] {
+        let reference = fock_exact(sites, 2, 1.0, 0.0, omega, coupling, beta, cutoff);
+        let model = HolsteinLattice::new(sites, 2, 1.0, 0.0, omega, coupling, beta).expect("model");
+        let mut sampler = EpCtintSampler::new(model, 20).expect("sampler");
+        let mut rng = seeded(303 + sites as u64);
+        let run = sampler.run(1_000, 6_000, &mut rng);
+        println!(
+            "strong sites={sites} g={coupling} beta={beta} cutoff={cutoff}: order {:.2} sign {:.5} acceptance {:.3}",
+            run.average_order, run.average_sign, run.acceptance
+        );
+        report(
+            "strong density",
+            run.density,
+            run.density_error,
+            reference.density,
+            5.0 * run.density_error + 3.0e-3,
+        );
+        report(
+            "strong double",
+            run.double_occupancy,
+            run.double_occupancy_error,
+            reference.double_occupancy,
+            5.0 * run.double_occupancy_error + 3.0e-3,
+        );
+        report(
+            "strong energy",
+            run.energy,
+            run.energy_error,
+            reference.energy,
+            5.0 * run.energy_error + 5.0e-3,
+        );
+        report(
+            "strong phonons",
+            run.phonon_number,
+            run.phonon_number_error,
+            reference.phonon_number,
+            5.0 * run.phonon_number_error + 5.0e-3,
+        );
+    }
 }

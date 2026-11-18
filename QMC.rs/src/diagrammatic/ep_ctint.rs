@@ -166,8 +166,8 @@
 //! - `phonon_number = n_B - (1/(beta sites)) sum_a d ln D(tau'_a - tau_a)/d omega0`
 //!   (from `d ln Z/d omega0 = -beta <N_ph>` with the explicit `omega0`
 //!   dependence of the kernel);
-//! - `electron_phonon_energy = -2 m/(beta g sites)`, the exact identity
-//!   `d ln Z/d g = 2 <m>/g = -beta <H_eph>`;
+//! - `electron_phonon_energy = -2 m/(beta sites)`, the exact identity
+//!   `g d ln Z/d g = 2 <m> = -beta <H_eph>`;
 //! - `energy = kinetic + eps * density + omega0 * phonon_number +
 //!   electron_phonon_energy`, i.e. `<H>` per site.
 //!
@@ -1265,5 +1265,93 @@ mod tests {
             shifted.density,
             predicted
         );
+    }
+
+    /// The retarded kernel is the imaginary-time representation of the
+    /// bosonic propagator: `int_0^beta e^{i nu_n tau} D_X(tau) dtau
+    /// = 2 omega / (nu_n^2 + omega^2)`, so `g^2 D_X` transforms to
+    /// `-I(i nu_n)` of the spin-boson literature (Otsuki 2013, Eq. (3)).
+    #[test]
+    fn kernel_fourier_transform_is_bosonic_propagator() {
+        let model = HolsteinLattice::new(1, 2, 0.0, 0.0, 1.3, 0.4, 3.1).expect("model");
+        let beta = model.beta();
+        let steps = 4096usize;
+        let step = beta / steps as f64;
+        let squared = model.coupling() * model.coupling();
+        for order in 0..4usize {
+            let frequency = 2.0 * std::f64::consts::PI * order as f64 / beta;
+            let mut real = 0.0;
+            let mut imaginary = 0.0;
+            for index in 0..=steps {
+                let delta = index as f64 * step;
+                let value = model.kernel(delta);
+                let phase = frequency * delta;
+                let weight = if index == 0 || index == steps {
+                    0.5
+                } else {
+                    1.0
+                };
+                real += weight * value * phase.cos() * step;
+                imaginary += weight * value * phase.sin() * step;
+            }
+            let expected = squared * 2.0 * model.omega()
+                / (frequency * frequency + model.omega() * model.omega());
+            // Trapezoid on the smooth periodic kernel: O(h^2) quadrature
+            // error is far below any physics tolerance.
+            assert!(
+                (real - expected).abs() < 1.0e-7,
+                "order {order}: {real} vs {expected}"
+            );
+            assert!(
+                imaginary.abs() < 1.0e-7,
+                "order {order}: imaginary {imaginary}"
+            );
+        }
+    }
+
+    /// One flavour, one site, `epsilon = 0`: the CT-INT expansion is the
+    /// Poisson series `p_0 = 2/(1+e^x)`, `p_m = x^m/(m! (1+e^x))` with
+    /// `x = beta g^2 / omega`.  This pins the `1/m!` symmetry factor and
+    /// the sign-reweighted measure of the sampler without any ED.
+    #[test]
+    fn one_flavor_order_distribution_matches_exact_trace() {
+        for &(beta, coupling) in &[(1.0f64, 1.0f64), (4.0, 0.5), (4.0, 1.0)] {
+            let model = HolsteinLattice::new(1, 1, 0.0, 0.0, 1.0, coupling, beta).expect("model");
+            let x = beta * coupling * coupling;
+            let partition = 1.0 + x.exp();
+            let expected_order = x * x.exp() / partition;
+            let expected_empty = 2.0 / partition;
+            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(11);
+            let mut sampler = EpCtintSampler::new(model, 20).expect("sampler");
+            for _ in 0..1_000 {
+                sampler.sweep(&mut rng);
+            }
+            let samples = 4_000usize;
+            let mut sum = 0.0;
+            let mut sum_squares = 0.0;
+            let mut empty = 0usize;
+            for _ in 0..samples {
+                sampler.sweep(&mut rng);
+                let order = sampler.order() as f64;
+                if order == 0.0 {
+                    empty += 1;
+                }
+                sum += order;
+                sum_squares += order * order;
+            }
+            let mean = sum / samples as f64;
+            let variance = (sum_squares / samples as f64 - mean * mean).max(0.0);
+            let error = (variance / samples as f64).sqrt();
+            assert!(
+                (mean - expected_order).abs() < 4.0 * error + 0.02,
+                "beta={beta} g={coupling}: order {mean} vs {expected_order} (error {error})"
+            );
+            let empty_fraction = empty as f64 / samples as f64;
+            let empty_error = (expected_empty * (1.0 - expected_empty) / samples as f64).sqrt();
+            assert!(
+                (empty_fraction - expected_empty).abs() < 4.0 * empty_error + 0.01,
+                "beta={beta} g={coupling}: p0 {empty_fraction} vs {expected_empty} (error {empty_error})"
+            );
+        }
     }
 }

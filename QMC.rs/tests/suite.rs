@@ -91,6 +91,9 @@ mod impurity_cthyb;
 #[path = "impurity/ctint.rs"]
 mod impurity_ctint;
 
+#[path = "impurity/kanamori_low_temperature.rs"]
+mod impurity_kanamori_low_temperature;
+
 #[path = "impurity/dressed_second_order.rs"]
 mod impurity_dressed_second_order;
 #[path = "impurity/ergodicity.rs"]

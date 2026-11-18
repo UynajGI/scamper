@@ -569,3 +569,34 @@ Anchors: four-site ring at `beta = 2`, `J = 1` gives `<H> = -1.547652` (`mu = 0`
 | De Oliveira & Chiappin Eqs. (2)-(17) | -- | algorithm family not implemented |
 
 Measured: the split is the Blote-Deng Hamiltonian-limit form, not a symmetric Trotter one, and its `O(Delta tau^2)` bias is `8.383e-2 / 2.415e-2 / 6.283e-3 / 1.590e-3` at `Delta tau = 0.5 / 0.25 / 0.125 / 0.0625` (ratios `3.47/3.85/3.95`). Equal-time correlations `[1, 0.716513, 0.673542, 0.713380]` vs ED `[1, 0.713190, 0.677423, 0.713190]` (max `3.9e-3`, tolerance tightened from `0.06` to `0.015`). Ring energies match the Jordan-Wigner solution at nine `(N, h)` points to `< 1e-9`, with `E0(8, h=J)/N = -1.281457724` vs `-4/pi = -1.273239545`. Correlation length `389.5 / 28.73 / 2.716` at `h = 0.5 / 1 / 2`. Long-range reproducer: one edge of weight `0.0884` leaves `G(0,1) = 0.7001` bit-identical to the unit-weight graph against the weighted ED `0.5160`; antiferromagnetic reproducer: `J = -1` rejected with `invalid parameter J: must be finite and non-negative, got -1`.
+
+### F2-W3 Kanamori Gull et al. (2011) conformance (2026-11-18)
+
+| Paper clause | Status | Evidence |
+| --- | --- | --- |
+| Eq. (10)/(12) diagonal `U`, `U'` | implemented | `KanamoriInteraction`, atomic-limit Fock sum to `1e-10` |
+| Eq. (13) exchange and pair hopping | **not implemented** | rejected, `dropped_terms` reported |
+| Sec. V.C matrix-trace interaction | **not implemented** | -- |
+| density-density truncation | measured, not hidden | `1.5-5 %` occupancy bias, `J = 0` control exactly `0` |
+| Monte Carlo vs 256-dim ED | pass at `beta = 4` | worst `|z| = 3.25`; three orbitals all ten observables `|z| <= 2.22` |
+
+One real defect fixed: a single-orbital `j_hund > 0` construction was refused
+with a two-term `dropped_terms` claim although the `m != m'` sums are empty for
+one orbital; the guard is now `orbitals > 1 && has_non_diagonal()`.
+
+### F5-W3 electron-phonon CT-INT conformance (2026-11-18)
+
+| Paper clause | Status | Evidence |
+| --- | --- | --- |
+| Gull Eq. (131)/(143) retarded kernel | implemented | `1e-7` against the analytic transform |
+| `1/m!` symmetry factor | implemented | exact order distribution |
+| sign reweighting | implemented | sign `1.00000` at all measured points |
+| Hubbard `U` | absent | `U = 0` only |
+| second mode, `flavors > 2`, rank-one updates | absent | documented |
+| equal-time tadpole (Holstein module) | **fixed** | `-g^2/Omega` -> `-g^2 coth(beta Omega/2)/Omega` |
+
+Anchors: `g = 0.5, beta = 2` gives `n = 1.552743 +- 0.005367` vs Fock ED
+`1.546704`; `g = 1, beta = 2` gives `1.995347` vs `1.994394`; worst `|z| = 1.71`
+in the fast set and `2.36` in the release-only strong-coupling grid. The Fock
+cutoff must resolve `langle N rangle = n_B + (g n/w0)^2`, otherwise the ED
+reference itself is wrong (cutoff 24 gives `14.42` against the true `16.15`).

@@ -77,9 +77,17 @@ impl HolsteinModel {
         self.beta
     }
 
-    /// Polaron tadpole `-g^2 / Omega`.
+    /// Polaron tadpole `-g^2 coth(beta Omega / 2) / Omega`.
+    ///
+    /// The tadpole is the equal-time boson contraction, and at finite
+    /// temperature that contraction is `-coth(beta Omega / 2)` rather than
+    /// `-1`; the two agree only as `beta Omega -> infinity`. Keeping the
+    /// zero-temperature value here is a `2 g^2 / (Omega (e^{beta Omega} - 1))`
+    /// error that a loose comparison at small `g` will not see, so the thermal
+    /// factor is carried explicitly.
     pub fn tadpole_self_energy(&self) -> f64 {
-        -self.coupling * self.coupling / self.omega
+        let thermal = (0.5 * self.beta * self.omega).tanh().recip();
+        -self.coupling * self.coupling * thermal / self.omega
     }
 
     /// Rainbow DiagMC self-energy in Matsubara space. Sums the nested

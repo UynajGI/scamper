@@ -456,10 +456,16 @@ impl MultiOrbitalSiam {
     /// written as a sum of occupation-number products and are therefore *not*
     /// representable in the segment picture.
     ///
+    /// With a single orbital both non-diagonal sums of Eq. (13) are empty,
+    /// because they run over `m != m'`; the segment picture is then exact for
+    /// every `J`, [`Self::dropped_terms`] stays empty, and no term is
+    /// approximated.
+    ///
     /// # Errors
     ///
-    /// A model whose interaction has non-zero `j_hund` carries both
-    /// non-diagonal terms, and this constructor refuses it with
+    /// A model with more than one orbital whose interaction has non-zero
+    /// `j_hund` carries both non-diagonal terms, and this constructor refuses
+    /// it with
     /// [`ImpurityError::InvalidParameter`] on the field `j_hund`, naming both
     /// operators, instead of sampling a Hamiltonian that differs from the one
     /// requested. Use [`Self::with_density_density_interaction`] to accept the
@@ -471,7 +477,7 @@ impl MultiOrbitalSiam {
     /// Panics if the orbital count differs; that cannot happen because the
     /// interaction is uniform over the orbitals.
     pub fn with_interaction(self, interaction: KanamoriInteraction) -> Result<Self, ImpurityError> {
-        if interaction.has_non_diagonal() {
+        if self.orbitals > 1 && interaction.has_non_diagonal() {
             return Err(ImpurityError::parameter(
                 "j_hund",
                 format!(
@@ -493,6 +499,10 @@ impl MultiOrbitalSiam {
     /// verbatim in [`Self::dropped_terms`], so the approximation is visible on
     /// the model rather than buried in the sampler, and every report of a
     /// result should quote it.
+    ///
+    /// With a single orbital the two non-diagonal sums are empty, so
+    /// [`Self::dropped_terms`] stays empty and this projection is the full
+    /// interaction.
     pub fn with_density_density_interaction(mut self, interaction: KanamoriInteraction) -> Self {
         let orbitals = self.orbitals;
         let mut matrix = vec![0.0; orbitals * orbitals];
@@ -507,7 +517,11 @@ impl MultiOrbitalSiam {
         }
         self.interactions = matrix;
         self.kanamori = Some(interaction);
-        self.dropped_terms = interaction.non_diagonal_terms().to_vec();
+        self.dropped_terms = if orbitals > 1 {
+            interaction.non_diagonal_terms().to_vec()
+        } else {
+            Vec::new()
+        };
         self
     }
 
