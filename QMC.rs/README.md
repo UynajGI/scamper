@@ -3135,6 +3135,53 @@ What exists (layer L2, parameter optimizers as an outer loop):
   and input rejection; SR improves the two-parameter
   Gaussian×McMillan LJ droplet beyond noise with physical parameters
   throughout.
+#### Sorella (1998) and the F4-W6 optimizer algebra (Phase H)
+
+The corpus paper `docs/ref/md/vmc/sorella-1998-sr/` is *Green function Monte
+Carlo with stochastic reconfiguration* (PRL **80**, 4558), whose Eqs. (7)-(10)
+fix a reconfiguration of walker weights `p_j` against a fixed distribution
+`w^f` through the linear system `S alpha = f` with
+`S_kl = <O^l O^k>_f - <O^l>_f <O^k>_f` and
+`f_k = <O^k>_w - <O^k>_f`. That double-ensemble machinery is **not**
+implemented here: `kernel/gfmc.rs` is a diffusion wrapper, not a reconfiguring
+GFMC. What the crate does implement is the VMC form of the same covariance
+algebra, Eqs. (A3)-(A5) of Carleo & Troyer (2017) -- `S_kk'` with the mean
+subtracted, `F_k = <E_L O_k*> - <E_L><O_k*>`, the regularised solve and the
+`lambda(p) = max(lambda0 b^p, lambda_min)` shift. The two papers therefore
+agree on `S` and disagree on `f`; the mismatch is recorded here rather than
+papered over, and `sr.rs`'s header now states that the update rule follows
+Carleo & Troyer while the natural-gradient idea is Sorella's.
+
+One real defect was found and fixed: `stats.force()` is the covariant gradient
+`S = (1/2) dE/dp`, so the Newton right-hand side must be `2S` for the module's
+own `H delta = -2S` convention. With the Fisher model (`H = 2G`) the old code
+returned `-0.5 G^-1 S` where the documentation promised `-G^-1 S`; the step is
+now exactly the natural gradient. No other test in the repository drives
+`Newton::new`, so the fix has no regression surface.
+
+The anchor lives in `tests/variational/optimizer_lattice.rs`: an eight-site
+J1-J2 ring at the Majumdar-Ghosh point `J2 = J1/2`, trial
+`psi(s) = (-1)^{n_A} exp(alpha A + beta B)`, every configuration of the
+`S^z = 0` sector enumerated, so the block statistics are exact. Dense ED gives
+`E0 = -3N/8 = -3.000000000000` (deviation `< 1e-10`); an independent coarse
+grid search gives the variational minimum `-2.956483676111` at
+`(alpha, beta) = (-0.973699, -0.411579)`, `0.04352` above `E0`, and SR lands on
+it to `2e-12` with `Var = 9.381e-2` and `cond(G) = 8.76e2`. A learning-rate
+scan (0.05/0.10/0.20/0.40/0.80/1.20) reaches the same energy from below 0.4 and
+stalls at 0.8/1.2 (trust region rejecting steps); the best measured rate is
+`0.40` in 37 accepted steps, and the variance path is non-monotone (minimum
+`6.99e-2` at step 3 against `9.38e-2` at the energy optimum), which is why the
+energy and variance objectives are separate entry points. The Fisher-Newton
+step matches `-G^-1 S` to `1e-12` after the fix, and the energy-weighted step
+is a verified descent direction (`dE = -6.936e-1`).
+
+Structural gaps: Newton is an extension neither paper contains (the
+energy-weighted Hessian model keeps `E_L`-weighted three-point curvature, it is
+not the exact Hessian), `VarianceMinimization` has no analytic gradient (the
+`WaveFunction` trait carries no third-order chain) and its `Config = Positions`
+bound excludes lattice spins, so the new lattice anchor covers SR and Newton
+only, and the Sorella reconfiguration itself remains out of scope.
+
 - `VarianceMinimization` (third L2 entry point): Umrigar-style
   correlated-sampling variance minimization. Reference configurations
   carry their sampling-measure density (`ReferenceSample`), the

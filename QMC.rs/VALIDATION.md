@@ -523,3 +523,17 @@ Release-scale re-measurement after the Dyson fix (`cargo test --release -p qmc-r
 `dn = +8.91e-4 / +8.34e-4 / +8.22e-4` and `max abs dG^< = 3.92e-3 / 2.72e-3 /
 2.85e-3` at `dt = 0.2000 / 0.1026 / 0.0506`, i.e. the dt drift that the earlier
 record attributed to "segment bookkeeping" was this weighting error.
+
+### F4-W6 Sorella (1998) / Carleo & Troyer (2017) optimizer conformance (2026-11-18)
+
+| Paper clause | Local implementation | Verdict and evidence |
+| --- | --- | --- |
+| Sorella Eq. (10): `S alpha = f`, `S_kl = <O^l O^k>_f - <O^l>_f <O^k>_f` | `variational/optimizer/mod.rs` `metric()` | covariance algebra matches (mean subtracted, weight-normalised); the `w^f` ensemble and the solve for `alpha` are absent |
+| Sorella Eq. (9): reconfiguration probabilities `p_j` | -- | not implemented; `kernel/gfmc.rs` is a diffusion wrapper, not reconfiguring GFMC |
+| Sorella `f_k = <O^k>_w - <O^k>_f` | `force()` computes Carleo-Troyer (A5) | definition differs; recorded rather than patched |
+| Carleo & Troyer (A4), (A5) | `mod.rs` `metric()`, `force()` | consistent |
+| Carleo & Troyer (A3) `W -= gamma S^-1 F`, regularisation, decay | `sr.rs` `propose`, `DecayingShift::literature()` | consistent; schedule covered by `nqs_lit.rs` |
+| Newton `H delta = -2S` | `newton.rs` `propose` | **defect fixed**: `force()` is `S = 1/2 dE/dp`, the right-hand side is now `2S`, so the Fisher step equals `-G^-1 S` (was `-0.5 G^-1 S`) |
+| Variance objective `Var = sum w (E_L - E)^2 / sum w` | `variance.rs` | correct Umrigar form; derivative-free, `Config = Positions` only |
+
+Lattice anchor (`tests/variational/optimizer_lattice.rs`): eight-site J1-J2 ring at `J2 = J1/2`, exact enumeration of the `S^z = 0` sector. Dense ED `E0 = -3.000000000000` (`< 1e-10` off the Majumdar-Ghosh value `-3N/8`); independent variational reference `-2.956483676111` at `(alpha, beta) = (-0.973699, -0.411579)`; SR final `-2.956483676113` (`2e-12` agreement) with `Var = 9.381e-2`, `cond(G) = 8.76e2`; best measured learning rate `0.40` (37 accepted steps) against `0.8/1.2` stalling; variance minimum `6.99e-2` at step 3 is above the optimum's `9.38e-2`, so the two objectives are genuinely different. Newton Fisher step `(-0.499999999999, ~0)` equals `-G^-1 S`; energy-weighted step is a descent direction with `dE = -6.936e-1`. Literature numbers: Sorella's SR data exist only as figures, so this row is anchored on ED, not on a tabulated value.

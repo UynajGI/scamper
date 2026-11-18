@@ -562,6 +562,11 @@ fn variance_minimization_on_kernel_sampled_configurations() {
     );
 }
 
+// Lattice-spin anchor for the F4-W6 optimizers (dense ED at the
+// Majumdar-Ghosh point).
+#[path = "optimizer_lattice.rs"]
+mod optimizer_lattice;
+
 // Literature conformance of the RBM neural quantum state and of SR
 // (Carleo–Troyer 2017); kept in its own file and pulled in here because the
 // suite wires its modules from this file.

@@ -109,7 +109,12 @@ impl Optimizer for Newton {
         }
         self.consecutive_below = 0;
 
-        let force = DVector::from_vec(stats.force());
+        // `stats.force()` is the covariant gradient S = (1/2) dE/dp, so the
+        // Newton right-hand side is the full gradient 2 S.  With the
+        // Hessian models below this gives `-2 (2G)^-1 S = -G^-1 S` (Fisher)
+        // and `-T^-1 S` (energy weighted), as documented at the top of the
+        // module.
+        let force = DVector::from_vec(stats.force()) * 2.0;
         let hessian = match self.model {
             NewtonModel::Fisher => stats.metric() * 2.0,
             NewtonModel::EnergyWeighted => stats.metric_energy() * 2.0,
