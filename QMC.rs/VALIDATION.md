@@ -537,3 +537,19 @@ record attributed to "segment bookkeeping" was this weighting error.
 | Variance objective `Var = sum w (E_L - E)^2 / sum w` | `variance.rs` | correct Umrigar form; derivative-free, `Config = Positions` only |
 
 Lattice anchor (`tests/variational/optimizer_lattice.rs`): eight-site J1-J2 ring at `J2 = J1/2`, exact enumeration of the `S^z = 0` sector. Dense ED `E0 = -3.000000000000` (`< 1e-10` off the Majumdar-Ghosh value `-3N/8`); independent variational reference `-2.956483676111` at `(alpha, beta) = (-0.973699, -0.411579)`; SR final `-2.956483676113` (`2e-12` agreement) with `Var = 9.381e-2`, `cond(G) = 8.76e2`; best measured learning rate `0.40` (37 accepted steps) against `0.8/1.2` stalling; variance minimum `6.99e-2` at step 3 is above the optimum's `9.38e-2`, so the two objectives are genuinely different. Newton Fisher step `(-0.499999999999, ~0)` equals `-G^-1 S`; energy-weighted step is a descent direction with `dE = -6.936e-1`. Literature numbers: Sorella's SR data exist only as figures, so this row is anchored on ED, not on a tabulated value.
+
+### F6-W3 Baweja, Luitz & Garratt (2025) weak-measurement conformance (2026-11-18)
+
+Clause-by-clause re-check of the weak-measurement sampler against the source text: no physics deviation was found, so `src/` is unchanged and the evidence is test-side.
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Eq. (27) Kraus form `W^s = w_s exp[(s-1/2) mu S_j.S_k]` | `weak_measurement.rs` closed form `W^0 = N(P^0 + y P^1)`, `y = e^{-mu/2}` | consistent: `mu` sits in the matrix element, not in a Born prefactor |
+| Eq. (28)-(29) `rho^s ∝ W^s e^{-beta H} W^s`, `Z^s = Tr[W^2 e^{-beta H}]` | sampling path | `sum_s Z^s_mu = Z_thermal` to `1e-12` (ring and torus) |
+| Eq. (30)-(32) three-term coefficients, ratios `2/(e^{mu/2}-1)` / `coth(mu/4)` | `measurement_diagonal_update`, `loop_update` | ED law `p^0 = (P_0 + y^2(1-P_0))/(1+y^2)` matched to `1e-12` |
+| Eqs. (25)-(26) two-copy operator string | `energy`, `measurement_slice_correlation`, `conditioned_correlation` | consistent |
+| Eq. (4) no-signalling | -- | trace level only |
+| Sec. III A sequential Born sampling | -- | not implemented (outcomes are inputs) |
+| Appendix B non-uniform time grid | deliberately absent | same ensemble, different cost |
+
+Anchors: four-site ring at `beta = 2`, `J = 1` gives `<H> = -1.547652` (`mu = 0`), the intermediate minimum `-1.583800` at `mu = 0.5`, and `-1.266027` at `mu = 40` with `<S^z_0 S^z_1> = -0.250000`. The 2x2 torus (eight unit edges) gives `-3.887006` / `-2.928086` and the singlet factorisation `1.5 + 6*(-0.238014) = 0.071916` against `<S^2> = 0.071914`. `p^0` monotone up, `<S^2>` monotone down, energy non-monotone; the `Delta mu = 2` steps stay inside the `0.5 Delta mu` Lipschitz bound. QMC torus check (`mu = 1`, seed 181, 40 000 sweeps): `-0.21013 / -0.20339` vs ED `-0.21112 / -0.20443`, sign `+1`, acceptance `1.0000`. Test-side corrections: `weak_kraus` had `w_0`/`w_1` swapped (`w_0 = N e^{-3 mu/8}`, `w_1 = N e^{-mu/8}`).

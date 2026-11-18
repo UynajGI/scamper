@@ -756,7 +756,8 @@ struct TripletRun {
     z_product: f64,
     /// `3 <S_a^z S_b^z>`, the weak-SU(2) estimate of `<S_a . S_b>`.
     dot: f64,
-    /// `-<n>/beta + J N_b/4`, the SSE energy estimator.
+    /// `<H>` of the post-measurement ensemble, `3 J sum_b <S_i^z S_j^z>`
+    /// at the measurement slice.
     energy: f64,
     /// Fraction of sweeps in which the *measured* pair is parallel, which is
     /// the orientation class sampled by the identity `O_0^1` vertices.
@@ -1158,7 +1159,7 @@ fn bond_projectors(sites: usize, bond: (usize, usize)) -> (DMatrix<f64>, DMatrix
 ///
 /// `W^0 = N (P^0 + y P^1)`, `W^1 = N (y P^0 + P^1)`,
 ///
-/// i.e. `w_0 = N exp(-mu/8)` and `w_1 = N exp(-3 mu/8)`. Expanding gives the
+/// i.e. `w_0 = N exp(-3 mu/8)` and `w_1 = N exp(-mu/8)`. Expanding gives the
 /// vertex coefficients of Eq. (31) and the weight ratios of Eq. (32). The
 /// closed form is used instead of a matrix exponential so that it also covers
 /// the large-`mu` limit without overflow.
@@ -1264,8 +1265,8 @@ struct WeakRun {
     z_probe: f64,
     /// `<S_j^z S_k^z>` at the measurement slice for the measured pair.
     z_measured: f64,
-    /// `-<n>/beta + J N_b/4`, the `<H>` estimator of the post-measurement
-    /// ensemble.
+    /// `<H>` of the post-measurement ensemble, `3 J sum_b <S_i^z S_j^z>`
+    /// at the measurement slice (F6-W7: no longer `-<n>/beta + J N_b/4`).
     energy: f64,
     /// Fraction of sweeps in which the measured pair is parallel.
     parallel_fraction: f64,
@@ -1538,7 +1539,7 @@ fn weak_measurement_finite_strength_singlet_matches_kraus_ed() {
     // an exact reference for three independent estimators:
     //   <Sz2 Sz3> (unmeasured probe pair), <Sz0 Sz1> (the measured pair, i.e.
     //   the orientation class sampled by the O_0/O_1/O_2 vertices) and <H>
-    //   (the weight of the whole operator string through -<n>/beta + J N_b/4).
+    //   (the post-measurement energy `3 J sum_b <S_i^z S_j^z>` of the slice).
     let graph = CsrGraph::chain(4, false).expect("chain");
     let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
     let bonds = [((0, 1), BondOutcome::Singlet)];
@@ -1829,6 +1830,378 @@ fn weak_measurement_energy_identity_is_exact_for_the_kraus_ensemble() {
     assert!(
         (energy + 0.75).abs() < 1e-5,
         "mu = 40: the middle-bond singlet ensemble must have <H> = -3J/4, got {energy}"
+    );
+}
+
+// ---- F6-W3: measurement-strength scan and Born-weight normalisation ----
+
+/// Dense `S^2 = sum_(i,j) S_i . S_j = 3 N / 4 + 2 sum_(i<j) S_i . S_j`, used to
+/// compare the total spin of the post-measurement ensemble with the thermal
+/// (`mu = 0`) and projective (`mu -> infinity`) values.
+fn total_spin_squared(sites: usize) -> DMatrix<f64> {
+    let dimension = 1 << sites;
+    let mut operator = DMatrix::<f64>::identity(dimension, dimension) * (0.75 * sites as f64);
+    for site_a in 0..sites {
+        for site_b in (site_a + 1)..sites {
+            operator += spin_dot(sites, site_a, site_b) * 2.0;
+        }
+    }
+    operator
+}
+
+/// Exact `(<H>_mu^s, <S^2>_mu^s, Z_mu^s)` of `rho_mu^s ∝ W^s e^(-beta H) W^s`
+/// with the product Kraus operator `W^s` of `bonds` (Baweja Eqs. 27-29).
+fn exact_weak_totals(
+    model: &SseHeisenbergModel,
+    bonds: &[((usize, usize), BondOutcome)],
+    mu: f64,
+) -> (f64, f64, f64) {
+    let (density, hamiltonian) = weak_density(model, bonds, mu);
+    let weight = density.trace();
+    let energy = (&density * hamiltonian).trace() / weight;
+    let spin_squared = (&density * total_spin_squared(model.sites())).trace() / weight;
+    (energy, spin_squared, weight)
+}
+
+/// The periodic `2 x 2` square lattice with every doubled bond resolved into
+/// two unit bonds.
+///
+/// `CsrGraph::square(2, 2, true)` stores a bond that closes a size-two axis as a
+/// single edge of weight two, and `SseHeisenbergModel` applies one uniform
+/// coupling to every edge and ignores that weight, so the stored graph would be
+/// a four-bond ring. Writing the eight unit bonds out gives the periodic `2 x 2`
+/// torus, `H = 2 J sum_(<ij>) S_i . S_j` over the four distinct pairs.
+fn two_by_two_torus() -> CsrGraph {
+    CsrGraph::from_edges(
+        4,
+        [
+            EdgeSpec::typed(0, 1, 0, 1.0),
+            EdgeSpec::typed(0, 1, 1, 1.0),
+            EdgeSpec::typed(2, 3, 0, 1.0),
+            EdgeSpec::typed(2, 3, 1, 1.0),
+            EdgeSpec::typed(0, 2, 0, 1.0),
+            EdgeSpec::typed(0, 2, 1, 1.0),
+            EdgeSpec::typed(1, 3, 0, 1.0),
+            EdgeSpec::typed(1, 3, 1, 1.0),
+        ],
+    )
+    .expect("2x2 torus")
+}
+
+#[test]
+fn weak_measurement_born_weights_normalise_the_partition_function() {
+    // Baweja Eqs. (5), (27) and (29): the outcome probability is
+    // `p_mu^s = Tr[W_mu^s rho (W_mu^s)^dagger]`, and the unnormalised weight of
+    // a measurement string is `Z_mu^s = Tr[(W^s)^2 e^(-beta H)]`. The POVM
+    // normalisation `sum_s (W_mu^s)^2 = 1` of Eq. (27) therefore requires
+    // `sum_s Z_mu^s = Z_thermal` for every `mu`: the strength enters through the
+    // Kraus matrix elements, while the outcome probabilities stay normalised.
+    for (label, graph) in [
+        ("4-ring", CsrGraph::chain(4, true).expect("ring")),
+        ("2x2 torus", two_by_two_torus()),
+    ] {
+        let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+        // An empty bond list leaves `W^s = 1`, so the weight is `Z_thermal`.
+        let thermal_weight = exact_weak_totals(&model, &[], 0.0).2;
+        let (_, projective_z, projective_weight) = exact_projected(&model, &[(0, 1)], 2, 3);
+        let projective_probability = projective_weight / thermal_weight;
+        assert!(
+            projective_z.is_finite() && projective_probability > 0.5,
+            "{label}: the singlet outcome must dominate for an antiferromagnet, \
+             got {projective_probability}"
+        );
+        for mu in [0.0_f64, 0.5, 1.0, 2.0, 8.0, 40.0] {
+            let decay = (-0.5 * mu).exp();
+            let singlet = exact_weak_totals(&model, &[((0, 1), BondOutcome::Singlet)], mu).2;
+            let triplet = exact_weak_totals(&model, &[((0, 1), BondOutcome::Triplet)], mu).2;
+            let probability = singlet / thermal_weight;
+            // `W^0 = N (P^0 + y P^1)` and `W^1 = N (y P^0 + P^1)` with
+            // `y = exp(-mu / 2)` give `p^0 = (P_0 + y^2 (1 - P_0)) / (1 + y^2)`
+            // for the projective singlet probability `P_0`.
+            let closed_form = (projective_probability
+                + decay * decay * (1.0 - projective_probability))
+                / (1.0 + decay * decay);
+            assert!(
+                (singlet + triplet - thermal_weight).abs() < 1e-12 * thermal_weight,
+                "{label}: mu {mu} leaves sum_s Z^s = {} instead of Z_thermal = {thermal_weight}",
+                singlet + triplet
+            );
+            assert!(
+                (probability - closed_form).abs() < 1e-12,
+                "{label}: mu {mu} Born probability {probability} vs closed form {closed_form}"
+            );
+            if mu == 0.0 {
+                assert!(
+                    (probability - 0.5).abs() < 1e-14,
+                    "{label}: the unmeasured limit must split the outcomes evenly, got {probability}"
+                );
+            }
+        }
+        // Two disjoint measured bonds: the four string weights of the product
+        // POVM must also sum to `Z_thermal`, and every outcome must keep a
+        // positive weight.
+        let mut joint = 0.0;
+        for first in [BondOutcome::Singlet, BondOutcome::Triplet] {
+            for second in [BondOutcome::Singlet, BondOutcome::Triplet] {
+                let weight = exact_weak_totals(&model, &[((0, 1), first), ((2, 3), second)], 1.5).2;
+                assert!(
+                    weight > 0.0,
+                    "{label}: a product-POVM outcome must keep a positive weight"
+                );
+                joint += weight;
+            }
+        }
+        assert!(
+            (joint - thermal_weight).abs() < 1e-12 * thermal_weight,
+            "{label}: the four-outcome sum {joint} differs from Z_thermal {thermal_weight}"
+        );
+    }
+}
+
+#[test]
+fn weak_measurement_strength_scan_interpolates_between_both_limits() {
+    // Baweja Sec. III and Eqs. (27)-(32): `mu = 0` must reproduce the unmeasured
+    // thermal ensemble, `mu -> infinity` the projective one, and the crossover
+    // must be continuous. The paper reports the crossover only through figures
+    // (Figs. 5-6, a 2x6 ladder at beta = 18), so the numbers printed below are
+    // our own exact diagonalisation of four sites; they are the reference values
+    // against which the finite-mu SSE sampler is checked.
+    let strengths = [0.0_f64, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 40.0];
+    for (label, graph) in [
+        ("4-ring", CsrGraph::chain(4, true).expect("ring")),
+        ("2x2 torus", two_by_two_torus()),
+    ] {
+        let model = SseHeisenbergModel::new(graph, 1.0, 2.0, 128).expect("model");
+        let sites = model.sites();
+        let bonds = [((0, 1), BondOutcome::Singlet)];
+        let (thermal_energy, thermal_spin_squared, thermal_weight) =
+            exact_weak_totals(&model, &[], 0.0);
+        // Independent thermal reference: the original dense ED helper, whose
+        // correlation matrix is `<S_a^z S_b^z>` (SU(2) turns it into
+        // `<S_a . S_b> = 3 <S_a^z S_b^z>`).
+        let (ed_energy, _, correlations, _, _) = exact(&model);
+        let mut thermal_spin_from_correlations = 0.75 * sites as f64;
+        for site_a in 0..sites {
+            for site_b in (site_a + 1)..sites {
+                thermal_spin_from_correlations += 6.0 * correlations[(site_a, site_b)];
+            }
+        }
+        assert!(
+            (thermal_energy - ed_energy).abs() < 1e-10,
+            "{label}: thermal <H> {thermal_energy} vs dense ED {ed_energy}"
+        );
+        assert!(
+            (thermal_spin_squared - thermal_spin_from_correlations).abs() < 1e-10,
+            "{label}: thermal <S^2> {thermal_spin_squared} vs SU(2) value \
+             {thermal_spin_from_correlations}"
+        );
+        let (projective_energy, _) = exact_projected_energies(model.graph(), 1.0, 2.0, &[(0, 1)]);
+        let (_, projective_z, projective_weight) = exact_projected(&model, &[(0, 1)], 2, 3);
+        let projective_probability = projective_weight / thermal_weight;
+        assert!(
+            projective_probability > 0.5,
+            "{label}: the singlet outcome must dominate, got {projective_probability}"
+        );
+        println!("{label}: mu scan at beta = 2, J = 1 (four sites)");
+        println!("    mu       p^0         <H>       <S^2>    <Sz0 Sz1>  <Sz2 Sz3>");
+        let mut previous: Option<(f64, f64, f64)> = None;
+        let mut maximum_energy_step = 0.0_f64;
+        let mut maximum_spin_step = 0.0_f64;
+        for &mu in &strengths {
+            let (energy, spin_squared, weight) = exact_weak_totals(&model, &bonds, mu);
+            let (measured_z, _, _) = exact_weak(&model, &bonds, mu, 0, 1);
+            let (probe_z, _, _) = exact_weak(&model, &bonds, mu, 2, 3);
+            let probability = weight / thermal_weight;
+            println!(
+                "  {mu:5.2}  {probability:.8}  {energy:9.6}  {spin_squared:8.6}  \
+                 {measured_z:9.6}  {probe_z:9.6}"
+            );
+            // Physical bounds: `0 <= S^2 <= N (N/2) (N/2 + 1) = 6` for four
+            // spin-1/2 sites, and `-0.75 J` per bond is the exchange minimum.
+            assert!(
+                (-1e-9..=6.0 + 1e-9).contains(&spin_squared),
+                "{label}: mu {mu} leaves <S^2> = {spin_squared} outside [0, 6]"
+            );
+            assert!(
+                (-6.0..=1e-9).contains(&energy),
+                "{label}: mu {mu} leaves <H> = {energy} outside [-6, 0]"
+            );
+            if let Some((previous_mu, previous_energy, previous_spin)) = previous {
+                let step = mu - previous_mu;
+                maximum_energy_step = maximum_energy_step.max((energy - previous_energy).abs());
+                maximum_spin_step = maximum_spin_step.max((spin_squared - previous_spin).abs());
+                assert!(
+                    (energy - previous_energy).abs() <= 0.5 * step + 1e-12,
+                    "{label}: <H> jumps by {} over dmu = {step}",
+                    (energy - previous_energy).abs()
+                );
+                assert!(
+                    (spin_squared - previous_spin).abs() <= 0.5 * step + 1e-12,
+                    "{label}: <S^2> jumps by {} over dmu = {step}",
+                    (spin_squared - previous_spin).abs()
+                );
+                // On both four-site benchmarks the singlet outcome lowers the
+                // total spin monotonically, i.e. the weak measurement is a
+                // continuous entanglement-reducing channel.
+                assert!(
+                    spin_squared <= previous_spin + 1e-12,
+                    "{label}: <S^2> must not grow with mu, {previous_mu} -> {mu} gives                      {previous_spin} -> {spin_squared}"
+                );
+            }
+            previous = Some((mu, energy, spin_squared));
+            if mu == 0.0 {
+                assert!(
+                    (energy - thermal_energy).abs() < 1e-10,
+                    "{label}: the unmeasured limit must give the thermal <H> {thermal_energy}, \
+                     got {energy}"
+                );
+                assert!(
+                    (spin_squared - thermal_spin_squared).abs() < 1e-10,
+                    "{label}: the unmeasured limit must give the thermal <S^2> \
+                     {thermal_spin_squared}, got {spin_squared}"
+                );
+                assert!(
+                    (probability - 0.5).abs() < 1e-14 && (measured_z - probe_z).abs() < 1e-10,
+                    "{label}: mu = 0 must be the unmeasured ensemble, got p^0 = {probability}"
+                );
+            }
+            if mu == 40.0 {
+                assert!(
+                    (energy - projective_energy).abs() < 1e-6,
+                    "{label}: the strong limit must give the projective <H> \
+                     {projective_energy}, got {energy}"
+                );
+                assert!(
+                    (probability - projective_probability).abs() < 1e-9,
+                    "{label}: the strong limit must give the projective probability \
+                     {projective_probability}, got {probability}"
+                );
+                assert!(
+                    (probe_z - projective_z).abs() < 1e-7,
+                    "{label}: the strong limit must give the projective <Sz2 Sz3> \
+                     {projective_z}, got {probe_z}"
+                );
+                // In the projective limit the measured pair is a singlet, so
+                // `S_0 + S_1 = 0` and the state is still SU(2) symmetric:
+                // `<S^2> = <S^2_(23)> = 3/2 + 6 <Sz2 Sz3>`.
+                let factorised = 1.5 + 6.0 * probe_z;
+                assert!(
+                    (spin_squared - factorised).abs() < 1e-6,
+                    "{label}: the strong limit must leave a singlet on (0, 1), \
+                     <S^2> {spin_squared} vs {factorised}"
+                );
+            }
+        }
+        // The energy is *not* a monotone interpolation of the two limits: at
+        // intermediate strength the singlet outcome can lower `<H>` below the
+        // thermal value before the strong measurement drives it up to the
+        // projective value. This is the qualitative crossover plotted in Baweja
+        // Figs. 5-6; the exact four-site numbers are our own benchmark.
+        let minimum_energy = strengths
+            .iter()
+            .map(|&mu| exact_weak_totals(&model, &bonds, mu).0)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            minimum_energy < thermal_energy.min(projective_energy) - 1e-6,
+            "{label}: intermediate strengths must not interpolate <H> monotonically:              minimum {minimum_energy}, thermal {thermal_energy}, projective {projective_energy}"
+        );
+        // Continuity: the Kraus operator is an exponential of a bounded
+        // operator, so `rho_mu^s` is analytic in `mu`; a 0.05-wide centred
+        // stencil of `<H>` and `<S^2>` must not see a jump.
+        for &mu in &[0.5_f64, 1.0, 2.0, 4.0, 8.0] {
+            let stencil = 0.05;
+            let minus = exact_weak_totals(&model, &bonds, mu - stencil);
+            let center = exact_weak_totals(&model, &bonds, mu);
+            let plus = exact_weak_totals(&model, &bonds, mu + stencil);
+            let energy_curvature = (plus.0 - 2.0 * center.0 + minus.0).abs();
+            let spin_curvature = (plus.1 - 2.0 * center.1 + minus.1).abs();
+            assert!(
+                energy_curvature < 0.05,
+                "{label}: mu {mu} gives a <H> curvature {energy_curvature}: the crossover \
+                 must be smooth"
+            );
+            assert!(
+                spin_curvature < 0.05,
+                "{label}: mu {mu} gives an <S^2> curvature {spin_curvature}: the crossover \
+                 must be smooth"
+            );
+        }
+        println!(
+            "{label}: largest step over the scan <H> {maximum_energy_step:.6}, \
+             <S^2> {maximum_spin_step:.6}"
+        );
+    }
+}
+
+#[test]
+fn weak_measurement_two_by_two_torus_matches_kraus_ed() {
+    // A genuinely two-dimensional geometry: the periodic 2x2 torus has eight
+    // unit bonds, so every site has four neighbours. Baweja Eqs. (27)-(29) and
+    // the sign-free nearest-neighbour singlet class of Sec. III C do not depend
+    // on the lattice dimension, so the finite-mu sampler must reproduce the
+    // Kraus ED here as well. This complements the paper, whose only 2D
+    // benchmark (Figs. 5-6) is a figure without tabulated values, and it also
+    // exercises the doubled bonds that the uniform-coupling model cannot express
+    // as edge weights.
+    let model = SseHeisenbergModel::new(two_by_two_torus(), 1.0, 2.0, 128).expect("model");
+    assert_eq!(model.bonds(), 8, "the torus must carry eight unit bonds");
+    let bonds = [((0, 1), BondOutcome::Singlet)];
+    let mu = 1.0;
+    let (expected_z, expected_energy, _) = exact_weak(&model, &bonds, mu, 2, 3);
+    let (expected_measured_z, _, _) = exact_weak(&model, &bonds, mu, 0, 1);
+    let expected_parallel = exact_weak_parallel_fraction(&model, &bonds, mu, (0, 1));
+    let run = run_weak(
+        model.clone(),
+        bonds.to_vec(),
+        mu,
+        (0, 1),
+        (2, 3),
+        181,
+        2_000,
+        40_000,
+    );
+    println!(
+        "weak 2x2 torus mu = {mu}, seed 181: <Sz2 Sz3> = {:.5} (ED {expected_z:.5}), \
+         <Sz0 Sz1> = {:.5} (ED {expected_measured_z:.5}), <H> = {:.5} (ED \
+         {expected_energy:.5}), parallel fraction {:.5} (ED {expected_parallel:.5}), \
+         non-identity fraction {:.4}, sign {}, loop acceptance {:.4}, flip rate {:.4}",
+        run.z_probe,
+        run.z_measured,
+        run.energy,
+        run.parallel_fraction,
+        run.non_identity_fraction,
+        run.sign,
+        run.loop_acceptance,
+        run.flip_rate
+    );
+    assert!(
+        (run.z_probe - expected_z).abs() < 0.01,
+        "torus <Sz2 Sz3> {} vs Kraus ED {expected_z}",
+        run.z_probe
+    );
+    assert!(
+        (run.z_measured - expected_measured_z).abs() < 0.01,
+        "torus <Sz0 Sz1> {} vs Kraus ED {expected_measured_z}",
+        run.z_measured
+    );
+    assert!(
+        (run.energy - expected_energy).abs() < 0.03,
+        "torus <H> {} vs Kraus ED {expected_energy}",
+        run.energy
+    );
+    assert!(
+        (run.parallel_fraction - expected_parallel).abs() < 0.02,
+        "torus parallel fraction {} vs Kraus ED {expected_parallel}",
+        run.parallel_fraction
+    );
+    assert_eq!(
+        run.sign, 1.0,
+        "the nearest-neighbour singlet class is sign free"
+    );
+    assert!(
+        run.loop_acceptance > 0.99,
+        "loop updates must be valid, got {}",
+        run.loop_acceptance
     );
 }
 

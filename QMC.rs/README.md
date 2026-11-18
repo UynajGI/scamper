@@ -1365,6 +1365,46 @@ distribution bias (F6-W7; `mu=0` and triplets are unbiased), so use the
 correlation observables rather than `energy()` for singlet weak
 measurements.
 
+#### Baweja, Luitz & Garratt (2025) weak-measurement conformance (Phase H)
+
+Every numbered clause of the paper that this package implements was re-checked
+against the source text, and no physics deviation was found -- the source was
+left untouched and the work landed as test-side evidence plus five stale
+comments.
+
+| Paper clause | Implementation | Verdict |
+| --- | --- | --- |
+| Eq. (27): `W^s = w_s exp[(s-1/2) mu S_j.S_k]` with the POVM fixing `w_s` | `weak_measurement.rs` module doc and the closed form `W^0 = N(P^0 + y P^1)`, `y = e^{-mu/2}` | consistent: `mu` enters the Kraus matrix elements only, never a Born prefactor |
+| Eq. (28)-(29): `rho^s_mu ∝ W^s e^{-beta H} W^s`, `Z^s_mu = Tr[W^2 e^{-beta H}]` | `WeakMeasurementHeisenberg` sampling path | consistent; new test shows `sum_s Z^s_mu = Z_thermal` to `1e-12` on both the ring and the torus |
+| Eq. (30)-(32): three-term coefficients and the ratios `2/(e^{mu/2}-1)` (singlet), `coth(mu/4)` (triplet) | `measurement_diagonal_update` and `loop_update` | consistent; the ED law `p^0 = (P_0 + y^2(1-P_0))/(1+y^2)` is matched to `1e-12` |
+| Eqs. (25)-(26): operator string `alpha -> W -> H string -> W -> alpha` | `energy`, `measurement_slice_correlation`, `conditioned_correlation` | consistent |
+| Eq. (4): no-signalling `sum_s p^s rho^s = rho` | -- | partial: verified at trace level only (`sum_s Z^s = Z_thermal`) |
+| Sec. III A: sequential Born sampling `p(s|s') = Z^{s,s'}/Z^{s'}` | -- | not implemented: outcome strings are caller-supplied |
+| Appendix B: non-uniform imaginary-time scheme | deliberately absent | the three-term expansion is finite and exact, so the ensemble is the same at different cost |
+| Fig. 5-6 (2x6 ladder) | -- | figures only, no tabulated numbers |
+
+Measured anchors (`beta = 2`, `J = 1`, ED): four-site ring `mu = 0` gives
+`<H> = -1.547652`, `<S^2> = 0.715218`, `p^0 = 0.500000`; `mu = 0.5` gives the
+energy minimum `-1.583800` (below both the thermal and the projective values,
+the intermediate-strength effect the paper highlights); `mu = 40` gives
+`<H> = -1.266027`, `<S^2> = 0.467946`, `p^0 = 0.636913`,
+`<S^z_0 S^z_1> = -0.250000`. The 2x2 torus (`H = 2J sum` over four bond pairs,
+eight unit edges) gives `<H> = -3.887006` at `mu = 0` and `-2.928086` at
+`mu = 40` with the singlet factorisation `1.5 + 6*(-0.238014) = 0.071916`
+against `<S^2> = 0.071914`. `p^0` rises monotonically and `<S^2>` falls
+monotonically in `mu` while the energy is **not** monotone; the largest single
+step is `0.140` (ring) and `0.355` (torus) for `Delta mu = 2`, inside the
+Lipschitz bound `0.5 Delta mu`. A QMC check on the torus (`mu = 1`, seed 181,
+40 000 sweeps) gives `-0.21013 / -0.20339` against ED `-0.21112 / -0.20443`
+for the two bond correlations, sign `+1`, loop acceptance `1.0000`.
+
+Structural gaps: the sampler does not draw outcomes (they are inputs), there is
+no multi-bond or bond-dependent `mu`, no continuous/multi-outcome POVM, no
+`<S^2>` estimator, and no Carlo.rs adapter. `CsrGraph::square(2,2,true)`
+collapses the double-periodic edges into one edge of weight 2 and is therefore
+physically a four-ring; a faithful 2x2 torus must be built from eight unit
+edges, which is what the new anchor does.
+
 ## Gutzwiller VMC for the half-filled Hubbard model
 
 `qmc_rs::lattice::gutzwiller` samples the projected state
