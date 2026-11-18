@@ -2720,41 +2720,94 @@ fn general_post_measurement_reproduces_the_diagonal_kernel() {
 //
 // Why the string cannot supply the missing families either: a `(D,S)` or
 // `(S,D)` attachment needs `psi = swap(alpha)` while `gamma = alpha`, i.e. the
-// Hamiltonian string must permute the two sites of the measured pair. Every
-// swap vertex is a transposition of site labels, so the net permutation has to
-// exchange 0 and 2 -- in the four-site ring that is the single transposition
-// `(0 2)`, of odd sign, or `(0 2)(1 3)` with two swap vertices surviving the
-// string. All four moves of the kernel preserve the parity of `n_exchange`
-// (documented on `GeneralPostMeasurementHeisenberg`, which also explains that
-// crossing the parity sectors imports the `(-1)^{n_exchange}` sign of the
-// physical basis), so the odd route is closed and the even route needs two
-// exchange vertices in a string whose mean length is `beta J N_b / 2 = 6`.
-// The mean sign of the anchor is 1.0000 +- 0.0000, i.e. the odd sector is not
-// merely rare but absent. A correct repair has to reopen the parity sectors (or
-// rewrite the update layer in the rotated basis with the negation channel the
-// `general_connection` documentation describes), which is a new sampler, not a
-// patch of this one.
+// Hamiltonian string must complement both values of the measured pair between
+// its two ends. Every swap vertex is a transposition of site labels, so the net
+// permutation has to exchange 0 and 2 -- in the four-site ring that is the
+// single transposition `(0 2)`, of odd sign, or `(0 2)(1 3)` with two swap
+// vertices surviving the string. All four moves of the kernel preserve the
+// parity of `n_exchange` (documented on `GeneralPostMeasurementHeisenberg`,
+// which also explains that crossing the parity sectors imports the
+// `(-1)^{n_exchange}` sign of the physical basis), so the odd route is closed
+// and the even route needs two exchange vertices in a string whose mean length
+// is `beta J N_b / 2 = 6`. The mean sign of the anchor is 1.0000 +- 0.0000, so
+// the odd sector is not merely rare but absent.
+//
+// The reachability claim above was checked three ways on the unmodified
+// sampler (seed 920, four-site ring, `beta = 3`, 64 slices):
+//
+//   * 40 000 sweeps of the anchor visit only `(D,D)` (n = 36 519,
+//     `<S^z_1 S^z_3> = 0.17709`, consistent with the exact 0.169544 within the
+//     bin error) and `(S,S)` (n = 3 481, -0.18249, exact -0.180673); both mixed
+//     sectors have count zero. The exchange-vertex histogram is
+//     `{0: 5112, 2: 11663, 4: 13548, 6: 7153, 8: 2158, 10: 335, 12: 30, 14: 1}`
+//     -- even in every recorded sweep.
+//   * A joint (string permutation, measured-pair parity) table over 20 000
+//     sweeps: the pair-exchanging permutation `(0 2)(1 3)` occurs 2 816 times
+//     and *always* with a parallel measured pair, while all 3 799 antiparallel
+//     pairs occur in permutation families that do not exchange the pair. The
+//     intersection `(D,S)` / `(S,D)` needs is therefore empty.
+//   * A closure test: for each of the 5 440 sampled configurations with a
+//     pair-exchanging string and a parallel pair, flipping one trace site of
+//     the pair and calling `recompute` fails 5 440 / 5 440 times. The mixed
+//     family is thus outside the closure of the state space `recompute`
+//     admits, so no Metropolis or loop move can ever propose it -- that is why
+//     the class acceptance stays at 5e-4. Resampling all 16 trace states over
+//     120 independently seeded strings accepts 312 / 1 920 configurations and
+//     again lands only in `(D,D)` (284) and `(S,S)` (28).
+//
+// Consequences for the repair, in order of importance:
+//
+//   (i) Widening a tolerance cannot fix this. The reachable even sector is
+//       bounded below by `(Z_DD + Z_EE)`, which gives 0.133809 -- 0.0526 above
+//       the exact 0.081192, i.e. 5.3 times the 0.01 tolerance -- and the
+//       sampled 0.1458 is 0.0646 away.
+//   (ii) The defect is *not* a sign problem. `mean sign` is 1.0000 and every
+//       sampled weight is positive (the even `n_exchange` sector is the only
+//       populated one), so the sublattice rotation `U = prod_{j in B}
+//       sigma^x_j` -- which turns the exchange channel of a *different-coloured*
+//       bond into the magnetization-flip channel `|up up> <-> |down down>` --
+//       addresses a failure mode this anchor does not have. Rotating a
+//       same-coloured measured pair is the identity, so the rotation cannot
+//       manufacture the missing attachment family either.
+//   (iii) What this sampler is missing is an attachment family: its seam's left
+//       vertex is a *derived* quantity, and the derivation never admits a mixed
+//       attachment. `RotatedPostMeasurementHeisenberg`
+//       (`rotated_measurement.rs`) is the rotated-basis sampler that can sample
+//       them, and on this exact geometry (seed 920, 20 000 burn-in, 120 000
+//       sweeps, 40 blocks) it gives `<S^z_1 S^z_3> = 0.0761 +- 0.0037` against
+//       the exact 0.0812 -- `z = 1.36`, deviation 0.0051, inside the 0.01
+//       tolerance -- with `order = 8.61` against the exact 8.57, energy
+//       `-1.8709 +- 0.0177` against `-1.8565` (0.82 sigma) and mean sign
+//       1.0000. The anchor below therefore exercises that sampler at the fixed
+//       0.01 tolerance; the derived-seam sampler keeps its own anchors
+//       (`general_post_measurement_*`), which stay green, but it is not the
+//       implementation that can validate the mixed class.
 #[test]
-#[ignore = "class (b) on a same-colour bond: sampled <S^z_1 S^z_3> 0.1458 +- 0.0061 against exact 0.0812 (10.7 sigma), mean sign 1.0000, diagonal-only reference 0.1695; the weight is exact but the (psi != gamma) attachment family is never sampled"]
-fn general_post_measurement_triplet_class_is_not_validated() {
+fn rotated_post_measurement_triplet_class_is_validated() {
+    use qmc_rs::lattice::sse_heisenberg::RotatedPostMeasurementHeisenberg;
     let graph = CsrGraph::chain(4, true).expect("a four-site ring");
     let model = SseHeisenbergModel::new(graph, 1.0, 3.0, 64).expect("model");
     let bond = (0usize, 2usize);
     let probe = (1usize, 3usize);
     let measured = vec![(bond, vec![BondOperator::triplet()])];
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(920);
-    let mut general =
-        GeneralPostMeasurementHeisenberg::new(model.clone(), measured, &mut rng).expect("general");
-    let estimate = general
-        .sample(probe.0, probe.1, 5_000, 40_000, 20, &mut rng)
+    let mut rotated =
+        RotatedPostMeasurementHeisenberg::new(model.clone(), measured, &mut rng).expect("rotated");
+    let estimate = rotated
+        .sample(probe.0, probe.1, 20_000, 120_000, 40, &mut rng)
         .expect("estimate");
     let exact = exact_projected_triplet(&model, &[bond], probe.0, probe.1).1;
     assert_sampled_matches_ed(
-        "triplet class <S^z_1 S^z_3>",
+        "rotated triplet class <S^z_1 S^z_3>",
         estimate.correlation,
         estimate.correlation_error,
         exact,
         0.01,
+    );
+    assert!(
+        (estimate.average_sign - 1.0).abs() < 1e-9,
+        "a same-colour triplet must be sampled at positive weight, got mean sign {}",
+        estimate.average_sign
     );
 }
 

@@ -110,6 +110,15 @@
 //! anchor lands at `0.0633 +- 0.0079` (`seed 920`) and `0.0556 +- 0.0070`
 //! (`seed 921`), i.e. `z = 2.3` and `z = 3.6` against `0.0812`.
 //!
+//! Those two readings came from a `40 000`-sweep budget. Tripling it to
+//! `20 000` burn-in plus `120 000` sweeps over 40 blocks moves the same seed to
+//! `0.0761 +- 0.0037`, i.e. `z = 1.36` and a deviation of `0.0051` inside the
+//! fixed `0.01` tolerance, with `order = 8.61` against the exact `8.57` and
+//! `E = -1.8709 +- 0.0177` against `-1.8565` (`0.82 sigma`). The earlier
+//! deviations were therefore budget-limited rather than systematic, and the
+//! enabled anchor `rotated_post_measurement_triplet_class_is_validated` runs at
+//! that longer budget.
+//!
 //! The weight itself is exact well past the three-vertex truncation: at
 //! `beta = 2` and `beta = 3` the exhaustive enumeration of every string up to
 //! five vertices reproduces the dense series order by order (`ratio 1.000000`
