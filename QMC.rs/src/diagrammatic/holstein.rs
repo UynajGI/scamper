@@ -77,17 +77,23 @@ impl HolsteinModel {
         self.beta
     }
 
-    /// Polaron tadpole `-g^2 coth(beta Omega / 2) / Omega`.
+    /// Polaron shift `-g^2 / Omega`, exact and temperature independent.
     ///
-    /// The tadpole is the equal-time boson contraction, and at finite
-    /// temperature that contraction is `-coth(beta Omega / 2)` rather than
-    /// `-1`; the two agree only as `beta Omega -> infinity`. Keeping the
-    /// zero-temperature value here is a `2 g^2 / (Omega (e^{beta Omega} - 1))`
-    /// error that a loose comparison at small `g` will not see, so the thermal
-    /// factor is carried explicitly.
+    /// This is not the free-boson equal-time contraction
+    /// `-g^2 <(b^dag + b)^2> = -g^2 coth(beta Omega / 2)`; the two differ by a
+    /// factor `Omega` and by the thermal factor.  The shift is exact at every
+    /// temperature because completing the square,
+    /// `Omega b^dag b + g n (b^dag + b) = Omega (b + g n / Omega)^dag
+    /// (b + g n / Omega) - g^2 n^2 / Omega`, lowers the `n = 1` sector by
+    /// exactly `g^2 / Omega` for all `beta`.  Using the contraction instead
+    /// breaks the dressed-tadpole identity checked by
+    /// `diagrammatic::diagmc::tests::tadpole_chain_reproduces_the_exact_g4_imaginary_part`
+    /// (measured: the `g^4` imaginary part moves from `-0.15375` to
+    /// `-0.25021` at `Omega = 1`, `beta = 4`, i.e. far outside the `1e-3`
+    /// anchor), which is the reliable statement here: the anchor table is the
+    /// arbiter, not a plausibility argument about contractions.
     pub fn tadpole_self_energy(&self) -> f64 {
-        let thermal = (0.5 * self.beta * self.omega).tanh().recip();
-        -self.coupling * self.coupling * thermal / self.omega
+        -self.coupling * self.coupling / self.omega
     }
 
     /// Rainbow DiagMC self-energy in Matsubara space. Sums the nested

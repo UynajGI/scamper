@@ -593,7 +593,7 @@ one orbital; the guard is now `orbitals > 1 && has_non_diagonal()`.
 | sign reweighting | implemented | sign `1.00000` at all measured points |
 | Hubbard `U` | absent | `U = 0` only |
 | second mode, `flavors > 2`, rank-one updates | absent | documented |
-| equal-time tadpole (Holstein module) | **fixed** | `-g^2/Omega` -> `-g^2 coth(beta Omega/2)/Omega` |
+| equal-time tadpole (Holstein module) | **kept temperature independent** | the polaron shift `-g^2/Omega` is exact for every `beta` (completing the square moves the `n = 1` sector by `g^2/Omega`); the free contraction `-g^2 coth(beta Omega/2)` belongs to the free-phonon expansion in `ep_ctint` and breaks the `g^4` anchor here (`-0.15375` -> `-0.25021` at `Omega = 1, beta = 4`) |
 
 Anchors: `g = 0.5, beta = 2` gives `n = 1.552743 +- 0.005367` vs Fock ED
 `1.546704`; `g = 1, beta = 2` gives `1.995347` vs `1.994394`; worst `|z| = 1.71`

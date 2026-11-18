@@ -49,7 +49,7 @@
 //!
 //! The tadpole (the phonon self-loop, i.e. the polaron shift) is *not* part
 //! of the word space, because it requires two phonon ends at one vertex. It
-//! is added analytically as `-g^2 coth(beta Omega / 2) / Omega`, exactly as in
+//! is added analytically as `-g^2 / Omega`, exactly as in
 //! [`super::holstein::HolsteinModel::tadpole_self_energy`].
 //!
 //! # Sign tracking
@@ -1186,7 +1186,7 @@ pub fn exact_irreducible_split(
 /// external points.
 ///
 /// A self-loop carries no bare propagator and sums to the frequency-independent
-/// `T = -g^2 coth(beta Omega / 2) / Omega`
+/// `T = -g^2 / Omega`
 /// ([`HolsteinModel::tadpole_self_energy`]), so inserting any
 /// number of them in series with the bare propagator is the exact geometric
 /// series

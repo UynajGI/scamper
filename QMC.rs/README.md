@@ -759,8 +759,7 @@ or improved estimator.
 
 `qmc_rs::diagrammatic` starts the F5 diagrammatic family with the
 single-site Holstein model. At `g^2` the self-energy is the polaron
-tadpole `-g^2 coth(beta Omega/2)/Omega` (the `-g^2/Omega` zero-temperature
-value times the equal-time thermal factor) plus the sunset diagram
+shift `-g^2/Omega` plus the sunset diagram
 
 ```text
 Sigma_sunset(iw_n) = -g^2 (1/beta) sum_m D(i nu_m) G0(iw_n - i nu_m),
@@ -994,11 +993,21 @@ oscillator, `langle N rangle = n_B + (g n/w0)^2`. At `g = 2, n = 2` a cutoff of
 24 truncates `N_ph` to `14.42` against the true `16.15` and fabricates an
 MC/ED disagreement; cutoff 40 removes it.
 
-The equal-time tadpole in the neighbouring `diagrammatic::holstein` module was
-fixed in the same pass: it returned the zero-temperature `-g^2/Omega` where the
-finite-temperature contraction is `-g^2 coth(beta Omega/2)/Omega`. The error
-`2 g^2/(Omega (e^{beta Omega} - 1))` had been invisible because a `2e-3`
-tolerance at `g = 0.1, beta = 4` hides `3.7e-4`.
+The equal-time tadpole is the one place where this module and
+`diagrammatic::holstein` deliberately differ, and the difference is real rather
+than a stale convention. Here the expansion is around free phonons plus free
+electrons, so the vertex carries the free contraction
+`D(0^+) = g^2 coth(beta omega0/2)` and `int_0^beta D dDelta = 2 g^2/omega0`.
+`diagrammatic::holstein` instead quotes the *polaron shift* `-g^2/Omega`, which
+is exact at every temperature because completing the square,
+`Omega b^dag b + g n (b^dag + b) -> Omega b^dag b - g^2 n^2/Omega`, moves the
+`n = 1` sector by exactly `g^2/Omega` for all `beta`. Substituting the free
+contraction there breaks the dressed-tadpole identity checked by
+`diagrammatic::diagmc::tests::tadpole_chain_reproduces_the_exact_g4_imaginary_part`:
+measured, the `g^4` imaginary part moves from `-0.15375` to `-0.25021` at
+`Omega = 1, beta = 4`, far outside the `1e-3` anchor. A `2e-3` tolerance at
+`g = 0.1, beta = 4` hides the `3.7e-4` difference between the two forms, so that
+comparison alone cannot arbitrate; the `g^4` anchor can.
 
 ## Zero-temperature projector QMC (F3-W4, partial)
 
