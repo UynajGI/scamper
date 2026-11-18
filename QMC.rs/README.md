@@ -361,6 +361,37 @@ Observables: `CtTfimEnergy`, `CtTfimNearestNeighborZ`, `CtTfimOrder`,
 diagonalization for two- and four-site chains; same-seed runs are bitwise
 reproducible.
 
+#### Per-bond couplings (Phase H)
+
+The sampler used to take a single scalar `J`, and it read `edge.weight` and
+then threw it away, so a graph with non-unit weights produced exactly the
+uniform result.  Every existing test used `CsrGraph::chain`, whose edges have
+weight 1, and the in-repo exact references were built from the same scalar, so
+sampler and reference shared the same wrong Hamiltonian and nothing failed.
+
+`new(graph, J, h, beta)` keeps its signature and now means `J_b = J * w_b`;
+`CtTfim::with_couplings(graph, couplings, h, beta)` takes an explicit table with
+one entry per edge (periodic images already folded, as Koziol et al. (2021)
+Eqs. (18)-(20) prescribe), `coupling()` returns `NaN` when the table is not
+uniform, and `coupling_for(bond)` / `couplings()` / `total_coupling()` expose
+the table.  Negative or non-finite couplings are rejected by name instead of
+being folded to `|J|`, because the estimator reports signed correlations in the
+ferromagnetic convention.  `nearest_neighbor_z` now normalises by `sum_b J_b`
+instead of `J * bonds`, which is identical on a uniform table and wrong before.
+
+| case | quantity | sampler | weighted ED | old code |
+| --- | --- | --- | --- | --- |
+| two sites, `J_b = 2.5, h = 0.5, beta = 2` | `E` | `-2.61402 +- 0.00391` | `-2.614449` (`0.11 sigma`) | `-1.269144` (`344 sigma`) |
+| chain 4, `J_b = [1, 0.25, 2], h = 0.8, beta = 2` | `E` | `-4.21636 +- 0.00627` | `-4.220881` (`0.72 sigma`) | `-3.956146` (`41.5 sigma`) |
+| same | `C(1,2)` | `0.281376 +- 0.007691` | `0.281581` (`0.03 sigma`) | `0.710538` (`55.8 sigma`) |
+| same table, `beta = 4` | `E` | `-4.40835 +- 0.01249` | `-4.403862` (`0.36 sigma`) | `-4.076805` (`26 sigma`) |
+| `J_b = [1, 0, 2], beta = 2` | `C(1,2)` | `0.012342 +- 0.014268` | decoupled | `0.710538` |
+
+A zero coupling is legal and means "delete the bond without changing the
+topology", which is how a long-range study truncates a tail.  The uniform case
+is still bit-identical to the pre-change trajectory (recorded before the fix
+and reproduced after), so the existing fingerprints did not have to move.
+
 ## SSE for the transverse-field Ising model
 
 `qmc_rs::lattice::sse` implements a finite-`M` stochastic-series-expansion

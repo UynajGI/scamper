@@ -681,3 +681,17 @@ and the sign-reweighted branch keeps its validated window.
 | the validated envelope is stated, not implied | half filling, `beta <= 2` for `U <= 6` and `beta = 4` for `U = 4`, on the 4-site ring and the `2x2` torus (`ring_four_sites_matches_ed_at_moderate_coupling`, `two_by_two_torus_matches_ed_at_moderate_coupling`) |
 | the breakdown is pinned, not hidden | `#[ignore] moderate_coupling_breakdown_is_bounded`: `beta=4, U=6` gives `D=0.07375(52)` against `0.04607` (`+60 %`, `z=5.3`) with `L=32/64/128` drifting `0.0646/0.0582/0.0515`; `beta=8, U=4` density `-4.6 %`, energy `+8.6 %` |
 | the repair is named and absent | time-ordered propagation that never forms the full product (White 1989; Bai and Scalettar 1990); neither paper is on disk, so it is a structural gap |
+
+### F1-W8 continuous-time TFIM per-bond couplings (2026-11-19)
+
+| Claim | Evidence |
+| --- | --- |
+| `edge.weight` is honoured | `new(graph, J, h, beta)` computes `J_b = J * w_b`; `with_couplings(graph, table, h, beta)` takes one entry per edge with periodic images already folded (Koziol et al. (2021) Eqs. (18)-(20)) |
+| the defect was invisible before | every existing test built `CsrGraph::chain`, whose weights are 1, and every in-repo exact reference used the same scalar `J`, so sampler and reference shared the wrong Hamiltonian; no test had ever constructed a non-unit weight |
+| two sites with `J_b = 2.5, h = 0.5, beta = 2` | `E = -2.61402 +- 0.00391` vs weighted ED `-2.614449` (`0.11 sigma`); the old scalar code gives `-1.269144`, `344 sigma` away |
+| chain 4 with `J_b = [1, 0.25, 2], h = 0.8` | `E = -4.21636 +- 0.00627` vs `-4.220881` (`0.72 sigma`), `C(1,2) = 0.281376 +- 0.007691` vs `0.281581` (`0.03 sigma`); the old code gives `0.710538`, `55.8 sigma` away |
+| the same table at `beta = 4` | `E = -4.40835 +- 0.01249` vs `-4.403862` (`0.36 sigma`), `C(1,2) = 0.300918 +- 0.011295` vs `0.302806` (`0.17 sigma`) |
+| a zero coupling truncates without changing topology | `J_b = [1, 0, 2]`: `C(1,2) = 0.012342 +- 0.014268`, decoupled as expected; the old code gives `0.710538` |
+| `nearest_neighbor_z` normalises by `sum_b J_b` | checked against the `J`-weighted expectation `(1*C0 + 0.25*C1 + 2*C2)/3.25 = 0.722632`; the old `J * bonds` divisor is wrong for a non-uniform table |
+| the uniform case is unchanged | `uniform_weights_are_bit_identical` reproduces the pre-change `to_bits` fingerprints (chain 2, `J=1, h=0.5, beta=2, seed=7`: `E = 0xbfe8494cce743d42`, `NN = 0xbfcedaccc62f0af8`, order 2, acceptance `0x3fc281b4e81b4e82`) and `uniform_table_matches_new_bitwise` matches an explicit `vec![1.0; 3]` table |
+| negative couplings are refused, not absolutised | `LatticeQmcError::parameter("couplings", "bond {b} has coupling {c}: ...")`; folding to `\|J\|` would silently flip the sign of `nearest_neighbor_z` |

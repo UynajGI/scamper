@@ -28,6 +28,26 @@ impl CtTfim {
         })
     }
 
+    /// Construct with one coupling per bond, aligned with
+    /// [`crate::graph::CsrGraph::edges`].
+    ///
+    /// [`Self::new`] scales the graph's bond weights by one scalar `J`; this
+    /// constructor takes the bond table itself, which is how a long-range
+    /// `J_ij = J |i-j|^-(d+sigma)` model (Koziol et al. Eq. (1)) reaches the
+    /// sampler. There is one coefficient per bond, exactly as many entries as
+    /// `graph.edges()`.
+    pub fn with_couplings(
+        graph: crate::graph::CsrGraph,
+        couplings: Vec<f64>,
+        field: f64,
+        beta: f64,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Result<Self, LatticeQmcError> {
+        Ok(Self {
+            sampler: CtTfimSampler::with_couplings(graph, couplings, field, beta, rng)?,
+        })
+    }
+
     /// Current sampler state.
     pub const fn sampler(&self) -> &CtTfimSampler {
         &self.sampler
