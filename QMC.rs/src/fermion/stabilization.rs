@@ -360,6 +360,11 @@ impl LogScaleProduct {
         }
     }
 
+    /// Orthogonal factor, logarithmic diagonal scales, and normalized right factor.
+    pub(super) fn factors(&self) -> (&DMatrix<f64>, &[f64], &DMatrix<f64>) {
+        (&self.q, &self.log_scales, &self.t)
+    }
+
     /// Refactor `(block * Q) D` and accumulate only the normalized right
     /// factor. The input must be a short product with resolvable singular scales.
     pub(super) fn push(&mut self, block: &DMatrix<f64>) -> Result<(), MatrixError> {

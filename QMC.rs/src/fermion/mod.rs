@@ -15,6 +15,7 @@ pub mod afqmc;
 pub mod ctaux;
 pub mod ctint;
 pub mod dqmc;
+pub mod dqmc_canonical;
 pub mod fft;
 pub mod hubbard;
 pub mod mc;
