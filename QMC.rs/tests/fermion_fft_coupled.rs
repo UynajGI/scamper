@@ -18,10 +18,9 @@
 //!   Its density, double occupancy, energy and momentum occupation are the
 //!   apples-to-apples target for the determinant-free sampler.
 //!
-//! The momentum occupation is the observable that the determinant-free
-//! representation can actually produce: in the worldline expansion a
-//! momentum-diagonal operator is the number of worldlines through `(k, l)`, so
-//! `n_k` needs no determinant and no inverse.
+//! Momentum occupation counts the worldlines through `(k, l)`. Equal-time
+//! longitudinal spin correlations use the auxiliary-field estimator with a
+//! separate contact term. Both measurements preserve permutation reweighting.
 //!
 //! # Model conventions
 //!
@@ -964,6 +963,163 @@ fn enumerate_configurations(sites: usize, slices: usize, particles: usize) -> Ve
         configurations.push(momenta);
     }
     configurations
+}
+
+/// The direct site-basis trace inserts spin density beside the diagonal
+/// interaction, at the center of a symmetric Trotter step.
+fn site_spin_correlation_trace(model: &HubbardModel, particles: u32) -> Vec<f64> {
+    let sites = model.site_count();
+    let basis: Vec<Vec<usize>> = (0usize..1 << sites)
+        .filter(|bits| bits.count_ones() == particles)
+        .map(|bits| (0..sites).filter(|site| bits & (1 << site) != 0).collect())
+        .collect();
+    let sector = basis.len();
+    let dimension = sector * sector;
+    let columns: Vec<_> = (0..sites).map(|site| model.half_hop_column(site)).collect();
+    let half_spin = DMatrix::from_fn(sector, sector, |row, col| {
+        DMatrix::from_fn(particles as usize, particles as usize, |i, j| {
+            columns[basis[col][j]][basis[row][i]]
+        })
+        .determinant()
+    });
+    let half_hop = DMatrix::from_fn(dimension, dimension, |row, col| {
+        half_spin[(row / sector, col / sector)] * half_spin[(row % sector, col % sector)]
+    });
+    let mut potential = DMatrix::zeros(dimension, dimension);
+    let mut imbalance = Vec::with_capacity(dimension);
+    for (up_index, up) in basis.iter().enumerate() {
+        for (down_index, down) in basis.iter().enumerate() {
+            let index = up_index * sector + down_index;
+            let mut interaction = 0.0;
+            let mut row = Vec::with_capacity(sites);
+            for site in 0..sites {
+                let up = f64::from(up.contains(&site));
+                let down = f64::from(down.contains(&site));
+                interaction += (up - 0.5) * (down - 0.5);
+                row.push(up - down);
+            }
+            potential[(index, index)] =
+                (-model.delta_tau() * model.interaction() * interaction).exp();
+            imbalance.push(row);
+        }
+    }
+    let transfer = &half_hop * &potential * &half_hop;
+    let mut cut = half_hop.clone();
+    for _ in 1..model.slices() {
+        cut = &transfer * cut;
+    }
+    let cut = &half_hop * cut;
+    let mut result = vec![0.0; sites];
+    let mut partition = 0.0;
+    for (index, row) in imbalance.iter().enumerate() {
+        let weight = potential[(index, index)] * cut[(index, index)];
+        partition += weight;
+        for (r, result) in result.iter_mut().enumerate() {
+            for (site, &value) in row.iter().enumerate() {
+                *result += weight * value * row[(site + r) % sites] / (4.0 * sites as f64);
+            }
+        }
+    }
+    for value in &mut result {
+        *value /= partition;
+    }
+    result
+}
+
+#[test]
+fn hirsch_spin_correlations_match_the_exact_canonical_trace() {
+    let sites = 3;
+    let slices = 2;
+    // Three momenta give complex transfer coefficients, and two particles
+    // include exchange on top of the internal and closing links.
+    for particles in [1, 2] {
+        let model = HubbardModel::new(
+            CsrGraph::chain(sites, true).expect("ring graph"),
+            1.0,
+            2.0,
+            0.0,
+            0.8,
+            slices,
+        )
+        .expect("valid model");
+        let grid = MomentumGrid::chain(sites).expect("ring grid");
+        let kernel = FourierKernel::from_hubbard(&model, grid).expect("ring kernel");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5A23);
+        let mut sampler =
+            CoupledWorldlineSampler::new(kernel, particles, FieldUpdate::Fixed, &mut rng)
+                .expect("sampler");
+        // Duplicate slice-zero momenta cancel exactly between closure
+        // permutations. Pick one labelling of each distinct slice-zero set,
+        // since the same factorial multiplies numerator and denominator.
+        let mut paths = enumerate_configurations(sites, slices, particles);
+        paths.retain(|path| path.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+        let permutations = if particles == 2 {
+            vec![vec![0, 1], vec![1, 0]]
+        } else {
+            vec![vec![0]]
+        };
+        let mut partition = C64::default();
+        let mut real_space = vec![C64::default(); sites];
+        let mut structure_factor = vec![C64::default(); sites];
+        for bits in 0..1 << model.field_count() {
+            let fields: Vec<i8> = (0..model.field_count())
+                .map(|site| if bits & (1 << site) == 0 { -1 } else { 1 })
+                .collect();
+            for up in &paths {
+                for down in &paths {
+                    let momenta: Vec<_> = up.iter().chain(down).cloned().collect();
+                    for closure_up in &permutations {
+                        for closure_down in &permutations {
+                            let image: Vec<_> =
+                                closure_up.iter().chain(closure_down).copied().collect();
+                            sampler
+                                .set_configuration(&fields, &momenta, &image)
+                                .unwrap();
+                            let weight = sampler.configuration_weight();
+                            let signed = weight.signed_phase().scale(weight.log_modulus.exp());
+                            let spin = sampler.spin_correlations().unwrap();
+                            assert_eq!(
+                                sampler.spin_structure_factor_z(1).unwrap(),
+                                spin.structure_factor[1]
+                            );
+                            partition += signed;
+                            for index in 0..sites {
+                                real_space[index] += signed.scale(spin.real_space[index]);
+                                structure_factor[index] +=
+                                    signed.scale(spin.structure_factor[index]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let expected = site_spin_correlation_trace(&model, particles as u32);
+        let max_error = (0..sites)
+            .map(|index| {
+                let expected_structure =
+                    expected
+                        .iter()
+                        .enumerate()
+                        .fold(C64::default(), |total, (r, &spin)| {
+                            total + sampler.kernel().grid().plane_phase(index, r).scale(spin)
+                        });
+                let real_error = (real_space[index] / partition - C64::real(expected[index])).abs();
+                let structure_error =
+                    (structure_factor[index] / partition - expected_structure).abs();
+                real_error.max(structure_error)
+            })
+            .fold(0.0, f64::max);
+        let uniform = (structure_factor[0] / partition).abs();
+        println!("{particles} particles per spin, {slices} slices: max Eq. (23) error {max_error:.3e}, |Szz(0)| {uniform:.3e}");
+        assert!(
+            max_error < 1e-12,
+            "site-basis trace disagrees with Eq. (23)"
+        );
+        assert!(
+            uniform < 1e-12,
+            "Szz(0) must vanish at fixed equal populations"
+        );
+    }
 }
 
 /// Exact enumeration of the sampler's state space against the canonical weight.

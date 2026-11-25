@@ -2954,8 +2954,10 @@ entrywise-modulus recurrence now gives a maximum absolute error of `0.0197`
 against the labelled modulus marginal. Identity closure still describes a
 labelled ensemble. Canonical occupations come from the permutation-resolved,
 phase-reweighted estimator, with the ED window limited by the mean phase.
-The sampler exposes momentum occupations and has no double-occupancy or
-spin-structure estimator.
+The signed sampler exposes momentum occupations and the longitudinal spin
+correlations of Eq. 23 through `spin_correlations` and
+`spin_structure_factor_z`. These estimators use the jointly sampled Hirsch
+fields and the same signed phase as the momentum estimator.
 
 ### Lattice CT-INT
 
@@ -3407,13 +3409,14 @@ summed over both spins.
 | Four-site ring, `beta = 0.5` | `1.565879 ± 0.002258` | unresolved | `0.67` |
 | Periodic `4x4`, `beta = 0.5` | `1.781447 ± 0.000822` | unresolved | `0.74` |
 
-The short-ring difference is `+0.020962`, or `0.96` standard errors in the
-signed numerator comparison. Kong §4 reports periodic `8x8`, `16x16` and
-`32x32` squares at `beta = 32`, `1024` slices and `U/t = 1, 20`. There is no
-1D numerical benchmark in §4. The phase uncertainty, determinant stability
-and missing spin estimators prevent a comparison of the interacting figures
-with these local runs. See [VALIDATION.md](VALIDATION.md) for the figure and
-solver parameters.
+The short-ring occupation difference is `+0.020962`, or `0.96` standard
+errors in the signed numerator comparison. For the same ring and parameters,
+`S^zz(pi)` is `0.155014` by FFT and `0.171105 ± 0.001130` by canonical DQMC,
+a signed residual of `0.10` standard errors. Enumeration resolves the
+structure-factor convention to `8.42e-15` on two-slice controls that include
+permutation closure. Kong §4 reports periodic `8x8`, `16x16` and `32x32`
+squares at `beta = 32`, `1024` slices and `U/t = 1, 20`. See
+[VALIDATION.md](VALIDATION.md) for the comparison at those parameters.
 
 ## Power-method projection for excitations (F4-W3)
 

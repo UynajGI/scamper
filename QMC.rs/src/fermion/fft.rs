@@ -2068,6 +2068,18 @@ impl WorldlineSampler {
 // Canonical, permutation-resolved worldline sampler
 // ---------------------------------------------------------------------------
 
+/// Equal-time longitudinal spin estimators for one coupled configuration.
+///
+/// The samples use `S^z = (n_up - n_down) / 2`. Their canonical means require
+/// the complex parity/phase ratio estimator of [`CoupledWeight::signed_phase`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpinCorrelations {
+    /// `C(r)`, averaged over all origins, in the kernel grid's site order.
+    pub real_space: Vec<f64>,
+    /// `S^zz(q) = sum_r exp(i q r) C(r)`, in the kernel's momentum order.
+    pub structure_factor: Vec<f64>,
+}
+
 /// Fermionic sign and complex phase of one worldline configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoupledWeight {
@@ -2357,6 +2369,121 @@ impl CoupledWorldlineSampler {
         histogram
     }
 
+    /// Samples of Kong et al. Eq. (23) for the repulsive Hirsch decomposition.
+    ///
+    /// Average over the joint field/worldline ensemble with
+    /// [`CoupledWeight::signed_phase`]. The auxiliary-field identity requires
+    /// summation over the fields, so repeated measurements at a single fixed
+    /// field do not give its equal-time spin correlations.
+    ///
+    /// At distinct sites on the same potential slice, `s_i s_j / tanh(lambda)^2`
+    /// represents `(n_up - n_down)_i (n_up - n_down)_j` after summing the fields.
+    /// The contact term instead differentiates the potential slice in `lambda`,
+    /// because `m tanh(lambda m) = m^2 tanh(lambda)` for `m = n_up - n_down`.
+    /// The derivative acts on the Hirsch kernel with the field-independent
+    /// prefactor omitted, as in the sampler's configuration weight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::InvalidParameter`] at vanishing Hirsch coupling.
+    pub fn spin_correlations(&self) -> Result<SpinCorrelations, FftError> {
+        let mut structure_factor = vec![0.0; self.kernel.site_count()];
+        self.fill_spin_structure_factors(0, &mut structure_factor)?;
+        let mut spatial: Vec<_> = structure_factor.iter().copied().map(C64::real).collect();
+        self.kernel.grid().inverse_transform(&mut spatial);
+        Ok(SpinCorrelations {
+            real_space: spatial.into_iter().map(|value| value.re).collect(),
+            structure_factor,
+        })
+    }
+
+    /// Sample the longitudinal structure factor at one momentum grid index.
+    ///
+    /// Uses the same reweighting and joint Hirsch ensemble as
+    /// [`Self::spin_correlations`], with no inverse spatial transform.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::InvalidParameter`] for a momentum outside the grid
+    /// or at vanishing Hirsch coupling.
+    pub fn spin_structure_factor_z(&self, momentum: usize) -> Result<f64, FftError> {
+        if momentum >= self.kernel.site_count() {
+            return Err(FftError::InvalidParameter {
+                reason: format!("spin structure factor momentum {momentum} is outside the grid"),
+            });
+        }
+        let mut factor = [0.0];
+        self.fill_spin_structure_factors(momentum, &mut factor)?;
+        Ok(factor[0])
+    }
+
+    fn fill_spin_structure_factors(
+        &self,
+        first: usize,
+        factors: &mut [f64],
+    ) -> Result<(), FftError> {
+        let lambda = self.kernel.lambda();
+        let tanh = lambda.tanh();
+        if tanh == 0.0 {
+            return Err(FftError::InvalidParameter {
+                reason: "Hirsch spin correlations require positive interaction".to_owned(),
+            });
+        }
+
+        let sites = self.kernel.site_count();
+        let slices = self.kernel.slices();
+        let inverse_sinh = lambda.sinh().recip();
+        let off_diagonal_rate = tanh.recip();
+        let mut contact = 0.0;
+        for (slice, fields) in self.fields.chunks_exact(sites).enumerate() {
+            let field_sum: f64 = fields.iter().map(|&field| f64::from(field)).sum();
+            // For q != 0, W_hat(up, q) = sinh(lambda) s_hat(q). Reuse the
+            // slice's potential transform and omit its uniform component.
+            let potential = self.kernel.potential_transform(slice, SPIN_UP);
+            for (offset, power) in factors.iter_mut().enumerate() {
+                let momentum = first + offset;
+                let magnitude = if momentum == 0 {
+                    field_sum
+                } else {
+                    potential[momentum].scale(inverse_sinh).abs()
+                };
+                *power += magnitude * magnitude;
+            }
+
+            for spin in 0..SPINS {
+                let sigma = if spin == SPIN_UP { 1.0 } else { -1.0 };
+                let mean = sigma * field_sum / sites as f64;
+                // d_lambda T / T. Off diagonal, T and its derivative both
+                // vanish on the same links; this form avoids division by T.
+                // A uniform field gives exactly +/-1 even when tanh rounds
+                // to one and the general expression would divide by zero.
+                let diagonal_rate = if field_sum.abs() == sites as f64 {
+                    mean
+                } else {
+                    (tanh + mean) / (1.0 + tanh * mean)
+                };
+                for particle in 0..self.particles {
+                    contact += if self.link_destination(spin, particle, slice)
+                        == self.momentum_at(spin, particle, slice)
+                    {
+                        diagonal_rate
+                    } else {
+                        off_diagonal_rate
+                    };
+                }
+            }
+        }
+
+        let volume = sites as f64 * slices as f64;
+        let onsite = contact / (4.0 * volume * tanh);
+        // Remove the field self-correlation s_i^2 = 1 and insert the physical
+        // contact term, whose Fourier transform is constant in momentum.
+        for factor in factors {
+            *factor = (*factor / volume - 1.0) / (4.0 * tanh * tanh) + onsite;
+        }
+        Ok(())
+    }
+
     /// Momentum at `(particle, slice)` of `spin`.
     fn momentum_at(&self, spin: usize, particle: usize, slice: usize) -> usize {
         self.momenta[spin * self.particles + particle][slice]
@@ -2373,16 +2500,19 @@ impl CoupledWorldlineSampler {
         self.momenta[spin * self.particles + landing][0]
     }
 
-    /// Modulus of the transfer element leaving `(particle, slice)`. For the last
-    /// slice that is the closing link, whose destination is another particle's
-    /// slice zero whenever the closure is not the identity.
-    fn link_modulus(&self, spin: usize, particle: usize, slice: usize) -> f64 {
-        let source = self.momentum_at(spin, particle, slice);
-        let destination = if slice + 1 == self.kernel.slices() {
+    /// The next momentum, taking the sampled permutation at the closing link.
+    fn link_destination(&self, spin: usize, particle: usize, slice: usize) -> usize {
+        if slice + 1 == self.kernel.slices() {
             self.closure_target(spin, particle)
         } else {
             self.momentum_at(spin, particle, slice + 1)
-        };
+        }
+    }
+
+    /// Modulus of the transfer element leaving `(particle, slice)`.
+    fn link_modulus(&self, spin: usize, particle: usize, slice: usize) -> f64 {
+        let source = self.momentum_at(spin, particle, slice);
+        let destination = self.link_destination(spin, particle, slice);
         self.kernel
             .modulus_element(slice, spin, destination, source)
             .max(WEIGHT_FLOOR)
@@ -2391,11 +2521,7 @@ impl CoupledWorldlineSampler {
     /// Complex transfer element leaving `(particle, slice)`.
     fn link_element(&self, spin: usize, particle: usize, slice: usize) -> C64 {
         let source = self.momentum_at(spin, particle, slice);
-        let destination = if slice + 1 == self.kernel.slices() {
-            self.closure_target(spin, particle)
-        } else {
-            self.momentum_at(spin, particle, slice + 1)
-        };
+        let destination = self.link_destination(spin, particle, slice);
         self.kernel.element(slice, spin, destination, source)
     }
 

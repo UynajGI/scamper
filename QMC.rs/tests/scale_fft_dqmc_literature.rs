@@ -1,5 +1,5 @@
-//! Compare the FFT sign-reweighted momentum estimator and DQMC in the same
-//! canonical sector at the weak-coupling value of Kong et al. (2025), Fig. 1.
+//! Compare FFT and determinant QMC estimators in the same canonical sector
+//! at the weak coupling of Kong et al. (2025), Fig. 1.
 #![cfg(not(debug_assertions))]
 
 use nalgebra::DMatrix;
@@ -32,8 +32,28 @@ fn canonical_density(product: &DMatrix<f64>, particles: usize) -> (f64, DMatrix<
     (1.0, DMatrix::zeros(product.nrows(), product.ncols()))
 }
 
-fn dqmc_blocks(model: &HubbardModel, seed: u64) -> Vec<(C64, C64)> {
-    let sites = model.site_count();
+// A principal minor of the one-body propagator is the diagonal weight of
+// that occupied pair in its antisymmetrized two-particle representation.
+fn canonical_staggered_moments(product: &DMatrix<f64>) -> [f64; 3] {
+    let mut moments = [0.0; 3];
+    for left in 0..4 {
+        for right in left + 1..4 {
+            let weight = product[(left, left)] * product[(right, right)]
+                - product[(left, right)] * product[(right, left)];
+            let staggered = 2.0 - 2.0 * (left % 2 + right % 2) as f64;
+            moments[0] += weight;
+            moments[1] += weight * staggered;
+            moments[2] += weight * staggered * staggered;
+        }
+    }
+    moments
+}
+
+fn dqmc_blocks(
+    model: &HubbardModel,
+    seed: u64,
+    observable: impl Fn(&[i8]) -> (f64, f64),
+) -> Vec<(C64, C64)> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut dqmc =
         DqmcSampler::with_stabilization(model.clone(), &mut rng, true).expect("weak-coupling DQMC");
@@ -49,24 +69,22 @@ fn dqmc_blocks(model: &HubbardModel, seed: u64) -> Vec<(C64, C64)> {
                 let fields = dqmc.fields();
                 let (grand, sign) = model.weight_and_sign(fields).expect("DQMC weight");
                 assert_eq!(sign, 1.0);
-                let sector = |spin| {
-                    let product = model.propagator(spin, fields);
-                    let product = DMatrix::from_fn(sites, sites, |i, j| product[(i, j)]);
-                    let (trace, density) = canonical_density(&product, sites / 2);
-                    assert!(trace.is_finite() && trace > 0.0);
-                    (trace, density.sum() / sites as f64)
-                };
-                let (up, n_up) = sector(1.0);
-                let (down, n_down) = sector(-1.0);
-                denominator += up * down / grand;
-                numerator += (n_up * down + n_down * up) / grand;
+                let (observable_weight, sector_weight) = observable(fields);
+                assert!(sector_weight.is_finite() && sector_weight > 0.0);
+                denominator += sector_weight / grand;
+                numerator += observable_weight / grand;
             }
             (C64::new(numerator, 0.0), C64::new(denominator, 0.0))
         })
         .collect()
 }
 
-fn fft_blocks(model: &HubbardModel, grid: MomentumGrid, seed: u64) -> Vec<(C64, C64)> {
+fn fft_blocks(
+    model: &HubbardModel,
+    grid: MomentumGrid,
+    seed: u64,
+    observable: impl Fn(&CoupledWorldlineSampler) -> f64,
+) -> Vec<(C64, C64)> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let kernel = FourierKernel::from_hubbard(model, grid).expect("same Fourier model");
     let mut fft =
@@ -82,8 +100,7 @@ fn fft_blocks(model: &HubbardModel, grid: MomentumGrid, seed: u64) -> Vec<(C64, 
             for _ in 0..1000 {
                 fft.sweep(&mut rng);
                 let phase = fft.configuration_weight().signed_phase();
-                let n_zero = fft.momentum_histogram(0)[0] + fft.momentum_histogram(1)[0];
-                numerator += phase.scale(n_zero);
+                numerator += phase.scale(observable(&fft));
                 denominator += phase;
             }
             (numerator, denominator)
@@ -124,6 +141,58 @@ fn canonical_projection_matches_the_two_orbital_distribution() {
 }
 
 #[test]
+fn same_sector_fft_and_dqmc_spin_comparison() {
+    let model = HubbardModel::new(
+        CsrGraph::chain(4, true).expect("periodic ring"),
+        1.0,
+        1.0,
+        0.0,
+        2.0 / 32.0,
+        2,
+    )
+    .unwrap();
+    let columns: Vec<_> = (0..4).map(|site| model.half_hop_column(site)).collect();
+    let half_hop = DMatrix::from_fn(4, 4, |i, j| columns[j][i]);
+    let inverse_half_hop = half_hop.clone().try_inverse().unwrap();
+    let dqmc = dqmc_blocks(&model, 0x1142, |fields| {
+        let sector = |spin| {
+            let product = model.propagator(spin, fields);
+            let product = DMatrix::from_fn(4, 4, |i, j| product[(i, j)]);
+            // Move the last kinetic half from the right of the trace to the
+            // left, so the spin insertion is on the potential slice.
+            canonical_staggered_moments(&(&half_hop * product * &inverse_half_hop))
+        };
+        let [up, up_1, up_2] = sector(1.0);
+        let [down, down_1, down_2] = sector(-1.0);
+        (
+            (up_2 * down + up * down_2 - 2.0 * up_1 * down_1) / 16.0,
+            up * down,
+        )
+    });
+    let dqmc_weight = dqmc.iter().map(|(_, weight)| weight.re).sum::<f64>();
+    let reference = dqmc.iter().map(|(spin, _)| spin.re).sum::<f64>() / dqmc_weight;
+    let (_, reference_error) = compare(&dqmc, reference);
+    let reference_error = reference_error * BLOCKS as f64 / dqmc_weight;
+
+    let fft = fft_blocks(&model, MomentumGrid::chain(4).unwrap(), 0x2173, |sampler| {
+        sampler
+            .spin_structure_factor_z(2)
+            .expect("repulsive Hirsch fields")
+    });
+    let phase_blocks: Vec<_> = fft.iter().map(|&(n, d)| (d, n)).collect();
+    let (phase, phase_error) = compare(&phase_blocks, 0.0);
+    assert!(phase.abs() >= 3.0 * phase_error);
+    let (residual, error) = compare(&fft, reference);
+    let estimate = reference + (residual * phase.conj()).re / phase.norm_sqr();
+    let z = residual.abs() / error.hypot(reference_error * phase.abs());
+    println!(
+        "four-site ring beta=0.0625 Szz(pi): DQMC {reference:.6} ± {reference_error:.6}, \
+         FFT {estimate:.6}, signed residual z={z:.2}"
+    );
+    assert!(z < 4.0, "FFT and DQMC spin estimators disagree");
+}
+
+#[test]
 fn same_sector_fft_and_dqmc_momentum_comparison() {
     for (label, graph, grid, slices, phase_resolved) in [
         (
@@ -150,7 +219,19 @@ fn same_sector_fft_and_dqmc_momentum_comparison() {
     ] {
         let model = HubbardModel::new(graph, 1.0, 1.0, 0.0, slices as f64 / 32.0, slices)
             .expect("same delta tau as Fig. 1");
-        let dqmc = dqmc_blocks(&model, 0x1142);
+        let sites = model.site_count();
+        let dqmc = dqmc_blocks(&model, 0x1142, |fields| {
+            let sector = |spin| {
+                let product = model.propagator(spin, fields);
+                let product = DMatrix::from_fn(sites, sites, |i, j| product[(i, j)]);
+                let (trace, density) = canonical_density(&product, sites / 2);
+                assert!(trace.is_finite() && trace > 0.0);
+                (trace, density.sum() / sites as f64)
+            };
+            let (up, n_up) = sector(1.0);
+            let (down, n_down) = sector(-1.0);
+            (n_up * down + n_down * up, up * down)
+        });
         let ratio = |samples: &[(C64, C64)]| {
             let (num, den) = samples
                 .iter()
@@ -164,7 +245,9 @@ fn same_sector_fft_and_dqmc_momentum_comparison() {
         let (_, reference_error) = compare(&dqmc, reference);
         let dqmc_error = reference_error * BLOCKS as f64 / den.re;
         assert!((0.0..=2.0).contains(&reference));
-        let fft = fft_blocks(&model, grid, 0x2173);
+        let fft = fft_blocks(&model, grid, 0x2173, |sampler| {
+            sampler.momentum_histogram(0)[0] + sampler.momentum_histogram(1)[0]
+        });
         let (fft_num, fft_den) = ratio(&fft);
         // Swap numerator and denominator to measure the phase uncertainty.
         let phases: Vec<_> = fft.iter().map(|&(n, d)| (d, n)).collect();

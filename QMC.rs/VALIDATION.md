@@ -722,7 +722,8 @@ and the sign-reweighted branch keeps its validated window.
 | Eqs. 15–16 | `sample_segment` for the labelled modulus ensemble uses FFT convolution of entrywise link magnitudes and backward conditional sampling | The largest joint-probability error across 16 paths fell from `0.179398` to `0.007732` over 20,000 draws. The signed, permutation-resolved sampler uses a separate dense modulus conditional. |
 | Eq. 18 | `FieldUpdate::Gibbs` sums over sites inside the Fourier links, then computes the binary conditional for fixed momentum paths | Agrees with enumeration within `1e-10`. Eq. 18 conditions on site occupations, so its simplified Bernoulli formula has a different conditioning variable. |
 | Eqs. 19–20 | The current Hirsch sampler has discrete fields and accepts repulsive coupling | The attractive continuous-field sampler is absent. |
-| Eqs. 13, 21–23 | The signed branch restores permutation parity and complex phases and measures `n(k)` | The labelled identity-closure branch can violate Pauli bounds. The signed branch has no spin-structure or double-occupancy estimator. |
+| Eqs. 13, 21–22 | The signed branch restores permutation parity and complex phases and measures `n(k)` | The labelled identity-closure branch can violate Pauli bounds. |
+| Eq. 23 | `spin_correlations` and `spin_structure_factor_z` use equal-slice Hirsch field pairs and the derivative of the potential slice for the contact term | Compared with the independent real-space canonical Trotter trace over both fields and paths, the maximum error is `8.42e-15`, including permutation closure, with `S^zz(0)` within `2.20e-15` of zero. |
 
 [Same-sector comparison](tests/scale_fft_dqmc_literature.rs) with `U/t = 1`,
 `dt*t = 1/32` and fixed half filling per spin. DQMC fields are reweighted by
@@ -737,6 +738,12 @@ unresolved mean phase.
 | Four-site ring | 0.0625 | `1.083051 ± 0.000102` | `1.104013` | `36.94` | `0.96` |
 | Four-site ring | 0.5 | `1.565879 ± 0.002258` | unresolved | `0.67` | `0.49` |
 | Periodic `4x4` | 0.5 | `1.781447 ± 0.000822` | unresolved | `0.74` | `0.84` |
+
+The same four-site ring at `beta*t = 0.0625` gives `S^zz(pi) = 0.155014` by FFT
+and `0.171105 ± 0.001130` by DQMC, with a signed residual of `0.10` standard
+errors. For the DQMC spin insertion, the principal minors of the one-body
+product give the diagonal two-particle weights, with the time seam shifted
+to the potential slice by a kinetic half step.
 
 Kong §4 contains no numerical 1D benchmark or tabulated DQMC occupations.
 Figures 1 and 2 use periodic `8x8`, `16x16` and `32x32` squares, `beta*t = 32`,
