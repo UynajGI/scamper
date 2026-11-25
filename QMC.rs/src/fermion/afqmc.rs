@@ -1914,6 +1914,201 @@ mod tests {
     }
 
     #[test]
+    fn paired_double_occupancy_amplifies_small_overlaps() {
+        // A two-site paired Slater ket approaching the trial overlap node.
+        let trial_up = DMatrix::from_column_slice(2, 1, &[1.0, 1.0]).normalize();
+        let trial_down = trial_up.clone();
+        for distance in [0.01_f64, 0.001, 0.0001] {
+            let right_up = DMatrix::from_column_slice(2, 1, &[1.0, -1.0 + distance]).normalize();
+            let right_down = DMatrix::from_column_slice(2, 1, &[right_up[1], right_up[0]]);
+            let weight = overlap(&trial_up, &right_up) * overlap(&trial_down, &right_down);
+            let up = mixed_green(&trial_up, &right_up).unwrap();
+            let down = mixed_green(&trial_down, &right_down).unwrap();
+            let double = double_occupancy(&up, &down, 2);
+            assert!((weight / distance.powi(2) - 0.25).abs() < 0.003);
+            assert!((weight * double + 0.25).abs() < 2e-5);
+            assert!(weight * double.powi(2) > 0.2 / distance.powi(2));
+        }
+    }
+
+    /// Diagnostic variation of the sign-free four-site walk. If both spin
+    /// determinants are orthonormal, the guide is their trial overlap plus
+    /// `floor`. Between normalized determinants, det(R_up) det(R_down)
+    /// carries the discarded Slater norm. Endpoint O/(O + floor) reweighting
+    /// telescopes the guide away and keeps the Trotter reference unchanged.
+    /// This explicit guide is only used in the comparison below.
+    fn norm_guided_sweep(sampler: &mut AfqmcSampler, rng: &mut impl Rng, floor: f64) {
+        let sites = sampler.model.site_count();
+        for walker in &mut sampler.walkers {
+            let fields: Vec<i8> = (0..sites)
+                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+                .collect();
+            let (up, r_up) = (slice_matrix(&sampler.model, 1.0, &fields) * &walker.up)
+                .qr()
+                .unpack();
+            let (down, r_down) = (slice_matrix(&sampler.model, -1.0, &fields) * &walker.down)
+                .qr()
+                .unpack();
+            let old_overlap = paired_trial_overlap(&sampler.trial_up, &walker.up);
+            let new_overlap = paired_trial_overlap(&sampler.trial_up, &up);
+            walker.weight *=
+                r_up.diagonal().product() * r_down.diagonal().product() * (new_overlap + floor)
+                    / (old_overlap + floor);
+            walker.up = up;
+            walker.down = down;
+            if let Some(path) = &mut walker.back_path {
+                path.fields.push(fields.into());
+            }
+        }
+        sampler.control_population(rng);
+    }
+
+    // Normalization makes the paired product the square of the up overlap.
+    fn paired_trial_overlap(trial_up: &DMatrix<f64>, up: &DMatrix<f64>) -> f64 {
+        overlap(trial_up, up).powi(2)
+    }
+
+    struct ReplayProbe {
+        double: f64,
+        energy: f64,
+        ancestors: f64,
+        overlaps_below_one_percent: usize,
+        double_below_minus_one: usize,
+        minimum_double: f64,
+    }
+
+    fn probe_paired_trial(seed: u64, control: PopulationControl, floor: f64) -> ReplayProbe {
+        use std::collections::HashSet;
+
+        const WALKERS: usize = 768;
+        const DEPTH: usize = 96;
+        const BLOCKS: usize = 16;
+        let graph = CsrGraph::square(2, 2, false).unwrap();
+        let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 0.1, 4).unwrap();
+        let mut sampler = AfqmcSampler::with_paired_staggered_trial(model, WALKERS, 0.5)
+            .unwrap()
+            .with_population_control(control);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut advance = |sampler: &mut AfqmcSampler, sweeps: usize| {
+            for _ in 0..sweeps {
+                if floor == 0.0 {
+                    sampler.sweep(&mut rng);
+                } else {
+                    norm_guided_sweep(sampler, &mut rng, floor);
+                }
+            }
+        };
+        advance(&mut sampler, 240);
+        let mut result = ReplayProbe {
+            double: 0.0,
+            energy: 0.0,
+            ancestors: 0.0,
+            overlaps_below_one_percent: 0,
+            double_below_minus_one: 0,
+            minimum_double: f64::INFINITY,
+        };
+        for _ in 0..BLOCKS {
+            let initial_count = sampler.walkers.len();
+            for walker in &mut sampler.walkers {
+                walker.back_path = Some(BackPath::start(&walker.up, &walker.down));
+            }
+            advance(&mut sampler, DEPTH);
+            let mut ancestors = HashSet::new();
+            let (mut norm, mut energy_sum, mut double_sum) = (0.0, 0.0, 0.0);
+            for walker in &sampler.walkers {
+                let path = walker.back_path.as_ref().unwrap();
+                assert_eq!(path.fields.len(), DEPTH);
+                ancestors.insert(Arc::as_ptr(&path.right));
+                let mut up = sampler.trial_up.clone();
+                let mut down = sampler.trial_down.clone();
+                for fields in path.fields.iter().rev() {
+                    up = (slice_matrix(&sampler.model, 1.0, fields).transpose() * up)
+                        .qr()
+                        .q();
+                    down = (slice_matrix(&sampler.model, -1.0, fields).transpose() * down)
+                        .qr()
+                        .q();
+                }
+                let up = mixed_green(&up, &path.right.0).expect("finite replay overlap");
+                let down = mixed_green(&down, &path.right.1).expect("finite replay overlap");
+                let double = double_occupancy(&up, &down, 4);
+                let endpoint = paired_trial_overlap(&sampler.trial_up, &walker.up);
+                let weight = walker.weight * endpoint / (endpoint + floor);
+                norm += weight;
+                double_sum += weight * double;
+                energy_sum += weight * sampler.mixed_energy(&up, &down) / 4.0;
+                result.overlaps_below_one_percent += usize::from(endpoint < 0.01);
+                result.double_below_minus_one += usize::from(double < -1.0);
+                result.minimum_double = result.minimum_double.min(double);
+            }
+            let (double, energy) = (double_sum / norm, energy_sum / norm);
+            if floor == 0.0 {
+                let production = sampler.back_propagated_observables(&[]).unwrap();
+                assert!((double - production.double_occupancy).abs() < 1e-12);
+                assert!((energy - production.energy / 4.0).abs() < 1e-12);
+            }
+            result.double += double / BLOCKS as f64;
+            result.energy += energy / BLOCKS as f64;
+            result.ancestors += ancestors.len() as f64 / initial_count as f64 / BLOCKS as f64;
+        }
+        result
+    }
+
+    // Shares the exact four-site replay window in the fermion integration test:
+    // ancestor times 6 + 2.4 k, k = 0..15, and bra projection time 2.4.
+    // Tail counts include shared descendants. Errors use independent replica means.
+    #[test]
+    #[ignore = "release diagnostic averaging 16 replay blocks over eight replicas"]
+    fn paired_trial_four_site_replay_tail_diagnostic() {
+        const EXACT_DOUBLE: f64 = 0.114_730_954_621_934;
+        let compare = |control, floor| {
+            let replicas = std::thread::scope(|scope| {
+                (12001..12009)
+                    .map(|seed| scope.spawn(move || probe_paired_trial(seed, control, floor)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|replica| replica.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let summary = |metric: fn(&ReplayProbe) -> f64| {
+                let n = replicas.len() as f64;
+                let mean = replicas.iter().map(metric).sum::<f64>() / n;
+                let variance = replicas
+                    .iter()
+                    .map(|r| (metric(r) - mean).powi(2))
+                    .sum::<f64>();
+                (mean, (variance / (n * (n - 1.0))).sqrt())
+            };
+            let (double, error) = summary(|r| r.double);
+            let ancestors = summary(|r| r.ancestors);
+            let energy = summary(|r| r.energy);
+            let small = replicas
+                .iter()
+                .map(|r| r.overlaps_below_one_percent)
+                .sum::<usize>();
+            let tail = replicas
+                .iter()
+                .map(|r| r.double_below_minus_one)
+                .sum::<usize>();
+            let minimum = replicas
+                .iter()
+                .map(|r| r.minimum_double)
+                .reduce(f64::min)
+                .unwrap();
+            println!(
+                "{control:?} floor={floor}: D={double:.9} ± {error:.9}, D−exact={:+.9}, \
+                 E={energy:?}, ancestor fraction={ancestors:?}, O<.01={small}, D<−1={tail}, min D={minimum:.6}",
+                double - EXACT_DOUBLE,
+            );
+            assert!(double.is_finite() && error.is_finite());
+            assert!(energy.0.is_finite() && energy.1.is_finite());
+        };
+        compare(PopulationControl::Resample, 0.0);
+        compare(PopulationControl::Comb, 0.0);
+        compare(PopulationControl::Resample, 0.01);
+    }
+
+    #[test]
     fn absorbing_path_drops_node_crossings_and_free_projection_keeps_them() {
         let graph = CsrGraph::chain(2, false).unwrap();
         let model = HubbardModel::new(graph, 1.0, 4.0, 0.0, 0.25, 2).unwrap();
