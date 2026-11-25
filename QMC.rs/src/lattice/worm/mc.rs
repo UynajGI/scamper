@@ -3,9 +3,10 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::adapters::carlo::required;
 use crate::graph::CsrGraph;
 use crate::lattice::error::LatticeQmcError;
-use crate::lattice::mc::{graph_from_params, required, to_carlo_error};
+use crate::lattice::mc::{graph_from_params, to_carlo_error};
 use crate::lattice::pimc::PimcTfimModel;
 
 use super::heisenberg::WormHeisenbergSampler;

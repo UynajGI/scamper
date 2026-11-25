@@ -3,6 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand::RngExt;
 
+use crate::adapters::carlo::{csv_f64, required_named as required};
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 
 use crate::impurity::core::operators::PhysicalAxis;
@@ -503,25 +504,7 @@ fn parse_csv(params: &Params, key: &str) -> Result<Vec<f64>, ImpurityError> {
     let raw = params
         .get::<String>(key)
         .ok_or_else(|| ImpurityError::parameter(key, "comma-separated values are required"))?;
-    raw.split(',')
-        .map(|part| {
-            part.trim().parse::<f64>().map_err(|_| {
-                ImpurityError::parameter(key, format!("cannot parse `{}` as f64", part.trim()))
-            })
-        })
-        .collect()
-}
-
-fn required<T>(params: &Params, key: &str) -> Result<T, CarloError>
-where
-    T: std::str::FromStr,
-{
-    params
-        .get::<T>(key)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: key.into(),
-            reason: format!("parameter `{key}` is required"),
-        })
+    csv_f64(&raw).map_err(|reason| ImpurityError::parameter(key, reason))
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {

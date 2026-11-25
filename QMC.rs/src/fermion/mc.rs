@@ -52,6 +52,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::adapters::carlo::required;
 use crate::capabilities::determinant::{DeterminantPath, MatrixError};
 use crate::graph::{CsrGraph, EdgeSpec};
 
@@ -645,15 +646,6 @@ fn ctint_error(error: String) -> CarloError {
         field: "ctint_hubbard".into(),
         reason: error,
     }
-}
-
-fn required<T: std::str::FromStr>(params: &Params, field: &str) -> Result<T, CarloError> {
-    params
-        .get::<T>(field)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: field.into(),
-            reason: "missing or unparsable".into(),
-        })
 }
 
 fn model_error(error: String) -> CarloError {

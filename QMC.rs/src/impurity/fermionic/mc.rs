@@ -28,6 +28,7 @@ use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use nalgebra::Complex;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::adapters::carlo::{csv_f64 as parse_csv_f64, invalid, required};
 use crate::impurity::ImpurityError;
 
 use super::ctaux::CauxSampler;
@@ -704,15 +705,6 @@ fn siam_validate(params: &Params) -> Result<(), CarloError> {
     Ok(())
 }
 
-fn required<T: std::str::FromStr>(params: &Params, field: &str) -> Result<T, CarloError> {
-    params
-        .get::<T>(field)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: field.into(),
-            reason: "missing or unparsable".into(),
-        })
-}
-
 fn csv_f64(params: &Params, field: &str) -> Result<Vec<f64>, CarloError> {
     let Some(raw) = params.get::<String>(field) else {
         return Ok(Vec::new());
@@ -720,31 +712,11 @@ fn csv_f64(params: &Params, field: &str) -> Result<Vec<f64>, CarloError> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    raw.split(',')
-        .map(|token| {
-            token
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| CarloError::InvalidConfig {
-                    field: field.into(),
-                    reason: format!("cannot parse `{}` as f64", token.trim()),
-                })
-        })
-        .collect()
+    parse_csv_f64(&raw).map_err(|reason| invalid(field, reason))
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {
-    CarloError::InvalidConfig {
-        field: "ctint".into(),
-        reason: error.to_string(),
-    }
-}
-
-fn invalid(field: &str, reason: impl Into<String>) -> CarloError {
-    CarloError::InvalidConfig {
-        field: field.into(),
-        reason: reason.into(),
-    }
+    invalid("ctint", error.to_string())
 }
 
 /// Convert a solver error into a configuration error tagged with its adapter.

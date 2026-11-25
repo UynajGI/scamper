@@ -7,8 +7,8 @@
 >
 > **实施状态（2026-10-30，分支 `feat/qmc-federated-families`）**
 > P0 特征化、P1 API 重置、P2 lattice 观测计划、P3 泛型 adapter 已落地；
-> P5 的格式化、clippy、README、示例已同步。P4 provenance 与
-> `pub(crate) params` 去重未做。新增 `CustomSpinModel` builder 作为低门槛
+> P5 的格式化、clippy、README、示例已同步。参数解析去重已在后续收口完成，见 §9.7。
+> P4 provenance 仍是可选项。新增 `CustomSpinModel` builder 作为低门槛
 > 自定义哈密顿量入口；新增 F1 的 Trotterized TFIM PIMC（Wolff 团簇更新），
 > 已与 `2 x 2` 精确枚举和两格点 ED 对齐；新增 F2 的 CT-INT SIAM
 > 单杂质 Anderson 求解器，已与原子极限和单浴能级 ED 对齐（含符号修正）；
@@ -231,8 +231,9 @@ let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
 
 ```text
 QMC.rs/src/
-  lib.rs            # 仅 crate docs + pub mod；零 pub use
+  lib.rs            # 仅 crate docs 和模块声明，零 pub use
   prelude.rs        # 两条官方快速开始所需的类型
+  adapters/carlo.rs # crate 内共享的参数读取、错误构造和 CSV 解析
   algorithm.rs      # QmcKernel + UpdateSchedule（lattice/impurity 共用）
   graph.rs          # CsrGraph：保留在根，因为 F1 与 F3 都要用
   capabilities/
@@ -286,10 +287,10 @@ Variational 的 `optimizer` 是 kernel 之外的**外循环**，不塞进 L3；�
 
 | 编号 | 规则 |
 |---|---|
-| R1 | `lib.rs` 只做 docs + `pub mod`，零 `pub use` |
+| R1 | `lib.rs` 只放 crate 文档和模块声明，零 `pub use` |
 | R2 | family 之间零 `use crate::<other_family>` |
 | R3 | 共享叶子（`algorithm`、`graph`、未来的 `capabilities`）不依赖任何 family |
-| R4 | `carlo_rs::` 只出现在 `*/mc.rs`、`variational/adapters/carlo.rs`、`prelude.rs` 和 `pub(crate) params`；impurity 的 `Evaluator` 注册 helper 例外 |
+| R4 | `carlo_rs::` 只出现在 `*/mc.rs`、`*/adapters/carlo.rs` 和 `prelude.rs`；impurity 的 `Evaluator` 注册 helper 例外 |
 | R5 | 物理模块返回 family 自身错误；`CarloError` 转换只发生在 adapter |
 | R6 | `CsrGraph` 归根 `graph`；CMC 的 `CsrLattice` 不动 |
 | R7 | 热路径静态分派；`dyn` 只允许用于用户自定义观测 |
@@ -644,7 +645,7 @@ P5 最后
 
 ### 9.7 P5 收尾
 
-- `pub(crate) params`：抽出 `required` / `invalid` / `csv` 三个 helper，消除三个 family adapter 的重复解析（不是公共抽象）。
+- 已将重复的必填参数读取、配置错误构造与浮点 CSV 解析迁至 crate 内的 `adapters/carlo.rs`。各 adapter 继续决定缺省值、空字段和错误文案。回归覆盖缺参、错类型和无效 CSV 片段，架构测试、characterization、doctest 和两个快速开始示例均通过。
 - README 与 crate docs 改成新入口；prelude quick start 做成 doctest。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features`、`cargo test --workspace --all-features`、两个 example 跑通。
 

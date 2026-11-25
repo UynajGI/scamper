@@ -3,6 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
+use crate::adapters::carlo::required_named as required;
 use crate::impurity::spin_boson::occupation::model::{
     CavityMode, OccupationModelKind, OccupationSpinBosonModel,
 };
@@ -179,18 +180,6 @@ fn modes_from_params(params: &Params) -> Result<Vec<CavityMode>, ImpurityError> 
         index += 1;
     }
     Ok(modes)
-}
-
-fn required<T>(params: &Params, key: &str) -> Result<T, CarloError>
-where
-    T: std::str::FromStr,
-{
-    params
-        .get::<T>(key)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: key.into(),
-            reason: format!("parameter `{key}` is required"),
-        })
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {

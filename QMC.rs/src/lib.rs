@@ -62,6 +62,7 @@
 //! [`carlo_rs::RayonBackend`] is re-exported from Carlo.rs; add
 //! `use carlo_rs::RayonBackend;` in runnable code.
 
+mod adapters;
 pub mod algorithm;
 pub mod analysis;
 pub mod capabilities;

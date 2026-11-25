@@ -2,6 +2,7 @@
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 
+use crate::adapters::carlo::required;
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 use crate::graph::{CsrGraph, EdgeSpec};
 use crate::lattice::local_space::SpinSpace;
@@ -516,18 +517,6 @@ fn parse_adjacency(encoded: &str) -> Result<Vec<Vec<usize>>, LatticeQmcError> {
                 .collect()
         })
         .collect()
-}
-
-pub(crate) fn required<T: std::str::FromStr>(
-    params: &Params,
-    field: &str,
-) -> Result<T, CarloError> {
-    params
-        .get::<T>(field)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: field.into(),
-            reason: "missing or unparsable".into(),
-        })
 }
 
 fn required_lattice<T: std::str::FromStr>(

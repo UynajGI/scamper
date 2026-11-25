@@ -4,8 +4,9 @@ use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::adapters::carlo::required;
 use crate::lattice::error::LatticeQmcError;
-use crate::lattice::mc::{graph_from_params, required, to_carlo_error};
+use crate::lattice::mc::{graph_from_params, to_carlo_error};
 
 use super::sampler::CtTfimSampler;
 

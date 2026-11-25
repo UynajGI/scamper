@@ -108,6 +108,8 @@
 //! | `EpCtintAverageSign` | mean sign of the block |
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
+
+use crate::adapters::carlo::required;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use super::cdet::{CdetChannel, CdetRun, CdetSampler, PolaronModel};
@@ -146,15 +148,6 @@ fn to_carlo_error(error: DiagrammaticError) -> CarloError {
 }
 
 /// Read a required parameter, mapping absence and parse failures alike.
-fn required<T: std::str::FromStr>(params: &Params, field: &str) -> Result<T, CarloError> {
-    params
-        .get::<T>(field)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: field.to_string(),
-            reason: "missing or unparsable".to_string(),
-        })
-}
-
 /// Parse the `channel` parameter.
 fn channel_from_params(params: &Params) -> Result<CdetChannel, CarloError> {
     let name = params
