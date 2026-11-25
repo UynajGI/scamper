@@ -2125,3 +2125,52 @@ fn comb_population_control_agrees_with_the_frozen_scheme() {
     sampler.sweep(&mut rng);
     assert_eq!(sampler.population(), 200);
 }
+
+/// Independent symmetric-Trotter reference for the finite replay window of
+/// `paired_staggered_trial_four_site_ed` in the release scale tests.
+#[test]
+fn paired_trial_finite_replay_matches_the_four_site_sector_reference() {
+    let graph = ring_graph(4);
+    let sector = hubbard_sector(4, &graph, 2.0, 2, 2);
+    let kinetic = hubbard_sector(4, &graph, 0.0, 2, 2).hamiltonian;
+    let potential = (&sector.hamiltonian - &kinetic).diagonal();
+    let doubles = potential.map(|value| (value / 2.0 + 1.0) / 4.0);
+
+    // For the bipartite ring the occupied up orbitals are the odd-sublattice
+    // antisymmetric orbital and the lowest symmetric orbital of K + Delta S.
+    let field = 0.5_f64;
+    let odd_over_even = (field + field.hypot(2.0)) / 2.0;
+    let even = 1.0 / (1.0 + odd_over_even.powi(2)).sqrt() / 2.0_f64.sqrt();
+    let odd = even * odd_over_even;
+    let anti = 1.0 / 2.0_f64.sqrt();
+    let up = DMatrix::from_row_slice(4, 2, &[even, 0.0, odd, anti, even, 0.0, odd, -anti]);
+    let down = DMatrix::from_fn(4, 2, |site, column| up[((site + 3) % 4, column)]);
+    let trial = nalgebra::DVector::from_vec(trial_vector(&sector, 4, &up, &down));
+    let exact = exact_state(4, &graph, 2.0, 2, 2);
+    let kinetic_eigen = SymmetricEigen::new(kinetic);
+    let mean_double = |dt: f64| {
+        let half = &kinetic_eigen.eigenvectors
+            * DMatrix::from_diagonal(&kinetic_eigen.eigenvalues.map(|e| (-0.5 * dt * e).exp()))
+            * kinetic_eigen.eigenvectors.transpose();
+        let slice = &half * DMatrix::from_diagonal(&potential.map(|v| (-dt * v).exp())) * &half;
+        let propagate = |mut state: nalgebra::DVector<f64>, time: f64| {
+            for _ in 0..(time / dt).round() as usize {
+                state = (&slice * state).normalize();
+            }
+            state
+        };
+        let left = propagate(trial.clone(), 2.4);
+        let mut right = propagate(trial.clone(), 6.0);
+        let mut average = 0.0;
+        for _ in 0..16 {
+            average += left.dot(&doubles.component_mul(&right)) / left.dot(&right) / 16.0;
+            right = propagate(right, 2.4);
+        }
+        average
+    };
+    let coarse = mean_double(0.025);
+    let fine = mean_double(0.0125);
+    assert!((exact.double_occupancy - 0.113_270_459_830_493).abs() < 1e-12);
+    assert!((coarse - 0.114_730_954_621_934).abs() < 1e-11);
+    assert!((fine - 0.114_693_359_275_088).abs() < 1e-11);
+}

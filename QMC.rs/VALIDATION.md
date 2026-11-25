@@ -851,6 +851,12 @@ below are local choices.
 
 On the four-site ring, the `Delta = 0.5` trial at 512 and 4,096 walkers gives
 BP double occupations `0.122585 ± 0.000558` and `0.121343 ± 0.000568`, against
-ED `0.113270460`, with unit acceptance at both populations. Paired trials
-reduce the periodic 4×4 error while finite-population and finite-projection
-biases remain unresolved. F3-W3 stays partial.
+ED `0.113270460`, with unit acceptance at both populations. The independent
+36-state reference `paired_trial_finite_replay_matches_the_four_site_sector_reference`
+evolves the same staggered trial with the many-body symmetric Trotter slice.
+The bra evolves for 2.4 and the 16 ancestor times are `6.0 + 2.4*k` for
+`k = 0..15`. The exact mean double occupancy over that window is `0.114731`
+at `dt = 0.025` and `0.114693` at `dt = 0.0125`. The 4,096-walker mean exceeds
+the matching discrete-time reference by `0.006612 ± 0.000568`. A residual
+therefore remains after accounting for deterministic projection and time-step
+errors. F3-W3 stays partial.
