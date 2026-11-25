@@ -749,16 +749,30 @@ Kong §4 contains no numerical 1D benchmark or tabulated DQMC occupations.
 Figures 1 and 2 use periodic `8x8`, `16x16` and `32x32` squares, `beta*t = 32`,
 `dt*t = 1/32` and blocks of 32 or 64 slices. Approximate readings of their
 `S^zz(pi,pi)` peaks for these three sizes are `1.05 / 2.1 / 4.0` at `U/t = 1`
-and `2.7 / 6.3 / 11.1` at `U/t = 20`. The smaller local tests above measure
-occupations. Their values cannot supply a deviation for those peaks.
+and `2.7 / 6.3 / 11.1` at `U/t = 20`. These are figure readings.
 
-On the paper's smallest square, the [startup diagnostic](examples/phase_h_kong_probe.rs)
-uses `8x8`, `beta*t = 32` and 1,024 slices. At `U/t = 1` DQMC reported an
-infinite initial weight, density `2.0` and double occupancy `1.0`. At `U/t = 20`
-all initial observables were `NaN`. Neither completed one sweep within 120 s.
-The signed FFT route completed four initial sweeps at each coupling with
-`10.3–11.5 s` per sweep on the local CPU. Four sweeps provide startup evidence
-only. The paper's GPU throughput and interacting spin peaks remain unreproduced.
+The [8×8 diagnostic](examples/phase_h_kong_probe.rs) uses the paper's lattice,
+`beta`, step size and coupling. For each `U`, run the release example with
+`fft U 24 8 8 SEED` for seeds 8517–8520. Each replica ran 24 initial sweeps
+and eight blocks of eight measurement sweeps. The FFT cycle conditional
+is dense in this implementation and samples whole cycles. The paper instead
+reports blocks of 32 or 64 and GPU timings. This four-replica run measures
+phase resolution at the stated budget. Equilibration was not certified.
+
+| `U/t` | Figure `S^zz(pi,pi)` | Mean phase `d` | SE of `d` | Phase magnitude / SE | Signed spin residual `N - S^zz_fig d` | SE of residual |
+|---:|---:|---|---:|---:|---|---:|
+| 1 | ~1.05 | `0.065965 - 0.010028i` | `0.099701` | `0.67` | `-0.026494 + 0.007513i` | `0.037665` |
+| 20 | ~2.70 | `0.071452 + 0.077712i` | `0.098169` | `1.08` | `-0.174631 - 0.192802i` | `0.238789` |
+
+The SE is the complex standard error of four independent replica means.
+Neither denominator reaches three standard errors. Both the spin ratio and
+the momentum step ratio are unresolved. The residual comparison stays finite
+but cannot certify the plotted spin peaks. A four-sweep startup timing gave
+`10.3–11.5 s` per sweep on the local CPU. GPU throughput remains untested.
+
+At the same parameters the existing DQMC startup probe reports infinite
+initial weight, density `2.0` and double occupancy `1.0` at `U/t = 1`, and
+`NaN` observables at `U/t = 20`. Neither completed a sweep within 120 s.
 
 #### Absorbing constrained-path AFQMC
 

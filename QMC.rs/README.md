@@ -3421,9 +3421,11 @@ errors in the signed numerator comparison. For the same ring and parameters,
 `S^zz(pi)` is `0.155014` by FFT and `0.171105 ± 0.001130` by canonical DQMC,
 a signed residual of `0.10` standard errors. Enumeration resolves the
 structure-factor convention to `8.42e-15` on two-slice controls that include
-permutation closure. Kong §4 reports periodic `8x8`, `16x16` and `32x32`
-squares at `beta = 32`, `1024` slices and `U/t = 1, 20`. See
-[VALIDATION.md](VALIDATION.md) for the comparison at those parameters.
+permutation closure. At Kong's `8x8`, `beta = 32`, 1,024-slice parameters,
+four FFT replicas give a phase magnitude of `0.67` standard errors at `U/t = 1`
+and `1.08` at `U/t = 20`. The spin and momentum ratios remain unresolved at
+that budget. The residuals against the approximate figure values are in
+[VALIDATION.md](VALIDATION.md).
 
 ## Power-method projection for excitations (F4-W3)
 
