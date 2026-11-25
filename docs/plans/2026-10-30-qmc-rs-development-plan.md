@@ -595,7 +595,7 @@ impl ImpurityProvenance {
 | P2 观测计划 | trait/view/plan/builtin；adapter 持有 plan；`observables=`；模型测量能力 | `lattice/observables.rs`、`lattice/mc.rs`、`lattice/model.rs`、`local_space.rs` | 默认 22 列名/序/值位级等于 P0；子集正确；外部自定义观测通过 | 是 |
 | P3 泛型 adapter | `LatticeQmc<M>`；泛型 `MonteCarlo`；默认模型 `FromParams`；impurity Custom 调查 | `lattice/mc.rs`、`tests/lattice/custom_model.rs` | 外部 crate 自定义模型端到端 | 是（依赖 P2） |
 | P4 provenance（可选） | solver/basis/列语义元数据 | `impurity/provenance.rs`、三个 `mc.rs` | rotated Rabi 的采样 Z→物理 X 可断言；P0 列不变 | 是（依赖 P1） |
-| P5 收尾 | `pub(crate) params` 去重、文档/示例、prelude quick start、API 审计 | `src/params.rs`、README、examples | 架构测试绿；doctest 绿；clippy 全绿 | 是 |
+| P5 收尾 | 共享参数解析、文档和示例、prelude quick start、API 审计 | `src/adapters/carlo.rs`、README、examples | 架构测试、doctest、clippy 通过 | 是 |
 
 依赖关系：
 

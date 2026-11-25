@@ -2764,9 +2764,13 @@ bipartite lattice at zero chemical potential. The staggered field enters only
 the trial and leaves the propagated Hamiltonian unchanged.
 
 The open runs are `0.021807` and `0.004107` above the RNN central value.
-The quoted standard errors are across replicas. The residual double-occupancy
-bias with paired trials keeps F3-W3 partially validated. See
-[VALIDATION.md](VALIDATION.md) for the matched trial comparison.
+In a four-site replay at the same time step and projection window as the
+exact discrete-time reference, a test-only overlap guide sampled more of the
+negative double-occupancy tail at nearly the same surviving ancestor fraction.
+The mean moved from `0.121333 ± 0.000204` to `0.119271 ± 0.000897`, against the
+exact `0.114731`. The errors are across independent replicas. The residual
+keeps F3-W3 partially validated. See [VALIDATION.md](VALIDATION.md) for the
+matched trial and overlap-guide comparisons.
 
 ## Constrained-path AFQMC for the Hubbard model
 
@@ -3423,15 +3427,20 @@ a signed residual of `0.10` standard errors. Enumeration resolves the
 structure-factor convention to `8.42e-15` on two-slice controls that include
 permutation closure. At Kong's `8x8`, `beta = 32`, 1,024-slice parameters,
 four FFT replicas give a phase magnitude of `0.67` standard errors at `U/t = 1`
-and `1.08` at `U/t = 20`. The spin and momentum ratios remain unresolved at
-that budget. At the same parameters, the opt-in
+and `1.08` at `U/t = 20` in the original run. The coupled FFT sampler now
+rescales each forward row to prevent overflow or underflow on long cycles.
+At these parameters, the exact ungrouped modulus representation has an upper
+bound on `log10 abs(mean phase)` of `−2107.29` and `−2028.46`, respectively.
+The [benchmark driver](examples/phase_h_kong_probe.rs) reproduces the bound
+with `fft-phase-bound U`. In the repaired runs, the mean phases are `1.14`
+and `1.99` standard errors from zero, below the three-standard-error
+criterion. At the same parameters, the opt-in
 [`ThermalDqmcSampler`](src/fermion/dqmc/thermal.rs) runs stabilized sweeps.
-The [benchmark driver](examples/phase_h_kong_probe.rs) projects the sampled
-fields to 32 particles per spin with
-[`canonical_configuration`](src/fermion/dqmc_canonical.rs). At `U/t = 20`,
-after 256 equilibration and 64 measurement sweeps per replica, the projected
-`S^zz(pi,pi)` is `0.3536 ± 0.0674` from random fields and
-`11.3951 ± 0.5756` from checkerboard fields. Kong Fig. 2 gives approximately
+The benchmark driver projects the sampled fields to 32 particles per spin
+with [`canonical_configuration`](src/fermion/dqmc_canonical.rs). At `U/t = 20`,
+after 2,048 equilibration and 128 measurement sweeps per replica, the
+projected `S^zz(pi,pi)` is `0.2664 ± 0.1856` from random fields and
+`9.2272 ± 0.7060` from checkerboard fields. Kong Fig. 2 gives approximately
 `2.70`. The start dependence leaves the equilibrium comparison unresolved.
 [VALIDATION.md](VALIDATION.md) records the sweep checks, replica results and
 residuals against both figures.

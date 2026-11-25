@@ -855,8 +855,83 @@ At `U/t = 1`, the two starts give compatible spin peaks below Fig. 1. At
 `U/t = 20`, the random-start replica with seed 8517 has mean reweighting
 factor `1.74e-240`, whereas the other seven replicas have factors near one.
 The large spin-peak difference between starts leaves equilibration at
-`U/t = 20` unresolved. The FFT phase remains unresolved at both couplings
-at the budget of the four-replica FFT run above.
+`U/t = 20` unresolved. The closeout repeated both start protocols at
+`U/t = 20` with 2,048 equilibration and 128 measurement sweeps per chain.
+Run `thermal 20 2048 8 16 SEED` or `thermal-ordered 20 2048 8 16 SEED`,
+again with seeds 8517–8520.
+
+| Starting field | DQMC `n(0) - n(pi,pi)` | DQMC `S^zz(pi,pi)` | DQMC minus Fig. 2 (~2.70) |
+|---|---:|---:|---:|
+| Random | `0.7957 ± 0.0376` | `0.2664 ± 0.1856` | `−2.4336` |
+| Checkerboard | `0.8193 ± 0.0342` | `9.2272 ± 0.7060` | `+6.5272` |
+
+After eight times the initial sweeps, the spin peak still differs by
+`8.96` between starts. The random-start seed 8517 has mean canonical
+reweighting factor `1.07e-259`, with the other seven near one. These runs
+leave the strong-coupling equilibrium peak unresolved.
+
+#### FFT long-cycle replay and the equilibrium phase bound
+
+The coupled modulus sampler now rescales every forward message row by its
+maximum. A state's common row scale cancels from the backward conditional.
+The regression `long_modulus_cycle_matches_the_two_link_conditional` uses
+1,024 slices at `beta*t = 32`, `U/t = 20`, with uniform fields except for the
+last two links. The exact chance of visiting momentum `pi` on the last node
+is `0.317284313071`. The original implementation generates a forbidden
+momentum path on the first draw. The rescaled implementation gives `0.28125`
+and `0.33203125` over 256 draws per spin, with no forbidden paths.
+
+For the exact modulus of the independent labelled paths in Kong Eq. 13,
+the [benchmark driver](examples/phase_h_kong_probe.rs) computes a bound on
+`ln abs(Z/Z_modulus)` with `fft-phase-bound U`. At half filling let `V` be
+the number of sites, `p = V/2` the particle count per spin, `E_K` the lowest
+kinetic energy of the two-spin fermion sector, and `E_label = 2p min(e_k)`.
+The fermion trace is bounded above by `C(V,p)^2 exp[-beta (E_K - UV/4)]`
+using the operator norms of the symmetric Trotter factors. The modulus trace
+contains the subset with every labelled line at the lowest momentum. Its
+positive closure terms cancel the `p!` label divisor for each spin. Sum all
+Hirsch fields on each slice in that subset to get the factor
+`A = E_j[(1 - (1 - exp(-dt U)) ((2j - V)/V)^2)^p]`, with
+`j ~ Binomial(V, 1/2)`. The centered interaction prefactor and the common
+Hirsch factors give `exp(beta UV/4)` in the lower bound, which cancels the
+same factor in the numerator. The resulting upper bound is
+`2 ln C(V,p) + beta (E_label - E_K) - L_tau ln A`.
+
+| `U/t`, 8×8, `beta*t = 32`, `L_tau = 1024` | Upper bound on `log10 abs(mean phase)` |
+|---|---:|
+| 1 | `−2107.288662` |
+| 20 | `−2028.456989` |
+
+A free four-site test checks the bound against the exact finite-temperature
+fermionic and modulus traces. The bound applies to exact link magnitudes.
+The sampler's positive floor on zero or tiny links changes the numerical
+target. Grouping signed paths into determinants before taking absolute
+values also changes the modulus measure. The bound therefore concerns the
+ungrouped worldline representation, while the determinant-summed half-filled
+thermal sampler uses the particle–hole sign relation. The paper uses
+fixed-endpoint blocks of length 32 or 64, while the coupled implementation
+updates an entire permutation cycle.
+
+The repaired sampler was rerun with `fft U 24 8 8 SEED`, using four
+independent seeds (8517–8520) at each coupling. The eight runs completed at
+about 11.4–11.5 seconds per sweep under concurrent load.
+For the paper's green 8×8 spin cuts in Figs. 1 and 2, let `d` be the mean
+phase and `N` the mean signed spin numerator. `S_fig` is the approximate
+figure value at `(pi,pi)`. Standard errors below use the complex scatter
+across independent replica means.
+
+| `U/t` | `d` | SE of `d` | `abs(d)/SE` | `N - S_fig*d` | SE of residual | Residual / SE |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `0.063383 + 0.006809i` | `0.055772` | `1.14` | `0.195639 + 0.035067i` | `0.170001` | `1.17` |
+| 20 | `0.040760 + 0.044727i` | `0.030390` | `1.99` | `−0.090702 − 0.100630i` | `0.068135` | `1.99` |
+
+The signed momentum-step numerators are `0.040524 + 0.004899i` (SE
+`0.039775`) and `0.015957 + 0.013085i` (SE `0.010920`). Both phase denominators
+fall below the existing three-standard-error criterion, so neither spin
+nor momentum ratios are resolved. Fig. 1 and Fig. 2 occupation panels use
+32×32, while the spin cuts include 8×8. Agreement with their plotted spin
+peaks cannot be established from the unresolved ratios. The long-cycle test
+supersedes the original unscaled FFT run above. F3-W1 remains `partial`.
 
 #### Absorbing constrained-path AFQMC
 
@@ -915,7 +990,45 @@ ED `0.113270460`, with unit acceptance at both populations. The independent
 evolves the same staggered trial with the many-body symmetric Trotter slice.
 The bra evolves for 2.4 and the 16 ancestor times are `6.0 + 2.4*k` for
 `k = 0..15`. The exact mean double occupancy over that window is `0.114731`
-at `dt = 0.025` and `0.114693` at `dt = 0.0125`. The 4,096-walker mean exceeds
+at `dt = 0.025` and `0.114693` at `dt = 0.0125`. The corresponding finite-window
+energies per site are `−1.205069832` and `−1.205067085`. The 4,096-walker mean exceeds
 the matching discrete-time reference by `0.006612 ± 0.000568`. A residual
 therefore remains after accounting for deterministic projection and time-step
-errors. F3-W3 stays partial.
+errors.
+
+#### Paired AFQMC overlap tails
+
+The forward walk already applies the node test and stabilizes its determinants.
+The replay reverses the stored field sequence on the bra without a second node
+filter, as in Gubernatis, Kawashima & Werner (2016), §11.4.2, pp. 354–355.
+A two-site regression in [the AFQMC module](src/fermion/afqmc.rs) checks the
+contraction near a paired overlap node. The weight goes as the square of the
+one-spin determinant, while the local double-occupancy estimator can diverge
+as its inverse square. The product of weight and observable stays finite in
+this example, but the weight times the squared observable diverges.
+
+Run the four-site comparison with
+`cargo test --release -p qmc-rs --lib paired_trial_four_site_replay_tail_diagnostic -- --ignored --nocapture`.
+It uses the same `Delta = 0.5`, `dt = 0.025` and 16 projection windows as the
+exact `D = 0.114730955` reference above, with 768 target walkers and eight
+independent seeds (12001–12008). The test-only guide uses `O + 0.01` on
+orthonormal Slater determinants, where `O` is the paired trial overlap. The
+step weights include the QR determinant factors, and endpoint reweighting
+by `O/(O + 0.01)` recovers the original finite-path measure before
+finite-population ratio estimation. Each baseline block is also checked
+against the public replay estimator.
+
+| Population control and guide | Replay D | D minus exact | Distinct ancestors / start population | Endpoint O < 0.01 | Local D < −1 |
+|---|---:|---:|---:|---:|---:|
+| Systematic, overlap | `0.121332921 ± 0.000204295` | `+0.006601967` | `0.118703` | 18 | 4 |
+| Integer, overlap | `0.122297747 ± 0.000956856` | `+0.007566792` | `0.080504` | 12 | 10 |
+| Systematic, shifted guide | `0.119271275 ± 0.000896529` | `+0.004540321` | `0.117808` | 268 | 36 |
+
+Tail counts include shared descendants. Errors use independent replica means.
+The shifted guide samples a more negative tail, with minimum local `D` of
+`−204.95` versus `−1.66` under systematic overlap guidance. The mean moves
+toward the exact replay at nearly the same ancestor fraction, while switching
+to integer branching reduces the ancestor fraction and leaves the discrepancy.
+The shifted estimate still differs by about 5.1 standard errors under the
+reported error estimate. F3-W3 stays `partial`, with the shifted guide confined
+to the diagnostic.

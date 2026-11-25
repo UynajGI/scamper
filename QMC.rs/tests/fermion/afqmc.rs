@@ -2176,5 +2176,5 @@ fn paired_trial_finite_replay_matches_the_four_site_sector_reference() {
     assert!((coarse - 0.114_730_954_621_934).abs() < 1e-11);
     assert!((fine - 0.114_693_359_275_088).abs() < 1e-11);
     assert!((coarse_energy - (-1.205_069_831_766_146)).abs() < 1e-11);
-    assert!((fine_energy - (-1.205_067_085_268_220)).abs() < 1e-11);
+    assert!((fine_energy - (-1.205_067_085_268_22)).abs() < 1e-11);
 }
