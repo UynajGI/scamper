@@ -34,8 +34,8 @@ use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::fft::{
     canonical_sector_weight, phase_amplification, samples_for_three_sigma, CoupledWeight,
-    CoupledWorldlineSampler, FieldUpdate, FourierKernel, MomentumGrid, WorldlineSampler, C64,
-    SPINS,
+    CoupledWorldlineSampler, FieldUpdate, FourierKernel, MessageScratch, MomentumGrid,
+    WorldlineSampler, C64, SPINS,
 };
 use qmc_rs::fermion::hubbard::HubbardModel;
 use qmc_rs::graph::CsrGraph;
@@ -623,9 +623,9 @@ fn references_agree_up_to_the_trotter_bias() {
 /// This test deliberately asserts nothing: it is the ledger entry for the
 /// modulus branch, whose target is `prod_l |T_l|` with identity closure, not
 /// the canonical measure (see the "Modulus-branch anchors" block at the end of
-/// this file). The measured disagreement is `z = 144` at `U = 0.5`; the
+/// this file). The historical complex-message update gave `z = 144` at `U = 0.5`; the
 /// ignored reproducer
-/// `modulus_branch_at_strong_coupling_is_not_the_canonical_ensemble` keeps the
+/// `legacy_modulus_branch_disagrees_with_the_canonical_ensemble` keeps the
 /// numbers, and `reweighted_momentum_occupation_obeys_the_pauli_bound` checks
 /// the branch that is physical inside the validated window.
 #[test]
@@ -2403,8 +2403,8 @@ fn modulus_marginal_formula_matches_closed_path_enumeration() {
 /// `L = 8` (exact, no sampling): per-spin `n_0 = 1.289` (spin up) and
 /// `1.331` (spin down), i.e. `1.29 / 1.33` particles out of two in `k = 0`.
 /// Across four field configurations the per-spin maximum ranges over
-/// `1.08 .. 1.63`; the sampler itself reaches `1.57 / 1.62`
-/// (`modulus_chain_is_biased_towards_k_zero`).
+/// `1.08 .. 1.63`. The corrected sampler is checked against those same
+/// marginals by `modulus_chain_matches_the_exact_fixed_field_marginal`.
 #[test]
 fn modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded() {
     let slices = 8;
@@ -2448,22 +2448,15 @@ fn modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded() {
     );
 }
 
-/// The shipped FFBS pass is not a Gibbs step for the modulus target either.
-///
-/// With the fields held fixed the target above is exact, so any difference is
-/// sampler bias, not field dynamics. `sample_segment` builds its backward
-/// weights from `|alpha|` of the *complex* forward messages; that is the
-/// documented approximation in [`FourierKernel::modulus_element`]
-/// (`src/fermion/fft.rs`), and it shows up as a systematic over-population of
-/// `k = 0`: over four field configurations the sampler puts `+0.12 .. +0.38`
-/// more particles into `k = 0` than the exact target, with the same sign every
-/// time. A 500 + 2000 sweep run at `L = 8` is used here; at `L = 4` the same
-/// comparison is within `0.02`, so the deviation grows with the segment
-/// length that the forward-backward pass has to bridge.
+/// With fixed fields, the cyclic product of entrywise moduli gives an exact
+/// reference for the identity-closure sampler. The original complex-message
+/// update put `+0.118 .. +0.388` extra particles into `k = 0` across these four
+/// field configurations and both spins. Keep the original `0.05` bound as
+/// an upper limit on the corrected sampler's absolute error.
 #[test]
-fn modulus_chain_is_biased_towards_k_zero() {
+fn modulus_chain_matches_the_exact_fixed_field_marginal() {
     let slices = 8;
-    let mut smallest_gap = f64::INFINITY;
+    let mut largest_error = 0.0_f64;
     for seed in 0..4u64 {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xC0FFEE + 97 * seed);
         let model = ring_model(2.0, 2.0, slices);
@@ -2495,30 +2488,117 @@ fn modulus_chain_is_biased_towards_k_zero() {
                 (sampled_total - PARTICLES as f64).abs() < 1e-12,
                 "sampled histogram does not carry {PARTICLES} particles per spin: {sampled_total}"
             );
+            let gap = sampled[0] - exact[0];
+            println!(
+                "seed {seed} spin {spin}: n_0 sampled {:.4}, exact {:.4}, gap {gap:+.4}",
+                sampled[0], exact[0]
+            );
             assert!(
-                (sampled[0] - exact[0]) > 0.05,
-                "seed {seed} spin {spin}: the modulus chain no longer over-populates k = 0 \
-                 (sampled {:.4} vs exact {:.4}); the sampler may have been fixed, in which case \
-                 this negative control must be re-derived",
+                gap.abs() < 0.05,
+                "seed {seed} spin {spin}: n_0 sampled {:.4} vs exact {:.4}",
                 sampled[0],
                 exact[0]
             );
-            smallest_gap = smallest_gap.min(sampled[0] - exact[0]);
+            largest_error = largest_error.max(gap.abs());
         }
     }
     assert!(
-        smallest_gap > 0.05,
-        "the k = 0 bias is not systematic: smallest gap {smallest_gap:.4}"
+        largest_error < 0.05,
+        "worst absolute k = 0 error {largest_error:.4}"
     );
 }
 
-/// Half-filled 4x4 torus, modulus branch: 16 electrons, 8 per spin, and
-/// `momentum_histogram` sums to exactly `particles` per spin.
-///
-/// This is the anchor for the audit's "sum_k n_k = 8": that is one spin, not
-/// the whole system. The other audit numbers are reproduced here too -- the
-/// per-spin maximum reaches `3.03` and `n(0,0)` is `6.03` spin-summed, i.e.
-/// the `~5.0` row is the same quantity at slightly different statistics.
+/// Reproduce the old complex-message sampler for the historical audit controls.
+/// Each backward draw uses `|sum_paths product T| * |T_next|`.
+fn legacy_modulus_histograms(
+    kernel: FourierKernel,
+    particles: usize,
+    thermalisation: usize,
+    sweeps: usize,
+    seed: u64,
+) -> Vec<Vec<Vec<f64>>> {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let initial = WorldlineSampler::new(kernel, particles, FieldUpdate::Fixed, &mut rng)
+        .expect("initial state");
+    let mut kernel = initial.kernel().clone();
+    let mut fields = initial.fields().to_vec();
+    let mut paths = initial.momenta().to_vec();
+    let sites = kernel.site_count();
+    let slices = kernel.slices();
+    let mut scratch = MessageScratch::new(sites, slices + 1);
+    let mut weights = vec![0.0; sites];
+    let mut segments = 0;
+    let mut histograms = Vec::with_capacity(sweeps);
+    for sweep in 0..thermalisation + sweeps {
+        for slice in 0..slices {
+            let next = (slice + 1) % slices;
+            for site in 0..sites {
+                let index = slice * sites + site;
+                let mut ratio = C64::real(1.0);
+                for (slot, path) in paths.iter().enumerate() {
+                    let spin = slot / particles;
+                    let sigma = if spin == 0 { 1.0 } else { -1.0 };
+                    let exponent = sigma * kernel.lambda() * f64::from(fields[index]);
+                    let change = (-exponent).exp() - exponent.exp();
+                    let q = kernel.grid().difference(path[slice], path[next]);
+                    let old = kernel.potential_transform(slice, spin)[q];
+                    if old.abs() >= 1e-300 {
+                        let new = old + kernel.grid().plane_phase(q, site).scale(change);
+                        ratio = ratio * (new / old);
+                    }
+                }
+                if rng.random::<f64>() < ratio.abs().min(1.0) {
+                    fields[index] = -fields[index];
+                    kernel.refresh_slice(slice, &fields);
+                }
+            }
+        }
+        for (slot, path) in paths.iter_mut().enumerate() {
+            let spin = slot / particles;
+            let anchor = (segments + slot % particles) % slices;
+            let indices: Vec<_> = (anchor..=anchor + slices).map(|i| i % slices).collect();
+            kernel
+                .forward_messages(spin, &indices, path[anchor], &mut scratch)
+                .expect("legacy messages");
+            let mut next = path[anchor];
+            let mut completed = true;
+            for (step, &slice) in indices[..slices].iter().enumerate().rev() {
+                for (k, weight) in weights.iter_mut().enumerate() {
+                    *weight = scratch.messages()[step * sites + k].abs()
+                        * kernel.element(slice, spin, next, k).abs();
+                }
+                let total: f64 = weights.iter().sum();
+                if total <= 1e-300 {
+                    completed = false;
+                    break;
+                }
+                let target = rng.random::<f64>() * total;
+                let mut cumulative = 0.0;
+                next = weights
+                    .iter()
+                    .position(|weight| {
+                        cumulative += weight;
+                        cumulative > target
+                    })
+                    .unwrap_or(sites - 1);
+                path[slice] = next;
+            }
+            segments += usize::from(completed);
+        }
+        if sweep >= thermalisation {
+            let mut counts = vec![vec![0.0; sites]; SPINS];
+            for (slot, path) in paths.iter().enumerate() {
+                for &k in path {
+                    counts[slot / particles][k] += 1.0 / slices as f64;
+                }
+            }
+            histograms.push(counts);
+        }
+    }
+    histograms
+}
+
+/// Half-filled 4x4 torus, modulus branch: 16 electrons, 8 per spin.
 #[test]
 fn half_filled_square_torus_reports_sixteen_particles() {
     let width = 4;
@@ -2544,22 +2624,13 @@ fn half_filled_square_torus_reports_sixteen_particles() {
         }
     }
     let mut spin_sums = [0.0; SPINS];
-    let mut maxima = [0.0; SPINS];
     for (spin, row) in totals.iter().enumerate() {
-        let mean: Vec<f64> = row.iter().map(|value| value / sweeps as f64).collect();
-        let total: f64 = mean.iter().sum();
+        let total: f64 = row.iter().sum::<f64>() / sweeps as f64;
         assert!(
             (total - particles as f64).abs() < 1e-9,
             "spin {spin} carries {total} particles, expected {particles}"
         );
-        let maximum = mean.iter().cloned().fold(0.0, f64::max);
-        assert!(
-            maximum > 2.0,
-            "spin {spin} momentum occupation max {maximum:.3} is unexpectedly physical; \
-             the modulus branch has no Pauli bound"
-        );
         spin_sums[spin] = total;
-        maxima[spin] = maximum;
     }
     let total: f64 = spin_sums.iter().sum();
     assert!(
@@ -2567,12 +2638,26 @@ fn half_filled_square_torus_reports_sixteen_particles() {
         "half-filled 4x4 torus must carry {} electrons, histogram sums to {total}",
         2 * particles
     );
-    let zero_momentum = totals[0][0] / sweeps as f64 + totals[1][0] / sweeps as f64;
-    assert!(
-        zero_momentum > 3.0,
-        "n(0,0) = {zero_momentum:.3} is smaller than the audit's ~5; the modulus chain \
-         concentrates at k = 0 and this anchor expects that"
-    );
+}
+
+/// Historical audit thresholds for the old complex-message update.
+#[test]
+fn legacy_complex_message_bias_on_square_torus() {
+    let width = 4;
+    let model = square_model(width, 4.0, 2.0, 8);
+    let histograms = legacy_modulus_histograms(square_kernel(width, &model), 8, 200, 400, 0x51DE);
+    for spin in 0..SPINS {
+        let maximum = (0..width * width)
+            .map(|k| histograms.iter().map(|h| h[spin][k]).sum::<f64>() / histograms.len() as f64)
+            .fold(0.0, f64::max);
+        assert!(
+            maximum > 2.0,
+            "legacy spin {spin} occupation max {maximum:.3}"
+        );
+    }
+    let zero_momentum: f64 =
+        histograms.iter().map(|h| h[0][0] + h[1][0]).sum::<f64>() / histograms.len() as f64;
+    assert!(zero_momentum > 3.0, "legacy n(0,0) = {zero_momentum:.3}");
 }
 
 /// Exact references bracket the canonical observables, and the audit's `D`
@@ -2687,19 +2772,16 @@ fn reweighted_momentum_occupation_obeys_the_pauli_bound() {
     );
 }
 
-/// Reproducer for the ledger row (`shipped_coupled_sampler_status_quo`,
-/// `z = 144`): at `beta = 2` the modulus chain's `n_0` is `3.574` on the
-/// four-site ring against the exact `1.977`, i.e. the sampler is not the
-/// canonical ensemble at this temperature, and no amount of statistics fixes
-/// it. Ignored because the modulus branch is documented (module header,
-/// README F3-W1) as unvalidated; this test is the measured boundary, not a
-/// gate.
+/// Reproduce the historical `z = 144` ledger row using the legacy sampler.
 #[test]
-#[ignore = "modulus branch is outside its validated window (beta = 2); keeps the measured z = 144 row"]
-fn modulus_branch_at_strong_coupling_is_not_the_canonical_ensemble() {
-    let measured = status_quo(0.5, 2.0, 8, 200, 4000, 0x51DE);
+#[ignore = "historical audit of the legacy complex-message update"]
+fn legacy_modulus_branch_disagrees_with_the_canonical_ensemble() {
+    let model = ring_model(0.5, 2.0, 8);
+    let histograms = legacy_modulus_histograms(ring_kernel(&model), PARTICLES, 200, 4000, 0x51DE);
+    let series: Vec<_> = histograms.iter().map(|h| h[0][0] + h[1][0]).collect();
+    let measured = block_estimate(&series, 20);
     let reference = ed_reference(0.5, 2.0);
-    let zero = measured.momentum_occupation[0].mean;
+    let zero = measured.mean;
     let exact = reference.momentum_occupation[0];
     assert!(
         (zero - 3.574).abs() < 0.35,
@@ -2709,7 +2791,7 @@ fn modulus_branch_at_strong_coupling_is_not_the_canonical_ensemble() {
         (exact - 1.9768).abs() < 1e-4,
         "the exact n(0) changed: {exact:.6} (documented 1.9768)"
     );
-    let z = measured.momentum_occupation[0].z(exact);
+    let z = measured.z(exact);
     println!(
         "modulus chain, 4-site ring, U = 0.5, beta = 2: n(0) = {zero:.4} vs exact {exact:.4}, \
          z = {z:.1}; exact D = {:.5}, <S^2> = {:.5}",

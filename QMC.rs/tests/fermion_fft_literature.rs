@@ -4,15 +4,15 @@
 //! MCMC for fermionic lattice models: a determinant-free approach with
 //! O(N log N) complexity".
 //!
-//! Two claims of the paper are pinned down quantitatively here:
+//! Two limiting cases give independent checks of the physics in the paper:
 //!
 //! * the free limit. At `U = 0` the potential is the identity, so each
 //!   transfer matrix (their Eq. 12) is diagonal in momentum space and the
 //!   product over the imaginary-time slices (Eq. 15) has to reproduce the free
 //!   propagator `exp(-beta eps_k)` exactly. The momentum occupation then
 //!   follows the Fermi function and is a step at the non-interacting Fermi
-//!   surface everywhere outside the thermal window `|eps| < 4 / beta` -- the
-//!   sharp step the paper reports in its Fig. 1 for `U/t = 1`.
+//!   surface outside the thermal window `|eps| < 4 / beta`. This checks the
+//!   free reference underlying Fig. 1, which uses `U/t = 1`.
 //! * the strong-coupling limit. At large `U/t` the half-filled Hubbard model
 //!   maps onto the Heisenberg model with `J = 4 t^2 / U`, so the energy per
 //!   site has to approach `-U/4 - J/2`, the double occupancy has to vanish and
@@ -20,17 +20,12 @@
 //!   at `3/4` -- the regime of the paper's Fig. 2. That line is checked
 //!   against a dense exact diagonalisation of the four-site ring.
 //!
-//! Everything in this file is exact: the free propagator is cross-checked
-//! against a real-space Green's function diagonalised independently of the FFT
-//! kernel, and the interacting line against exact diagonalisation. The
-//! repository's many-body samplers are deliberately *not* used to produce
-//! two-dimensional interacting numbers: the coupled FFT sampler draws
-//! worldlines from the modulus kernel without the fermionic determinant (see
-//! `shipped_coupled_sampler_status_quo` in `fermion_fft_coupled.rs`), and the
-//! DQMC sampler drifts at `4x4` beyond weak coupling (see the module
-//! documentation of `qmc_rs::fermion::dqmc`). Both are documented defects
-//! outside the FFT module, and neither can be trusted to reproduce the
-//! paper's `32x32` data.
+//! The free propagator is cross-checked against an independently diagonalised
+//! real-space Green's function on 4x4 and 8x8 tori. The interacting check uses
+//! exact diagonalisation on a four-site ring. Kong's Figs. 1 and 2 use 32x32
+//! at `beta t = 32`, with `U/t = 1` and `U/t = 20`, respectively. The
+//! interacting momentum distributions and the spatial spin correlations and
+//! structure factors in those figures are outside the scope of these checks.
 
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::fermion::fft::{FourierKernel, MessageScratch, MomentumGrid};
