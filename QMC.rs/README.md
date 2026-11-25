@@ -3424,11 +3424,17 @@ structure-factor convention to `8.42e-15` on two-slice controls that include
 permutation closure. At Kong's `8x8`, `beta = 32`, 1,024-slice parameters,
 four FFT replicas give a phase magnitude of `0.67` standard errors at `U/t = 1`
 and `1.08` at `U/t = 20`. The spin and momentum ratios remain unresolved at
-that budget. At those parameters, `dqmc::stabilized_configuration` returns
-finite Green functions and log weights for fixed Hubbard–Stratonovich fields,
-with a particle-hole Green identity error below `4.4e-10`. Thermal sampling
-at that point still requires a stabilized sweep. The residuals against the
-figures and the fixed-field checks are in [VALIDATION.md](VALIDATION.md).
+that budget. At the same parameters, the opt-in
+[`ThermalDqmcSampler`](src/fermion/dqmc/thermal.rs) runs stabilized sweeps.
+The [benchmark driver](examples/phase_h_kong_probe.rs) projects the sampled
+fields to 32 particles per spin with
+[`canonical_configuration`](src/fermion/dqmc_canonical.rs). At `U/t = 20`,
+after 256 equilibration and 64 measurement sweeps per replica, the projected
+`S^zz(pi,pi)` is `0.3536 ± 0.0674` from random fields and
+`11.3951 ± 0.5756` from checkerboard fields. Kong Fig. 2 gives approximately
+`2.70`. The start dependence leaves the equilibrium comparison unresolved.
+[VALIDATION.md](VALIDATION.md) records the sweep checks, replica results and
+residuals against both figures.
 
 ## Power-method projection for excitations (F4-W3)
 

@@ -3,8 +3,9 @@
 //! for four initial sweeps. Optional FFT arguments give equilibration sweeps,
 //! measurement blocks, sweeps per block and seed, in that order. The `thermal`
 //! mode takes the same arguments and projects each configuration to the fixed
-//! particle sector. `dqmc` runs the legacy startup diagnostic. Use `20` for
-//! strong coupling.
+//! particle sector. `thermal-ordered` starts from temporally constant
+//! checkerboard fields for an equilibration check. `dqmc` runs the legacy
+//! startup diagnostic. Use `20` for strong coupling.
 
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::dqmc_canonical::canonical_configuration;
@@ -59,11 +60,25 @@ impl MeasurementPlan {
 fn thermal_comparison(
     model: HubbardModel,
     plan: MeasurementPlan,
+    ordered_start: bool,
     rng: &mut Xoshiro256PlusPlus,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let grid = MomentumGrid::square(8, 8)?;
     let staggered = grid.index(&[4, 4]);
-    let mut sampler = ThermalDqmcSampler::new(model.clone(), rng)?;
+    let mut sampler = if ordered_start {
+        let fields = (0..model.field_count())
+            .map(|index| {
+                if (index / 8 + index % 8) % 2 == 0 {
+                    1
+                } else {
+                    -1
+                }
+            })
+            .collect();
+        ThermalDqmcSampler::from_fields(model.clone(), fields)?
+    } else {
+        ThermalDqmcSampler::new(model.clone(), rng)?
+    };
     for _ in 0..plan.equilibration {
         sampler.sweep(rng)?;
     }
@@ -107,7 +122,9 @@ fn thermal_comparison(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let method = args.next().ok_or("expected fft, thermal or dqmc")?;
+    let method = args
+        .next()
+        .ok_or("expected fft, thermal, thermal-ordered or dqmc")?;
     let interaction: f64 = args.next().ok_or("expected Hubbard U/t")?.parse()?;
     let model = HubbardModel::new(
         CsrGraph::square(8, 8, true)?,
@@ -177,10 +194,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        "thermal" => {
+        "thermal" | "thermal-ordered" => {
             let plan = MeasurementPlan::parse(&mut args, &mut rng)?
                 .ok_or("thermal mode requires the equilibration sweep count")?;
-            thermal_comparison(model, plan, &mut rng)?;
+            thermal_comparison(model, plan, method == "thermal-ordered", &mut rng)?;
         }
         "dqmc" => {
             let mut sampler = DqmcSampler::with_stabilization(model, &mut rng, true)?;
@@ -197,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sampler.measure()
             );
         }
-        _ => return Err("expected fft or dqmc".into()),
+        _ => return Err("expected fft, thermal, thermal-ordered or dqmc".into()),
     }
     Ok(())
 }

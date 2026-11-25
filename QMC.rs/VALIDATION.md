@@ -793,11 +793,70 @@ on the `8x8` torus at `beta*t = 32` and 1,024 slices.
 | 1 | `+1` | `3733.384289` | `1.000000000000` | `7.69e-11` | `2.57e-11` |
 | 20 | `+1` | `11846.291354` | `1.000000000000` | `4.35e-10` | `8.43e-9` |
 
-These are fixed-field results at the paper's parameters. The DQMC sweep
-still updates with explicit prefix and suffix products. A thermal comparison
-at fixed particle number needs stable local updates through imaginary time
-and a stable canonical projection. The FFT phase uncertainty also remains
-at the tested budget.
+These are fixed-field results at the paper's parameters. The legacy sweep
+uses explicit prefix and suffix products. The opt-in
+[`ThermalDqmcSampler`](src/fermion/dqmc/thermal.rs) instead moves the Green
+function to the current potential slice. Each accepted flip uses a
+Sherman–Morrison update in that basis. Two-sided logarithmic factors reset
+the Green function every four slices. The particle–hole relation gives the
+two-spin grand-canonical log ratio from the up-spin ratio, for bipartite
+models at `mu = 0`. A dense replay test checks every decision on a small
+lattice.
+
+[Five paper-parameter sweeps](tests/dqmc_thermal.rs) per coupling, starting
+from random fields with seed `0x2173`, made 65,536 proposals and 256 resets
+per sweep. All retained configurations had positive sign and unit density.
+An independent two-spin solve checks the measurements after each sweep.
+
+| `U/t` | CPU time per sweep | Maximum Green error vs independent solve | Maximum log-weight error |
+|---:|---:|---:|---:|
+| 1 | `0.51 s` | `5.20e-12` | `2.00e-11` |
+| 20 | `0.47 s` | `1.79e-8` | `5.82e-11` |
+
+[`canonical_configuration`](src/fermion/dqmc_canonical.rs) separately projects
+onto fixed spin counts. It sums determinants and observable numerators on a
+shifted fugacity contour with `V+1` nodes, using the factored matrices in the
+shifted solves. The same-spin Wick pairs are projected at each node before
+combining the two spins. The independent [checkerboard field test](tests/dqmc_canonical_fixed_field.rs)
+at the paper's parameters compares with momentum-block log polynomials. For
+`U/t = 1, 20`, maximum per-spin log-weight errors are `2.46e-11, 1.82e-11`
+and maximum momentum-occupation errors are `6.90e-13, 1.90e-15`.
+
+The `thermal` mode of the [benchmark driver](examples/phase_h_kong_probe.rs)
+reweights these grand-canonical fields by `Z_32(up) Z_32(down)/Z_GC` to match
+the FFT sector. With four random starts, 24 initial and 64 measured sweeps
+per replica, the preliminary estimates are:
+
+| `U/t` | DQMC `n(0) - n(pi,pi)` | DQMC `S^zz(pi,pi)` | Fig. 1/2 `S^zz(pi,pi)` (approx.) | DQMC minus figure |
+|---:|---:|---:|---:|---:|
+| 1 | `1.9882 ± 0.0055` | `0.8301 ± 0.1412` | `1.05` | `-0.2199` |
+| 20 | `1.2578 ± 0.0543` | `0.1777 ± 0.0326` | `2.70` | `-2.5223` |
+
+At `U/t = 20`, three replicas have mean reweighting factors near one and the
+fourth has a mean of `5.3e-214`. To test equilibration, the longer runs use
+256 initial sweeps and the same eight blocks of eight measurements. The
+`thermal-ordered` mode starts from a static checkerboard field on every
+slice, and `thermal` starts from independent random fields. Run the release
+example with `thermal U 256 8 8 SEED` or
+`thermal-ordered U 256 8 8 SEED`, for seeds 8517–8520 in each row.
+
+| `U/t` | Starting field | DQMC `n(0) - n(pi,pi)` | DQMC `S^zz(pi,pi)` | Figure peak (approx.) | DQMC minus figure |
+|---:|---|---:|---:|---:|---:|
+| 1 | Random | `1.9900 ± 0.0066` | `0.7154 ± 0.0848` | `1.05` | `-0.3346` |
+| 1 | Checkerboard | `2.0007 ± 0.0031` | `0.7581 ± 0.0461` | `1.05` | `-0.2919` |
+| 20 | Random | `1.0410 ± 0.0557` | `0.3536 ± 0.0674` | `2.70` | `-2.3464` |
+| 20 | Checkerboard | `0.9024 ± 0.0366` | `11.3951 ± 0.5756` | `2.70` | `+8.6951` |
+
+For each row, the estimate is the ratio of the summed replica numerators to
+the summed replica weights. Its standard error uses the across-replica
+scatter of the numerator minus the ratio times the weight, divided by the
+mean weight. This measures sampling variation within each start protocol.
+At `U/t = 1`, the two starts give compatible spin peaks below Fig. 1. At
+`U/t = 20`, the random-start replica with seed 8517 has mean reweighting
+factor `1.74e-240`, whereas the other seven replicas have factors near one.
+The large spin-peak difference between starts leaves equilibration at
+`U/t = 20` unresolved. The FFT phase remains unresolved at both couplings
+at the budget of the four-replica FFT run above.
 
 #### Absorbing constrained-path AFQMC
 
