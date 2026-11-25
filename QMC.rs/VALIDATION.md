@@ -790,8 +790,28 @@ account for the centered interaction gives `-2.4223(4) t` per site.
 | Open, U=8 | 240 / 24 | Integer | `-2.365510 ± 0.007118` | `-2.418193 ± 0.010933` | `+0.004107` | `0.125316` | `0.049414` |
 
 The periodic double-occupancy gap falls from `0.020007–0.021506` to
-`0.011439–0.012068`. The longer equilibration and replay were varied together,
-so this test does not separate those effects. Both periodic energy gaps
-exceed the across-replica standard errors. The open integer-branching run
-agrees within its statistical error with the RNN reference. F3-W3 remains
-partial.
+`0.011439–0.012068`. Equilibration and replay both change between these rows.
+The open integer-branching run agrees within its statistical error with the
+RNN reference.
+
+For the periodic `U/t = 2` point at 960 equilibration sweeps and 96 replay
+sweeps, the matched trial control keeps the same seeds, 512 walkers and
+systematic resampling. `with_paired_staggered_trial` uses the occupied space
+of `K + Delta S` and the sublattice transform of its complementary space,
+where `S` is the diagonal sublattice sign. The down-spin generator is
+`K - Delta S = -S (K + Delta S) S`. The overlap identity for a repulsive
+Hirsch path makes the two-spin overlap nonnegative. The unit tests check
+that identity and reject invalid trial parameters. The two trial fields
+below are local choices.
+
+| Trial | BP E | BP E minus ED | BP D | BP D minus ED | Path acceptance |
+|---|---:|---:|---:|---:|---:|
+| Kinetic | `-1.608493 ± 0.001958` | `+0.017605` | `0.172285 ± 0.000437` | `+0.011439` | `0.998681` |
+| Paired, `Delta = 0.2` | `-1.622255 ± 0.000695` | `+0.003843` | `0.162955 ± 0.000407` | `+0.002108` | `1.000000` |
+| Paired, `Delta = 0.5` | `-1.624117 ± 0.001401` | `+0.001981` | `0.163916 ± 0.000393` | `+0.003070` | `1.000000` |
+
+On the four-site ring, the `Delta = 0.5` trial at 512 and 4,096 walkers gives
+BP double occupations `0.122585 ± 0.000558` and `0.121343 ± 0.000568`, against
+ED `0.113270460`, with unit acceptance at both populations. Paired trials
+reduce the periodic 4×4 error while finite-population and finite-projection
+biases remain unresolved. F3-W3 stays partial.

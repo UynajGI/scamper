@@ -319,6 +319,47 @@ impl AfqmcSampler {
         occupied_up: usize,
         occupied_down: usize,
     ) -> Result<Self, String> {
+        Self::build(model, walkers, constraint, occupied_up, occupied_down, None)
+    }
+
+    /// Build a half-filled absorbing Hirsch sampler with a particle–hole-paired trial.
+    ///
+    /// `staggered_field` is a positive finite energy. The occupied spin orbitals
+    /// are the lowest half of `K + staggered_field * S` and
+    /// `K - staggered_field * S`, where `S` is the diagonal sublattice sign.
+    /// The field affects only the trial determinant and initial walkers.
+    /// On a bipartite graph at zero chemical potential the combined trial
+    /// overlap along a real Hirsch path is nonnegative in exact arithmetic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-bipartite graph, nonzero chemical potential,
+    /// an invalid field or population, or an unresolved half-filling trial gap.
+    pub fn with_paired_staggered_trial(
+        model: HubbardModel,
+        walkers: usize,
+        staggered_field: f64,
+    ) -> Result<Self, String> {
+        let occupied = model.site_count() / 2;
+        Self::build(
+            model,
+            walkers,
+            Constraint::Path,
+            occupied,
+            occupied,
+            Some(staggered_field),
+        )?
+        .with_absorbing_path()
+    }
+
+    fn build(
+        model: HubbardModel,
+        walkers: usize,
+        constraint: Constraint,
+        occupied_up: usize,
+        occupied_down: usize,
+        staggered_field: Option<f64>,
+    ) -> Result<Self, String> {
         let sites = model.site_count();
         if sites < 2 || !sites.is_multiple_of(2) {
             return Err("auxiliary-field QMC needs an even number of sites".into());
@@ -340,12 +381,20 @@ impl AfqmcSampler {
         for site in 0..sites {
             kinetic[(site, site)] = -model.chemical_potential();
         }
-        let eigen = SymmetricEigen::new(kinetic.clone());
-        let mut order: Vec<usize> = (0..sites).collect();
-        order.sort_by(|&left, &right| eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right]));
-        let orbital = |site: usize, column: usize| eigen.eigenvectors[(site, order[column])];
-        let trial_up = DMatrix::from_fn(sites, occupied_up, orbital);
-        let trial_down = DMatrix::from_fn(sites, occupied_down, orbital);
+        let (trial_up, trial_down) = if let Some(field) = staggered_field {
+            paired_staggered_orbitals(&model, &kinetic, field)?
+        } else {
+            let eigen = SymmetricEigen::new(kinetic.clone());
+            let mut order: Vec<usize> = (0..sites).collect();
+            order.sort_by(|&left, &right| {
+                eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right])
+            });
+            let orbital = |site: usize, column: usize| eigen.eigenvectors[(site, order[column])];
+            (
+                DMatrix::from_fn(sites, occupied_up, orbital),
+                DMatrix::from_fn(sites, occupied_down, orbital),
+            )
+        };
         let mut half_hop = DMatrix::<f64>::zeros(sites, sites);
         for row in 0..sites {
             for (column, value) in model.half_hop_column(row).into_iter().enumerate() {
@@ -1637,6 +1686,65 @@ fn effective_samples(weights: impl Iterator<Item = f64>) -> f64 {
     }
 }
 
+fn paired_staggered_orbitals(
+    model: &HubbardModel,
+    kinetic: &DMatrix<f64>,
+    field: f64,
+) -> Result<(DMatrix<f64>, DMatrix<f64>), String> {
+    if !field.is_finite() || field <= 0.0 {
+        return Err("the staggered trial field must be finite and positive".into());
+    }
+    if model.chemical_potential() != 0.0 {
+        return Err("the paired staggered trial requires zero chemical potential".into());
+    }
+    let sites = model.site_count();
+    let occupied = sites / 2;
+    let mut sublattice = vec![0.0; sites];
+    let mut stack = Vec::new();
+    for root in 0..sites {
+        if sublattice[root] != 0.0 {
+            continue;
+        }
+        sublattice[root] = 1.0;
+        stack.push(root);
+        while let Some(site) = stack.pop() {
+            let opposite = -sublattice[site];
+            for neighbor in model.graph().neighbors(site) {
+                if sublattice[neighbor.site] == 0.0 {
+                    sublattice[neighbor.site] = opposite;
+                    stack.push(neighbor.site);
+                } else if sublattice[neighbor.site] != opposite {
+                    return Err("the paired staggered trial requires a bipartite graph".into());
+                }
+            }
+        }
+    }
+    let mut spin_up = kinetic.clone();
+    for (site, sign) in sublattice.iter().enumerate() {
+        spin_up[(site, site)] += field * sign;
+    }
+    let eigen = SymmetricEigen::new(spin_up);
+    let mut order: Vec<usize> = (0..sites).collect();
+    order.sort_by(|&left, &right| eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right]));
+    let gap = eigen.eigenvalues[order[occupied]] - eigen.eigenvalues[order[occupied - 1]];
+    let scale = eigen.eigenvalues.amax();
+    if !scale.is_finite() || !gap.is_finite() || gap <= sites as f64 * f64::EPSILON * scale {
+        return Err("the paired staggered trial requires a resolved half-filling gap".into());
+    }
+    // K - field*S = -S*(K + field*S)*S. The occupied down-spin space is
+    // S times the unoccupied up-spin space, including when levels within a
+    // band are degenerate. For an up-spin path M, the down-spin path is
+    // S*M^{-T}*S. Jacobi's complementary-minor identity then gives the
+    // combined trial overlap det(T_up^T*M*T_up)^2 / det(M) >= 0.
+    let up = DMatrix::from_fn(sites, occupied, |site, column| {
+        eigen.eigenvectors[(site, order[column])]
+    });
+    let down = DMatrix::from_fn(sites, occupied, |site, column| {
+        sublattice[site] * eigen.eigenvectors[(site, order[sites - 1 - column])]
+    });
+    Ok((up, down))
+}
+
 fn slice_matrix(model: &HubbardModel, spin: f64, fields: &[i8]) -> DMatrix<f64> {
     let sites = model.site_count();
     let slice = model.slice_matrix(spin, 0, fields);
@@ -1735,6 +1843,75 @@ mod tests {
     use crate::graph::CsrGraph;
     use rand::SeedableRng;
     use rand_xoshiro::Xoshiro256PlusPlus;
+
+    #[test]
+    fn staggered_trial_pairs_the_low_bands_and_hirsch_overlaps() {
+        let side = 4;
+        let sites = side * side;
+        let occupied = sites / 2;
+        let field = 0.2;
+        let graph = CsrGraph::square(side, side, true).unwrap();
+        let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 0.1, 4).unwrap();
+        let sampler = AfqmcSampler::with_paired_staggered_trial(model, 1, field).unwrap();
+        let signs = DMatrix::from_diagonal(&nalgebra::DVector::from_fn(sites, |site, _| {
+            if (site / side + site % side) % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        }));
+        let identity = DMatrix::identity(sites, sites);
+        let up_projector = &sampler.trial_up * sampler.trial_up.transpose();
+        let down_projector = &sampler.trial_down * sampler.trial_down.transpose();
+        assert!((&up_projector + &signs * &down_projector * &signs - &identity).norm() < 1e-12);
+
+        for (trial, spin) in [(&sampler.trial_up, 1.0), (&sampler.trial_down, -1.0)] {
+            let trial_kinetic = &sampler.kinetic + spin * field * &signs;
+            let low_band = SymmetricEigen::new(trial_kinetic.clone());
+            let mut order: Vec<usize> = (0..sites).collect();
+            order.sort_by(|&a, &b| low_band.eigenvalues[a].total_cmp(&low_band.eigenvalues[b]));
+            assert!((low_band.eigenvalues[order[occupied]] - field).abs() < 1e-12);
+            assert!((low_band.eigenvalues[order[occupied - 1]] + field).abs() < 1e-12);
+            let lowest = DMatrix::from_fn(sites, occupied, |site, column| {
+                low_band.eigenvectors[(site, order[column])]
+            });
+            let projector = trial * trial.transpose();
+            // Separate diagonalizations of these degenerate bands introduce
+            // more rounding than taking the particle–hole complement.
+            assert!((&projector - &lowest * lowest.transpose()).norm() < 1e-8);
+            assert!((&trial_kinetic * &projector - &projector * &trial_kinetic).norm() < 1e-12);
+        }
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(12001);
+        let mut up_path = identity.clone();
+        let mut down_path = identity;
+        for _ in 0..8 {
+            let fields: Vec<i8> = (0..sites)
+                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+                .collect();
+            up_path = slice_matrix(&sampler.model, 1.0, &fields) * up_path;
+            down_path = slice_matrix(&sampler.model, -1.0, &fields) * down_path;
+            let up = overlap(&sampler.trial_up, &(&up_path * &sampler.trial_up));
+            let down = overlap(&sampler.trial_down, &(&down_path * &sampler.trial_down));
+            let expected = up.powi(2) / up_path.determinant();
+            assert!(up * down > 0.0);
+            assert!((up * down / expected - 1.0).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn staggered_trial_requires_a_resolved_bipartite_half_filled_model() {
+        let square = CsrGraph::square(4, 4, true).unwrap();
+        let model = HubbardModel::new(square.clone(), 1.0, 2.0, 0.0, 0.1, 4).unwrap();
+        for field in [0.0, -0.2, f64::NAN, 1e-18] {
+            assert!(AfqmcSampler::with_paired_staggered_trial(model.clone(), 1, field).is_err());
+        }
+        let nonzero_mu = HubbardModel::new(square, 1.0, 2.0, 0.1, 0.1, 4).unwrap();
+        assert!(AfqmcSampler::with_paired_staggered_trial(nonzero_mu, 1, 0.2).is_err());
+        let odd_cycle = CsrGraph::square(3, 2, true).unwrap();
+        let model = HubbardModel::new(odd_cycle, 1.0, 2.0, 0.0, 0.1, 4).unwrap();
+        assert!(AfqmcSampler::with_paired_staggered_trial(model, 1, 0.2).is_err());
+    }
 
     #[test]
     fn absorbing_path_drops_node_crossings_and_free_projection_keeps_them() {

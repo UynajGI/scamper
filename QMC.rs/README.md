@@ -2755,11 +2755,18 @@ independent populations of 512 walkers, back-propagated energies were:
 | Open `U/t = 8` | `6.0 / 0.6` | `-2.400493 ± 0.006723` | `-2.418193 ± 0.010933` |
 
 The deeper periodic runs remain `0.017605` and `0.019791` above Lanczos.
+On the same periodic case, `with_paired_staggered_trial` builds the two
+trial determinants from particle–hole-paired subspaces. With all other
+parameters fixed, `Delta = 0.2` and `0.5` reduce the energy gaps to `0.003843`
+and `0.001981`, and the double-occupancy gaps to `0.002108` and `0.003070`.
+Both runs have unit path acceptance. This option requires a half-filled
+bipartite lattice at zero chemical potential. The staggered field enters only
+the trial and leaves the propagated Hamiltonian unchanged.
+
 The open runs are `0.021807` and `0.004107` above the RNN central value.
-The quoted standard errors are across replicas. The finite projection,
-trial constraint, population and time step can contribute systematic error.
-F3-W3 remains partially validated. See [VALIDATION.md](VALIDATION.md) for the
-mixed estimators and double occupancies.
+The quoted standard errors are across replicas. The residual double-occupancy
+bias with paired trials keeps F3-W3 partially validated. See
+[VALIDATION.md](VALIDATION.md) for the matched trial comparison.
 
 ## Constrained-path AFQMC for the Hubbard model
 
