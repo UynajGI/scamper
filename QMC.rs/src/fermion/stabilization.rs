@@ -345,6 +345,7 @@ impl ManyElectronPropagator {
 /// decomposition and carrying the right factor separately. Here we use
 /// pivoted modified Gram–Schmidt with reorthogonalization and keep the scales
 /// of its columns separate.
+#[derive(Clone)]
 pub(super) struct LogScaleProduct {
     q: DMatrix<f64>,
     log_scales: Vec<f64>,
@@ -358,6 +359,11 @@ impl LogScaleProduct {
             log_scales: vec![0.0; size],
             t: DMatrix::identity(size, size),
         }
+    }
+
+    /// Orthogonal factor, logarithmic diagonal scales, and normalized right factor.
+    pub(super) fn factors(&self) -> (&DMatrix<f64>, &[f64], &DMatrix<f64>) {
+        (&self.q, &self.log_scales, &self.t)
     }
 
     /// Refactor `(block * Q) D` and accumulate only the normalized right
@@ -418,6 +424,51 @@ impl LogScaleProduct {
         Ok(())
     }
 
+    /// Read `(I + L R)^-1` when `self` represents `L` and `right_transpose`
+    /// represents `R^T`. Factor out the large scales from both sides:
+    /// `I + L R = Q_l D_l_big M D_r_big Q_r^T`.
+    pub(super) fn cyclic_equal_time(
+        &self,
+        right_transpose: &Self,
+    ) -> Result<(DMatrix<f64>, f64, f64), MatrixError> {
+        let big_inverse = |log: f64| (-log.max(0.0)).exp();
+        let small = |log: f64| log.min(0.0).exp();
+        let mut left_rhs = self.q.transpose();
+        let mut right_outer = right_transpose.q.clone();
+        let mut left_t = self.t.clone();
+        let mut right_t = right_transpose.t.transpose();
+        for (i, &log) in self.log_scales.iter().enumerate() {
+            left_rhs.row_mut(i).scale_mut(big_inverse(log));
+            left_t.row_mut(i).scale_mut(small(log));
+        }
+        for (i, &log) in right_transpose.log_scales.iter().enumerate() {
+            right_outer.column_mut(i).scale_mut(big_inverse(log));
+            right_t.column_mut(i).scale_mut(small(log));
+        }
+        let lu = (&left_rhs * &right_outer + left_t * right_t).lu();
+        let mut log_abs = self
+            .log_scales
+            .iter()
+            .chain(&right_transpose.log_scales)
+            .map(|&log| log.max(0.0))
+            .sum::<f64>();
+        let mut sign = self.q.determinant().signum()
+            * right_transpose.q.determinant().signum()
+            * lu.p().determinant::<f64>();
+        for diagonal in lu.u().diagonal().iter() {
+            if *diagonal == 0.0 || !diagonal.is_finite() {
+                return Err(MatrixError::Singular);
+            }
+            log_abs += diagonal.abs().ln();
+            sign *= diagonal.signum();
+        }
+        let green = right_outer * lu.solve(&left_rhs).ok_or(MatrixError::Singular)?;
+        if !log_abs.is_finite() || !green.iter().all(|entry| entry.is_finite()) {
+            return Err(MatrixError::Singular);
+        }
+        Ok((green, sign, log_abs))
+    }
+
     /// Read `(I + B)^-1`, determinant sign and `ln|det(I + B)|` without
     /// materializing `B` or `D`. For `D_big = max(D, I)` and
     /// `D_small = min(D, I)`, the scaled system is
@@ -464,7 +515,7 @@ impl LogScaleProduct {
 /// straight into [`DenseMatrix::from_row_major`] silently transposes every
 /// matrix that leaves this module: measured at beta = 2, U = 1 on the 2x2
 /// torus that produced `|B - B^T| = 1e-14` instead of `|B - B^T| = 0`.
-fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
+pub(super) fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
     let mut data = Vec::with_capacity(matrix.nrows() * matrix.ncols());
     for row in 0..matrix.nrows() {
         for column in 0..matrix.ncols() {
@@ -476,6 +527,6 @@ fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
 }
 
 /// nalgebra view of a crate matrix, for the QR helpers.
-fn nalgebra_from_dense(matrix: &DenseMatrix) -> DMatrix<f64> {
+pub(super) fn nalgebra_from_dense(matrix: &DenseMatrix) -> DMatrix<f64> {
     DMatrix::from_row_slice(matrix.rows(), matrix.columns(), matrix.data())
 }

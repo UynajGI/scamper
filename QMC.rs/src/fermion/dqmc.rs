@@ -104,6 +104,12 @@
 //! with a split-scale solve. The sampler's sweep still uses the full-time
 //! prefix/suffix ratios described above.
 
+mod thermal;
+
+pub use thermal::{
+    ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
+};
+
 use rand::{Rng, RngExt};
 
 use nalgebra::DMatrix;

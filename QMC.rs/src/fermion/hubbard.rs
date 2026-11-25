@@ -169,6 +169,10 @@ impl HubbardModel {
         self.slices * self.site_count()
     }
 
+    pub(super) fn half_hop(&self) -> &DenseMatrix {
+        &self.half_hop
+    }
+
     /// Column `site` of the half-hop matrix `e^{-dt K/2}`.
     pub fn half_hop_column(&self, site: usize) -> Vec<f64> {
         (0..self.site_count())
@@ -297,7 +301,7 @@ impl HubbardModel {
     }
 
     /// `Tr K - Tr(K G)` for one spin, with `K = -t A - mu I`.
-    fn kinetic_energy(&self, green: &DenseMatrix) -> f64 {
+    pub(super) fn kinetic_energy(&self, green: &DenseMatrix) -> f64 {
         let sites = self.site_count();
         let mut energy = -self.chemical_potential * sites as f64;
         for site in 0..sites {
