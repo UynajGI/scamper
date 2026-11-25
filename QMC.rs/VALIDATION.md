@@ -100,7 +100,7 @@ two that could not are pinned with the reason instead of a weaker assertion.
 | F1-W7 parallel loop builder | `scale_lattice_w4.rs` | labels bit-identical to serial for 1/2/4/8 threads at 8x8 and 16x16; speedup 8x8 1.00/1.03/0.89/0.73x, 16x16 1.41/1.28/1.17/1.38x — the model builder is a linear scan, so rayon fork-join plus the serial cross-chunk reduction cost more than the unions it saves. Asserted as characterisation, no speed claim | — |
 | F2-W3 Kanamori at scale | `scale_impurity_w6.rs` | three orbitals, `beta=2/4`: U=0 reproduces finite-bath ED at abs(z)<=1.76 per orbital; U=2 keeps sign exactly +1 and stays physical | 0.009-0.019 ms/sweep |
 | F2-W4 three/four orbitals | `scale_impurity_w6.rs` | four orbitals `beta=2`: total density 4.068 +/- 0.018 vs ED 4.017 (z +2.93), sign +1 | 0.012 ms/sweep |
-| F3-W4 projector at scale | `scale_impurity_w6.rs` | 6x6 is refused by the stack cap (<=8 sites) and the test asserts the refusal; 6-site ring ED E/site -0.90157614, double occupancy 0.180816, residual 2.29e-14; 4x4 anchor keeps abs(E-E0)<2e-2 and E >= E0-3 sigma | — |
+| F3-W4 projector at scale | `scale_impurity_w6.rs` | 6x6 is refused by the stack cap (<=8 sites) and the test asserts the refusal; 6-site ring ED E/site -0.90157614, double occupancy 0.180816, residual 2.29e-14; four-site ring anchor keeps abs(E-E0)<2e-2 and E >= E0-3 sigma | — |
 | F4-W1 RVB covering counts | `scale_variational_w5.rs` | counts follow `(N-1)!!` exactly (3/15/105/945/10395 for N=4..12); N=16 refused with field `coverings` (over 200000 matchings); SR lowers the N=8 ring monotonically, always above ED | enumeration-limited |
 | F4-W2 MPS bond dimension | `scale_variational_w5.rs` | N=8 needs D=16 (1.332e-15), N=10 needs D=32 (4.441e-15), N=12 centre-cut rank 64 (D=8 leaves +4.635e-5, D=64 reaches -9.770e-15); amplitude cost ~O(N D^2) | 24.5x at N=16 D=64 vs D=2 |
 | F4-W3 power-method projection | `scale_variational_w5.rs` | N=4 and N=8 rings reach the dense ED ground state; per-row matvec 37-41 ns | Gram-Schmidt dominated when retaining levels |
@@ -310,9 +310,9 @@ systematic, which more statistics does not remove.
 
 ### F3-W1 Kong et al. (2025) conformance (2026-11-18)
 
-Every equation of the determinant-free route is checked against the paper, and the two
-clauses that were only described are now implemented. Each row is a test, not a reading
-of the code.
+These tests cover the transfer kernel, local moves, binary-field conditionals,
+and phase reweighting. The matched-geometry section below records which
+conditionals differ from the paper and the current limits of the comparison.
 
 | Kong clause | check | measured agreement |
 |---|---|---|
@@ -320,8 +320,8 @@ of the code.
 | Eq. 13 joint measure | `configuration_weight`/`parity()` vs `canonical_sector_weight` | exact |
 | Eq. 14 local-link Metropolis | `local_link_ratio` vs the printed ratio, 512 random link pairs | `1e-12` |
 | Eq. 14 detailed balance | `sample_local_link` stationary histogram vs `exact(k)` | TV `0.05` over 1200 x 24 steps |
-| Eq. 15/16 messages, backward heat bath | `forward_messages`, `sample_segment` | free propagator `8.9e-16`/`1.2e-15`; exact canonical ensemble |
-| Eq. 18 field Gibbs | `field_gibbs_probability` vs brute-force enumeration, 625 worldlines x 10 points | `1e-10` |
+| Eq. 15/16 messages and backward conditional | `forward_messages` and `sample_segment` | Free propagator errors `8.9e-16`/`1.2e-15`. The interacting modulus recurrence has a separate joint-law test below. |
+| Eq. 18 field Gibbs | `field_gibbs_probability` vs enumeration conditional on 625 momentum paths x 10 field sites | `1e-10` |
 | Eq. 18 sampler | two-slice marginal vs exact | TV `0.0039` (Metropolis) / `0.0049` (Gibbs) |
 | Eq. 19/20 attractive branch | printed prefactor at `n_up = n_down = 0` | printed `e^{+u/8}` gives `e^{u/4}`; `e^{-u/8}` is exact to `1e-10` -- a paper typo |
 | Eq. 21 sign reweighting | `CoupledWeight` reweighting + jackknife | `|<s>| = 8.7e-3` at the boundary |
@@ -334,12 +334,13 @@ time and touches `16-29` sites per pass while Metropolis touches `25-44` at roug
 acceptance. It does win on rejection (zero), on tuning (none), and it reproduces the
 distribution to `TV = 0.0049`. The negative result is recorded rather than smoothed over.
 
-Two exact limits are pinned in `tests/fermion_fft_literature.rs` (release-only): the free
-propagator and the Fermi step at `eps(k) = 0` (paper Fig. 1), and the strong-coupling
-approach to the Heisenberg line `E/N + U/4 -> -2t^2/U` with `D -> 0.0049` and local
-moment `-> 0.743` (paper Fig. 2). Eq. 20's Gaussian conditional remains a structural
-gap: `FourierKernel::new` rejects `interaction < 0`, so there is no attractive-field
-sampler for it to attach to.
+The release checks in [fermion_fft_literature.rs](tests/fermion_fft_literature.rs)
+use free propagation and four-site strong-coupling ED as controls. The free
+occupation has a Fermi step at `eps(k) = 0`. The strong-coupling ED approaches
+the Heisenberg energy `E/N + U/4 -> -2t^2/U`, with double occupancy `0.0049`
+and local moment `0.743` at `U = 20`. Kong's interacting figures use larger
+squares. `FourierKernel::new` rejects attractive coupling, so the Gaussian
+conditional in Eq. 20 has no sampler entry point.
 
 ### F2-W6 CT-HYB Gull et al. (2011) conformance (2026-11-18)
 
@@ -646,7 +647,7 @@ reference values (`E0 = -4.758770483`, `<sz0 sz1> = 0.494818`,
 | modulus branch samples `prod_l |T_l|` over labelled worldlines | `momentum_histogram` sums to `particles` per spin by construction (8 per spin, 16 total on 4x4), so that sum is insensitive to the defect |
 | modulus `n(0,0)` violates Pauli | `6.03-6.06` summed over spin, `3.03` single spin, against the bound 2; 4-site ring `U = 0.5, beta = 2` gives `3.5740` where ED gives `1.9768` (`z = 144`) |
 | exact modulus marginal exceeds the fermionic bound | `1.076-1.630` per spin on the 4-site ring (`U = 2, beta = 2, L = 8`) where the fermionic value is bounded by 1 |
-| FFBS on the modulus measure is biased | `k = 0` off by `+0.118..+0.388`, 8 of 8 seeds positive, because the complex forward messages are reduced with `|.|` |
+| Historical control for modulus FFBS | Taking the magnitude after summing complex paths displaced `k = 0` by `+0.118..+0.388`. Entrywise-modulus convolution reduces the maximum absolute discrepancy to `0.0197` across the same eight fixed-field cases. |
 | `D` and `langle S^2 rangle` are not available from that branch | neither is computed in `fft.rs`; the `28.6` and `-42.2` of an earlier audit were inverted out of `n_k` (`0.75 (1 - 2 * 28.6) = -42.15`) |
 
 The audit's "sum n_k = 8 against 16 particles" was a per-spin sum compared with
@@ -710,3 +711,80 @@ and the sign-reweighted branch keeps its validated window.
 | the previously ignored anchor is now asserted | `average_order_matches_ed_at_strong_coupling` lost its `#[ignore]`: measured `\|dev\| <= 0.0032` where the pre-fix value was `0.5466` |
 | the order distribution itself is exact | Cauchy-integral extraction of `Z_k` from `Z(V)` at three radii agrees to `1e-8`; predicted `[0.638, 0.297, 0.058, 0.0063]` against sampled `[0.6399, 0.2949, 0.0585, 0.0065]` |
 | the fix is protected against regression | the two new unit tests fail immediately when the old `occupation_from` is restored (`assertion failed: (sampler.occupation_from(0, beta - 0.25).unwrap() - 0.75).abs() < 1e-12`) |
+
+### Hubbard literature comparisons on matched geometries (2026-11-25)
+
+#### FFT worldlines and determinant QMC
+
+| Kong et al. (2025) | Implementation | Comparison |
+|---|---|---|
+| Eqs. 5, 12–14 | Symmetric kinetic halves, Fourier links and the two-link ratio | Dense slice elements agree to `2.842e-14`. The link-ratio regression covers 512 cases. |
+| Eqs. 15–16 | `sample_segment` for the labelled modulus ensemble uses FFT convolution of entrywise link magnitudes and backward conditional sampling | The largest joint-probability error across 16 paths fell from `0.179398` to `0.007732` over 20,000 draws. The signed, permutation-resolved sampler uses a separate dense modulus conditional. |
+| Eq. 18 | `FieldUpdate::Gibbs` sums over sites inside the Fourier links, then computes the binary conditional for fixed momentum paths | Agrees with enumeration within `1e-10`. Eq. 18 conditions on site occupations, so its simplified Bernoulli formula has a different conditioning variable. |
+| Eqs. 19–20 | The current Hirsch sampler has discrete fields and accepts repulsive coupling | The attractive continuous-field sampler is absent. |
+| Eqs. 13, 21–23 | The signed branch restores permutation parity and complex phases and measures `n(k)` | The labelled identity-closure branch can violate Pauli bounds. The signed branch has no spin-structure or double-occupancy estimator. |
+
+[Same-sector comparison](tests/scale_fft_dqmc_literature.rs) with `U/t = 1`,
+`dt*t = 1/32` and fixed half filling per spin. DQMC fields are reweighted by
+`Z_p(up) Z_p(down) / Z_grand` using the coefficients of `det(I+z P)`.
+Twenty blocks use 100 DQMC or 1,000 FFT measurements each. Occupations sum
+over spins. The residual is the signed numerator minus the DQMC estimate
+multiplied by the signed denominator. This residual stays defined for an
+unresolved mean phase.
+
+| Geometry | `beta*t` | DQMC `n(0)` | FFT `n(0)` | FFT mean phase / standard error | Residual z |
+|---|---:|---:|---:|---:|---:|
+| Four-site ring | 0.0625 | `1.083051 ± 0.000102` | `1.104013` | `36.94` | `0.96` |
+| Four-site ring | 0.5 | `1.565879 ± 0.002258` | unresolved | `0.67` | `0.49` |
+| Periodic `4x4` | 0.5 | `1.781447 ± 0.000822` | unresolved | `0.74` | `0.84` |
+
+Kong §4 contains no numerical 1D benchmark or tabulated DQMC occupations.
+Figures 1 and 2 use periodic `8x8`, `16x16` and `32x32` squares, `beta*t = 32`,
+`dt*t = 1/32` and blocks of 32 or 64 slices. Approximate readings of their
+`S^zz(pi,pi)` peaks for these three sizes are `1.05 / 2.1 / 4.0` at `U/t = 1`
+and `2.7 / 6.3 / 11.1` at `U/t = 20`. The smaller local tests above measure
+occupations. Their values cannot supply a deviation for those peaks.
+
+On the paper's smallest square, the [startup diagnostic](examples/phase_h_kong_probe.rs)
+uses `8x8`, `beta*t = 32` and 1,024 slices. At `U/t = 1` DQMC reported an
+infinite initial weight, density `2.0` and double occupancy `1.0`. At `U/t = 20`
+all initial observables were `NaN`. Neither completed one sweep within 120 s.
+The signed FFT route completed four initial sweeps at each coupling with
+`10.3–11.5 s` per sweep on the local CPU. Four sweeps provide startup evidence
+only. The paper's GPU throughput and interacting spin peaks remain unreproduced.
+
+#### Absorbing constrained-path AFQMC
+
+| Reference | Implementation and control |
+|---|---|
+| Zhang, Carlson & Gubernatis (1997), as presented in Gubernatis, Kawashima & Werner (2016), §11.3 | `with_absorbing_path` eliminates descendants of walkers that cross the trial-overlap node. The free-projection control retains the negative sign. The legacy path's frozen regression also runs. |
+| Gubernatis, Kawashima & Werner (2016), §11.4 and Kent et al. (2020), §V | Field-history replay contracts the propagated trial bra with the ancestor ket. QR preserves the normalized contraction under an occupied-orbital basis change. Finite replay depth and the constrained ensemble can affect the result. |
+| Kim et al. (2018), real-space DMC §6.1 | Integer branching with `floor(N p_i + xi_i)` is tested alongside fixed-population systematic resampling. An extinct absorbing population stays extinct. |
+
+[The release benchmark](tests/scale_afqmc_literature.rs) uses `t = 1`,
+`dt = 0.025`, eight independent runs with 512 target walkers and 16 replay
+blocks per run. All energies and double occupancies are per site. The periodic
+4×4 `U/t = 2` reference is local [Lanczos](scripts/hubbard_lanczos.cpp), using
+`N_up = N_down = 8` and the translation-zero sector of dimension 10,353,252.
+The total energy residual is `2.0e-10 t`. This gives `E0/t = -1.626098233` and
+`D0 = 0.160846119`. The four-site ring control gives `E0/t = -1.207106781`.
+The local Kent/Kim papers do not give a periodic 4×4 `U/t = 2` Hubbard energy.
+For the open `U/t = 8` comparison, Ibarra-García-Padilla et al. (2025), Fig. 6,
+reports an extrapolated RNN energy `-4.4223(4) t` per site. Adding `U/4` to
+account for the centered interaction gives `-2.4223(4) t` per site.
+
+| Geometry | Equilibration / replay sweeps | Population control | Mixed E | BP E | BP minus reference | Mixed D | BP D |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Periodic, U=2 | 240 / 24 | Systematic | `-1.581476 ± 0.000527` | `-1.586373 ± 0.000898` | `+0.039725` | `0.209262` | `0.180853` |
+| Periodic, U=2 | 240 / 24 | Integer | `-1.579706 ± 0.000720` | `-1.587264 ± 0.000899` | `+0.038835` | `0.210147` | `0.182352` |
+| Periodic, U=2 | 960 / 96 | Systematic | `-1.583694 ± 0.000148` | `-1.608493 ± 0.001958` | `+0.017605` | `0.208153` | `0.172285` |
+| Periodic, U=2 | 960 / 96 | Integer | `-1.583247 ± 0.000555` | `-1.606307 ± 0.003374` | `+0.019791` | `0.208377` | `0.172914` |
+| Open, U=8 | 240 / 24 | Systematic | `-2.362767 ± 0.003694` | `-2.400493 ± 0.006723` | `+0.021807` | `0.125658` | `0.048692` |
+| Open, U=8 | 240 / 24 | Integer | `-2.365510 ± 0.007118` | `-2.418193 ± 0.010933` | `+0.004107` | `0.125316` | `0.049414` |
+
+The periodic double-occupancy gap falls from `0.020007–0.021506` to
+`0.011439–0.012068`. The longer equilibration and replay were varied together,
+so this test does not separate those effects. Both periodic energy gaps
+exceed the across-replica standard errors. The open integer-branching run
+agrees within its statistical error with the RNN reference. F3-W3 remains
+partial.

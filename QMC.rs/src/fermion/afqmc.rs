@@ -3,7 +3,7 @@
 //! Walkers are Slater determinants propagated by Hubbard-Stratonovich (HS)
 //! slice matrices of [`HubbardModel`]. A walker carries a weight, the overlap
 //! with a non-interacting trial determinant drives the projection, and a
-//! systematic-resampling step holds the population fixed. Mixed estimators use
+//! population-control step branches the walkers. Mixed estimators use
 //! the mixed one-body density matrix `G = O (T^dag O)^-1 T^dag`; two-body
 //! operators are factorized with Wick's theorem on `G`.
 //!
@@ -38,6 +38,10 @@
 //! `O = <psi_T|phi>` is rejected, so every weight stays positive. This variant
 //! is frozen: the arithmetic, the random-number consumption, and the resampling
 //! are the pre-CPMC ones, and `tests/fermion/afqmc.rs` pins the resulting bits.
+//! [`AfqmcSampler::with_absorbing_path`] selects the zero-weight trial-overlap
+//! boundary described by Zhang, Carlson and Gubernatis (1997) and in
+//! Gubernatis, Kawashima and Werner (2016), §11.3. It uses QR for the Slater
+//! orbitals during forward and backward propagation.
 //!
 //! # Constrained phase ([`Constraint::Phase`], CPMC / phaseless)
 //!
@@ -263,6 +267,7 @@ pub struct AfqmcSampler {
     /// `true` when the sign constraint is switched off: every finite move is
     /// accepted and the sign it carries stays in the walker weight.
     free_projection: bool,
+    absorbing_path: bool,
     walkers: Vec<Walker>,
     phase_walkers: Vec<PhaseWalker>,
     /// `exp(-dt K/2)` in complex arithmetic, for the charge-channel slice.
@@ -378,6 +383,7 @@ impl AfqmcSampler {
             population_control: PopulationControl::Resample,
             population_target,
             free_projection: false,
+            absorbing_path: false,
             walkers,
             phase_walkers,
             half_hop,
@@ -422,6 +428,28 @@ impl AfqmcSampler {
             return Err("free projection is only defined for the path constraint".into());
         }
         self.free_projection = true;
+        Ok(self)
+    }
+
+    /// Select the absorbing overlap boundary for the real Hirsch path.
+    ///
+    /// A proposal crossing the trial-overlap node loses its weight. The
+    /// legacy path leaves that walker in place with its old weight. QR keeps
+    /// the occupied orbitals well conditioned after each accepted step and
+    /// throughout back propagation. The same QR applies when the boundary is
+    /// disabled with [`Self::with_free_projection`] for a paired control.
+    ///
+    /// If the population dies out, it stays empty and estimators report
+    /// unavailable values. Start a new sampler to restart the projection.
+    ///
+    /// # Errors
+    ///
+    /// The absorbing path requires [`Constraint::Path`].
+    pub fn with_absorbing_path(mut self) -> Result<Self, String> {
+        if self.constraint != Constraint::Path {
+            return Err("the absorbing boundary requires the real path constraint".into());
+        }
+        self.absorbing_path = true;
         Ok(self)
     }
 
@@ -610,10 +638,12 @@ impl AfqmcSampler {
     ///
     /// Every walker keeps the fields it accepted and the ancestor ket those
     /// fields started from. Replaying the fields from the last one back to the
-    /// first carries the trial bra to that ancestor, so `back_propagated` is the
-    /// pure estimator `<T_bp|O|Phi_ancestor>/<T_bp|Phi_ancestor>` while `mixed`
-    /// is the usual `<T|O|Phi_final>/<T|Phi_final>`. Rejected path proposals
-    /// record no field and replay as identity steps.
+    /// first carries the trial bra to that ancestor. `back_propagated` is the
+    /// normalized contraction `<T_bp|O|Phi_ancestor>/<T_bp|Phi_ancestor>` while
+    /// `mixed` is `<T|O|Phi_final>/<T|Phi_final>`. At finite depth or with a
+    /// trial constraint, the back-propagated value can retain bias. Legacy
+    /// path rejections replay as identity steps. Absorbed walkers have no
+    /// descendants and contribute nothing.
     ///
     /// Returns an error for zero depth, invalid pairs, or a singular
     /// contraction. In the last case the sampler has already advanced by
@@ -671,10 +701,9 @@ impl AfqmcSampler {
     /// the transpose of the product the ket applied: with
     /// `Phi_final = B_n ... B_1 Phi_ancestor`, the bra that carries the same
     /// projection is `T_bp = B_1^T ... B_n^T T`, so `B_n^T` multiplies `T`
-    /// first. The bra is rescaled by its largest entry after every factor,
-    /// which only guards against overflow: a QR factorisation would be wrong
-    /// here, because the contraction with the ancestor is exactly the forward
-    /// overlap and an arbitrary right factor makes it singular.
+    /// first. In the absorbing path QR keeps each occupied subspace well
+    /// conditioned. A nonsingular change of basis cancels from the normalized
+    /// Green function. The legacy paths use scalar rescaling.
     fn back_propagated_observables(
         &self,
         pairs: &[(usize, usize)],
@@ -719,10 +748,15 @@ impl AfqmcSampler {
             for fields in path.fields.iter().rev() {
                 let slice = slice_matrix(&self.model, 1.0, fields);
                 up = slice.transpose() * up;
-                rescale_bra(&mut up);
                 let slice = slice_matrix(&self.model, -1.0, fields);
                 down = slice.transpose() * down;
-                rescale_bra(&mut down);
+                if self.absorbing_path {
+                    up = up.qr().q();
+                    down = down.qr().q();
+                } else {
+                    rescale_bra(&mut up);
+                    rescale_bra(&mut down);
+                }
             }
             let (Some(up), Some(down)) = (
                 mixed_green(&up, &path.right.0),
@@ -947,26 +981,36 @@ impl AfqmcSampler {
             let new_overlap =
                 overlap(&self.trial_up, &new_up) * overlap(&self.trial_down, &new_down);
             self.path_attempts += 1;
-            // Constrained path: a sign-changing move has zero weight. With the
-            // constraint off the move is always taken, so `new_overlap` may be
-            // negative and the sign rides along in `walker.weight`.
-            if !self.free_projection {
+            let ratio = new_overlap / old_overlap;
+            let rejected = if self.absorbing_path {
+                !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
+            } else if self.free_projection {
+                !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0
+            } else {
                 let product = new_overlap * old_overlap;
-                if !product.is_finite() || product <= 0.0 {
-                    self.path_rejections += 1;
-                    continue;
-                }
-            } else if !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0 {
+                !product.is_finite() || product <= 0.0
+            };
+            if rejected {
                 self.path_rejections += 1;
+                if self.absorbing_path {
+                    walker.weight = 0.0;
+                }
                 continue;
             }
-            walker.weight *= new_overlap / old_overlap;
+            walker.weight *= ratio;
             if let Some(path) = &mut walker.back_path {
                 path.fields.push(fields.into());
             }
-            walker.up = new_up;
-            walker.down = new_down;
-            renormalise(&mut walker.up, &mut walker.down);
+            if self.absorbing_path {
+                // nalgebra uses a nonnegative diagonal in R. The determinant
+                // factor is already in the overlap ratio, and Q keeps its sign.
+                walker.up = new_up.qr().q();
+                walker.down = new_down.qr().q();
+            } else {
+                walker.up = new_up;
+                walker.down = new_down;
+                renormalise(&mut walker.up, &mut walker.down);
+            }
         }
         self.record_effective(self.effective_samples());
         self.control_population(rng);
@@ -1271,6 +1315,10 @@ impl AfqmcSampler {
             .collect();
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
+            if self.absorbing_path {
+                self.walkers.clear();
+                return;
+            }
             let template = Walker {
                 up: self.trial_up.clone(),
                 down: self.trial_down.clone(),
@@ -1300,7 +1348,7 @@ impl AfqmcSampler {
                 next.push(clone);
             }
         }
-        if next.is_empty() {
+        if next.is_empty() && !self.absorbing_path {
             // Every expectation value fell below one: keep the heaviest walker
             // instead of collapsing the population to nothing.
             let heaviest = weights
@@ -1383,6 +1431,10 @@ impl AfqmcSampler {
             .collect();
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
+            if self.absorbing_path {
+                self.walkers.clear();
+                return;
+            }
             let template = Walker {
                 up: self.trial_up.clone(),
                 down: self.trial_down.clone(),
@@ -1396,9 +1448,21 @@ impl AfqmcSampler {
         let shift = rng.random::<f64>() / count as f64;
         let mut next = Vec::with_capacity(count);
         let mut index = 0;
+        let last_parent = if self.absorbing_path {
+            weights.iter().rposition(|&weight| weight > 0.0).unwrap()
+        } else {
+            count - 1
+        };
         for position in 0..count {
             let target = shift + position as f64 / count as f64;
-            index = locate(&cumulative, index, target);
+            index = locate(&cumulative, index, target).min(last_parent);
+            if self.absorbing_path {
+                // A target on a flat part of the cumulative distribution
+                // cannot select a walker without weight.
+                while weights[index] == 0.0 && index < last_parent {
+                    index += 1;
+                }
+            }
             let mut clone = self.walkers[index].clone();
             // The sign of the accumulated weight has to survive resampling:
             // `|w|` is what decides the parent, `sign(w)` is what the child
@@ -1472,11 +1536,8 @@ struct PhaseSample {
 
 /// Rescale a back-propagated bra to unit largest entry.
 ///
-/// The estimator is invariant under a scalar multiple of the bra, so this only
-/// guards against overflow. A QR factorisation would be wrong here: it
-/// multiplies the bra by an arbitrary invertible right factor, which leaves the
-/// span alone but makes the overlap with the ancestor numerically singular,
-/// because the contraction with that ancestor is exactly the forward overlap.
+/// This guards the legacy bra product against overflow. Both scalar rescaling
+/// and QR preserve the normalized contraction when the basis change is invertible.
 fn rescale_bra(bra: &mut DMatrix<f64>) {
     let scale = bra.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
     if scale > 0.0 && scale.is_finite() {
@@ -1666,4 +1727,55 @@ fn gaussian(rng: &mut impl Rng) -> f64 {
     let first = 1.0 - rng.random::<f64>();
     let second = rng.random::<f64>();
     (-2.0 * first.ln()).sqrt() * (std::f64::consts::TAU * second).cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::CsrGraph;
+    use rand::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    #[test]
+    fn absorbing_path_drops_node_crossings_and_free_projection_keeps_them() {
+        let graph = CsrGraph::chain(2, false).unwrap();
+        let model = HubbardModel::new(graph, 1.0, 4.0, 0.0, 0.25, 2).unwrap();
+        let mut legacy = AfqmcSampler::with_constraint(model, 1, Constraint::Path).unwrap();
+        legacy.walkers[0].up = DMatrix::from_column_slice(2, 1, &[1.0, -0.99]);
+        let crossing_seed = (0..32)
+            .find(|&seed| {
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                let mut sampler = legacy.clone();
+                sampler.sweep(&mut rng);
+                sampler.path_acceptance() == 0.0
+            })
+            .expect("a Hirsch field crosses the overlap node");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(crossing_seed);
+        legacy.sweep(&mut rng);
+        assert_eq!(legacy.walkers.len(), 1);
+        assert!(legacy.current_energy().is_finite());
+
+        for control in [PopulationControl::Resample, PopulationControl::Comb] {
+            let absorbing = legacy
+                .clone()
+                .with_absorbing_path()
+                .unwrap()
+                .with_population_control(control);
+            let mut constrained = absorbing.clone();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(crossing_seed);
+            constrained.sweep(&mut rng);
+            assert!(constrained.walkers.is_empty());
+            assert!(constrained.current_energy().is_nan());
+            assert!(constrained
+                .sample_back_propagated(&mut rng, 1, &[])
+                .is_err());
+
+            let mut free = absorbing.with_free_projection().unwrap();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(crossing_seed);
+            free.sweep(&mut rng);
+            assert_eq!(free.walkers.len(), 1);
+            assert_eq!(free.walkers[0].weight, -1.0);
+            assert!(free.current_energy().is_finite());
+        }
+    }
 }

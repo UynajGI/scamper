@@ -2671,14 +2671,14 @@ walker records the fields it accepted together with the ancestor ket those
 fields started from, then returns `AfqmcBackPropagated { mixed, back_propagated }`
 for the same population. The bra replays the recorded slices from the last one
 back to the first (`T_bp = B_1^T ... B_n^T T`), so it contracts against the
-block's ancestor instead of the trial determinant — the symmetric pure estimator
-at the block midpoint. Rejected path proposals record no field and replay as
-identity steps, and the bra is rescaled by its largest entry after every factor;
-a QR factorisation would be wrong there, because the contraction with the
-ancestor is exactly the forward overlap, so an arbitrary right factor makes it
-singular. Walkers whose mixed Gram matrix is singular carry no usable pure
-estimator: they are skipped exactly like the mixed estimator skips them, and the
-call refuses the result when more than half the population dropped out.
+block's ancestor. The propagated bra and ket approach the ground-state
+estimator with sufficiently long, unconstrained projection. A finite depth
+and the trial-overlap constraint can both leave a bias. Legacy path rejections
+replay as identity steps and use scalar bra rescaling. The absorbing path
+eliminates walkers at node crossings and uses QR on the occupied orbitals. An
+invertible basis change cancels in the normalized Green function. The estimate
+skips singular contractions and reports an error if these affect more than
+half the population.
 
 The mixed estimator's own target is the *exact mixed* value, not the ground
 state, and `exact_mixed_observables` now computes it in-repo by diagonalising the
@@ -2727,6 +2727,39 @@ but that variant stays off by default because it changes the frozen `Path` bit
 fingerprints and lowers the phase-branch effective sample count below its
 asserted threshold, so it is a named follow-up instead of a silent behaviour
 change.
+
+### Constrained path on the half-filled `4x4` Hubbard model
+
+The opt-in `AfqmcSampler::with_absorbing_path` implements the trial-overlap
+boundary of Zhang, Carlson & Gubernatis (1997), as given in Gubernatis,
+Kawashima & Werner (2016), §11.3. A walker crossing the boundary has zero
+weight. The paired free-projection control retains signed descendants. QR
+stabilizes the occupied orbitals during projection and field-history replay.
+Kent et al. (2020), §V, describes back propagation. The stochastic integer
+branching option borrows the population-control rule from the real-space DMC
+section of Kim et al. (2018), §6.1. The default `Path` trajectory retains its
+frozen regression fingerprints.
+
+The periodic `U/t = 2` reference is an independent local Lanczos calculation,
+`E0/t = -1.626098233` and `D = 0.160846119` per site. The local AFQMC papers
+contain no tabulated value for that geometry and coupling. On the open
+`U/t = 8` square, Ibarra-García-Padilla et al. (2025), Fig. 6, gives the
+extrapolated RNN value `-2.4223(4)` after adding `U/4` per site to put the paper's
+energy in the centered convention used here. At `dt = 0.025`, using eight
+independent populations of 512 walkers, back-propagated energies were:
+
+| Geometry | Equilibration time / replay time | Systematic resampling | Integer branching |
+|---|---:|---:|---:|
+| Periodic `U/t = 2` | `6.0 / 0.6` | `-1.586373 ± 0.000898` | `-1.587264 ± 0.000899` |
+| Periodic `U/t = 2` | `24.0 / 2.4` | `-1.608493 ± 0.001958` | `-1.606307 ± 0.003374` |
+| Open `U/t = 8` | `6.0 / 0.6` | `-2.400493 ± 0.006723` | `-2.418193 ± 0.010933` |
+
+The deeper periodic runs remain `0.017605` and `0.019791` above Lanczos.
+The open runs are `0.021807` and `0.004107` above the RNN central value.
+The quoted standard errors are across replicas. The finite projection,
+trial constraint, population and time step can contribute systematic error.
+F3-W3 remains partially validated. See [VALIDATION.md](VALIDATION.md) for the
+mixed estimators and double occupancies.
 
 ## Constrained-path AFQMC for the Hubbard model
 
@@ -2915,16 +2948,14 @@ ring at `U = 0.5, beta = 2` it gives `3.5740` where ED gives `1.9768`, the
 `z = 144` that `shipped_coupled_sampler_status_quo` had been printing without
 asserting. The exact modulus marginal for a 4-site ring at `U = 2, beta = 2,
 L = 8` peaks at `1.076-1.630` per spin where a fermionic distribution is bounded
-by 1, and FFBS on this measure is biased by `+0.118..+0.388` in the `k = 0`
-component (8 of 8 seeds positive) because the forward messages are complex and
-the sampler takes their modulus. None of `D`, `langle S^2 rangle` or `n_k` from
-that branch is a canonical observable; the `28.6` and `-42.2` quoted by an
-earlier audit were inverted out of `n_k` (note `0.75 (1 - 2 * 28.6) = -42.15`)
-and are not computed anywhere in `fft.rs`. Making the modulus branch physical
-needs a split/merge move set on a real kernel, which is a rewrite; until then
-it is a diagnostic, and `#[ignore]` reproducers pin the numbers. The
-sign-reweighted branch is unaffected and keeps its ED agreement in the window
-`U/t <= 1, beta <= 0.5` where `|langle s rangle| >~ 0.05`.
+by 1. The old modulus FFBS had a separate sampling error. Its complex forward
+sum followed by an absolute value shifted `n(0)` by `+0.118..+0.388`. The
+entrywise-modulus recurrence now gives a maximum absolute error of `0.0197`
+against the labelled modulus marginal. Identity closure still describes a
+labelled ensemble. Canonical occupations come from the permutation-resolved,
+phase-reweighted estimator, with the ED window limited by the mean phase.
+The sampler exposes momentum occupations and has no double-occupancy or
+spin-structure estimator.
 
 ### Lattice CT-INT
 
@@ -3328,8 +3359,8 @@ clauses that were missing are now implemented rather than only described:
 | Eq. 12 transfer kernel | `FourierKernel::element` = `W(k'-k) D(k') D(k) / V` | full matrix vs `HubbardModel::slice_matrix`: `2.84e-14` |
 | Eq. 13 joint measure | `configuration_weight`, `parity()` | exact vs `canonical_sector_weight` |
 | Eq. 14 local-link Metropolis | `local_link_ratio`, `sample_local_link` | ratio vs the printed formula `1e-12`; detailed-balance histogram TV `0.05` |
-| Eq. 15/16 messages and backward heat bath | `forward_messages`, `sample_segment` | free propagator `1e-15`; exact canonical ensemble |
-| Eq. 18 field Gibbs | `field_gibbs_probability`, `FieldUpdate::Gibbs`, `gibbs_field_sweep` | conditional vs brute force `1e-10`; two-slice TV `0.0039` (Metropolis) / `0.0049` (Gibbs) |
+| Eqs. 15–16, forward messages and backward heat bath | `forward_messages` computes coherent sums. `sample_segment` uses the same recurrence with entrywise `abs(T)` for modulus sampling. | Complex-link path probability error `0.179398 → 0.007732`; fixed-field ring `n(0)` error at most `0.0197`. |
+| Eq. 18, field Gibbs given site occupations | `gibbs_probability_plus` gives the site-resolved Hirsch rule. `FieldUpdate::Gibbs` conditions on momentum links with the Fourier sum already taken. | Momentum-path conditional vs enumeration `1e-10`; two-slice TV `0.0039` (Metropolis) / `0.0049` (Gibbs). |
 | Eq. 19/20 attractive branch | reproduced only in the numerical check | the printed prefactor `e^{+u/8}` is wrong: at `n_up = n_down = 0` it gives `e^{u/4}`, not 1; `e^{-u/8}` makes all four occupations exact to `1e-10` |
 | Eq. 21 sign reweighting | `CoupledWeight::{signed_phase, phase_amplification, samples_for_three_sigma}` | `|<s>| = 8.7e-3` boundary |
 
@@ -3345,7 +3376,8 @@ two-slice marginal (`<m>`: exact `-0.000000`, Metropolis `0.001071 +- 0.001105`,
 Gibbs `0.003463 +- 0.001982`).
 
 Two exact limits are pinned in release builds
-(`tests/fermion_fft_literature.rs`), matching the paper's figures:
+(`tests/fermion_fft_literature.rs`). They probe trends in the paper's figures
+using different parameters:
 
 - free limit (`U = 0`): `FourierKernel::propagator` reproduces
   `exp(-beta eps_k)` to `8.9e-16` (`L = 4`) and `1.2e-15` / `9.4e-11`
@@ -3362,6 +3394,26 @@ Two exact limits are pinned in release builds
 The attractive branch stays a structural gap rather than an approximation:
 `FourierKernel::new` rejects `interaction < 0` and the fields are the two-valued
 `i8` of Eq. 17, so Eq. 20's Gaussian conditional has no sampler to attach to.
+
+The same-sector DQMC comparison sets `t = U = 1`, `dt = 1/32` and fixes the
+particle count at half filling separately for each spin. It reweights DQMC
+fields by the coefficients of the canonical traces and measures the FFT ratio
+only where its mean phase is resolved. Entries below are per momentum,
+summed over both spins.
+
+| Geometry and inverse temperature | DQMC `n(0)` | FFT `n(0)` | Mean phase magnitude / standard error |
+|---|---:|---:|---:|
+| Four-site ring, `beta = 0.0625` | `1.083051 ± 0.000102` | `1.104013` | `36.94` |
+| Four-site ring, `beta = 0.5` | `1.565879 ± 0.002258` | unresolved | `0.67` |
+| Periodic `4x4`, `beta = 0.5` | `1.781447 ± 0.000822` | unresolved | `0.74` |
+
+The short-ring difference is `+0.020962`, or `0.96` standard errors in the
+signed numerator comparison. Kong §4 reports periodic `8x8`, `16x16` and
+`32x32` squares at `beta = 32`, `1024` slices and `U/t = 1, 20`. There is no
+1D numerical benchmark in §4. The phase uncertainty, determinant stability
+and missing spin estimators prevent a comparison of the interacting figures
+with these local runs. See [VALIDATION.md](VALIDATION.md) for the figure and
+solver parameters.
 
 ## Power-method projection for excitations (F4-W3)
 
@@ -3992,10 +4044,10 @@ four-orbital total is at the edge of the |z| < 3 window, which is the honest
 statement: eight spin orbitals is where the estimator's variance starts to
 matter.
 
-`F3-W4` — zero-temperature projector at 4x4 and 6x6. 6x6 is refused by the stack
-cap (at most 8 sites), so the scale test asserts the refusal and runs 4x4/6-site
-rings instead: 6-site ring ED E/site -0.90157614, double occupancy 0.180816,
-residual 2.29e-14; the 4x4 anchor keeps |E - E0| < 2e-2 and E >= E0 - 3 sigma.
+`F3-W4` — zero-temperature projector on 4- and 6-site rings. The scale test
+asserts the stack cap of eight sites on larger tori. The 6-site ring ED has
+`E/site = -0.90157614`, double occupancy `0.180816`, and residual `2.29e-14`.
+The 4-site ring anchor checks `|E - E0| < 2e-2` and `E >= E0 - 3 sigma`.
 
 `F4-W1` — RVB covering enumeration. The counts follow `(N-1)!!` exactly
 (3/15/105/945/10395 for N = 4..12) and N=16 is refused with
