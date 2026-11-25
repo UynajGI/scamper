@@ -773,6 +773,31 @@ but cannot certify the plotted spin peaks. A four-sweep startup timing gave
 At the same parameters the existing DQMC startup probe reports infinite
 initial weight, density `2.0` and double occupancy `1.0` at `U/t = 1`, and
 `NaN` observables at `U/t = 20`. Neither completed a sweep within 120 s.
+A separate `Cached` run at `U/t = 1` with eight-slice checkpoints completed
+one sweep in `846.9 s`. It still reported infinite weight, density `2.0` and
+double occupancy `1.0` after `61,115` accepted flips. The sweep's maximum
+recorded Green rebuild drift was `4.86e-42`, so a small drift between these
+rebuilds did not diagnose the incorrect Green function.
+
+[`stabilized_configuration`](src/fermion/dqmc.rs) evaluates the equal-time
+Green functions and signed log weight of a specified HS field. It follows
+Iazzi & Troyer (2015), Supplement §Stabilization procedure, Eqs. 18–20, for
+the short-block factorization, with the symmetric discrete slices of Kong
+Eq. 5. The diagonal scales stay in log form through the shifted solve.
+[The release checks](tests/scale_dqmc_fixed_field.rs) compare a non-symmetric
+five-site product with dense LU and use the bipartite particle-hole identities
+on the `8x8` torus at `beta*t = 32` and 1,024 slices.
+
+| `U/t` | Sign | `ln abs(weight)` | Density per site | Maximum Green identity error | Spin log-weight difference error |
+|---:|---:|---:|---:|---:|---:|
+| 1 | `+1` | `3733.384289` | `1.000000000000` | `7.69e-11` | `2.57e-11` |
+| 20 | `+1` | `11846.291354` | `1.000000000000` | `4.35e-10` | `8.43e-9` |
+
+These are fixed-field results at the paper's parameters. The DQMC sweep
+still updates with explicit prefix and suffix products. A thermal comparison
+at fixed particle number needs stable local updates through imaginary time
+and a stable canonical projection. The FFT phase uncertainty also remains
+at the tested budget.
 
 #### Absorbing constrained-path AFQMC
 

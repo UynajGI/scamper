@@ -99,12 +99,16 @@
 //! below Eq. (28)). It buys no asymptotic gain at these matrix sizes and is
 //! deliberately not implemented; [`DqmcUpdateCounters`] reports the cost the
 //! implemented scheme actually pays.
+//!
+//! [`stabilized_configuration`] evaluates a fixed HS field at low temperature
+//! with a split-scale solve. The sampler's sweep still uses the full-time
+//! prefix/suffix ratios described above.
 
 use rand::{Rng, RngExt};
 
 use nalgebra::DMatrix;
 
-use super::stabilization::StabilizedProduct;
+use super::stabilization::{LogScaleProduct, StabilizedProduct};
 use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
 use crate::fermion::hubbard::{DqmcObservables, HubbardModel};
 
@@ -134,6 +138,93 @@ const INITIAL_ATTEMPTS: usize = 16;
 pub const DEFAULT_ANCHOR_INTERVAL: usize = 1;
 const SPIN_UP: usize = 0;
 const SPIN_DOWN: usize = 1;
+
+/// A spin sector's equal-time inverse and signed logarithmic determinant.
+#[derive(Debug, Clone)]
+pub struct StabilizedSpin {
+    /// `(I + B_spin)^-1`, in the convention `G_ii = 1 - <n_i>`.
+    pub green: DenseMatrix,
+    /// Sign of `det(I + B_spin)`.
+    pub sign: f64,
+    /// Natural logarithm of `|det(I + B_spin)|`.
+    pub log_abs_det: f64,
+}
+
+/// Stabilized fixed-configuration result for the two HS spin sectors.
+#[derive(Debug, Clone)]
+pub struct StabilizedDqmcConfiguration {
+    /// Spin `+1`.
+    pub up: StabilizedSpin,
+    /// Spin `-1`.
+    pub down: StabilizedSpin,
+}
+
+impl StabilizedDqmcConfiguration {
+    /// Sign and natural logarithm of the absolute two-spin determinant weight.
+    pub fn sign_and_log_abs_weight(&self) -> (f64, f64) {
+        (
+            self.up.sign * self.down.sign,
+            self.up.log_abs_det + self.down.log_abs_det,
+        )
+    }
+
+    /// Total density and double occupancy per site for this HS configuration.
+    pub fn density_and_double_occupancy(&self) -> (f64, f64) {
+        let sites = self.up.green.rows();
+        let mut density = 0.0;
+        let mut double = 0.0;
+        for site in 0..sites {
+            let up = 1.0 - self.up.green[(site, site)];
+            let down = 1.0 - self.down.green[(site, site)];
+            density += up + down;
+            double += up * down;
+        }
+        (density / sites as f64, double / sites as f64)
+    }
+}
+
+/// Evaluate the equal-time Green's functions at slice zero and the logarithmic
+/// determinant weight for a fixed HS configuration (`fields[slice * sites + site]`).
+///
+/// Uses the model's symmetric slice propagator (Kong et al. 2025, Eq. (5))
+/// and refactors short time blocks before solving the shifted system. This
+/// evaluator is independent of the sampler's prefix/suffix update path.
+pub fn stabilized_configuration(
+    model: &HubbardModel,
+    fields: &[i8],
+) -> Result<StabilizedDqmcConfiguration, MatrixError> {
+    if fields.len() != model.field_count() {
+        return Err(MatrixError::DimensionMismatch {
+            expected: model.field_count(),
+            actual: fields.len(),
+        });
+    }
+
+    let evaluate = |spin| {
+        // Short blocks keep the propagators well resolved even when the full
+        // imaginary-time interval spans hundreds of orders of magnitude.
+        const BLOCK_SLICES: usize = 4;
+        let sites = model.site_count();
+        let mut product = LogScaleProduct::new(sites);
+        for first in (0..model.slices()).step_by(BLOCK_SLICES) {
+            let mut block = DMatrix::identity(sites, sites);
+            for slice in first..(first + BLOCK_SLICES).min(model.slices()) {
+                block = to_nalgebra(&model.slice_matrix(spin, slice, fields), sites) * block;
+            }
+            product.push(&block)?;
+        }
+        let (green, sign, log_abs_det) = product.equal_time()?;
+        Ok(StabilizedSpin {
+            green,
+            sign,
+            log_abs_det,
+        })
+    };
+    Ok(StabilizedDqmcConfiguration {
+        up: evaluate(1.0)?,
+        down: evaluate(-1.0)?,
+    })
+}
 
 /// One sweep report.
 #[derive(Debug, Clone, Copy, PartialEq)]

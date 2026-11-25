@@ -3424,8 +3424,11 @@ structure-factor convention to `8.42e-15` on two-slice controls that include
 permutation closure. At Kong's `8x8`, `beta = 32`, 1,024-slice parameters,
 four FFT replicas give a phase magnitude of `0.67` standard errors at `U/t = 1`
 and `1.08` at `U/t = 20`. The spin and momentum ratios remain unresolved at
-that budget. The residuals against the approximate figure values are in
-[VALIDATION.md](VALIDATION.md).
+that budget. At those parameters, `dqmc::stabilized_configuration` returns
+finite Green functions and log weights for fixed Hubbard–Stratonovich fields,
+with a particle-hole Green identity error below `4.4e-10`. Thermal sampling
+at that point still requires a stabilized sweep. The residuals against the
+figures and the fixed-field checks are in [VALIDATION.md](VALIDATION.md).
 
 ## Power-method projection for excitations (F4-W3)
 

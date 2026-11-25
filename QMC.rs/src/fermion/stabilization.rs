@@ -337,6 +337,126 @@ impl ManyElectronPropagator {
     }
 }
 
+/// `B = Q D T` with orthogonal `Q`, positive diagonal scales `D` stored
+/// as logarithms, and a normalized right factor `T`.
+///
+/// Iazzi–Troyer (2015), Supplementary Material, Eqs. (18)–(20), describe
+/// periodically factoring the intermediate product with a rank-revealing
+/// decomposition and carrying the right factor separately. Here we use
+/// pivoted modified Gram–Schmidt with reorthogonalization and keep the scales
+/// of its columns separate.
+pub(super) struct LogScaleProduct {
+    q: DMatrix<f64>,
+    log_scales: Vec<f64>,
+    t: DMatrix<f64>,
+}
+
+impl LogScaleProduct {
+    pub(super) fn new(size: usize) -> Self {
+        Self {
+            q: DMatrix::identity(size, size),
+            log_scales: vec![0.0; size],
+            t: DMatrix::identity(size, size),
+        }
+    }
+
+    /// Refactor `(block * Q) D` and accumulate only the normalized right
+    /// factor. The input must be a short product with resolvable singular scales.
+    pub(super) fn push(&mut self, block: &DMatrix<f64>) -> Result<(), MatrixError> {
+        let size = self.log_scales.len();
+        let mut columns = block * &self.q;
+        let mut order: Vec<_> = (0..size).collect();
+        let mut scales = Vec::with_capacity(size);
+        let mut right = DMatrix::zeros(size, size);
+
+        for k in 0..size {
+            // The QR pivot is the largest residual after including its scale.
+            // Using logarithms here also works if no common rescaling of D
+            // would leave all of its entries representable.
+            let (pivot, log_pivot) = (k..size)
+                .map(|j| (j, columns.column(j).norm().ln() + self.log_scales[order[j]]))
+                .max_by(|left, right| left.1.total_cmp(&right.1))
+                .expect("at least one column remains");
+            if !log_pivot.is_finite() {
+                return Err(MatrixError::Singular);
+            }
+            columns.swap_columns(k, pivot);
+            order.swap(k, pivot);
+            scales.push(log_pivot);
+            right[(k, order[k])] = 1.0;
+
+            let column_data = columns.as_mut_slice();
+            let (basis, remaining) = column_data[k * size..].split_at_mut(size);
+            let norm = basis.iter().map(|value| value * value).sum::<f64>().sqrt();
+            for value in basis.iter_mut() {
+                *value /= norm;
+            }
+            for (j, column) in (k + 1..size).zip(remaining.chunks_exact_mut(size)) {
+                // A second pass keeps Q orthogonal before the next block.
+                let mut coefficient = 0.0;
+                for _ in 0..2 {
+                    let projection = basis
+                        .iter()
+                        .zip(column.iter())
+                        .map(|(a, b)| a * b)
+                        .sum::<f64>();
+                    for (value, axis) in column.iter_mut().zip(basis.iter()) {
+                        *value -= projection * axis;
+                    }
+                    coefficient += projection;
+                }
+                if coefficient != 0.0 {
+                    let magnitude =
+                        (coefficient.abs().ln() + self.log_scales[order[j]] - log_pivot).exp();
+                    right[(k, order[j])] = magnitude.copysign(coefficient);
+                }
+            }
+        }
+        self.q = columns;
+        self.log_scales = scales;
+        self.t = right * &self.t;
+        Ok(())
+    }
+
+    /// Read `(I + B)^-1`, determinant sign and `ln|det(I + B)|` without
+    /// materializing `B` or `D`. For `D_big = max(D, I)` and
+    /// `D_small = min(D, I)`, the scaled system is
+    /// `I + B = Q D_big (D_big^-1 Q^T + D_small T)`.
+    pub(super) fn equal_time(self) -> Result<(DenseMatrix, f64, f64), MatrixError> {
+        let big_inverse: Vec<_> = self
+            .log_scales
+            .iter()
+            .map(|&log| (-log.max(0.0)).exp())
+            .collect();
+        let small: Vec<_> = self
+            .log_scales
+            .iter()
+            .map(|&log| log.min(0.0).exp())
+            .collect();
+        let rhs = DMatrix::from_fn(self.q.nrows(), self.q.ncols(), |i, j| {
+            big_inverse[i] * self.q[(j, i)]
+        });
+        let shifted = DMatrix::from_fn(self.q.nrows(), self.q.ncols(), |i, j| {
+            rhs[(i, j)] + small[i] * self.t[(i, j)]
+        });
+        let lu = shifted.lu();
+        let mut log_abs = self.log_scales.iter().map(|&log| log.max(0.0)).sum::<f64>();
+        let mut sign = self.q.determinant().signum() * lu.p().determinant::<f64>();
+        for diagonal in lu.u().diagonal().iter() {
+            if *diagonal == 0.0 || !diagonal.is_finite() {
+                return Err(MatrixError::Singular);
+            }
+            log_abs += diagonal.abs().ln();
+            sign *= diagonal.signum();
+        }
+        let green = lu.solve(&rhs).ok_or(MatrixError::Singular)?;
+        if !log_abs.is_finite() || !green.iter().all(|entry| entry.is_finite()) {
+            return Err(MatrixError::Singular);
+        }
+        Ok((dense_from_nalgebra(&green), sign, log_abs))
+    }
+}
+
 /// Row-major dense matrix in the crate's own representation.
 ///
 /// nalgebra stores and iterates its entries column-major, so they must be
