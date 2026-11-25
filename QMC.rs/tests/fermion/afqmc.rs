@@ -2148,7 +2148,7 @@ fn paired_trial_finite_replay_matches_the_four_site_sector_reference() {
     let trial = nalgebra::DVector::from_vec(trial_vector(&sector, 4, &up, &down));
     let exact = exact_state(4, &graph, 2.0, 2, 2);
     let kinetic_eigen = SymmetricEigen::new(kinetic);
-    let mean_double = |dt: f64| {
+    let mean_observables = |dt: f64| {
         let half = &kinetic_eigen.eigenvectors
             * DMatrix::from_diagonal(&kinetic_eigen.eigenvalues.map(|e| (-0.5 * dt * e).exp()))
             * kinetic_eigen.eigenvectors.transpose();
@@ -2161,16 +2161,20 @@ fn paired_trial_finite_replay_matches_the_four_site_sector_reference() {
         };
         let left = propagate(trial.clone(), 2.4);
         let mut right = propagate(trial.clone(), 6.0);
-        let mut average = 0.0;
+        let (mut energy, mut double) = (0.0, 0.0);
         for _ in 0..16 {
-            average += left.dot(&doubles.component_mul(&right)) / left.dot(&right) / 16.0;
+            let norm = 16.0 * left.dot(&right);
+            double += left.dot(&doubles.component_mul(&right)) / norm;
+            energy += left.dot(&(&sector.hamiltonian * &right)) / (4.0 * norm);
             right = propagate(right, 2.4);
         }
-        average
+        (energy, double)
     };
-    let coarse = mean_double(0.025);
-    let fine = mean_double(0.0125);
+    let (coarse_energy, coarse) = mean_observables(0.025);
+    let (fine_energy, fine) = mean_observables(0.0125);
     assert!((exact.double_occupancy - 0.113_270_459_830_493).abs() < 1e-12);
     assert!((coarse - 0.114_730_954_621_934).abs() < 1e-11);
     assert!((fine - 0.114_693_359_275_088).abs() < 1e-11);
+    assert!((coarse_energy - (-1.205_069_831_766_146)).abs() < 1e-11);
+    assert!((fine_energy - (-1.205_067_085_268_220)).abs() < 1e-11);
 }
