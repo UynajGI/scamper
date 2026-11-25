@@ -28,15 +28,16 @@
 //!   the potential weight at slice `l`,
 //!
 //!   ```text
-//!   T_{l,sigma}(k', k) = D(k) D(k') What_{l,sigma}(k - k') / V
+//!   T_{l,sigma}(k', k) = D(k) D(k') What_{l,sigma}(k' - k) / V
 //!   What_{l,sigma}(q)  = sum_r W_{l,sigma}(r) e^{+i q r}
 //!   eps_k              = -2 t sum_axis cos(k_axis) - mu
 //!   ```
 //!
-//!   The kernel depends on `k - k'` only; that is the convolution structure.
+//!   The Fourier factor depends only on the momentum difference. The code uses
+//!   the plane-wave convention documented by [`FourierKernel::element`].
 //! * Eq. (15): forward messages
 //!   `alpha_{l+1}(k) = D(k) sum_{k'} What_l(k-k') D(k') alpha_l(k') / V`.
-//! * Eq. (16): exact backward sampling
+//! * Eq. (16): formal backward factor before taking a non-negative measure
 //!   `P(k_l | k_{l+1}) prop alpha_l(k_l) D(k_{l+1}) What_l(k_{l+1}-k_l) D(k_l) / V`.
 //! * Eq. (18): exact Gibbs conditional for the auxiliary field,
 //!   `P(s_{r l} = +1) = (1 + tanh(lambda m_{r l}))/2` with the local imbalance
@@ -63,14 +64,13 @@
 //!    from a validated [`HubbardModel`] and *checks* that the grid reproduces
 //!    the model's `e^{-dt K/2}`, so a convention mismatch is a hard error
 //!    instead of silent nonsense.
-//! 3. FFBS: [`FourierKernel::sample_segment`] resamples the interior of a
-//!    worldline segment with both endpoints fixed, using the FFT forward pass.
-//!    For a kernel with non-negative entries it is an exact sampler of
-//!    `prod_l T_l(k_{l+1}, k_l)`; see the caveat below.
+//! 3. FFBS: [`FourierKernel::sample_segment`] resamples a worldline segment
+//!    with fixed endpoints from `prod_l |T_l(k_{l+1}, k_l)|`. The forward
+//!    pass convolves with `|What_l|` by FFT, with kinetic factors on both legs.
 //! 4. Auxiliary fields: [`gibbs_probability_plus`] and [`gibbs_field_sweep`]
-//!    implement Eq. (18) as an exact Gibbs step for the position-resolved
-//!    representation, and [`FieldUpdate::Metropolis`] is a clearly labelled
-//!    fallback for the momentum-only state this module actually keeps.
+//!    implement Eq. (18) for a position-resolved configuration.
+//!    [`FieldUpdate::Gibbs`] and [`FieldUpdate::Metropolis`] condition on the
+//!    momentum links of the modulus target.
 //! 5. Sign/phase accounting: [`canonical_sector_weight`] evaluates the
 //!    canonical (fixed particle number) worldline weight by summing
 //!    permutation cycles, `e_N = (1/N!) sum_perm prod_cycles (-1)^{c-1} tr(T^c)`.
@@ -80,45 +80,33 @@
 //!    reweighting has to pay for. [`WorldlineSampler`] tracks the phase of the
 //!    configuration weight along its trajectory.
 //!
-//! # Honest status: what is *not* claimed
+//! # Validation scope
 //!
-//! No production `32x32` run and no `O(N log N)` total-cost claim. Only the
-//! kernel, the forward pass, and the field refresh are `O(N log N)`; see
-//! [`ConvolutionCounters`] and the operation counts measured in
-//! `tests/fermion/dqmc.rs`.
+//! The kernel, its complex path sums, and the permutation-cycle sector
+//! weights agree with exact references. The permutation-resolved signed
+//! estimator has small-ring canonical ED checks in `tests/fermion_fft_coupled.rs`.
+//! Its statistical precision depends on the mean reweighting phase.
 //!
-//! The coupled interacting sampler is **not** validated. Two independent
-//! obstacles showed up while building this, and both are properties of the
-//! representation rather than of the implementation:
+//! In the plane-wave basis, Hermitian transfer matrices can have complex
+//! entries. The non-negative path update sums products of entrywise moduli.
+//! The signed canonical estimator restores the phase and permutation parity
+//! only through reweighting. The identity-closure [`WorldlineSampler`] gives
+//! a labelled modulus diagnostic, whose momentum occupations can exceed the
+//! Pauli bound.
 //!
-//! 1. In the plane-wave basis the kernel is Hermitian but not real, so the
-//!    weight `prod_l T_l(k_{l+1}, k_l)` of one worldline carries a phase; only
-//!    its sum over worldlines and permutation cycles is the positive Fock-space
-//!    weight. Eq. (12) is real only when `What` is real, i.e. when the
-//!    potential weights are inversion symmetric. The Gibbs conditional of
-//!    Eq. (18) additionally needs the worldline *positions*, which the
-//!    momentum-only marginal has already summed over; the position-resolved
-//!    (data-augmented) representation restores the factorized conditional, but
-//!    then the phase `e^{i(k-k') r}` sits in the sampled weight.
-//! 2. [`FourierKernel::sample_segment`] samples the *modulus* conditional. That
-//!    is exact for a non-negative kernel (the free `U = 0` kernel and the
-//!    synthetic kernels used by the unit tests) and is the standard modulus
-//!    proposal otherwise (Eq. (21)), but the composite chain over fields plus
-//!    paths is then not an exact sampler of a signed target.
+//! The position-resolved Hirsch conditional uses the occupations at the
+//! potential factor. For a momentum-only path that site index has been summed
+//! over coherently. Retaining it explicitly restores the local conditional,
+//! with the plane-wave phases carried by the augmented weight. Taking an
+//! entrywise modulus after summing over sites gives a different measure from
+//! taking each position-resolved summand's modulus before summing.
 //!
-//! What *is* validated on the interacting half-filled lattice is the
-//! deterministic part: the determinant-free kernel, the FFT path sums, and the
-//! permutation-cycle sector weights, all against exact references (matrix
-//! exponentials, the committed DQMC propagator, and determinants).
-//!
-//! Remaining pieces for a fully coupled, validated sampler:
-//!
-//! 1. a strictly positive worldline representation (real plane-wave or
-//!    real-space basis) together with the matching position-resolved Gibbs step;
-//! 2. permutation cycle split/merge moves with the `1/N!` bookkeeping (only
-//!    the cycle *weights* are implemented here, not the moves);
-//! 3. a phase-reweighted estimator for observables that need real-space
-//!    occupations (double occupancy, interaction energy).
+//! Only the convolution steps have FFT operation counts. Whole-sweep cost
+//! also includes field proposals, cycle updates, and closure moves. The
+//! direct DFT fallback for non-radix-2 lengths and direct sums used to resolve
+//! near-zero FFT outputs add work beyond the ordinary radix-2 path. The
+//! interacting 32x32 figure conditions and their spin observables are outside
+//! this validation.
 //!
 //! A second structural finding is worth recording. The antisymmetrization that a
 //! determinant performs in `O(N^3)` is, in this representation, the
@@ -147,13 +135,12 @@
 //! | FFBS block distribution | brute-force enumeration, non-negative injected kernel, 20 000 draws, three endpoint pairs | `abs(observed - exact) < 0.02` |
 //! | Gibbs conditional | `e^{2 lambda m}/(1+e^{2 lambda m})` plus a 4 000-draw Bernoulli test | `1e-12` (closed form), `0.02` (frequency) |
 //! | convolution cost | one convolution on 4 / 16 / 64 sites | 4 / 16 / 64 pointwise products against 16 / 256 / 4096 dense ones (4x, 16x, 64x) |
-//! | FFBS cost | one segment | `2 * slices * dims` transforms, independent of `N` (each `O(N log N)`) |
+//! | FFBS cost | one segment with fields cached | `2 * slices * dims` transforms, plus checks for near-zero FFT results |
 //! | half-filling sign | cycle-expansion efficiency at `U = 4`, `beta = 2` | `7.1e-3` / `1.9e-3` (4-site ring, up/down), `5.2e-2` / `4.7e-2` (4x4 torus) |
-//! | coupled sampler phase | 200 sweeps, 4-site ring, half filling, Metropolis fields | `lang w/abs(w) rangle = 0.0824 - 0.0088 i`, field acceptance `0.43` |
-//! | release timing | one worldline sweep of 8 slices (release build) | `5.8 us` on the 4-site ring, `14.1 us` on the 4x4 torus |
+//! | Complex-link FFBS | all 16 paths with two interior momenta, 20 000 draws | max joint probability error `< 0.02` |
 //!
-//! The timing test is `#[ignore]`d; run it with
-//! `cargo test -p qmc-rs --release --all-features --test suite //! fermion_dqmc::fft_worldline_timing -- --ignored --nocapture`.
+//! To measure one sweep in release mode, run
+//! `cargo test -p qmc-rs --release --all-features --test suite fermion_dqmc::fft_worldline_timing -- --ignored --nocapture`.
 
 use rand::{Rng, RngExt};
 use thiserror::Error;
@@ -624,7 +611,8 @@ impl ConvolutionCounters {
 ///
 /// Holds `D(k) = exp(-dt eps_k/2)`, the potential weights
 /// `W_{l,sigma}(r) = exp(sigma lambda s_{r l})`, their transforms
-/// `What_{l,sigma}(q)`, and reusable FFT scratch.
+/// `What_{l,sigma}(q)`, the FFT multipliers for convolution by `|What|`,
+/// and reusable FFT scratch.
 #[derive(Clone, Debug)]
 pub struct FourierKernel {
     grid: MomentumGrid,
@@ -638,6 +626,7 @@ pub struct FourierKernel {
     half_kinetic: Vec<f64>,
     weight: Vec<f64>,
     what: Vec<C64>,
+    modulus_spectrum: Vec<f64>,
     scratch: Vec<C64>,
     line: Vec<C64>,
     gamma: Vec<C64>,
@@ -707,6 +696,7 @@ impl FourierKernel {
             half_kinetic,
             weight: vec![1.0; SPINS * slices * sites],
             what: vec![C64::default(); SPINS * slices * sites],
+            modulus_spectrum: vec![0.0; SPINS * slices * sites],
             scratch: vec![C64::default(); width],
             line: vec![C64::default(); width],
             gamma: vec![C64::default(); sites],
@@ -856,7 +846,7 @@ impl FourierKernel {
         &self.what[start..start + self.grid.site_count()]
     }
 
-    /// Exact Gibbs conditional of one auxiliary field in the momentum basis.
+    /// Single-site Gibbs conditional for the momentum-space modulus target.
     ///
     /// Kong 2025, Eq. (18) is the position-resolved form
     /// `P(s = +1) = (1 + tanh(lambda m)) / 2` with `m = n_up - n_down` at one
@@ -879,12 +869,13 @@ impl FourierKernel {
     ///             / sum_{s'} prod |What^{s'}_{l,sigma}(q_p)|,
     /// ```
     ///
-    /// with `q_p = k_{l+1} - k_l` over every worldline link that leaves slice
-    /// `l`. That is Bayes' rule applied to the exact weight, i.e. a Gibbs step
-    /// with no rejection, and it collapses to Eq. (18) in the position-resolved
-    /// limit: there every `q_p` selects the occupied site, the product over
-    /// worldlines becomes `exp(sigma lambda s m)`, and
-    /// `P(+1) / P(-1) = exp(2 lambda m)`.
+    /// with `q_p = k_{l+1} - k_l` over every link leaving slice `l`. Common
+    /// kinetic factors cancel between the two candidates. The implementation
+    /// floors coefficient moduli at `WEIGHT_FLOOR` before taking logarithms.
+    /// Conditioning on the explicit sites at the potential factor instead
+    /// gives a field likelihood proportional to `exp(lambda s m)` and the
+    /// odds `exp(2 lambda m)` in Eq. (18). A momentum transfer labels a
+    /// Fourier coefficient with contributions from all sites.
     ///
     /// `links` holds `(spin, k_next, k)` for the links leaving `slice`.
     pub fn field_gibbs_probability(
@@ -922,7 +913,8 @@ impl FourierKernel {
 
     /// Recompute `W` and `What` for both spins on one slice.
     ///
-    /// This is the "one FFT per updated slice" cost of Sec. 3.5.4 (line 221).
+    /// For each spin, refresh both the Fourier coefficients and the cached
+    /// FFT multiplier of their entrywise moduli.
     pub fn refresh_slice(&mut self, slice: usize, fields: &[i8]) {
         let sites = self.grid.site_count();
         for spin in 0..SPINS {
@@ -938,7 +930,8 @@ impl FourierKernel {
         }
     }
 
-    /// Recompute `What` for one slice and spin from the stored weights.
+    /// Recompute `What` and the modulus-convolution multiplier for one slice
+    /// and spin from the stored weights.
     fn refresh_transform(&mut self, slice: usize, spin: usize) {
         let sites = self.grid.site_count();
         let start = self.slot(slice, spin);
@@ -957,6 +950,18 @@ impl FourierKernel {
         // `What = conj(forward transform of the real weight)`.
         for site in 0..sites {
             self.what[start + site] = self.gamma[site].conj();
+            self.gamma[site] = C64::real(self.gamma[site].abs());
+        }
+        // Cache the FFT multiplier for convolution by |What|. Since W is
+        // real, |What| is even and its transform is real.
+        self.grid
+            .transform_into(&mut self.gamma, false, &mut self.scratch, &mut self.line);
+        self.counters.transforms += self.grid.dims().len() as u64;
+        for (multiplier, value) in self.modulus_spectrum[start..start + sites]
+            .iter_mut()
+            .zip(&self.gamma)
+        {
+            *multiplier = value.re;
         }
     }
 
@@ -1161,6 +1166,17 @@ impl FourierKernel {
     /// from `transform(What) = V * W` for real `W`; two transforms replace `N^2`
     /// complex multiplications.
     pub fn convolve(&mut self, slice: usize, spin: usize, input: &[C64], output: &mut [C64]) {
+        self.convolve_with(slice, spin, input, output, false);
+    }
+
+    fn convolve_with(
+        &mut self,
+        slice: usize,
+        spin: usize,
+        input: &[C64],
+        output: &mut [C64],
+        modulus: bool,
+    ) {
         let sites = self.grid.site_count();
         let start = self.slot(slice, spin);
         self.gamma[..sites].copy_from_slice(&input[..sites]);
@@ -1173,19 +1189,50 @@ impl FourierKernel {
         grid.transform_into(&mut gamma[..sites], false, scratch, line);
         self.counters.transforms += 2 * self.grid.dims().len() as u64;
         self.counters.transform_length = sites as u64;
-        for (site, value) in self.gamma[..sites].iter_mut().enumerate() {
-            *value = value.scale(sites as f64 * self.weight[start + site]);
-            self.counters.multiplies += 1;
+        for (site, value) in gamma[..sites].iter_mut().enumerate() {
+            let multiplier = if modulus {
+                self.modulus_spectrum[start + site]
+            } else {
+                sites as f64 * self.weight[start + site]
+            };
+            *value = value.scale(multiplier);
         }
+        self.counters.multiplies += sites as u64;
         self.counters.direct_multiplies += (sites * sites) as u64;
-        let (grid, gamma, scratch, line) = (
-            &self.grid,
-            &mut self.gamma,
-            &mut self.scratch,
-            &mut self.line,
-        );
         grid.transform_into(&mut gamma[..sites], true, scratch, line);
         output[..sites].copy_from_slice(&self.gamma[..sites]);
+    }
+
+    fn convolve_modulus(&mut self, slice: usize, spin: usize, input: &[C64], output: &mut [C64]) {
+        self.convolve_with(slice, spin, input, output, true);
+        let start = self.slot(slice, spin);
+        let coefficients = self.potential_transform(slice, spin);
+        let diagonal = coefficients[1..].iter().all(|value| value.abs() == 0.0);
+        // The DC multiplier is sum_q |What(q)|. Together with the total input
+        // mass it bounds the scale before cancellation in the inverse FFT.
+        // Re-evaluate near-zero outputs with non-negative terms so roundoff
+        // cannot invent support or erase a small but admissible continuation.
+        let input_mass: f64 = input.iter().map(|value| value.re).sum();
+        let roundoff = 16.0
+            * f64::EPSILON
+            * self.site_count() as f64
+            * self.modulus_spectrum[start]
+            * input_mass;
+        for (destination, value) in output.iter_mut().enumerate() {
+            if diagonal {
+                value.re = coefficients[0].abs() * input[destination].re;
+            } else if value.re <= roundoff {
+                value.re = input
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, message)| message.re > 0.0)
+                    .map(|(source, message)| {
+                        coefficients[self.grid.difference(destination, source)].abs() * message.re
+                    })
+                    .sum();
+            }
+            value.im = 0.0;
+        }
     }
 
     /// Dense `O(N^2)` convolution with the same result as [`Self::convolve`].
@@ -1219,6 +1266,17 @@ impl FourierKernel {
         start: usize,
         scratch: &mut MessageScratch,
     ) -> Result<(), FftError> {
+        self.forward_messages_with(spin, indices, start, scratch, false)
+    }
+
+    fn forward_messages_with(
+        &mut self,
+        spin: usize,
+        indices: &[usize],
+        start: usize,
+        scratch: &mut MessageScratch,
+        modulus: bool,
+    ) -> Result<(), FftError> {
         let sites = self.grid.site_count();
         if indices.len() * sites > scratch.messages.len() {
             return Err(FftError::DimensionMismatch {
@@ -1235,10 +1293,25 @@ impl FourierKernel {
                     scratch.messages[previous + momentum].scale(self.half_kinetic[momentum]);
             }
             let MessageScratch { input, gamma, .. } = scratch;
-            self.convolve(indices[step - 1], spin, input, gamma);
-            for momentum in 0..sites {
-                scratch.messages[step * sites + momentum] =
+            if modulus {
+                self.convolve_modulus(indices[step - 1], spin, input, gamma);
+            } else {
+                self.convolve(indices[step - 1], spin, input, gamma);
+            }
+            let messages = &mut scratch.messages[step * sites..(step + 1) * sites];
+            for (momentum, message) in messages.iter_mut().enumerate() {
+                *message =
                     scratch.gamma[momentum].scale(self.half_kinetic[momentum] / sites as f64);
+            }
+            if modulus {
+                // A common scale cancels in every backward conditional and
+                // avoids accumulating tiny or huge weights on long segments.
+                let scale = messages.iter().map(|value| value.re).fold(0.0, f64::max);
+                if scale > 0.0 {
+                    for message in messages {
+                        message.re /= scale;
+                    }
+                }
             }
         }
         Ok(())
@@ -1282,10 +1355,11 @@ impl FourierKernel {
     ///
     /// `indices` lists slices in path order; `momenta[indices[0]]` and
     /// `momenta[indices[m - 1]]` are held fixed and the entries in between are
-    /// drawn from `P(k_l | k_{l+1}) prop |alpha_l(k_l) T_l(k_{l+1}, k_l)|`
-    /// (Eq. (16); the modulus is the identity for a non-negative kernel, which
-    /// is exactly when the update is a Gibbs step for
-    /// `prod_l T_l(k_{l+1}, k_l)`).
+    /// drawn from `P(k_l | k_{l+1}) prop alpha_l(k_l) |T_l(k_{l+1}, k_l)|`,
+    /// where `alpha` also propagates through the entrywise modulus `|T_l|`.
+    /// The resulting joint conditional has weight `prod_l |T_l(k_{l+1}, k_l)|`.
+    /// This uses the FFBS recursion of Eqs. (15) and (16) on the non-negative
+    /// importance measure used for modulus/phase reweighting in Eq. (21).
     ///
     /// Returns the change in the log-modulus of the segment weight.
     pub fn sample_segment(
@@ -1304,46 +1378,37 @@ impl FourierKernel {
         }
         let start = momenta[indices[0]];
         let end = momenta[indices[indices.len() - 1]];
-        self.forward_messages(spin, indices, start, scratch)?;
+        self.forward_messages_with(spin, indices, start, scratch, true)?;
         let mut delta = 0.0;
         let mut next = end;
+        let mut old_next = end;
         for step in (0..indices.len() - 1).rev() {
             let slice = indices[step];
             let base = step * sites;
             let mut total = 0.0;
             for (momentum, weight) in scratch.conditional[..sites].iter_mut().enumerate() {
-                let transition = self.element(slice, spin, next, momentum);
-                *weight = scratch.messages[base + momentum].abs() * transition.abs();
+                let transition = self.modulus_element(slice, spin, next, momentum);
+                *weight = scratch.messages[base + momentum].re * transition;
                 total += *weight;
             }
-            if total <= WEIGHT_FLOOR {
+            if !total.is_finite() || total <= 0.0 {
                 return Err(FftError::InvalidState {
                     reason: "every continuation of the segment has vanishing weight".into(),
                 });
             }
-            let target = rng.random::<f64>() * total;
-            let mut cumulative = 0.0;
-            let mut chosen = sites - 1;
-            for (momentum, weight) in scratch.conditional[..sites].iter().enumerate() {
-                cumulative += weight;
-                if cumulative > target {
-                    chosen = momentum;
-                    break;
-                }
-            }
+            let chosen = draw_weighted(&scratch.conditional[..sites], total, rng);
             let old = momenta[slice];
             delta += self
-                .element(slice, spin, next, chosen)
-                .abs()
+                .modulus_element(slice, spin, next, chosen)
                 .max(WEIGHT_FLOOR)
                 .ln()
                 - self
-                    .element(slice, spin, next, old)
-                    .abs()
+                    .modulus_element(slice, spin, old_next, old)
                     .max(WEIGHT_FLOOR)
                     .ln();
             momenta[slice] = chosen;
             next = chosen;
+            old_next = old;
         }
         Ok(delta)
     }
@@ -1369,7 +1434,9 @@ impl MessageScratch {
         }
     }
 
-    /// Forward messages of the last [`Self::forward_messages`] call.
+    /// Forward messages from the last propagation. [`FourierKernel::forward_messages`]
+    /// writes complex amplitudes and [`FourierKernel::sample_segment`] writes
+    /// scaled non-negative messages.
     pub fn messages(&self) -> &[C64] {
         &self.messages
     }
@@ -1577,20 +1644,19 @@ pub enum FieldUpdate {
     /// worldline state has already summed over the positions that the closed
     /// form needs. The proposal flips one `s -> -s`, and the acceptance ratio
     /// is `prod_{sigma,p} |T'_{l,sigma}(k', k) / T_{l,sigma}(k', k)|` over the
-    /// worldlines whose slice-`l` step crosses the flipped site. It is evaluated
-    /// from `What' = What + (W' - W) e^{+i q r}` in `O(1)` per worldline, so
-    /// only an accepted flip pays for a slice refresh (one transform).
+    /// links leaving slice `l`. It is evaluated from
+    /// `What' = What + (W' - W) e^{+i q r}` in `O(1)` per worldline, so only an
+    /// accepted flip refreshes the slice.
     Metropolis,
 
-    /// Exact Gibbs on the modulus of the worldline path weight.
+    /// Single-site Gibbs on the modulus of the worldline path weight.
     ///
-    /// One pass draws every field from its exact conditional,
+    /// One pass draws every field from its momentum-space conditional,
     /// [`FourierKernel::field_gibbs_probability`], i.e. Bayes' rule on the same
     /// modulus target that [`FieldUpdate::Metropolis`] explores: no rejection,
     /// no accept/reject autocorrelation, at the price of evaluating both
-    /// candidate probabilities instead of only their ratio. In the
-    /// position-resolved limit the conditional is Eq. (18),
-    /// `P(+1) = (1 + tanh(lambda m))/2`.
+    /// candidate probabilities instead of only their ratio. Eq. (18) gives
+    /// the conditional for site occupations in a position-resolved path.
     Gibbs,
 }
 
@@ -1612,8 +1678,7 @@ pub fn gibbs_probability_plus(lambda: f64, imbalance: i32) -> f64 {
 /// worldline configuration, because then the flat Hirsch prior times the
 /// factorized likelihood is a Bernoulli with exactly that probability.
 ///
-/// The kernel is refreshed for every touched slice, so a full sweep costs one
-/// transform per touched slice (line 221 of the reference).
+/// The kernel is refreshed for every touched slice.
 ///
 /// Returns the number of fields that changed.
 pub fn gibbs_field_sweep(
@@ -1694,29 +1759,16 @@ impl WorldlineSweepReport {
 ///
 /// # What measure this samples
 ///
-/// The target is the *modulus* functional `exp(sum_l ln |T_l|)`, not the
-/// antisymmetrised determinant measure: the worldlines are labelled, the
-/// closure is the identity, and no parity is carried. The two agree only
-/// where the kernel is non-negative, which the plane-wave kernel of a Hubbard
-/// model is not once the potential transform is complex. Two consequences are
-/// exact, not statistical:
+/// The target is `prod_l |T_l|` on labelled paths with identity closure.
+/// [`Self::momentum_histogram`] sums to `particles` per spin by construction.
+/// Its entries can exceed one particle per momentum state: on a four-site
+/// ring at `U = 2`, `beta = 2`, `L = 8` the exact modulus marginal reaches
+/// `n_0 = 1.29` per spin (see
+/// `modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded` in
+/// `tests/fermion_fft_coupled.rs`).
 ///
-/// * [`Self::momentum_histogram`] counts `particles` labelled worldlines, so
-///   its entries sum to `particles` per spin and can exceed one particle per
-///   momentum state. Nothing here forbids `n_k > 1`: the exact modulus
-///   marginal on a four-site ring at `U = 2`, `beta = 2`, `L = 8` already
-///   reaches `n_0 = 1.29` per spin (see
-///   `modulus_marginal_on_a_four_site_ring_is_not_pauli_bounded` in
-///   `tests/fermion_fft_coupled.rs`).
-/// * The forward-backward pass feeds `|alpha|` from the *complex* messages,
-///   which is not a Gibbs step for `prod |T_l|` either (see
-///   [`FourierKernel::modulus_element`]), so the sampled marginal differs
-///   from the exact modulus marginal by `O(0.3)` on the same ring.
-///
-/// For the physical `n_k` of Kong et al. Eq. (22) use
-/// [`CoupledWorldlineSampler`], which samples the same modulus distribution
-/// with a closure permutation and reweights by
-/// [`CoupledWeight::signed_phase`].
+/// [`CoupledWorldlineSampler`] includes closure permutations and reweights
+/// by [`CoupledWeight::signed_phase`] for the canonical `n_k` of Eq. (22).
 #[derive(Debug, Clone)]
 pub struct WorldlineSampler {
     kernel: FourierKernel,
@@ -1871,7 +1923,7 @@ impl WorldlineSampler {
         self.phase_count
     }
 
-    /// One sweep: optional Metropolis field pass, then an FFBS pass over every
+    /// One sweep: optional momentum-space field pass, then an FFBS pass over every
     /// worldline with a round-robin anchor slice so that every slice can move.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> WorldlineSweepReport {
         let slices = self.kernel.slices();
@@ -1920,8 +1972,8 @@ impl WorldlineSampler {
         report
     }
 
-    /// One exact Gibbs pass over all auxiliary fields, Eq. (18) in the
-    /// momentum representation.
+    /// One Gibbs pass over the auxiliary fields of the momentum-space modulus
+    /// target.
     ///
     /// Every field is drawn from [`FourierKernel::field_gibbs_probability`]
     /// evaluated on the links of the current worldlines, so the pass is exact
@@ -1964,9 +2016,8 @@ impl WorldlineSampler {
     ///
     /// The target is the modulus of the worldline weight; the phase is tracked
     /// separately by [`Self::configuration_phase`]. Each flip only touches the
-    /// kernel entries of the worldlines that step across the flipped site, so
-    /// the ratio is `O(#worldlines)` and only an accepted flip pays for a slice
-    /// refresh (one transform).
+    /// kernel entries for links leaving that slice, so the ratio is
+    /// `O(#worldlines)` and only an accepted flip refreshes the slice.
     pub fn metropolis_field_sweep(&mut self, rng: &mut impl Rng) -> (u64, u64) {
         let sites = self.kernel.site_count();
         let slices = self.kernel.slices();
@@ -2124,7 +2175,7 @@ fn draw_weighted(weights: &[f64], total: f64, rng: &mut impl Rng) -> usize {
 /// Determinant-free worldline sampler for the *canonical* sector, with the
 /// permutation cycles of the antisymmetrised weight resolved explicitly.
 ///
-/// # What [`WorldlineSampler`] gets wrong
+/// # Permutation sectors and the modulus target
 ///
 /// The canonical weight of `N` particles is the cycle expansion
 ///
@@ -2140,10 +2191,9 @@ fn draw_weighted(weights: &[f64], total: f64, rng: &mut impl Rng) -> usize {
 ///
 /// Two further differences matter for correctness:
 ///
-/// * the worldline update here uses forward-backward messages of the *modulus*
-///   kernel [`FourierKernel::modulus_element`], which is the exact conditional
-///   of the modulus target. [`FourierKernel::sample_segment`] takes the modulus
-///   of complex messages instead, which is exact for neither target.
+/// * the cycle update uses dense forward-backward messages of the entrywise
+///   modulus kernel with the same numerical link floor as the closure moves.
+///   [`FourierKernel::sample_segment`] uses FFTs for identity-closure segments.
 /// * the fermionic sign is never folded into an acceptance ratio. The chain
 ///   samples `|w|`; the sign rides on [`CoupledWeight::parity`] and the phase on
 ///   [`CoupledWeight::phase`], and observables are estimated by the ratio
@@ -2605,8 +2655,8 @@ impl CoupledWorldlineSampler {
         }
     }
 
-    /// Exact Gibbs pass over the auxiliary fields, Eq. (18) in the momentum
-    /// representation, for the closure-resolved canonical sampler.
+    /// Gibbs pass over the auxiliary fields of the permutation-resolved
+    /// momentum-space modulus target.
     ///
     /// The closing link of the last slice lands on the closure target, so the
     /// links handed to [`FourierKernel::field_gibbs_probability`] follow the
@@ -3235,6 +3285,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Three links are needed to see interference in the forward message
+    /// used for the first backward draw. Enumerate every pair of interior
+    /// momenta using the modulus of each individual link.
+    #[test]
+    fn block_sampling_matches_exhaustive_complex_link_weights() {
+        let sites = 4;
+        let slices = 3;
+        let model = chain_model(sites, 2.0, 0.0, 0.75, slices);
+        let mut kernel =
+            FourierKernel::from_hubbard(&model, MomentumGrid::chain(sites).expect("chain"))
+                .expect("kernel");
+        kernel
+            .set_fields(&[-1, 1, 1, 1, 1, 1, -1, 1, 1, -1, 1, 1])
+            .expect("asymmetric fields");
+        let spin = SPIN_DOWN;
+        let (start, end) = (2, 1);
+        assert!(kernel.element(2, spin, end, start).im.abs() > 0.1);
+
+        let mut exact = [[0.0; 4]; 4];
+        for (first, row) in exact.iter_mut().enumerate() {
+            for (second, weight) in row.iter_mut().enumerate() {
+                *weight = kernel.element(0, spin, first, start).abs()
+                    * kernel.element(1, spin, second, first).abs()
+                    * kernel.element(2, spin, end, second).abs();
+            }
+        }
+        let exact_total: f64 = exact.iter().flatten().sum();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1234);
+        let mut scratch = MessageScratch::new(sites, slices + 1);
+        let mut counts = [[0; 4]; 4];
+        let draws = 20_000;
+        for _ in 0..draws {
+            let mut path = [start, 0, 0, end];
+            let log_change = kernel
+                .sample_segment(spin, &[0, 1, 2, 3], &mut path, &mut scratch, &mut rng)
+                .expect("segment");
+            assert_eq!((path[0], path[3]), (start, end));
+            let exact_log_change = (exact[path[1]][path[2]] / exact[0][0]).ln();
+            assert!((log_change - exact_log_change).abs() < 1e-12);
+            counts[path[1]][path[2]] += 1;
+        }
+        let max_error = counts
+            .iter()
+            .flatten()
+            .zip(exact.iter().flatten())
+            .map(|(count, weight)| (*count as f64 / f64::from(draws) - weight / exact_total).abs())
+            .fold(0.0, f64::max);
+        println!("complex links: maximum joint probability error {max_error:.6}");
+        assert!(max_error < 0.02);
     }
 
     /// Gibbs conditional: the closed form, the limits, and the Bernoulli
