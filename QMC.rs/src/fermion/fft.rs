@@ -2735,21 +2735,28 @@ impl CoupledWorldlineSampler {
         forward[anchor_value] = 1.0;
         for step in 1..length {
             let slice = self.nodes[step - 1].1;
-            let mut next = vec![0.0; sites];
+            let (past, remaining) = forward.split_at_mut(step * sites);
+            let previous = &past[(step - 1) * sites..];
+            let next = &mut remaining[..sites];
             for (destination, weight) in next.iter_mut().enumerate() {
-                let mut total = 0.0;
-                for (momentum, message) in
-                    forward[(step - 1) * sites..step * sites].iter().enumerate()
-                {
-                    total += self
-                        .kernel
-                        .modulus_element(slice, spin, destination, momentum)
-                        .max(WEIGHT_FLOOR)
-                        * message;
-                }
-                *weight = total;
+                *weight = previous
+                    .iter()
+                    .enumerate()
+                    .map(|(momentum, message)| {
+                        self.kernel
+                            .modulus_element(slice, spin, destination, momentum)
+                            .max(WEIGHT_FLOOR)
+                            * message
+                    })
+                    .sum();
             }
-            forward[step * sites..(step + 1) * sites].copy_from_slice(&next);
+            // A common scale cancels in each backward conditional. Without
+            // rescaling, an entire cycle can overflow or underflow even when
+            // every individual link is well-conditioned.
+            let scale = next.iter().copied().fold(0.0, f64::max);
+            for weight in next {
+                *weight /= scale;
+            }
         }
         // Sample backwards, starting from the link that lands on the anchor.
         let (last_particle, last_slice) = self.nodes[length - 1];
@@ -3001,6 +3008,63 @@ mod tests {
         (0..grid.site_count())
             .map(|_| C64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5))
             .collect()
+    }
+
+    #[test]
+    fn long_modulus_cycle_matches_the_two_link_conditional() {
+        let sites = 4;
+        let slices = 1024;
+        let beta = 32.0;
+        let interaction = 20.0;
+        let kernel = FourierKernel::new(
+            MomentumGrid::chain(sites).unwrap(),
+            0.0,
+            0.0,
+            interaction,
+            beta,
+            slices,
+        )
+        .unwrap();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xae16);
+        let mut sampler = CoupledWorldlineSampler::new(kernel, 1, FieldUpdate::Fixed, &mut rng)
+            .expect("valid sampler");
+        let mut fields = vec![1; slices * sites];
+        for slice in [slices - 2, slices - 1] {
+            for site in [1, 3] {
+                fields[slice * sites + site] = -1;
+            }
+        }
+        sampler
+            .set_configuration(&fields, &vec![vec![0; slices]; SPINS], &[0, 0])
+            .unwrap();
+
+        // Uniform fields make all other links diagonal. On the last two
+        // links the field alternates, giving weights cosh² λ for staying at
+        // k=0 and sinh² λ for visiting k=π and coming back. The common
+        // factors on the other 1022 links overflow for up and underflow for
+        // down without the forward row rescaling.
+        let cosh_squared = (beta * interaction / slices as f64).exp();
+        let probability = (cosh_squared - 1.0) / (2.0 * cosh_squared - 1.0);
+        let draws = 256;
+        for spin in [SPIN_UP, SPIN_DOWN] {
+            let mut visits = 0;
+            for _ in 0..draws {
+                sampler.resample_cycle(spin, &[0], 13, &mut rng);
+                let path = &sampler.momenta(spin)[0];
+                assert!(path[..slices - 1].iter().all(|&momentum| momentum == 0));
+                match path[slices - 1] {
+                    0 => {}
+                    2 => visits += 1,
+                    momentum => panic!("spurious momentum {momentum} for spin {spin}"),
+                }
+            }
+            let frequency = f64::from(visits) / f64::from(draws);
+            eprintln!("spin={spin} frequency={frequency} expected={probability}");
+            assert!(
+                (frequency - probability).abs() < 0.12,
+                "spin={spin} frequency={frequency} expected={probability}"
+            );
+        }
     }
 
     #[test]

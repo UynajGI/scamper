@@ -5,7 +5,9 @@
 //! mode takes the same arguments and projects each configuration to the fixed
 //! particle sector. `thermal-ordered` starts from temporally constant
 //! checkerboard fields for an equilibration check. `dqmc` runs the legacy
-//! startup diagnostic. Use `20` for strong coupling.
+//! startup diagnostic. `fft-phase-bound U` computes an equilibrium bound for
+//! the exact permutation-resolved modulus ensemble without Monte Carlo.
+//! Use `20` for strong coupling.
 
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::dqmc_canonical::canonical_configuration;
@@ -120,11 +122,50 @@ fn thermal_comparison(
     Ok(())
 }
 
+/// Upper bound on the half-filled `ln |Z / Z_modulus|`.
+///
+/// Uses exact link magnitudes. Flooring zeros for numerical sampling changes
+/// the weight of those configurations, so the bound is for Eq. (21)'s target.
+fn log_fft_phase_bound(model: &HubbardModel, grid: &MomentumGrid) -> f64 {
+    let sites = grid.site_count();
+    let particles = sites / 2;
+    let mut energies: Vec<_> = (0..sites)
+        .map(|k| grid.dispersion(k, model.hopping(), model.chemical_potential()))
+        .collect();
+    energies.sort_unstable_by(f64::total_cmp);
+    let fermion_kinetic_min = 2.0 * energies[..particles].iter().sum::<f64>();
+    let all_in_lowest = 2.0 * particles as f64 * energies[0];
+    let log_dimension = 2.0
+        * (0..particles)
+            .map(|j| ((sites - j) as f64 / (j + 1) as f64).ln())
+            .sum::<f64>();
+
+    // Restrict the nonnegative denominator to all k at the lowest energy.
+    // Every closure contributes on these paths, cancelling the particles!
+    // divisor for each spin. For j plus fields and m=(2j-V)/V, the pair
+    // of diagonal HS factors is cosh²(λ) * (1 - tanh²(λ) * m²).
+    let tanh_squared = -(-model.delta_tau() * model.interaction()).exp_m1();
+    let mut binomial_mass = 0.5_f64.powi(sites as i32);
+    let mut field_average = 0.0;
+    for plus in 0..=sites {
+        let imbalance = 2.0 * plus as f64 / sites as f64 - 1.0;
+        field_average +=
+            binomial_mass * (1.0 - tanh_squared * imbalance * imbalance).powi(particles as i32);
+        binomial_mass *= (sites - plus) as f64 / (plus + 1) as f64;
+    }
+    // The centered Hirsch prefactor exp(-dt * U * V / 4) times
+    // cosh^(2*particles)(λ) gives exp(dt * U * V / 4) at half filling.
+    // This is also the potential norm in the signed trace upper bound, so
+    // the two factors cancel. The residual field average enters per slice.
+    log_dimension + model.beta() * (all_in_lowest - fermion_kinetic_min)
+        - model.slices() as f64 * field_average.ln()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let method = args
         .next()
-        .ok_or("expected fft, thermal, thermal-ordered or dqmc")?;
+        .ok_or("expected fft, fft-phase-bound, thermal, thermal-ordered or dqmc")?;
     let interaction: f64 = args.next().ok_or("expected Hubbard U/t")?.parse()?;
     let model = HubbardModel::new(
         CsrGraph::square(8, 8, true)?,
@@ -194,6 +235,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "fft-phase-bound" => {
+            if args.next().is_some() {
+                return Err("fft-phase-bound expects only U/t".into());
+            }
+            let grid = MomentumGrid::square(8, 8)?;
+            let log_bound = log_fft_phase_bound(&model, &grid);
+            println!(
+                "U/t={interaction} ln |mean phase| <= {log_bound:.9} (log10 <= {:.9})",
+                log_bound / std::f64::consts::LN_10
+            );
+        }
         "thermal" | "thermal-ordered" => {
             let plan = MeasurementPlan::parse(&mut args, &mut rng)?
                 .ok_or("thermal mode requires the equilibration sweep count")?;
@@ -214,7 +266,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sampler.measure()
             );
         }
-        _ => return Err("expected fft, thermal, thermal-ordered or dqmc".into()),
+        _ => return Err("expected fft, fft-phase-bound, thermal, thermal-ordered or dqmc".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_bound_contains_the_exact_free_four_site_ratio() {
+        let beta = 1.5;
+        let model =
+            HubbardModel::new(CsrGraph::chain(4, true).unwrap(), 1.0, 0.0, 0.0, beta, 4).unwrap();
+        let grid = MomentumGrid::chain(4).unwrap();
+        // For either spin the four levels are -2, 0, 0 and 2. Sum the six
+        // distinct pairs for the fermionic trace and add the four repeated
+        // pairs for the nonnegative permutation sum in the free case.
+        let fermion_trace = 2.0 * ((2.0 * beta).exp() + 1.0 + (-2.0 * beta).exp());
+        let modulus_trace = fermion_trace + (4.0 * beta).exp() + 2.0 + (-4.0 * beta).exp();
+        let exact_log_phase = 2.0 * (fermion_trace / modulus_trace).ln();
+        let log_bound = log_fft_phase_bound(&model, &grid);
+        assert!((log_bound - (36.0_f64.ln() - 4.0 * beta)).abs() < 1e-12);
+        assert!(exact_log_phase <= log_bound && log_bound < 0.0);
+    }
 }
