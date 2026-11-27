@@ -204,7 +204,7 @@ pub use merge::{
     iterate_measfile_observables, merge_results, merge_results_from_files, merge_task_results,
 };
 #[cfg(feature = "hdf5")]
-pub use monte_carlo::MonteCarloCheckpoint;
+pub use monte_carlo::{CheckpointScope, MonteCarloCheckpoint, UnknownCheckpointScope};
 pub use monte_carlo::{FromParams, MonteCarlo, MonteCarloExt};
 pub use progress::{print_status_table, spinner, MultiTaskProgress, SimProgress};
 pub use rng_checkpoint::{RngCheckpointHdf5, RNG_TYPE, RNG_VERSION};

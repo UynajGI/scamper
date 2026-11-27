@@ -892,17 +892,19 @@ impl Accumulator {
                 })?
                 .to_vec();
 
-            let effective_flat = if flat_size > 0 {
-                flat_size
-            } else {
-                // Scalar: each element is one bin
-                data.len()
-            };
-
-            if effective_flat == 0 {
+            if shape.is_empty() {
+                // Scalar observable: `write_checkpoint_hdf5` stores the bin
+                // means back to back, so every element is one bin. Chunking by
+                // `data.len()` here would collapse all bins into a single
+                // many-element bin and silently destroy the bin structure the
+                // error estimate depends on.
+                data.iter()
+                    .map(|value| Array1::from_vec(vec![*value]))
+                    .collect()
+            } else if flat_size == 0 {
                 Vec::new()
             } else {
-                data.chunks(effective_flat)
+                data.chunks(flat_size)
                     .map(|chunk| Array1::from_vec(chunk.to_vec()))
                     .collect()
             }

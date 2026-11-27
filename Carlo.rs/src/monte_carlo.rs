@@ -104,6 +104,79 @@ pub trait MonteCarloExt: MonteCarlo {
 // Blanket implementation for all MonteCarlo
 impl<MC: MonteCarlo> MonteCarloExt for MC {}
 
+/// How much of a simulation a checkpoint actually carries.
+///
+/// The blanket [`MonteCarloCheckpoint`] implementation saves nothing, so a
+/// checkpoint file silently contains only the run [`Context`] (RNG stream,
+/// sweep counters, measurements). That is enough for algorithms whose whole
+/// state is a function of `params` and the RNG stream, and it is *not* enough
+/// for adaptive kernels, cluster/determinant stores or anything else that
+/// carries state across sweeps. Declaring the scope makes the difference
+/// observable instead of a silent no-op.
+#[cfg(feature = "hdf5")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckpointScope {
+    /// Only the run context (RNG, counters, measurements) is checkpointed.
+    ///
+    /// Resuming re-creates the model from `params`, so any state the model had
+    /// accumulated is lost.
+    #[default]
+    ContextOnly,
+
+    /// The model also writes and restores its own state.
+    ///
+    /// Implementors override [`MonteCarloCheckpoint::write_checkpoint`] and
+    /// [`MonteCarloCheckpoint::read_checkpoint`]; resuming restores the
+    /// accumulated state as well as the context.
+    ModelState,
+}
+
+#[cfg(feature = "hdf5")]
+impl CheckpointScope {
+    /// Scope actually present in a written `simulation` group.
+    ///
+    /// Measured, not declared: the blanket `MonteCarloCheckpoint` impl saves
+    /// nothing, so an empty group is [`Self::ContextOnly`] no matter what the
+    /// model type claims. Any dataset in the group means model state landed,
+    /// which is [`Self::ModelState`].
+    pub fn of_group(group: &hdf5::Group) -> Self {
+        match group.member_names() {
+            Ok(names) if names.is_empty() => Self::ContextOnly,
+            Ok(_) => Self::ModelState,
+            // An unreadable group cannot be shown to hold state.
+            Err(_) => Self::ContextOnly,
+        }
+    }
+
+    /// Stable identifier written into checkpoint files.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextOnly => "context_only",
+            Self::ModelState => "model_state",
+        }
+    }
+}
+
+/// The identifier in a checkpoint file is not a known [`CheckpointScope`].
+#[cfg(feature = "hdf5")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unknown checkpoint scope identifier; expected `context_only` or `model_state`")]
+pub struct UnknownCheckpointScope;
+
+#[cfg(feature = "hdf5")]
+impl std::str::FromStr for CheckpointScope {
+    type Err = UnknownCheckpointScope;
+
+    /// Parse the identifier written by [`CheckpointScope::as_str`].
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "context_only" => Ok(Self::ContextOnly),
+            "model_state" => Ok(Self::ModelState),
+            _ => Err(UnknownCheckpointScope),
+        }
+    }
+}
+
 /// Checkpoint support for MonteCarlo implementations.
 #[cfg(feature = "hdf5")]
 pub trait MonteCarloCheckpoint: MonteCarlo {

@@ -355,9 +355,26 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send + crate::RngCheckpoint
 where
     MC: crate::MonteCarloCheckpoint,
 {
+    /// What this type can restore from a checkpoint file.
+    ///
+    /// [`crate::MonteCarloCheckpoint`] currently has a blanket implementation
+    /// for every `MonteCarlo`, so no model can supply its own
+    /// `read_checkpoint`; the answer is therefore always
+    /// [`crate::CheckpointScope::ContextOnly`]. That is a fact about this
+    /// build, not a declaration: [`Self::write_checkpoint`] measures the scope
+    /// from what actually landed in the file, and [`Self::read_checkpoint`]
+    /// rejects a file that carries more than this value.
+    ///
+    /// Implementing real model checkpoints means removing the blanket impl and
+    /// returning a larger scope here.
+    pub fn restorable_checkpoint_scope() -> crate::CheckpointScope {
+        crate::CheckpointScope::ContextOnly
+    }
+
     /// Write checkpoint to HDF5 file.
     ///
-    /// Automatically records checkpoint_write_time as observable.
+    /// Automatically records checkpoint_write_time as observable, and stamps
+    /// the scope of what was written into the file's `metadata` group.
     pub fn write_checkpoint(&mut self, path: &Path) -> Result<(), CarloError> {
         let checkpoint_start = Instant::now();
 
@@ -410,6 +427,7 @@ where
                 })?;
 
         self.mc.write_checkpoint(&mut mc_group)?;
+        let written_scope = crate::CheckpointScope::of_group(&mc_group);
 
         // Write run metadata
         let meta_group = file
@@ -453,6 +471,18 @@ where
             .map_err(|e| CarloError::InvalidConfig {
                 field: "checkpoint".into(),
                 reason: format!("Cannot write target_sweeps: {}", e),
+            })?;
+
+        // Declare how much of the simulation this file carries: the blanket
+        // `MonteCarloCheckpoint` impl saves no model state, so without this
+        // stamp a context-only checkpoint is indistinguishable from a full one.
+        meta_group
+            .new_dataset_builder()
+            .with_data(written_scope.as_str().as_bytes())
+            .create("checkpoint_scope")
+            .map_err(|e| CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot write checkpoint_scope: {}", e),
             })?;
 
         // Record checkpoint write time
@@ -566,6 +596,33 @@ where
                 field: "checkpoint".into(),
                 reason: format!("Cannot open simulation group: {}", e),
             })?;
+
+        // Reject a checkpoint written by a model that saved more (or less) than
+        // this one restores: resuming a stateful run into a context-only model
+        // would silently continue from the wrong state. Files written before
+        // this dataset existed carry context only, which matches the default.
+        let stored_scope = meta_group
+            .dataset("checkpoint_scope")
+            .map_err(|_| ())
+            .and_then(|dataset| {
+                let raw = dataset.read_raw::<u8>().map_err(|_| ())?;
+                Ok(String::from_utf8_lossy(&raw).to_string())
+            })
+            .ok()
+            .and_then(|raw| raw.parse::<crate::CheckpointScope>().ok())
+            .unwrap_or(crate::CheckpointScope::ContextOnly);
+        let restorable = Self::restorable_checkpoint_scope();
+        if stored_scope != restorable {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: format!(
+                    "checkpoint_scope mismatch: file records `{}`, but this build restores \
+                     `{}` (checkpoint at `{}`)",
+                    stored_scope.as_str(),
+                    restorable.as_str(),
+                    path.display()
+                ),
+            });
+        }
 
         // Create MC from params then restore state. Re-entering the restored
         // phase lets lifecycle-aware kernels rebuild/freeze phase-local state.

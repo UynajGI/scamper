@@ -76,6 +76,9 @@ mod merge_hdf5;
 mod merge_io;
 #[path = "io/output_io.rs"]
 mod output_io;
+#[cfg(feature = "hdf5")]
+#[path = "io/resume_hdf5.rs"]
+mod resume_hdf5;
 
 // ── MPI (feature-gated) ───────────────────────────────────────────────────
 
