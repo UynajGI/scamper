@@ -28,7 +28,7 @@ use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use nalgebra::Complex;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::adapters::carlo::{csv_f64 as parse_csv_f64, invalid, required};
+use crate::adapters::carlo::{csv_f64 as parse_csv_f64, invalid, reject_unknown_keys, required};
 use crate::impurity::ImpurityError;
 
 use super::ctaux::CauxSampler;
@@ -103,6 +103,31 @@ impl MonteCarlo for CtiSiam {
     }
 }
 
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const FERMIONIC_IMPURITY_KNOWN_KEYS: &[&str] = &[
+    "K",
+    "U",
+    "bath",
+    "bath_couplings",
+    "bath_energies",
+    "beta",
+    "eps_d",
+    "epsilon_d",
+    "half_bandwidth",
+    "infinite_u",
+    "max_iter",
+    "max_rungs",
+    "mixing",
+    "oca",
+    "proposals_per_sweep",
+    "slices",
+    "solver",
+    "tol",
+];
+
 impl FromParams for CtiSiam {
     fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -112,6 +137,7 @@ impl FromParams for CtiSiam {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMIONIC_IMPURITY_KNOWN_KEYS)?;
         siam_validate(params)
     }
 }
@@ -188,6 +214,7 @@ impl FromParams for CauxSiam {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMIONIC_IMPURITY_KNOWN_KEYS)?;
         siam_validate(params)?;
         let beta = required::<f64>(params, "beta")?;
         let interaction = required::<f64>(params, "U")?;
@@ -283,6 +310,7 @@ impl FromParams for CthybSiam {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMIONIC_IMPURITY_KNOWN_KEYS)?;
         siam_validate(params)
     }
 }
@@ -435,6 +463,7 @@ impl FromParams for InchwormSiam {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMIONIC_IMPURITY_KNOWN_KEYS)?;
         let request = inchworm_request(params)?;
         InchwormSolver::new(request.model, request.interaction, request.config)
             .map(|_| ())
@@ -653,6 +682,7 @@ impl FromParams for DmftBethe {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMIONIC_IMPURITY_KNOWN_KEYS)?;
         dmft_request(params).map(|_| ())
     }
 }

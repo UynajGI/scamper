@@ -52,7 +52,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::adapters::carlo::required;
+use crate::adapters::carlo::{reject_unknown_keys, required};
 use crate::capabilities::determinant::{DeterminantPath, MatrixError};
 use crate::graph::{CsrGraph, EdgeSpec};
 
@@ -185,6 +185,38 @@ impl MonteCarlo for DqmcHubbard {
     }
 }
 
+/// Every parameter key the adapters in this module read.
+///
+/// The entry points here share one parameter grammar, so a key that is
+/// valid for a sibling adapter is not a typo. Anything outside this list
+/// would be silently ignored by the shared helpers, which is exactly the
+/// failure mode [`reject_unknown_keys`] exists to close.
+const FERMION_KNOWN_KEYS: &[&str] = &[
+    "K",
+    "L",
+    "Lx",
+    "Ly",
+    "U",
+    "adjacency",
+    "anchor_interval",
+    "beta",
+    "delta_tau",
+    "edges",
+    "green_a",
+    "green_b",
+    "green_spin",
+    "mu",
+    "n_sites",
+    "pbc",
+    "proposals_per_sweep",
+    "slices",
+    "stabilize",
+    "t",
+    "topology",
+    "update_path",
+    "walkers",
+];
+
 impl FromParams for DqmcHubbard {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -200,6 +232,7 @@ impl FromParams for DqmcHubbard {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMION_KNOWN_KEYS)?;
         hubbard_validate(params)?;
         let path = dqmc_update_path(params)?;
         dqmc_anchor_interval(params, path)?;
@@ -339,6 +372,7 @@ impl FromParams for CtintHubbard {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMION_KNOWN_KEYS)?;
         hubbard_validate(params)?;
         let interaction = params.get::<f64>("U").unwrap_or(1.0);
         if !interaction.is_finite() || interaction <= 0.0 {
@@ -431,6 +465,7 @@ impl FromParams for CtauxHubbard {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMION_KNOWN_KEYS)?;
         hubbard_validate(params)?;
         let interaction = params.get::<f64>("U").unwrap_or(1.0);
         if !interaction.is_finite() || interaction <= 0.0 {
@@ -507,6 +542,7 @@ impl FromParams for AfqmcHubbard {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, FERMION_KNOWN_KEYS)?;
         afqmc_from_params(params).map(|_| ())
     }
 }

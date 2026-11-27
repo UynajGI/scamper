@@ -2,7 +2,7 @@
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 
-use crate::adapters::carlo::required;
+use crate::adapters::carlo::{reject_unknown_keys, required};
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 use crate::graph::{CsrGraph, EdgeSpec};
 use crate::lattice::local_space::SpinSpace;
@@ -132,6 +132,51 @@ impl<M: PositiveOperatorModel + 'static> MonteCarlo for LatticeQmc<M> {
     }
 }
 
+/// Every parameter key the adapters in this module read.
+///
+/// The entry points here share one parameter grammar, so a key that is
+/// valid for a sibling adapter is not a typo. Anything outside this list
+/// would be silently ignored by the shared helpers, which is exactly the
+/// failure mode [`reject_unknown_keys`] exists to close.
+const LATTICE_KNOWN_KEYS: &[&str] = &[
+    "adaptation_interval",
+    "adaptive_schedule",
+    "adjacency",
+    "beta",
+    "bond_shift",
+    "D",
+    "diagonal_proposals",
+    "dims",
+    "directed_loops",
+    "edges",
+    "gauge",
+    "h_x",
+    "h_z",
+    "J",
+    "J_x",
+    "J_xy",
+    "J_y",
+    "J_z",
+    "L",
+    "Lx",
+    "Ly",
+    "max_loop_steps_factor",
+    "model",
+    "n_sites",
+    "observables",
+    "pbc",
+    "scattering",
+    "shift_margin",
+    "site_shift",
+    "spin",
+    "spins_by_site",
+    "strict_loop_limits",
+    "topology",
+    "two_s",
+    "two_s_by_site",
+    "validate_each_sweep",
+];
+
 impl FromParams for LatticeQmc<SpinLatticeModel> {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -193,6 +238,7 @@ impl FromParams for LatticeQmc<SpinLatticeModel> {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, LATTICE_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {

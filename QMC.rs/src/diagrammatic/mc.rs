@@ -109,7 +109,7 @@
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 
-use crate::adapters::carlo::required;
+use crate::adapters::carlo::{reject_unknown_keys, required};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use super::cdet::{CdetChannel, CdetRun, CdetSampler, PolaronModel};
@@ -356,6 +356,36 @@ impl MonteCarlo for CdetPolaron {
     }
 }
 
+/// Every parameter key the adapters in this module read.
+///
+/// The entry points here share one parameter grammar, so a key that is
+/// valid for a sibling adapter is not a typo. Anything outside this list
+/// would be silently ignored by the shared helpers, which is exactly the
+/// failure mode [`reject_unknown_keys`] exists to close.
+const DIAGRAMMATIC_KNOWN_KEYS: &[&str] = &[
+    "beta",
+    "channel",
+    "eps",
+    "eps_d",
+    "flavors",
+    "g",
+    "green_tau",
+    "max_order",
+    "measure_block",
+    "mu",
+    "omega",
+    "secondary_stride",
+    "sites",
+    "sweep_proposals",
+    "sweeps_per_measure",
+    "t",
+    "t_c",
+    "t_d",
+    "U",
+    "warmup_per_measure",
+    "window",
+];
+
 impl FromParams for CdetPolaron {
     fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -385,6 +415,7 @@ impl FromParams for CdetPolaron {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, DIAGRAMMATIC_KNOWN_KEYS)?;
         let model = polar_model_from_params(params)?;
         let channel = channel_from_params(params)?;
         let window = params.get::<f64>("window").unwrap_or(model.beta());
@@ -558,6 +589,7 @@ impl FromParams for EpCtintHolstein {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, DIAGRAMMATIC_KNOWN_KEYS)?;
         holstein_model_from_params(params)?;
         let sweep_proposals = params
             .get::<usize>("sweep_proposals")

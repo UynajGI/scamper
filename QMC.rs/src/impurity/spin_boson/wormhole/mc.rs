@@ -3,7 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand::RngExt;
 
-use crate::adapters::carlo::{csv_f64, required_named as required};
+use crate::adapters::carlo::{csv_f64, reject_unknown_keys, required_named as required};
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 
 use crate::impurity::core::operators::PhysicalAxis;
@@ -240,6 +240,55 @@ impl MonteCarlo for ImpurityQmc {
     }
 }
 
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const WORMHOLE_KNOWN_KEYS: &[&str] = &[
+    "C",
+    "adaptation_interval",
+    "adaptive_schedule",
+    "alpha",
+    "alpha_x",
+    "alpha_xy",
+    "alpha_y",
+    "alpha_z",
+    "bath",
+    "bath_omegas",
+    "bath_weights",
+    "beta",
+    "correlation_samples",
+    "coupling_normalization",
+    "crw_ratio",
+    "delta",
+    "diagonal_proposals",
+    "diagonal_shift",
+    "directed_loops",
+    "g",
+    "g_sigma",
+    "g_x",
+    "g_xy",
+    "g_y",
+    "g_z",
+    "h_x",
+    "h_z",
+    "lambda",
+    "lambda_x",
+    "lambda_xy",
+    "lambda_y",
+    "lambda_z",
+    "loop_start",
+    "max_loop_steps_factor",
+    "model",
+    "omega0",
+    "omega_c",
+    "s",
+    "transverse_bins",
+    "tunnelling",
+    "validate_each_sweep",
+    "vertex_scale",
+];
+
 impl FromParams for ImpurityQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -335,6 +384,7 @@ impl FromParams for ImpurityQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, WORMHOLE_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {

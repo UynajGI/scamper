@@ -115,6 +115,8 @@
 //! `ln(dimension)` as the trajectories spread over the Hilbert space.
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
+
+use crate::adapters::carlo::reject_unknown_keys;
 use nalgebra::{Complex, DMatrix, DVector};
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -167,6 +169,40 @@ impl MonteCarlo for SteadyTwoLevel {
     }
 }
 
+/// Every parameter key the adapters in this module read.
+///
+/// The entry points here share one parameter grammar, so a key that is
+/// valid for a sibling adapter is not a typo. Anything outside this list
+/// would be silently ignored by the shared helpers, which is exactly the
+/// failure mode [`reject_unknown_keys`] exists to close.
+const STEADY_KNOWN_KEYS: &[&str] = &[
+    "U",
+    "bath",
+    "beta",
+    "bins",
+    "coupling",
+    "decay",
+    "dephasing",
+    "detuning",
+    "drive",
+    "dt",
+    "energy",
+    "gamma",
+    "hopping",
+    "max_order",
+    "max_time",
+    "measurements",
+    "model",
+    "offsets",
+    "omega",
+    "origin",
+    "sites",
+    "steps",
+    "thermalization",
+    "time_step",
+    "trajectories",
+];
+
 impl FromParams for SteadyTwoLevel {
     fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -182,6 +218,7 @@ impl FromParams for SteadyTwoLevel {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, STEADY_KNOWN_KEYS)?;
         TwoLevelModel::new(
             params.get::<f64>("drive").unwrap_or(1.0),
             params.get::<f64>("detuning").unwrap_or(0.0),
@@ -510,11 +547,13 @@ impl MonteCarlo for KeldyshRealTime {
 
 impl FromParams for KeldyshRealTime {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
         let spec = KeldyshSpec::from_params(params).map_err(to_carlo_error)?;
         Self::new(spec.model, spec.probe, spec.config, rng.random::<u64>()).map_err(to_carlo_error)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, STEADY_KNOWN_KEYS)?;
         KeldyshSpec::from_params(params)
             .map(|_| ())
             .map_err(to_carlo_error)
@@ -871,11 +910,13 @@ impl MonteCarlo for LindbladTrajectory {
 
 impl FromParams for LindbladTrajectory {
     fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
         let spec = LindbladSpec::from_params(params).map_err(to_carlo_error)?;
         Self::new(spec.model, spec.trajectories, spec.steps).map_err(to_carlo_error)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, STEADY_KNOWN_KEYS)?;
         LindbladSpec::from_params(params)
             .map(|_| ())
             .map_err(to_carlo_error)

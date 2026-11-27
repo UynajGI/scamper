@@ -3,7 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
-use crate::adapters::carlo::required_named as required;
+use crate::adapters::carlo::{reject_unknown_keys_matching, required_named as required};
 use crate::impurity::spin_boson::occupation::model::{
     CavityMode, OccupationModelKind, OccupationSpinBosonModel,
 };
@@ -77,6 +77,36 @@ impl MonteCarlo for OccupationWorldlineQmc {
     }
 }
 
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const OCCUPATION_KNOWN_KEYS: &[&str] = &[
+    "beta",
+    "cutoff",
+    "epsilon",
+    "g",
+    "g_sigma",
+    "initial_state",
+    "kind",
+    "omega0",
+    "omega_q",
+    "slices",
+    "spin_splitting",
+];
+
+/// Whether `key` belongs to the indexed multi-mode family.
+///
+/// The mode list is unbounded (`omega_0`, `omega_1`, ...), so it cannot live in
+/// a fixed key table; the suffix must parse as a mode index.
+fn is_indexed_mode_key(key: &str) -> bool {
+    const PREFIXES: [&str; 3] = ["omega_", "cutoff_", "g_"];
+    PREFIXES.iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|index| !index.is_empty() && index.parse::<usize>().is_ok())
+    })
+}
+
 impl FromParams for OccupationWorldlineQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -103,6 +133,7 @@ impl FromParams for OccupationWorldlineQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys_matching(params, OCCUPATION_KNOWN_KEYS, is_indexed_mode_key)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {

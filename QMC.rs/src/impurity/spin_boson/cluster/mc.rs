@@ -4,7 +4,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
-use crate::adapters::carlo::{csv_f64, required_named as required};
+use crate::adapters::carlo::{csv_f64, reject_unknown_keys, required_named as required};
 use crate::impurity::spin_boson::bath::{Bath, PowerLawBath, SingleModeBath, TabulatedBath};
 use crate::impurity::spin_boson::cluster::cluster_builder::ContinuousTimeClusterEngine;
 use crate::impurity::spin_boson::cluster::retarded_bonds::LongitudinalSpinBosonModel;
@@ -188,6 +188,33 @@ impl MonteCarlo for LongitudinalSpinBosonClusterQmc {
     }
 }
 
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const CLUSTER_KNOWN_KEYS: &[&str] = &[
+    "alpha",
+    "bath",
+    "bath_omegas",
+    "bath_weights",
+    "beta",
+    "bias",
+    "correlation_bins",
+    "delta",
+    "epsilon",
+    "g",
+    "g_s",
+    "g_sigma",
+    "kernel_quadrature",
+    "lambda",
+    "max_auxiliary_cuts",
+    "omega0",
+    "omega_c",
+    "s",
+    "tunnelling",
+    "validate_each_sweep",
+];
+
 impl FromParams for LongitudinalSpinBosonClusterQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
@@ -230,6 +257,7 @@ impl FromParams for LongitudinalSpinBosonClusterQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, CLUSTER_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {
