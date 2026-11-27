@@ -32,7 +32,8 @@ impl LatticeConfiguration {
         }
         if model.space().statistics() == ParticleStatistics::Fermion {
             return Err(LatticeQmcError::InvalidModel(
-                "fermionic local spaces require the reserved signed/determinant backend;                  the positive worldline engine must not silently discard exchange signs"
+                "fermionic local spaces require the reserved signed/determinant backend; \
+                 the positive worldline engine must not silently discard exchange signs"
                     .into(),
             ));
         }

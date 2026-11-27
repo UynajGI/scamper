@@ -1489,7 +1489,8 @@ mod tests {
             worst_crossed = worst_crossed.max((crossed[index] - seed[index]).abs());
         }
         println!(
-            "rungs 2: max|Sigma_ladder - Sigma_2| = {worst_ladder:e},              max|Sigma_OCA - Sigma_2| = {worst_crossed:e}, ratio {:.3e}",
+            "rungs 2: max|Sigma_ladder - Sigma_2| = {worst_ladder:e}, \
+             max|Sigma_OCA - Sigma_2| = {worst_crossed:e}, ratio {:.3e}",
             worst_crossed / worst_ladder
         );
         assert!(worst_ladder > 1e-6, "the ladder rung must not vanish");
@@ -1500,7 +1501,8 @@ mod tests {
         // diagonal).
         assert!(
             worst_crossed < 5e-2 * worst_ladder,
-            "the crossed rung must cancel the third-order bubble at half filling,              got {worst_crossed:e} against a rung of {worst_ladder:e}"
+            "the crossed rung must cancel the third-order bubble at half filling, \
+             got {worst_crossed:e} against a rung of {worst_ladder:e}"
         );
     }
 
