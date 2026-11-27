@@ -17,9 +17,10 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 /// Default lattice output, in the emission order of `LatticeQmc::measure`.
 ///
-/// `Results` stores scalars in a `HashMap`, so the order is not observable
-/// here; it is the design contract that `BuiltinObservable::ALL` must preserve
-/// when the measurement plan lands.
+/// `Results` stores scalars in a `BTreeMap`, so the serialized JSON lists these
+/// keys in lexicographic name order, not in the emission order below; it is the
+/// design contract that `BuiltinObservable::ALL` must preserve when the
+/// measurement plan lands.
 const LATTICE_SCALARS: [&str; 22] = [
     "MagnetizationZ",
     "AbsMagnetizationZ",
@@ -218,6 +219,19 @@ fn assert_scalar_keys(results: &Results, expected: &[&str]) {
     assert_eq!(actual, expected, "scalar observable set changed");
 }
 
+/// The serialized column order is the lexicographic key order: `Results` keeps
+/// scalars in a `BTreeMap`, so JSON output is name-sorted rather than in the
+/// emission order of the observable plan.
+fn assert_keys_are_lexicographic(results: &Results) {
+    let keys: Vec<&str> = results.estimates().keys().map(String::as_str).collect();
+    let mut expected = keys.clone();
+    expected.sort_unstable();
+    assert_eq!(
+        keys, expected,
+        "scalar keys are no longer stored in lexicographic order; JSON columns changed"
+    );
+}
+
 fn assert_array_keys(results: &Results, expected: &[&str]) {
     let actual = sorted(
         results
@@ -272,6 +286,7 @@ fn lattice_observable_surface_and_reproducibility_are_frozen() {
     let first = run::<LatticeQmc>(&params, 2026);
     let second = run::<LatticeQmc>(&params, 2026);
     assert_scalar_keys(&first, &LATTICE_SCALARS);
+    assert_keys_are_lexicographic(&first);
     assert!(first.array_estimates().is_empty());
     assert_bitwise_reproducible(&first, &second);
 }

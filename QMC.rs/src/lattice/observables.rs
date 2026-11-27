@@ -484,6 +484,13 @@ impl<M: PositiveOperatorModel + 'static> LatticeObservablePlan<M> {
     }
 
     /// Column names in emission order.
+    ///
+    /// This order is the *emission* order: [`measure_all`](Self::measure_all)
+    /// calls `emit` once per entry, in exactly this sequence. It is not the
+    /// serialized order — `carlo_rs::Results` keeps scalar estimates in a
+    /// `BTreeMap`, so JSON output lists them in name order (lexicographic).
+    /// The two contracts are different; do not assume the JSON columns match
+    /// this iterator.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.entries.iter().map(PlanEntry::name)
     }
@@ -667,5 +674,54 @@ mod tests {
             assert_eq!(BuiltinObservable::from_name(builtin.name()), Some(builtin));
         }
         assert_eq!(BuiltinObservable::from_name("nope"), None);
+    }
+
+    #[test]
+    fn builtin_names_are_literal_and_in_declaration_order() {
+        // The literal names, in `BuiltinObservable::ALL` declaration order. A
+        // rename or a reshuffle must show up here: `Results` serializes by
+        // name, so both would silently change the published columns.
+        const EXPECTED: [&str; 22] = [
+            "MagnetizationZ",
+            "AbsMagnetizationZ",
+            "M2Z",
+            "M4Z",
+            "StaggeredMagnetizationZ",
+            "StaggeredM2Z",
+            "ChiZRaw",
+            "StaggeredChiZRaw",
+            "Energy",
+            "EnergyPerSite",
+            "ExpansionOrder",
+            "DiagonalOrder",
+            "OffDiagonalOrder",
+            "VertexDensity",
+            "NearestNeighborSzCorrelation",
+            "EdgeVertexFraction",
+            "AverageSign",
+            "DiagonalAcceptance",
+            "MeanLoopSteps",
+            "BounceFraction",
+            "SpatialExitFraction",
+            "AbortedLoops",
+        ];
+        let actual: Vec<&str> = BuiltinObservable::ALL
+            .iter()
+            .map(|builtin| builtin.name())
+            .collect();
+        assert_eq!(
+            actual, EXPECTED,
+            "built-in observable names or their declaration order changed"
+        );
+        for name in actual {
+            assert!(
+                !name.is_empty(),
+                "built-in observable name must not be empty"
+            );
+            assert!(
+                !name.starts_with("_ll_"),
+                "built-in observable `{name}` uses the reserved `_ll_` prefix"
+            );
+        }
     }
 }

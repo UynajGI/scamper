@@ -8,8 +8,8 @@ use carlo_rs::{
 use qmc_rs::algorithm::UpdateSchedule;
 use qmc_rs::graph::CsrGraph;
 use qmc_rs::lattice::{
-    LatticeMeasureView, LatticeObservable, LatticeObservablePlan, LatticeQmc, LatticeQmcError,
-    SpinLatticeModel,
+    BuiltinObservable, LatticeMeasureView, LatticeObservable, LatticeObservablePlan, LatticeQmc,
+    LatticeQmcError, SpinLatticeModel,
 };
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -53,6 +53,20 @@ fn subset_emits_only_requested_columns() {
     let results = run(&params(Some("Energy,M2Z")));
     assert_eq!(sorted_keys(&results), ["Energy", "M2Z"]);
     assert!(results.array_estimates().is_empty());
+}
+
+#[test]
+fn default_plan_names_are_in_emission_order() {
+    let default_set = LatticeObservablePlan::<SpinLatticeModel>::default_set();
+    let actual: Vec<&str> = default_set.names().collect();
+    let expected: Vec<&str> = BuiltinObservable::ALL
+        .iter()
+        .map(|builtin| builtin.name())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "the default plan must emit the built-ins in BuiltinObservable::ALL order"
+    );
 }
 
 #[test]
