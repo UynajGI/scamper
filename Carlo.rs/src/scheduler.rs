@@ -11,7 +11,9 @@
 //! - `binsize`: Bin size for accumulating measurements
 //! - `base_seed`: Base RNG seed (each task gets a derived seed)
 //! - `progress_interval`: How often to report progress
-//! - `checkpoint_interval`: How often to checkpoint (0 = disabled)
+//! - `checkpoint_interval`: Periodic-checkpoint interval, **honoured by the MPI
+//!   backend only** (`0` = disabled). The scheduler paths below never write
+//!   checkpoints; explicit checkpointing goes through [`crate::Run`].
 //!
 //! # Example
 //!
@@ -62,7 +64,26 @@ pub struct RunConfig {
     pub progress_interval: u64,
 
     /// Checkpoint interval (sweeps). 0 = disabled.
+    ///
+    /// **Scope: MPI backend only.** This field is read by the distributed
+    /// `MpiRunConfig`/`MpiBackend` driver. `Scheduler::run_one`,
+    /// `Scheduler::run_parallel`, `Scheduler::run_controlled*` and the Rayon
+    /// backend never write checkpoints, so setting it there has no effect; a
+    /// non-zero value on those paths is reported through
+    /// `Results::attribute("checkpoint_interval_ignored")` (see
+    /// [`Self::wants_periodic_checkpoints`]). Use [`crate::Run`] with
+    /// `write_checkpoint` for explicit, backend-independent checkpointing.
     pub checkpoint_interval: u64,
+}
+
+impl RunConfig {
+    /// Whether the caller asked for periodic checkpoints.
+    ///
+    /// Used by the scheduler paths to make the "requested but unsupported
+    /// here" case observable instead of silent.
+    pub fn wants_periodic_checkpoints(&self) -> bool {
+        self.checkpoint_interval > 0
+    }
 }
 
 impl Default for RunConfig {
@@ -91,7 +112,29 @@ impl<B: Backend> Scheduler<B> {
     }
 
     /// Run a single simulation task.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the model rejects `params` (an invalid configuration, or a
+    /// model whose `from_params` fails). [`Self::try_run_one`] is the same run
+    /// with the configuration error returned as [`CarloError`].
     pub fn run_one<MC: FromParams>(&self, params: &Params) -> Results {
+        self.try_run_one::<MC>(params)
+            .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
+    }
+
+    /// Run a single simulation task, returning configuration errors.
+    ///
+    /// This is the fallible form of [`Self::run_one`]: every configuration
+    /// rejection raised by `MC::validate_params` or `MC::from_params` comes
+    /// back as [`CarloError::InvalidConfig`] instead of aborting the calling
+    /// thread, so a driver can report a bad parameter set and continue with
+    /// the next task.
+    ///
+    /// # Errors
+    ///
+    /// [`CarloError::InvalidConfig`] when the model rejects `params`.
+    pub fn try_run_one<MC: FromParams>(&self, params: &Params) -> Result<Results, CarloError> {
         let start = Instant::now();
 
         // Initialize RNG and context
@@ -102,8 +145,7 @@ impl<B: Backend> Scheduler<B> {
             Context::new_with_binsize(rng, self.config.thermalization_sweeps, self.config.binsize);
 
         // Create model from params
-        let mut mc =
-            MC::from_params(params, &mut ctx.rng).expect("Failed to create model from params");
+        let mut mc = MC::from_params(params, &mut ctx.rng)?;
 
         // Thermalization phase. Zero-warmup runs enter production directly.
         if self.config.thermalization_sweeps > 0 {
@@ -148,11 +190,35 @@ impl<B: Backend> Scheduler<B> {
             n_tasks: 1,
             attributes: std::collections::BTreeMap::new(),
         });
+        self.stamp_checkpoint_scope(&mut results);
 
         let _duration = start.elapsed();
         // Could log duration here
 
-        results
+        Ok(results)
+    }
+
+    /// Record that a periodic-checkpoint request cannot be honoured here.
+    ///
+    /// `RunConfig::checkpoint_interval` is consumed by the MPI backend only;
+    /// the scheduler-driven paths never write checkpoints. Stamping the
+    /// request onto the results keeps that silent no-op visible to whoever
+    /// reads the output later, instead of leaving a parameter that looked
+    /// effective. Nothing is stamped when the field is left at its default
+    /// (`0`), so default output is unchanged.
+    fn stamp_checkpoint_scope(&self, results: &mut Results) {
+        if !self.config.wants_periodic_checkpoints() {
+            return;
+        }
+        tracing::warn!(
+            checkpoint_interval = self.config.checkpoint_interval,
+            "checkpoint_interval is ignored by the scheduler paths; only the MPI backend \
+             (MpiRunConfig) writes periodic checkpoints"
+        );
+        results.set_attribute(
+            "checkpoint_interval_ignored",
+            self.config.checkpoint_interval,
+        );
     }
 
     /// Run a single simulation whose phase transition and stopping point are
@@ -246,6 +312,7 @@ impl<B: Backend> Scheduler<B> {
             n_tasks: 1,
             attributes: std::collections::BTreeMap::new(),
         });
+        self.stamp_checkpoint_scope(&mut results);
         Ok(results)
     }
 
@@ -341,14 +408,39 @@ impl<B: Backend> Scheduler<B> {
             n_tasks: 1,
             attributes: std::collections::BTreeMap::new(),
         });
+        self.stamp_checkpoint_scope(&mut results);
         Ok((mc, results))
     }
 
     /// Run multiple parallel simulation tasks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the model rejects `params`. Use [`Self::try_run_parallel`]
+    /// for the fallible form.
     pub fn run_parallel<MC: FromParams>(&self, n_tasks: usize, params: &Params) -> Vec<Results> {
+        self.try_run_parallel::<MC>(n_tasks, params)
+            .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
+    }
+
+    /// Run multiple parallel simulation tasks, returning configuration errors.
+    ///
+    /// Every task builds its own model from the same `params`, so a rejection
+    /// is deterministic: the first failure is returned and no partial result
+    /// vector is produced.
+    ///
+    /// # Errors
+    ///
+    /// [`CarloError::InvalidConfig`] when the model rejects `params`.
+    pub fn try_run_parallel<MC: FromParams>(
+        &self,
+        n_tasks: usize,
+        params: &Params,
+    ) -> Result<Vec<Results>, CarloError> {
         use std::sync::Mutex;
 
         let results: Mutex<Vec<Results>> = Mutex::new(Vec::with_capacity(n_tasks));
+        let failure: Mutex<Option<CarloError>> = Mutex::new(None);
         let config = self.config.clone();
 
         self.backend
@@ -363,8 +455,16 @@ impl<B: Backend> Scheduler<B> {
                     config.binsize,
                 );
 
-                let mut mc = MC::from_params(params, &mut ctx.rng)
-                    .expect("Failed to create model from params");
+                let mut mc = match MC::from_params(params, &mut ctx.rng) {
+                    Ok(mc) => mc,
+                    Err(error) => {
+                        failure
+                            .lock()
+                            .expect("failure mutex poisoned")
+                            .get_or_insert(error);
+                        return;
+                    }
+                };
 
                 // Thermalization. Zero-warmup tasks enter production directly.
                 if config.thermalization_sweeps > 0 {
@@ -400,11 +500,15 @@ impl<B: Backend> Scheduler<B> {
                     n_tasks,
                     attributes: std::collections::BTreeMap::new(),
                 });
+                self.stamp_checkpoint_scope(&mut result);
 
                 results.lock().expect("results mutex poisoned").push(result);
             });
 
         self.backend.barrier();
-        results.into_inner().expect("results mutex poisoned")
+        if let Some(error) = failure.into_inner().expect("failure mutex poisoned") {
+            return Err(error);
+        }
+        Ok(results.into_inner().expect("results mutex poisoned"))
     }
 }
