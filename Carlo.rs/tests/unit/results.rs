@@ -652,3 +652,99 @@ fn test_results_attribute_convenience_on_finalized_results() {
         Some("degree-descending/stable-id")
     );
 }
+
+// ── Serialization order is a contract (axiomatic-design fix R2) ───────────
+//
+// `Results` used `HashMap` for its estimate maps. `HashMap` seeds its hasher
+// per instance, so two processes with identical statistics serialized their
+// observables in different orders — the same run wrote different bytes. The
+// maps are `BTreeMap` now; these tests pin the guarantee instead of leaving it
+// to a doc comment.
+
+const FIXED_TIMESTAMP: &str = "2026-01-01T00:00:00Z";
+
+/// Statistics-only fixture with a pinned timestamp.
+///
+/// The timestamp is part of the payload, so byte comparison is only meaningful
+/// once it is fixed: the property under test is that *estimates* serialise in a
+/// deterministic order, not that wall-clock time stands still.
+fn seeded_results(entries: &[(&'static str, f64)]) -> Results {
+    let mut results = Results::new();
+    for (name, mean) in entries {
+        results.add(
+            name,
+            Estimate {
+                mean: *mean,
+                stderr: 0.1,
+                autocorr_time: 1.0,
+                n_bins: 8,
+            },
+        );
+    }
+    results.set_metadata(Metadata {
+        version: "0.1.0".to_string(),
+        timestamp: chrono::DateTime::parse_from_rfc3339(FIXED_TIMESTAMP)
+            .expect("valid fixture timestamp")
+            .with_timezone(&Utc),
+        base_seed: 7,
+        thermalization_sweeps: 100,
+        measurement_sweeps: 1000,
+        n_tasks: 1,
+        attributes: Default::default(),
+    });
+    results
+}
+
+const FORWARD: [(&str, f64); 4] = [
+    ("Energy", 0.0),
+    ("Magnetization", 1.0),
+    ("SpecificHeat", 2.0),
+    ("Susceptibility", 3.0),
+];
+
+const REVERSED: [(&str, f64); 4] = [
+    ("Susceptibility", 3.0),
+    ("SpecificHeat", 2.0),
+    ("Magnetization", 1.0),
+    ("Energy", 0.0),
+];
+
+#[test]
+fn results_json_is_byte_reproducible() {
+    let results = seeded_results(&FORWARD);
+    assert_eq!(
+        results.to_json().unwrap(),
+        results.to_json().unwrap(),
+        "identical statistics must serialize to identical bytes"
+    );
+}
+
+#[test]
+fn results_estimates_are_ordered_by_name() {
+    let results = seeded_results(&REVERSED);
+    let names: Vec<&str> = results.estimates().keys().map(String::as_str).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "estimate iteration order must be name order");
+}
+
+#[test]
+fn results_json_orders_observables_lexicographically() {
+    let json = seeded_results(&REVERSED).to_json().unwrap();
+    let energy = json.find("\"Energy\"").expect("Energy entry");
+    let magnetization = json.find("\"Magnetization\"").expect("Magnetization entry");
+    let specific_heat = json.find("\"SpecificHeat\"").expect("SpecificHeat entry");
+    assert!(
+        energy < magnetization && magnetization < specific_heat,
+        "observables must serialize in name order, got: {json}"
+    );
+}
+
+#[test]
+fn results_json_order_is_independent_of_insertion_order() {
+    assert_eq!(
+        seeded_results(&FORWARD).to_json().unwrap(),
+        seeded_results(&REVERSED).to_json().unwrap(),
+        "insertion order must not leak into the serialized output"
+    );
+}
