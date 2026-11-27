@@ -4,7 +4,8 @@
 //!
 //! # Commands
 //!
-//! - `carlo-rs run`: Create job infrastructure for an application-owned simulation
+//! - `carlo-rs plan`: Create job infrastructure for an application-owned simulation
+//!   (the subcommand does not run the simulation; see `carlo-rs plan --help`)
 //! - `carlo-rs status`: Check simulation progress
 //! - `carlo-rs merge`: Combine results from completed runs
 //! - `carlo-rs delete`: Remove simulation data
@@ -13,7 +14,7 @@
 //!
 //! ```bash
 //! # Create job infrastructure for an application-owned simulation
-//! carlo-rs run --job-dir my_job/
+//! carlo-rs plan --job-dir my_job/
 //!
 //! # Check progress
 //! carlo-rs status --job-dir my_job/
@@ -27,7 +28,7 @@
 //!
 //! # Options
 //!
-//! - `-s, --single`: Run in single-threaded mode (no parallelization)
+//! - `-s, --single`: Plan for a single-threaded application simulation
 //! - `-r, --restart`: Delete existing data and start fresh
 //!
 //! # Job Directory Structure
@@ -54,20 +55,24 @@ use crate::merge::{merge_results, MergeOptions};
 #[derive(Parser)]
 #[command(name = "carlo-rs")]
 #[command(about = "Monte Carlo simulation framework", version)]
-struct Cli {
+pub struct Cli {
     /// Job directory (contains .data folder)
     #[arg(short, long, default_value = ".")]
-    job_dir: PathBuf,
+    pub job_dir: PathBuf,
 
     #[command(subcommand)]
-    command: Commands,
+    pub command: Commands,
 }
 
 #[derive(Subcommand)]
-enum Commands {
+pub enum Commands {
     /// Create job infrastructure for an application-owned simulation
-    Run {
-        /// Run in single-threaded mode
+    ///
+    /// This does **not** execute the simulation: the model and its sweep loop
+    /// live in the caller's crate, which drives [`crate::Scheduler`] itself.
+    /// The subcommand name says exactly that.
+    Plan {
+        /// Prepare for a single-threaded application simulation
         #[arg(short, long)]
         single: bool,
         /// Delete existing files and start fresh
@@ -82,14 +87,21 @@ enum Commands {
     Delete,
 }
 
+/// Entry point used by the `carlo-rs` binary.
 pub fn run() -> Result<(), CarloError> {
     let cli = Cli::parse();
+    dispatch(cli)
+}
 
+/// Execute a parsed [`Cli`].
+///
+/// Public so tests can drive the real command surface instead of a copy of it.
+pub fn dispatch(cli: Cli) -> Result<(), CarloError> {
     // Build JobInfo from directory
     let job = build_job_info(&cli.job_dir)?;
 
     match cli.command {
-        Commands::Run { single, restart } => cli_run(&job, single, restart),
+        Commands::Plan { single, restart } => cli_plan(&job, single, restart),
         Commands::Status => cli_status(&job),
         Commands::Merge => cli_merge(&job),
         Commands::Delete => cli_delete(&job),
@@ -126,7 +138,7 @@ fn build_job_info(job_dir: &std::path::Path) -> Result<JobInfo, CarloError> {
     }
 }
 
-fn cli_run(job: &JobInfo, single: bool, restart: bool) -> Result<(), CarloError> {
+fn cli_plan(job: &JobInfo, single: bool, restart: bool) -> Result<(), CarloError> {
     if restart {
         cli_delete(job)?;
     }
@@ -139,11 +151,18 @@ fn cli_run(job: &JobInfo, single: bool, restart: bool) -> Result<(), CarloError>
     } else {
         "MPI parallel"
     };
-    tracing::info!("Starting simulation '{}' in {} mode", job.name(), mode);
+    tracing::info!(
+        "Preparing simulation '{}' infrastructure in {} mode",
+        job.name(),
+        mode
+    );
 
-    // The actual simulation would be run by the user's code
-    // This CLI provides infrastructure support
-    println!("Job directory: {:?}", job.dir());
+    // The simulation loop is owned by the application crate; this command
+    // only materialises the job layout those runs will write into.
+    println!(
+        "Job directory (infrastructure only, no sweeps executed): {:?}",
+        job.dir()
+    );
     println!("Tasks: {}", job.tasks.len());
     println!("Run time: {:?}", job.run_time());
     println!("Checkpoint interval: {:?}", job.checkpoint_time());

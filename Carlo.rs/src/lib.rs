@@ -212,7 +212,7 @@ pub use run::{timing, Run, RunId, TaskId};
 pub use version::Version;
 
 // Re-export CLI types for library users
-pub use cli::run as cli_run;
+pub use cli::{run as cli_run, Cli as CliArgs, Commands as CliCommands};
 pub use output::{
     dataframe, make_scalar, make_scalar_owned, measurement_from_obs, recursive_stack, save_hdf5,
     save_json, ResultRow,

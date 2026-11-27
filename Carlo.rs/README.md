@@ -158,9 +158,9 @@ cargo build --release --features "hdf5 mpi"
 ## CLI Usage
 
 ```bash
-# `run` creates job infrastructure; application code owns the model and its
-# simulation loop.
-carlo-rs run --job-dir my_job/
+# `plan` creates job infrastructure; it does not run sweeps. Application code
+# owns the model and its simulation loop.
+carlo-rs plan --job-dir my_job/
 
 # Check progress (with sweep rate and elapsed time)
 carlo-rs status --job-dir my_job/
