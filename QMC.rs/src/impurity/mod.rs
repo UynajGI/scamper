@@ -8,6 +8,7 @@
 
 use thiserror::Error;
 
+mod adapters;
 pub mod core;
 pub mod fermionic;
 pub mod spin_boson;
@@ -58,9 +59,10 @@ impl ImpurityError {
     }
 }
 
-pub use core::estimator::{
-    connected_susceptibility, register_connected_susceptibility, TransverseCorrelationSample,
+pub use adapters::{
+    register_cluster_evaluables, register_connected_susceptibility, register_impurity_evaluables,
 };
+pub use core::estimator::{connected_susceptibility, TransverseCorrelationSample};
 pub use core::kernel::{KernelDirection, PairFlipGauge, SignFreeMetadata, SignFreeReport};
 pub use core::local_hilbert::Spin;
 pub use core::operators::{
@@ -68,17 +70,16 @@ pub use core::operators::{
 };
 pub use spin_boson::bath::{Bath, BathSample, PowerLawBath, SingleModeBath, TabulatedBath};
 pub use spin_boson::cluster::{
-    build_segments, measure_cluster_observables, register_cluster_evaluables, ClusterDiagnostics,
-    ClusterUpdateReport, ContinuousTimeClusterEngine, LongitudinalClusterObservables,
-    LongitudinalSpinBosonClusterQmc, LongitudinalSpinBosonModel, LongitudinalWorldline,
-    RetardedKernel, TimeInterval, WorldlineSegment,
+    build_segments, measure_cluster_observables, ClusterDiagnostics, ClusterUpdateReport,
+    ContinuousTimeClusterEngine, LongitudinalClusterObservables, LongitudinalSpinBosonClusterQmc,
+    LongitudinalSpinBosonModel, LongitudinalWorldline, RetardedKernel, TimeInterval,
+    WorldlineSegment,
 };
 pub use spin_boson::model::{
     CouplingNormalization, ImpurityModel, ImpurityModelKind, InteractionChannel,
 };
 pub use spin_boson::observables::{
-    correlation_sigma_z, integrated_sigma_z, measure_observables, register_impurity_evaluables,
-    ImpurityObservables,
+    correlation_sigma_z, integrated_sigma_z, measure_observables, ImpurityObservables,
 };
 pub use spin_boson::occupation::{
     CavityMode, OccupationBasis, OccupationModelKind, OccupationObservables,

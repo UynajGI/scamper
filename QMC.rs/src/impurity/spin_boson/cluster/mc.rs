@@ -1,11 +1,10 @@
 //! Carlo.rs adapter for the longitudinal spin-boson continuous-time cluster
 //! solver.
 
-use carlo_rs::{CarloError, Context, Evaluator, FromParams, MonteCarlo, Params};
+use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
 use crate::adapters::carlo::{csv_f64, required_named as required};
-use crate::impurity::core::estimator::register_connected_susceptibility;
 use crate::impurity::spin_boson::bath::{Bath, PowerLawBath, SingleModeBath, TabulatedBath};
 use crate::impurity::spin_boson::cluster::cluster_builder::ContinuousTimeClusterEngine;
 use crate::impurity::spin_boson::cluster::retarded_bonds::LongitudinalSpinBosonModel;
@@ -58,39 +57,6 @@ pub fn measure_cluster_observables(
         transverse_field_energy: -kink_count / worldline.beta(),
         longitudinal_field_energy: 0.5 * model.bias() * magnetization_sigma_z,
     }
-}
-
-/// Register jackknife-safe connected susceptibilities for direct and
-/// cluster-improved longitudinal estimators.
-pub fn register_cluster_evaluables(evaluator: &mut Evaluator, beta: f64) -> Result<(), CarloError> {
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterChiSigmaZConnected",
-        "ClusterMagnetizationSigmaZ",
-        "ClusterM2SigmaZ",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterChiSzConnected",
-        "ClusterMagnetizationSz",
-        "ClusterM2Sz",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterImprovedChiSigmaZConnected",
-        "ClusterImprovedMagnetizationSigmaZ",
-        "ClusterImprovedM2SigmaZ",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterImprovedChiSzConnected",
-        "ClusterImprovedMagnetizationSz",
-        "ClusterImprovedM2Sz",
-        beta,
-    )
 }
 
 /// Runnable longitudinal spin-boson continuous-time cluster simulation.

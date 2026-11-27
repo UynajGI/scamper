@@ -1,10 +1,8 @@
 //! Worldline and basis-aware estimators for spin-boson impurity models.
 
-use carlo_rs::{CarloError, Evaluator};
 use rand::Rng;
 use rand::RngExt;
 
-use crate::impurity::core::estimator::register_connected_susceptibility;
 use crate::impurity::core::operators::{PhysicalAxis, SignedAxis};
 use crate::impurity::spin_boson::model::ImpurityModel;
 use crate::impurity::spin_boson::wormhole::configuration::WormholeConfiguration;
@@ -83,41 +81,6 @@ pub fn measure_observables<R: Rng + ?Sized>(
         spin_coupling_energy: model
             .corrected_spin_coupling_energy(expansion_order, configuration.beta()),
     })
-}
-
-/// Register connected susceptibilities after binned measurements have been
-/// accumulated. This subtraction must be done at ensemble level, not on each
-/// configuration separately.
-pub fn register_impurity_evaluables(
-    evaluator: &mut Evaluator,
-    beta: f64,
-    model: &ImpurityModel,
-) -> Result<(), CarloError> {
-    register_connected_susceptibility(
-        evaluator,
-        "ChiSampledZConnected",
-        "SampledMagnetizationSz",
-        "SampledM2Sz",
-        beta,
-    )?;
-    // Preserve the historical identity-basis label when it is physically Z.
-    let physical = model
-        .basis_transform()
-        .physical_for_sampled(PhysicalAxis::Z);
-    let magnetization = format!("PhysicalMagnetizationS{}", physical.axis.label());
-    let squared = format!("PhysicalM2S{}", physical.axis.label());
-    let name = format!("ChiPhysical{}Connected", physical.axis.label());
-    register_connected_susceptibility(evaluator, &name, &magnetization, &squared, beta)?;
-    if physical.axis == PhysicalAxis::Z {
-        register_connected_susceptibility(
-            evaluator,
-            "ChiZConnected",
-            "MagnetizationSz",
-            "M2Sz",
-            beta,
-        )?;
-    }
-    Ok(())
 }
 
 /// Imaginary-time average of sampled `sigma_z`.

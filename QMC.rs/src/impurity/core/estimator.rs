@@ -1,25 +1,10 @@
 //! Derived and directed-loop improved estimators shared by impurity solvers.
 
-use carlo_rs::{CarloError, Evaluator};
-
 use crate::impurity::core::imaginary_time::{directed_distance, PropagationDirection};
 
 /// Connected static susceptibility from ensemble means of a time-averaged spin.
 pub fn connected_susceptibility(beta: f64, mean_m: f64, mean_m_squared: f64) -> f64 {
     beta * (mean_m_squared - mean_m * mean_m)
-}
-
-/// Register a jackknife-safe connected susceptibility in Carlo.rs.
-pub fn register_connected_susceptibility(
-    evaluator: &mut Evaluator,
-    name: &str,
-    magnetization: &str,
-    magnetization_squared: &str,
-    beta: f64,
-) -> Result<(), CarloError> {
-    evaluator.evaluate(name, &[magnetization, magnetization_squared], move |args| {
-        (&args[1] - &(&args[0] * &args[0])) * beta
-    })
 }
 
 /// Whether a discontinuity carries `S+` or `S-`.
