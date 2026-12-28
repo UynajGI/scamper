@@ -58,8 +58,10 @@ pub struct Exchange {
 impl Exchange {
     /// Returns `None` for zero attempts or more acceptances than attempts.
     pub fn acceptance_rate(&self) -> Option<f64> {
-        (self.attempts > 0 && self.accepted <= self.attempts)
-            .then(|| self.accepted as f64 / self.attempts as f64)
+        if self.attempts == 0 || self.accepted > self.attempts {
+            return None;
+        }
+        Some(self.accepted as f64 / self.attempts as f64)
     }
 }
 

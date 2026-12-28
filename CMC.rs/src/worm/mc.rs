@@ -503,8 +503,8 @@ fn build_from_params(params: &Params) -> Result<(CsrLattice, f64, f64, WormConfi
     let log_worm_fugacity = if let Some(value) = parse_param::<f64>(params, "log_worm_fugacity")? {
         value
     } else {
-        let fugacity = parse_param::<f64>(params, "worm_fugacity")?
-            .unwrap_or_else(|| 1.0 / lattice.n_sites as f64);
+        let fugacity =
+            parse_param::<f64>(params, "worm_fugacity")?.unwrap_or(1.0 / lattice.n_sites as f64);
         if !fugacity.is_finite() || fugacity <= 0.0 {
             return Err(invalid("worm_fugacity", "must be finite and positive"));
         }

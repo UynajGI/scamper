@@ -53,7 +53,10 @@ impl Moments {
     /// Sample mean, or `None` with no samples.
     #[inline]
     pub fn mean(&self) -> Option<f64> {
-        (self.samples != 0).then(|| self.sum / self.samples as f64)
+        if self.samples == 0 {
+            return None;
+        }
+        Some(self.sum / self.samples as f64)
     }
 
     /// Unbiased sample variance, or `None` with fewer than two samples.

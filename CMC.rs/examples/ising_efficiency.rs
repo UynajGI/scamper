@@ -128,7 +128,7 @@ fn summarize(chains: &[Chain], obs: usize, reference: Option<f64>) -> Value {
     json!({"observable": NAMES[obs], "mean": avg, "se": se, "exact": reference,
         "cold_mean": cold, "hot_mean": hot, "separated": separated, "exact_mismatch": mismatch,
         "low_ess": low_ess, "degenerate_chains": CHAINS - stats.len(), "review": review,
-        "ess": complete.then_some(ess), "ess_per_second": complete.then(|| ess / measured),
+        "ess": complete.then_some(ess), "ess_per_second": complete.then_some(ess / measured),
         "total_s": warm + measured, "target_se": TARGET_SE,
         "estimated_total_s_at_target": (!review).then(|| warm + measured * (se / TARGET_SE).powi(2))})
 }
@@ -176,7 +176,7 @@ fn experiment<A: Algorithm<IsingModel> + Default>(
             });
             json!({"seed": cfg.seed + i as u64, "hot": i % 2 == 1, "warmup_s": c.warmup_s,
             "measurement_s": c.measurement_s, "observations": observations,
-            "mean_cluster_size": (c.flipped > 0).then(|| c.flipped as f64 / cfg.steps as f64)})
+            "mean_cluster_size": (c.flipped > 0).then_some(c.flipped as f64 / cfg.steps as f64)})
         })
         .collect();
     let summary = [0, 1].map(|k| summarize(&chains, k, exact.map(|v| v[k])));

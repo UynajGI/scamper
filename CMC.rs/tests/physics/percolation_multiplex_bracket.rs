@@ -161,7 +161,11 @@ fn two_layer_er_cascade_brackets_the_buldyrev_threshold() {
         .find_map(|pair| {
             let (c0, f0) = pair[0];
             let (c1, f1) = pair[1];
-            (f0 < 0.2 && f1 >= 0.2).then(|| c0 + (0.2 - f0) / (f1 - f0) * (c1 - c0))
+            if f0 < 0.2 && f1 >= 0.2 {
+                Some(c0 + (0.2 - f0) / (f1 - f0) * (c1 - c0))
+            } else {
+                None
+            }
         })
         .expect("the mutual fraction crosses 0.2 inside the ladder");
     eprintln!("X2 0.2-fraction crossing: c={crossing:.3} (Buldyrev c*=2.4554)");

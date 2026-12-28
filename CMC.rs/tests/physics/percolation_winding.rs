@@ -329,9 +329,7 @@ fn single_axis_ring_winds_with_exact_unit_generator() {
     // Row-0 ring: sites 0, 1, 2 and their three horizontal bonds (the third
     // wraps).
     let mut vertices = VertexFlags(vec![false; 9]);
-    for site in 0..3 {
-        vertices.0[site] = true;
-    }
+    vertices.0[..3].fill(true);
     let mut edges = EdgeFlags(vec![false; lattice.edge_count()]);
     for (index, bond) in lattice.edges.iter().enumerate() {
         if bond.source < 3 && bond.target < 3 {
