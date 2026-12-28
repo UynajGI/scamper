@@ -91,7 +91,28 @@ impl<B: Backend> Scheduler<B> {
     }
 
     /// Run a single simulation task.
+    ///
+    /// # Panics
+    ///
+    /// Panics on construction or runtime failure. [`Self::try_run_one`] is the same run
+    /// with the error returned as [`CarloError`].
     pub fn run_one<MC: FromParams>(&self, params: &Params) -> Results {
+        self.try_run_one::<MC>(params)
+            .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
+    }
+
+    /// Run a single simulation task, returning configuration or runtime errors.
+    ///
+    /// This is the fallible form of [`Self::run_one`]: every configuration
+    /// rejection raised by `MC::validate_params` or `MC::from_params` comes
+    /// back as [`CarloError::InvalidConfig`] instead of aborting the calling
+    /// thread, so a driver can report a bad parameter set and continue with
+    /// the next task.
+    ///
+    /// # Errors
+    ///
+    /// [`CarloError::InvalidConfig`] when the model rejects `params` or reports a runtime failure.
+    pub fn try_run_one<MC: FromParams>(&self, params: &Params) -> Result<Results, CarloError> {
         let start = Instant::now();
 
         // Initialize RNG and context
@@ -102,8 +123,7 @@ impl<B: Backend> Scheduler<B> {
             Context::new_with_binsize(rng, self.config.thermalization_sweeps, self.config.binsize);
 
         // Create model from params
-        let mut mc =
-            MC::from_params(params, &mut ctx.rng).expect("Failed to create model from params");
+        let mut mc = MC::from_params(params, &mut ctx.rng)?;
 
         // Thermalization phase. Zero-warmup runs enter production directly.
         if self.config.thermalization_sweeps > 0 {
@@ -111,6 +131,7 @@ impl<B: Backend> Scheduler<B> {
             mc.on_phase_start(RunPhase::Thermalization, &mut ctx);
             for _ in 0..self.config.thermalization_sweeps {
                 mc.sweep(&mut ctx);
+                mc.check_runtime()?;
                 ctx.advance_sweep();
             }
             mc.on_phase_end(RunPhase::Thermalization, &mut ctx);
@@ -122,7 +143,9 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_start(RunPhase::Measurement, &mut ctx);
         for sweep in 0..self.config.measurement_sweeps {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             mc.measure(&mut ctx);
+            mc.check_runtime()?;
             ctx.advance_sweep();
 
             // Progress reporting (placeholder)
@@ -133,10 +156,11 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(RunPhase::Measurement, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
         // Finalize measurements
-        let estimates = ctx.finalize_measurements();
-        let mut results = Results::from_measurements(&estimates);
+        let (estimates, arrays) = ctx.finalize_measurements_split();
+        let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
 
         // Set metadata
         results.set_metadata(Metadata {
@@ -146,12 +170,13 @@ impl<B: Backend> Scheduler<B> {
             thermalization_sweeps: self.config.thermalization_sweeps,
             measurement_sweeps: self.config.measurement_sweeps,
             n_tasks: 1,
+            attributes: std::collections::BTreeMap::new(),
         });
 
         let _duration = start.elapsed();
         // Could log duration here
 
-        results
+        Ok(results)
     }
 
     /// Run a single simulation whose phase transition and stopping point are
@@ -193,10 +218,12 @@ impl<B: Backend> Scheduler<B> {
 
         loop {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             match ctx.phase() {
                 RunPhase::Thermalization => thermalization_sweeps += 1,
                 RunPhase::Measurement => {
                     mc.measure(&mut ctx);
+                    mc.check_runtime()?;
                     measurement_sweeps += 1;
                 }
                 RunPhase::Initialization | RunPhase::Finished => {
@@ -233,9 +260,10 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(previous, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
-        let estimates = ctx.finalize_measurements();
-        let mut results = Results::from_measurements(&estimates);
+        let (estimates, arrays) = ctx.finalize_measurements_split();
+        let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
         results.set_metadata(Metadata {
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp: jiff::Timestamp::now(),
@@ -243,6 +271,7 @@ impl<B: Backend> Scheduler<B> {
             thermalization_sweeps,
             measurement_sweeps,
             n_tasks: 1,
+            attributes: std::collections::BTreeMap::new(),
         });
         Ok(results)
     }
@@ -287,10 +316,12 @@ impl<B: Backend> Scheduler<B> {
 
         loop {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             match ctx.phase() {
                 RunPhase::Thermalization => thermalization_sweeps += 1,
                 RunPhase::Measurement => {
                     mc.measure(&mut ctx);
+                    mc.check_runtime()?;
                     measurement_sweeps += 1;
                 }
                 RunPhase::Initialization | RunPhase::Finished => {
@@ -327,9 +358,10 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(previous, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
-        let estimates = ctx.finalize_measurements();
-        let mut results = Results::from_measurements(&estimates);
+        let (estimates, arrays) = ctx.finalize_measurements_split();
+        let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
         results.set_metadata(Metadata {
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp: jiff::Timestamp::now(),
@@ -337,15 +369,45 @@ impl<B: Backend> Scheduler<B> {
             thermalization_sweeps,
             measurement_sweeps,
             n_tasks: 1,
+            attributes: std::collections::BTreeMap::new(),
         });
         Ok((mc, results))
     }
 
     /// Run multiple parallel simulation tasks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the model rejects `params` or reports a runtime failure. Use [`Self::try_run_parallel`]
+    /// for the fallible form.
     pub fn run_parallel<MC: FromParams>(&self, n_tasks: usize, params: &Params) -> Vec<Results> {
+        self.try_run_parallel::<MC>(n_tasks, params)
+            .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
+    }
+
+    /// Run multiple parallel simulation tasks, returning configuration or runtime errors.
+    ///
+    /// Each task checks its own model. The first failure is returned and no partial result
+    /// vector is produced.
+    ///
+    /// # Errors
+    ///
+    /// [`CarloError::InvalidConfig`] when the model rejects `params` or reports a runtime failure.
+    pub fn try_run_parallel<MC: FromParams>(
+        &self,
+        n_tasks: usize,
+        params: &Params,
+    ) -> Result<Vec<Results>, CarloError> {
         use std::sync::Mutex;
 
         let results: Mutex<Vec<Results>> = Mutex::new(Vec::with_capacity(n_tasks));
+        let failure: Mutex<Option<CarloError>> = Mutex::new(None);
+        let record_failure = |error| {
+            failure
+                .lock()
+                .expect("failure mutex poisoned")
+                .get_or_insert(error);
+        };
         let config = self.config.clone();
 
         self.backend
@@ -360,8 +422,13 @@ impl<B: Backend> Scheduler<B> {
                     config.binsize,
                 );
 
-                let mut mc = MC::from_params(params, &mut ctx.rng)
-                    .expect("Failed to create model from params");
+                let mut mc = match MC::from_params(params, &mut ctx.rng) {
+                    Ok(mc) => mc,
+                    Err(error) => {
+                        record_failure(error);
+                        return;
+                    }
+                };
 
                 // Thermalization. Zero-warmup tasks enter production directly.
                 if config.thermalization_sweeps > 0 {
@@ -369,6 +436,10 @@ impl<B: Backend> Scheduler<B> {
                     mc.on_phase_start(RunPhase::Thermalization, &mut ctx);
                     for _ in 0..config.thermalization_sweeps {
                         mc.sweep(&mut ctx);
+                        if let Err(error) = mc.check_runtime() {
+                            record_failure(error);
+                            return;
+                        }
                         ctx.advance_sweep();
                     }
                     mc.on_phase_end(RunPhase::Thermalization, &mut ctx);
@@ -379,15 +450,27 @@ impl<B: Backend> Scheduler<B> {
                 mc.on_phase_start(RunPhase::Measurement, &mut ctx);
                 for _ in 0..config.measurement_sweeps {
                     mc.sweep(&mut ctx);
+                    if let Err(error) = mc.check_runtime() {
+                        record_failure(error);
+                        return;
+                    }
                     mc.measure(&mut ctx);
+                    if let Err(error) = mc.check_runtime() {
+                        record_failure(error);
+                        return;
+                    }
                     ctx.advance_sweep();
                 }
                 mc.on_phase_end(RunPhase::Measurement, &mut ctx);
                 ctx.enter_phase(RunPhase::Finished);
                 mc.on_phase_start(RunPhase::Finished, &mut ctx);
+                if let Err(error) = mc.check_runtime() {
+                    record_failure(error);
+                    return;
+                }
 
-                let estimates = ctx.finalize_measurements();
-                let mut result = Results::from_measurements(&estimates);
+                let (estimates, arrays) = ctx.finalize_measurements_split();
+                let mut result = Results::from_measurements_with_arrays(&estimates, &arrays);
                 result.set_metadata(Metadata {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     timestamp: jiff::Timestamp::now(),
@@ -395,12 +478,16 @@ impl<B: Backend> Scheduler<B> {
                     thermalization_sweeps: config.thermalization_sweeps,
                     measurement_sweeps: config.measurement_sweeps,
                     n_tasks,
+                    attributes: std::collections::BTreeMap::new(),
                 });
 
                 results.lock().expect("results mutex poisoned").push(result);
             });
 
         self.backend.barrier();
-        results.into_inner().expect("results mutex poisoned")
+        if let Some(error) = failure.into_inner().expect("failure mutex poisoned") {
+            return Err(error);
+        }
+        Ok(results.into_inner().expect("results mutex poisoned"))
     }
 }

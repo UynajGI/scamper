@@ -31,6 +31,44 @@ use crate::{
 #[cfg(feature = "hdf5")]
 use hdf5::File as Hdf5File;
 
+/// Agree before the next collective and preserve the first failing rank's diagnostic.
+#[cfg(feature = "mpi")]
+pub(crate) fn agree_result<T>(
+    comm: &SimpleCommunicator,
+    local: Result<T, CarloError>,
+) -> Result<T, CarloError> {
+    use mpi::{collective::SystemOperation, traits::*};
+    if comm.size() == 1 {
+        return local;
+    }
+    let candidate = if local.is_err() {
+        comm.rank()
+    } else {
+        comm.size()
+    };
+    let mut source = comm.size();
+    comm.all_reduce_into(&candidate, &mut source, SystemOperation::min());
+    if source == comm.size() {
+        return local;
+    }
+    let root = comm.process_at_rank(source);
+    let mut message = match &local {
+        Err(CarloError::MpiError(crate::backend::MpiError::Worker(message))) => {
+            message.as_bytes().to_vec()
+        }
+        Err(error) => format!("communicator rank {source}: {error}").into_bytes(),
+        Ok(_) => Vec::new(),
+    };
+    let mut len = message.len() as u64;
+    root.broadcast_into(&mut len);
+    message.resize(len as usize, 0);
+    root.broadcast_into(message.as_mut_slice());
+    if comm.rank() == source {
+        return local;
+    }
+    Err(crate::backend::MpiError::Worker(String::from_utf8_lossy(&message).into_owned()).into())
+}
+
 /// Internal timing observables (prefixed with `_ll_` matching Carlo.jl).
 pub mod timing {
     /// Wall-clock time of one sweep, in seconds.
@@ -181,7 +219,24 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
     ///
     /// Automatically records sweep_time and measure_time as observables
     /// (prefixed with `_ll_` matching Carlo.jl convention).
+    /// Returns zero on failure. Use [Self::try_step] to distinguish warmup.
     pub fn step(&mut self) -> u64 {
+        self.try_step().unwrap_or(0)
+    }
+
+    /// Commit only a successful step. On error restore a full checkpoint
+    /// before resuming, as RNG draws and model updates may have occurred.
+    pub fn try_step(&mut self) -> Result<u64, CarloError> {
+        self.mc.check_runtime()?;
+        self.checked_step(MC::sweep, MC::measure, MC::check_runtime)
+    }
+
+    fn checked_step(
+        &mut self,
+        sweep: impl FnOnce(&mut MC, &mut Context<R>),
+        measure: impl FnOnce(&mut MC, &mut Context<R>),
+        check: impl Fn(&MC) -> Result<(), CarloError>,
+    ) -> Result<u64, CarloError> {
         let desired_phase = if self.context.sweep_count() < self.config.thermalization_sweeps {
             RunPhase::Thermalization
         } else {
@@ -195,69 +250,67 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
         }
 
         let sweep_start = Instant::now();
-        self.mc.sweep(&mut self.context);
+        sweep(&mut self.mc, &mut self.context);
         let sweep_time = sweep_start.elapsed().as_secs_f64();
+        if let Err(error) = check(&self.mc) {
+            self.context
+                .discard_failed_measurements(self.config.binsize);
+            return Err(error);
+        }
         let collect = self.context.phase().collects_measurements();
         self.context.advance_sweep();
 
         if collect {
             let measure_start = Instant::now();
-            self.mc.measure(&mut self.context);
+            measure(&mut self.mc, &mut self.context);
             let measure_time = measure_start.elapsed().as_secs_f64();
+
+            if let Err(error) = check(&self.mc) {
+                self.context.cancel_measurement_sweep();
+                self.context
+                    .discard_failed_measurements(self.config.binsize);
+                return Err(error);
+            }
 
             // Record timing observables
             self.context.measure(timing::SWEEP_TIME, sweep_time);
             self.context.measure(timing::MEASURE_TIME, measure_time);
 
             self.sweeps_done += 1;
-            1
+            Ok(1)
         } else {
-            0
+            Ok(0)
         }
     }
 
-    /// Execute one Monte Carlo step with MPI communicator for multi-rank coordination.
-    /// Default behavior (via MonteCarlo::sweep_with_comm) delegates to regular sweep.
+    /// Collective equivalent of [Self::step].
     #[cfg(feature = "mpi")]
     pub fn step_with_comm(&mut self, comm: &SimpleCommunicator) -> u64 {
-        let desired_phase = if self.context.sweep_count() < self.config.thermalization_sweeps {
-            RunPhase::Thermalization
-        } else {
-            RunPhase::Measurement
-        };
-        if self.context.phase() != desired_phase {
-            let previous = self.context.phase();
-            self.mc.on_phase_end(previous, &mut self.context);
-            self.context.enter_phase(desired_phase);
-            self.mc.on_phase_start(desired_phase, &mut self.context);
-        }
-
-        let sweep_start = Instant::now();
-        self.mc.sweep_with_comm(&mut self.context, comm);
-        let sweep_time = sweep_start.elapsed().as_secs_f64();
-        let collect = self.context.phase().collects_measurements();
-        self.context.advance_sweep();
-
-        if collect {
-            let measure_start = Instant::now();
-            self.mc.measure_with_comm(&mut self.context, comm);
-            let measure_time = measure_start.elapsed().as_secs_f64();
-
-            self.context.measure(timing::SWEEP_TIME, sweep_time);
-            self.context.measure(timing::MEASURE_TIME, measure_time);
-
-            self.sweeps_done += 1;
-            1
-        } else {
-            0
-        }
+        self.try_step_with_comm(comm).unwrap_or(0)
     }
 
-    /// Run multiple sweeps.
+    /// Agree on failure before ranks enter another collective hook.
+    #[cfg(feature = "mpi")]
+    pub fn try_step_with_comm(&mut self, comm: &SimpleCommunicator) -> Result<u64, CarloError> {
+        agree_result(comm, self.mc.check_runtime())?;
+        self.checked_step(
+            |mc, ctx| mc.sweep_with_comm(ctx, comm),
+            |mc, ctx| mc.measure_with_comm(ctx, comm),
+            |mc| agree_result(comm, mc.check_runtime()),
+        )
+    }
+
+    /// Run until the first failure. Use [Self::try_run] for diagnostics.
     pub fn run(&mut self, sweeps: u64) {
+        let _ = self.try_run(sweeps);
+    }
+
+    /// Run multiple sweeps, returning the first model error.
+    pub fn try_run(&mut self, sweeps: u64) -> Result<(), CarloError> {
         for _ in 0..sweeps {
-            self.step();
+            self.try_step()?;
         }
+        Ok(())
     }
 
     /// Check if thermalized.
@@ -320,7 +373,14 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
         &mut self.mc
     }
 
-    /// Finalize run and return results.
+    /// Return the model error instead of publishing partial results.
+    pub fn try_finalize(self, base_seed: u64) -> Result<Results, CarloError> {
+        let (results, mc) = self.finalize_with_mc(base_seed);
+        mc.check_runtime()?;
+        Ok(results)
+    }
+
+    /// Return empty results on failure. Prefer [Self::try_finalize] for diagnostics.
     pub fn finalize(self, base_seed: u64) -> Results {
         self.finalize_with_mc(base_seed).0
     }
@@ -330,13 +390,19 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
     /// Statistical samplers use this to recover posterior traces that are
     /// intentionally not flattened into Carlo.rs scalar measurements.
     pub fn finalize_with_mc(mut self, base_seed: u64) -> (Results, MC) {
+        if self.mc.check_runtime().is_err() {
+            return (Results::new(), self.mc);
+        }
         let previous = self.context.phase();
         self.mc.on_phase_end(previous, &mut self.context);
         self.context.enter_phase(RunPhase::Finished);
         self.mc
             .on_phase_start(RunPhase::Finished, &mut self.context);
-        let estimates = self.context.finalize_measurements();
-        let mut results = Results::from_measurements(&estimates);
+        if self.mc.check_runtime().is_err() {
+            return (Results::new(), self.mc);
+        }
+        let (estimates, arrays) = self.context.finalize_measurements_split();
+        let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
         results.set_metadata(Metadata {
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp: jiff::Timestamp::now(),
@@ -344,6 +410,7 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
             thermalization_sweeps: self.config.thermalization_sweeps,
             measurement_sweeps: self.sweeps_done,
             n_tasks: 1,
+            attributes: std::collections::BTreeMap::new(),
         });
         (results, self.mc)
     }
@@ -358,6 +425,7 @@ where
     ///
     /// Automatically records checkpoint_write_time as observable.
     pub fn write_checkpoint(&mut self, path: &Path) -> Result<(), CarloError> {
+        self.mc.check_runtime()?;
         let checkpoint_start = Instant::now();
 
         let file = Hdf5File::create(path).map_err(|e| CarloError::InvalidConfig {

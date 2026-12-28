@@ -175,6 +175,10 @@ enum ControllerCommand {
     Stop,
 }
 
+// `Results` grew with C0 vector estimates; these are short-lived wire
+// messages whose size is dominated by the completed payload, so boxing
+// would add indirection without reducing the steady-state cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize)]
 enum WorkerReport {
     Ready,
@@ -220,14 +224,18 @@ fn recv_json<T: DeserializeOwned>(
 }
 
 #[cfg(feature = "mpi")]
-fn recv_json_any<T: DeserializeOwned>(
-    comm: &SimpleCommunicator,
-    tag: i32,
-) -> Result<(T, i32), MpiError> {
-    let (bytes, status) = comm.any_process().receive_vec_with_tag::<u8>(tag);
-    let value =
-        serde_json::from_slice(&bytes).map_err(|e| MpiError::Communication(e.to_string()))?;
-    Ok((value, status.source_rank()))
+fn recv_report(comm: &SimpleCommunicator) -> (WorkerReport, i32) {
+    let (bytes, status) = comm
+        .any_process()
+        .receive_vec_with_tag::<u8>(tags::WORKER_REPORT);
+    // JSON can encode non-finite floats as null. A decoding error must still
+    // receive a Stop reply, otherwise the sender waits forever.
+    let report = serde_json::from_slice(&bytes).unwrap_or_else(|error| WorkerReport::Failed {
+        task_id: None,
+        run_id: None,
+        message: format!("invalid worker report: {error}"),
+    });
+    (report, status.source_rank())
 }
 
 #[cfg(feature = "mpi")]
@@ -1040,6 +1048,9 @@ impl MpiBackend {
 // Distributed execution
 // ============================================================================
 
+// One outcome per completed task; the C0 `Results` payload dominates the
+// enum size and is consumed immediately by the controller.
+#[allow(clippy::large_enum_variant)]
 #[cfg(feature = "mpi")]
 #[derive(Debug)]
 enum GroupOutcome {
@@ -1061,7 +1072,7 @@ where
 {
     let universe = mpi::initialize().ok_or(MpiError::InitFailed)?;
     let world = universe.world();
-    validate_config(&config, world.size())?;
+    crate::run::agree_result(&world, validate_config(&config, world.size()))?;
     let job_started = Instant::now();
 
     let world_rank = world.rank();
@@ -1101,9 +1112,9 @@ where
         }
     };
 
-    // Every rank reaches this barrier after its local role has terminated.
-    world.barrier();
-    result
+    // Stop releases workers on both success and failure. Share the outcome
+    // only after the controller has drained all outstanding reports.
+    crate::run::agree_result(&world, result)
 }
 
 #[cfg(feature = "mpi")]
@@ -1135,10 +1146,10 @@ fn run_controller(
 
     let mut live_groups = group_count;
     let mut stopping = stream.all_done();
-    let mut first_error: Option<String> = None;
+    let mut first_error: Option<CarloError> = None;
 
     while live_groups > 0 {
-        let (report, source) = recv_json_any::<WorkerReport>(leader_comm, tags::WORKER_REPORT)?;
+        let (report, source) = recv_report(leader_comm);
 
         let report_result: Result<(), CarloError> = match report {
             WorkerReport::Ready => Ok(()),
@@ -1177,7 +1188,7 @@ fn run_controller(
 
         if let Err(error) = report_result {
             if first_error.is_none() {
-                first_error = Some(error.to_string());
+                first_error = Some(error);
             }
             stopping = true;
         }
@@ -1193,7 +1204,7 @@ fn run_controller(
                 Ok(()) => ControllerCommand::Assign(assignment),
                 Err(error) => {
                     if first_error.is_none() {
-                        first_error = Some(error.to_string());
+                        first_error = Some(error);
                     }
                     stopping = true;
                     ControllerCommand::Stop
@@ -1209,8 +1220,8 @@ fn run_controller(
         send_json(leader_comm, source, tags::CONTROLLER_COMMAND, &command)?;
     }
 
-    if let Some(message) = first_error {
-        return Err(MpiError::Worker(message).into());
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(aggregator.finalize_ordered(&config.tasks))
 }
@@ -1218,7 +1229,7 @@ fn run_controller(
 #[cfg(feature = "mpi")]
 fn stop_ready_groups(leader_comm: &SimpleCommunicator, group_count: i32) -> Result<(), CarloError> {
     for _ in 0..group_count {
-        let (_report, source) = recv_json_any::<WorkerReport>(leader_comm, tags::WORKER_REPORT)?;
+        let (_report, source) = recv_report(leader_comm);
         send_json(
             leader_comm,
             source,
@@ -1452,19 +1463,7 @@ where
 
     // Construction/checkpoint errors must be turned into a group-wide decision
     // before any rank enters model collectives.
-    let local_init_ok = if run_result.is_ok() { 1i32 } else { 0i32 };
-    let mut init_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_init_ok, init_ok.as_mut_slice());
-    if init_ok.contains(&0) {
-        return match run_result {
-            Err(error) => Err(error),
-            Ok(_) => Err(MpiError::Worker(
-                "another rank failed while constructing or restoring the distributed run".into(),
-            )
-            .into()),
-        };
-    }
-    let mut run = run_result?;
+    let mut run = crate::run::agree_result(run_comm, run_result)?;
 
     #[allow(unused_mut)]
     let mut limits = TimeLimits::from_start(config.checkpoint_time, config.run_time, job_started);
@@ -1478,9 +1477,9 @@ where
                 break;
             }
             if run_comm.size() == 1 {
-                run.step();
+                run.try_step()?;
             } else {
-                run.step_with_comm(run_comm);
+                run.try_step_with_comm(run_comm)?;
             }
         }
 
@@ -1526,7 +1525,8 @@ where
         match control[0] {
             0 => continue,
             1 => {
-                let results = run.finalize(assignment.base_seed);
+                let results =
+                    crate::run::agree_result(run_comm, run.try_finalize(assignment.base_seed))?;
                 return if rank_in_run == 0 {
                     Ok(GroupOutcome::Completed(results))
                 } else {

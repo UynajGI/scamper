@@ -33,6 +33,13 @@ pub trait MonteCarlo: Sized {
     /// Users may call `ctx.measure()` inside sweep.
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>);
 
+    /// Report a terminal sweep or measurement error until a valid restore.
+    /// The host checks this before committing progress or publishing results.
+    /// Existing infallible models need no override.
+    fn check_runtime(&self) -> Result<(), CarloError> {
+        Ok(())
+    }
+
     /// RNG type used by this model.
     type Rng: Rng + SeedableRng + Send;
 
