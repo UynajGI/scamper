@@ -5,6 +5,107 @@
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use cmc_rs::{ClassicalMC, Hamiltonian, IsingModel, MetropolisCore, PottsModel, SWCore, WolffCore};
 
+mod efficiency {
+    use cmc_rs::statistics::{checked_statistical_efficiency, statistical_efficiency};
+    use rand::{RngExt, SeedableRng};
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    #[test]
+    fn changing_units_preserves_ess() {
+        let mut step = [1.0_f64; 64];
+        step[..32].fill(-1.0);
+        let reference = statistical_efficiency(&step, 1.0).effective_samples;
+        assert!(reference < 64.0);
+        for factor in [1e-10, f64::from_bits(1), f64::MAX] {
+            let scaled = step.map(|x| x * factor);
+            let result = statistical_efficiency(&scaled, 1.0);
+            assert!((result.effective_samples / reference - 1.0).abs() < 1e-10);
+            assert_eq!(checked_statistical_efficiency(&scaled, 1.0), Some(result));
+        }
+        let adjacent = step.map(|x| if x < 0.0 { 1.0 } else { 1.0 + f64::EPSILON });
+        let result = checked_statistical_efficiency(&adjacent, 1.0).unwrap();
+        assert!((result.effective_samples / reference - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn checked_excludes_unrankable_runs_and_legacy_keeps_fallbacks() {
+        for samples in [&[][..], &[1.0], &[3.0; 64]] {
+            assert_eq!(checked_statistical_efficiency(samples, 2.0), None);
+            let legacy = statistical_efficiency(samples, 2.0);
+            assert_eq!(legacy.integrated_autocorrelation_time, 0.5);
+            assert_eq!(legacy.effective_samples, samples.len() as f64);
+            assert_eq!(
+                legacy.effective_samples_per_second,
+                samples.len() as f64 / 2.0
+            );
+        }
+        for time in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+            assert_eq!(checked_statistical_efficiency(&[1.0, 2.0], time), None);
+        }
+        for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(checked_statistical_efficiency(&[1.0, value], 1.0), None);
+        }
+        assert_eq!(
+            statistical_efficiency(&[1.0, 2.0], 0.0).effective_samples_per_second,
+            0.0
+        );
+    }
+
+    #[test]
+    fn geyer_counts_complete_pairs_from_lag_zero() {
+        // Raw lag products are 8, 5, 2, -1, -4, -3, -2, -1.
+        // Keep (8+5) and (2-1), giving tau = 14/8 - 1/2.
+        let step = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+        let result = checked_statistical_efficiency(&step, 2.0).unwrap();
+        assert_eq!(result.integrated_autocorrelation_time, 1.25);
+        assert_eq!(result.effective_samples, 3.2);
+        assert_eq!(result.effective_samples_per_second, 1.6);
+        let alternating = checked_statistical_efficiency(&[-1.0, 1.0, -1.0, 1.0], 1.0).unwrap();
+        assert_eq!(alternating.effective_samples, 4.0);
+    }
+
+    #[test]
+    fn stationary_ar1_ess_calibration() {
+        const N: usize = 16_384;
+        const REPEATS: usize = 32;
+        for (case, rho) in [0.0_f64, 0.5, 0.9].into_iter().enumerate() {
+            let target = (1.0 - rho) / (1.0 + rho);
+            let mut ratios = [0.0; REPEATS];
+            for (run, ratio) in ratios.iter_mut().enumerate() {
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64((case * REPEATS + run) as u64);
+                let mut normal = || {
+                    let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
+                    radius * (std::f64::consts::TAU * rng.random::<f64>()).cos()
+                };
+                // Draw the initial state from the invariant N(0,1) law.
+                let mut x = normal();
+                let sigma = (1.0 - rho * rho).sqrt();
+                let samples: Vec<_> = (0..N)
+                    .map(|_| {
+                        x = rho * x + sigma * normal();
+                        x
+                    })
+                    .collect();
+                *ratio = checked_statistical_efficiency(&samples, 1.0)
+                    .unwrap()
+                    .effective_samples
+                    / N as f64;
+            }
+            let mean = ratios.iter().sum::<f64>() / REPEATS as f64;
+            let bias = mean - target;
+            let variance =
+                ratios.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (REPEATS - 1) as f64;
+            let half_width = 2.04 * (variance / REPEATS as f64).sqrt(); // t(31), 95%
+            eprintln!(
+                "rho={rho} ESS/N mean={mean} target={target} bias={bias} 95% mean CI=[{}, {}]",
+                mean - half_width,
+                mean + half_width
+            );
+            assert!(bias.abs() < 0.08 * target, "rho={rho}, bias={bias}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exact enumeration helpers
 // ---------------------------------------------------------------------------

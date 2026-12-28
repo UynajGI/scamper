@@ -80,18 +80,25 @@ pub fn canonical_reweight<A: MacrostateAxis>(
             "axis and density of states have different bin counts",
         ));
     }
+    // Remove both arbitrary offsets before combining ln g and βE.
+    let first = (0..axis.bins())
+        .find(|&bin| log_density.is_visited(bin))
+        .ok_or_else(|| {
+            GeneralizedError::new("cannot reweight a density of states with no visited bins")
+        })?;
+    let reference = axis.center(first);
+    let gauge = log_density.value(first);
+    let relative_energy = |bin| axis.center(bin) - reference;
     let mut log_terms = vec![f64::NEG_INFINITY; axis.bins()];
     let mut maximum = f64::NEG_INFINITY;
     for (bin, term) in log_terms.iter_mut().enumerate() {
         if log_density.is_visited(bin) {
-            *term = log_density.value(bin) - beta * axis.center(bin);
+            *term = (-beta).mul_add(relative_energy(bin), log_density.value(bin) - gauge);
+            if !term.is_finite() {
+                return Err(GeneralizedError::new("non-finite canonical log weight"));
+            }
             maximum = maximum.max(*term);
         }
-    }
-    if maximum == f64::NEG_INFINITY {
-        return Err(GeneralizedError::new(
-            "cannot reweight a density of states with no visited bins",
-        ));
     }
 
     let mut probabilities = vec![0.0; axis.bins()];
@@ -111,23 +118,40 @@ pub fn canonical_reweight<A: MacrostateAxis>(
         }
     }
 
-    let mean_energy: f64 = probabilities
+    // Center in relative coordinates before restoring the raw moments.
+    let occupied = probabilities
         .iter()
+        .copied()
         .enumerate()
-        .map(|(bin, &probability)| probability * axis.center(bin))
+        .filter(|&(_, p)| p > 0.0);
+    let relative_mean: f64 = occupied
+        .clone()
+        .map(|(bin, p)| p * relative_energy(bin))
         .sum();
-    let mean_energy_squared: f64 = probabilities
-        .iter()
-        .enumerate()
-        .map(|(bin, &probability)| probability * axis.center(bin).powi(2))
-        .sum();
-    let variance = (mean_energy_squared - mean_energy * mean_energy).max(0.0);
+    let mut variance = 0.0;
+    let mut heat_capacity = 0.0;
+    for (bin, p) in occupied {
+        let deviation = p.sqrt() * (relative_energy(bin) - relative_mean);
+        variance += deviation * deviation;
+        heat_capacity += (beta * deviation).powi(2);
+    }
+    let mean_energy = reference + relative_mean;
+    let mean_energy_squared = mean_energy.mul_add(mean_energy, variance);
+    let log_partition_function = ((-beta).mul_add(reference, gauge) + maximum) + normalization.ln();
+    if !log_partition_function.is_finite()
+        || !mean_energy_squared.is_finite()
+        || !heat_capacity.is_finite()
+    {
+        return Err(GeneralizedError::new(
+            "non-finite canonical thermodynamic estimate",
+        ));
+    }
     Ok(CanonicalReweighting {
         beta,
-        log_partition_function: maximum + normalization.ln(),
+        log_partition_function,
         mean_energy,
         mean_energy_squared,
-        heat_capacity: beta * beta * variance,
+        heat_capacity,
         probabilities,
     })
 }

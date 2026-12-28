@@ -5,46 +5,70 @@ CMC.rs is Scamper's classical Monte Carlo sampling layer. It is intentionally bu
 - **Carlo.rs** owns RNG contexts, explicit run phases, scheduling, backends, accumulation/results, checkpoint orchestration and parallel tempering.
 - **CMC.rs** owns classical configurations, physical energy models, transactional trial moves, target ensembles, update kernels and observables.
 
-This revision keeps the existing lattice-spin functionality and public `ClassicalMC<Model, Algorithm>` composition, while adding continuous-system backends (periodic Lennard-Jones NVT/NPT/μVT particles, rigid molecules) and generalized-ensemble methods (Wang-Landau DOS estimation, multicanonical, umbrella sampling with canonical reweighting), a persistent classical worm framework with a ferromagnetic Ising high-temperature graph backend, and explicit classical-dynamics kernels (Kawasaki, Gillespie/BKL and hard-sphere event-chain Monte Carlo).
+## Quick start
 
-## Existing user entry point
+For an external application beside a checkout named `scuttle`, add both path
+dependencies to the application's `Cargo.toml`. Adjust the common prefix to
+point to the same checkout so the scheduler and models share Carlo.rs types.
+
+```toml
+[dependencies]
+carlo-rs = { path = "../scuttle/Carlo.rs" }
+cmc-rs = { path = "../scuttle/CMC.rs" }
+```
+
+This short run checks that the default observables include energy.
 
 ```rust
-use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
+use carlo_rs::{CarloError, Params, RayonBackend, RunConfig, Scheduler};
 use cmc_rs::{ClassicalMC, IsingModel, MetropolisCore};
 
-type IsingMC = ClassicalMC<IsingModel, MetropolisCore>;
+fn main() -> Result<(), CarloError> {
+    type IsingMC = ClassicalMC<IsingModel, MetropolisCore>;
+    let mut params = Params::new();
+    params.set("lattice_type", "square");
+    params.set("Lx", 4usize);
+    params.set("Ly", 4usize);
+    params.set("beta", 0.44_f64);
 
-let mut params = Params::new();
-params.set("Lx", 32);
-params.set("Ly", 32);
-params.set("beta", 0.44);
-params.set("J", 1.0);
-params.set("initial_state", "hot");
-
-let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
-    .run_one::<IsingMC>(&params);
+    let config = RunConfig {
+        thermalization_sweeps: 16,
+        measurement_sweeps: 64,
+        binsize: 4,
+        ..RunConfig::default()
+    };
+    let results = Scheduler::new(RayonBackend::new(1), config).try_run_one::<IsingMC>(&params)?;
+    assert!(results.get("Energy").is_some());
+    Ok(())
+}
 ```
+
+`Scheduler::try_run_one` returns `Result<Results, CarloError>`. Use `?` to propagate
+configuration and runtime errors. The convenience method `run_one` panics on error.
+
+`Params::set` stores strings. The Ising adapter parses positive `usize` lengths,
+`f64` values for `beta` and `J`, and a boolean `pbc`. It defaults to `beta = 1.0`,
+`J = 1.0`, `pbc = true` and `initial_state = "hot"`. `RunConfig::default()` uses
+1,000 warmup sweeps, 10,000 measurement sweeps, bins of 100 and base seed 0.
+Check equilibration and autocorrelation before choosing production run lengths
+and bin sizes.
 
 The same wrapper continues to support `WolffCore`, `SWCore`, `HeatBathCore`, `ContinuousHeatBathCore`, `MicrocanonicalCore`, and statically composed `HybridCore` updates when the model implements the required capability trait.
 
-## Module organisation (Phases 1–2)
+## Modules and features
 
-Source code is organised into five subdirectories plus three top-level adapter modules:
+- `core`, `lattice`, `algorithms` and `observables` define the sampling contracts,
+  spin models, kernels and measurements used by `ClassicalMC`.
+- `particle`, `generalized`, `worm` and `dynamics` provide the specialized samplers below.
+- `topology` exposes owned and borrowed directed and undirected graph views.
+  `percolation` provides component analysis, scans and process adapters.
+- `multi_spin` packs Ising replicas. `postprocess` computes derived observables and
+  `statistics` estimates autocorrelation time and effective sample size.
 
-| Directory | Purpose |
-|-----------|---------|
-| `core/` | Move types, caches, `TrialEvaluator`, `Ensemble`, `AcceptanceRule`, visit schedules |
-| `lattice/` | `CsrLattice` graph, `System` state, `Hamiltonian` traits, built-in models, `ProposalStrategy` |
-| `algorithms/` | `Algorithm<H>` trait, 6 kernels (Metropolis, Wolff, SW, heat bath, microcanonical, hybrid) |
-| `observables/` | `Observable<H>`, `DefaultObservableSet`, energy, magnetisation, correlation |
-| `particle/` | Periodic cells, AoS coordinates, pair potentials, packed cell lists, translations and NVT/NPT/μVT adapters, rigid molecules with an optional dipolar external field |
-| `generalized/` | Wang-Landau, frozen biases, DOS/histograms, exact enumeration and reweighting |
-| `worm/` | Persistent physical/worm sectors, generic local driver and Ising graph representation |
-| `dynamics/` | Kawasaki exchange, direct Gillespie, Fenwick BKL/n-fold way and hard-sphere event chains |
-| Top-level | `classical_mc.rs` (Carlo.rs adapter), `multi_spin.rs`, `postprocess.rs` |
-
-The public API is re-exported flat from `lib.rs` — user code sees no change.
+CMC enables only `hypergraph` by default (hypergraphs and simplicial complexes).
+Optional features include `io` for network formats, `temporal` for temporal
+networks and contact processes, `cache-audit` for automatic cache checks and
+`allocation-probe` for allocation benchmarks. `hdf5` and `mpi` forward to Carlo.rs.
 
 ## Sampling foundation
 
@@ -114,7 +138,8 @@ params.set("cutoff", 2.5);
 params.set("max_displacement", 0.1);
 
 let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
-    .run_one::<LennardJonesNvt<3>>(&params);
+    .try_run_one::<LennardJonesNvt<3>>(&params)
+    .expect("valid simulation parameters");
 ```
 
 `OrthorhombicCell<D>` supports periodic minimum-image geometry in two, three, or other const-generic dimensions. `LennardJones` supports truncated, shifted-potential and shifted-force cutoffs plus Lorentz-Berthelot species mixing. `CellList<D>` stores packed particle buckets and applies accepted membership changes in O(1), without rebuilding on each trial. Translation scale adaptation is restricted to thermalization and frozen before production measurements.
@@ -164,18 +189,18 @@ For convergence-driven samplers, Carlo.rs provides `AdaptiveRunControl`, `Schedu
 ```rust,ignore
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use cmc_rs::{Bond, BondType, CsrLattice, IsingGraphWormEnsemble, WormConfig};
-use carlo_rs::RngStreamKey; // domain-separated per-component streams
 
 // Connected lattice through the parameter/scheduler path:
 let mut params = Params::new();
 params.set("lattice_type", "square");
-params.set("Lx", 16);
-params.set("Ly", 16);
+params.set("Lx", 16usize);
+params.set("Ly", 16usize);
 params.set("beta", 0.44);
-params.set("worm_updates_per_sweep", 512);
+params.set("worm_updates_per_sweep", 512usize);
 
 let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
-    .run_one::<cmc_rs::IsingGraphWormMC>(&params);
+    .try_run_one::<cmc_rs::IsingGraphWormMC>(&params)
+    .expect("valid simulation parameters");
 
 // Arbitrary (possibly disconnected) lattice directly:
 let two_rings = CsrLattice::from_edges(8, vec![
@@ -215,6 +240,209 @@ Stage 6 adds three distinct dynamic paths:
 - `HardSphereEventChain<D>` for lifted rejection-free hard-sphere chains.
 
 Carlo.rs now records sweeps, attempts, accepted/executed moves and event time as separate clocks. `KineticIsingBklMC` advances fixed event-time observation windows, while event-chain lifted distance remains a separate geometric quantity.
+
+## Site, bond and mixed percolation
+
+`percolation/` samples ordinary percolation on any `CsrLattice` as i.i.d.
+configurations rather than a Markov chain: every sweep redraws occupancy,
+every measurement runs union-find over the occupied subgraph. Set
+`thermalization_sweeps = 0`; there is nothing to equilibrate. The support
+matrix, frozen scientific definitions, observable semantics, limitations, and
+reproducible performance records live in [PERCOLATION.md](PERCOLATION.md).
+
+### `StaticPercolationMC` (owned Carlo.rs adapter)
+
+Three modes (`mode` parameter): `"site"` (default) opens sites with
+probability `p`; `"bond"` opens bonds with probability `p`; `"site-bond"`
+opens sites with `p_site` and bonds with `p_bond`, where a bond connects
+only when it is open **and** both endpoint sites are open. Giving `p` in
+mixed mode, or `p_site`/`p_bond` in a pure mode, is a typed error; so are
+probabilities outside `[0, 1]` and unknown modes. `pbc` defaults to `false`
+and lattice parameters reuse the standard builders (`chain`, `square`,
+`cubic`/`hypercubic`).
+
+```rust
+use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
+use cmc_rs::StaticPercolationMC;
+
+let mut params = Params::new();
+params.set("lattice_type", "square");
+params.set("Lx", 32usize);
+params.set("Ly", 32usize);
+params.set("mode", "bond");        // "site" (default) | "bond" | "site-bond"
+params.set("p", 0.5);              // pure modes; mixed uses p_site/p_bond
+let config = RunConfig {
+    thermalization_sweeps: 0,      // i.i.d. samples; nothing to equilibrate
+    measurement_sweeps: 100_000,
+    binsize: 100,
+    ..Default::default()
+};
+let results = Scheduler::new(RayonBackend::new(1), config)
+    .try_run_one::<StaticPercolationMC>(&params)
+    .expect("valid simulation parameters");
+```
+
+Crossing is tested between `spanning_from`/`spanning_to` site sets, given as
+comma-separated site lists and always supplied together. Defaults: square
+lattices (including 2D `hypercubic`) use the left vs. right column, chains the two end sites; every other
+parameter-built topology is rejected loudly and needs explicit sets (or build
+the adapter directly with a `BoundaryQuery`).
+
+Observables are chosen with the `observables` parameter as a comma-separated
+list (`active-vertices,active-edges,components,largest-size,giant-fraction,
+raw-second-moment,finite-cluster-susceptibility`); the default records all of
+them under the names `ActiveVertexCount`, `ActiveEdgeCount`, `ComponentCount`,
+`LargestSize`, `GiantFraction` (`S_max / V`, total topology vertices),
+`RawSecondMoment` (`M2 = sum s_i^2`, construction rejected beyond the exact
+f64 integer range), and `FiniteClusterSusceptibility`. The susceptibility
+removes one largest component per sample (equal sizes: the canonical lowest-ID
+one) before averaging: `chi = (M2 - S_max^2) / (V_active - S_max)`. Samples
+where the denominator is zero are undefined: the chi scalar is not written for
+them, and the always-recorded `FiniteClusterSusceptibilityDefined` indicator
+(0/1 per sample) makes the defined count explicit in `results.json`. Each
+boundary query records `BoundaryCrossing0`, `BoundaryCrossing1`, ... in plan
+order. Labels are intentionally not part of the plan; `analyze_with_labels`
+serves direct label consumers.
+
+On an embedded periodic topology the plan may additionally request
+`wrapping` and `winding-rank`, recorded as `Wrapping` (1 when any component
+winds, 0 otherwise) and `WindingRank` (the canonical largest component's
+winding rank, `0..=D`); see the wrapping section below.
+
+Borrowed graphs and custom laws bypass the owned adapter: call `analyze`
+directly, or compose a runtime with `Run::from_parts()`. Arbitrary graphs can
+also construct `StaticPercolationMC::new(lattice, law, plan)` with an explicit
+`BoundaryQuery` instead of going through `FromParams`.
+
+### Wrapping and winding (W2)
+
+Crossing is not wrapping. On a periodic lattice, wrapping asks whether an
+occupied cluster winds around the torus — detected by lifting paths through
+the W1 `PeriodicEmbedding` displacements with a union-find of checked `i32`
+integer potentials, reporting per-component winding rank and generator
+vectors, never only a Boolean. The parameter path attaches the embedding
+automatically for `pbc = true` `chain`/`square`/`cubic`/`hypercubic`/
+`triangular` topologies (`observables = "wrapping,winding-rank"`); a
+wrapping request on an open or non-embedded graph is a typed error:
+
+```rust
+use cmc_rs::{build_square_with_embedding, ObservablePlan, StaticLaw,
+             StaticObservable, StaticPercolationMC};
+
+let (lattice, embedding) = build_square_with_embedding(32, 32, true).unwrap();
+let plan = ObservablePlan::new(
+    [StaticObservable::Wrapping, StaticObservable::WindingRank],
+    vec![],
+);
+let adapter =
+    StaticPercolationMC::with_embedding(lattice, embedding, StaticLaw::bond(0.5).unwrap(), plan)
+        .unwrap();
+```
+
+Direct consumers can call `analyze_winding` on any `UndirectedGraphView` with
+a `PeriodicEmbedding` and a reusable `WindingWorkspace`; generator vectors
+are available directly from the analyzer. Validation
+(lift-BFS reference, full 2x2/3x3 enumeration, invariances, z-scores) and
+benchmark data are recorded in [PERCOLATION.md](PERCOLATION.md).
+
+### Heterogeneous per-vertex / per-edge probabilities
+
+`StaticLaw` also carries one validated `Probability` per vertex and/or per
+physical edge (N1). The constructors take pre-validated values and cannot
+fail; the adapter constructor checks field lengths against the topology and
+returns a typed `StaticPercolationError::LawDomain` on mismatch. The
+`FromParams` schema stays uniform-only, so heterogeneous adapters are
+scheduled with `Run::from_parts()`.
+
+The examples below also use `rand = "0.10"` and `rand_xoshiro = "0.8"`
+as direct dependencies.
+
+```rust
+use carlo_rs::{Context, Run, RunConfig, RunId, TaskId};
+use cmc_rs::{
+    build_square, BoundaryQuery, GraphView, ObservablePlan, Probability, StaticLaw,
+    StaticPercolationMC,
+};
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let lattice = build_square(32, 32, false);
+let site_p: Vec<Probability> = (0..lattice.vertex_count())
+    .map(|i| Probability::new(0.4 + 0.3 * ((i % 7) as f64) / 6.0).unwrap())
+    .collect();
+let plan = ObservablePlan::all(vec![BoundaryQuery::new(
+    &lattice,
+    &(0..32).map(|r| r * 32).collect::<Vec<_>>(),
+    &(0..32).map(|r| r * 32 + 31).collect::<Vec<_>>(),
+)
+.unwrap()]);
+let adapter = StaticPercolationMC::new(
+    lattice,
+    StaticLaw::site_heterogeneous(site_p),
+    plan,
+)
+.unwrap();
+let mut run = Run::from_parts(
+    Context::new_with_binsize(Xoshiro256PlusPlus::seed_from_u64(42), 0, 100),
+    adapter,
+    TaskId::new(0),
+    RunId::new(0),
+    RunConfig { thermalization_sweeps: 0, measurement_sweeps: 100_000,
+               binsize: 100, ..Default::default() },
+);
+run.run(100_000);
+let results = run.finalize(42);
+```
+
+`StaticLaw::bond_heterogeneous(probabilities)` and
+`StaticLaw::mixed_heterogeneous(site_probabilities, bond_probabilities)`
+follow the same pattern; a mixed bond connects only when it is open and both
+endpoint sites are open. Validation evidence, the uniform-vs-heterogeneous
+benchmark, and the zero-allocation adapter gate are recorded in
+[PERCOLATION.md](PERCOLATION.md).
+
+### Newman-Ziff parameter scans (Z1)
+
+For uniform site/bond percolation, `scan_site`/`scan_bond` activate one random
+permutation incrementally and record the full occupation-count curve;
+`reweight` turns that one curve into scalar estimates at any `p` through exact
+binomial weights, and `ScanEstimator` reports the independent-scan
+uncertainty. The workspace is allocation-free after `prepare`. For heterogeneous
+probabilities strictly inside `(0, 1)`, use `reweight_heterogeneous`. Use
+direct sampling for fields containing deterministic entries.
+
+```rust
+use cmc_rs::{
+    build_square, reweight, NewmanZiffWorkspace, Probability, ReweightWorkspace,
+    ScanEstimator, ScanObservable,
+};
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+let lattice = build_square(64, 64, false);
+let mut scan_workspace = NewmanZiffWorkspace::new();
+scan_workspace.prepare(lattice.n_sites, lattice.n_edges()).unwrap();
+let mut reweight_workspace = ReweightWorkspace::new();
+let mut estimator = ScanEstimator::new();
+for seed in 0..16 {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let curve = cmc_rs::scan_bond(&lattice, &mut scan_workspace, &mut rng).unwrap();
+    let value = reweight(
+        &curve,
+        Probability::new(0.5).unwrap(),
+        ScanObservable::GiantFraction,
+        &mut reweight_workspace,
+    )
+    .unwrap();
+    estimator.add(value);
+}
+let estimate = estimator.estimate().unwrap();
+```
+
+Validation (prefix parity, exact 3x3 enumeration and z-scores, direct
+Bernoulli confidence intervals, endpoints, reproducibility, multigraph/empty
+cases) and benchmark/allocation data are recorded in
+[PERCOLATION.md](PERCOLATION.md).
 
 ## Arbitrary weighted graph
 
@@ -263,78 +491,30 @@ impl PairInteraction for MyModel {
 
 Models with genuine multi-site/factor interactions can implement `Hamiltonian` directly and inherit the correct scratch-backed batch path.
 
-## Validated domain
+## Validation and limits
 
-Per-solver validated domains, exact references, analytic limits and known
-limitations live in [VALIDATION.md](VALIDATION.md). Highlights: q-state
-Potts (q = 3, 4) is validated against full enumeration for the heat-bath,
-Swendsen-Wang and Wolff kernels; the rigid-molecule solver reproduces the
-Langevin/von Mises free-rotor answers under a dipolar external field; and
-the Wang–Landau estimator terminates loudly (`UnreachableBins`) when the
-configured visited fraction exceeds the physically reachable set. Invalid
-input is rejected with errors across all solvers — never silently accepted
-(see the input-validation audit in VALIDATION.md).
+See [VALIDATION.md](VALIDATION.md) for solver references and known limitations,
+and [PERCOLATION.md](PERCOLATION.md) for percolation coverage. Use the following
+modules through their qualified paths.
 
-## Roadmap — algorithms and models not yet included
+- `cmc_rs::lattice::anisotropic` provides `ClockModel` and `XxzModel` for local
+  Metropolis updates. Tests cover four-site rings (q = 5, 6) and an XXZ dimer.
+- `cmc_rs::lattice::spin_glass::EdwardsAnderson` runs two independent replica
+  ladders for fixed disorder. Exact checks cover a frustrated triangle and a
+  periodic 2³ cube. Average over disorder separately from thermal sampling.
+- `cmc_rs::particle::gibbs::GibbsEnsemble` exchanges particles and volume between
+  two boxes at fixed total particle number and volume. Equilibrium checks cover
+  a 1D ideal gas and a two-particle barrier. The 3D Lennard-Jones tests check
+  caches and replay only. Phase coexistence and dense-fluid mixing remain open.
+- `cmc_rs::generalized::transition` estimates relative densities of states.
+  `TransitionMatrix` counts symmetric proposals before acceptance and assumes
+  uniform sampling within bins. WHAM combines equilibrated histograms. Exact
+  checks cover a six-site Ising ring and three independent two-level sites.
+  Absolute normalization requires a separate reference.
 
-Everything below is **not implemented and not validated** today; it is
-recorded here so the validated domain stays unambiguous (see VALIDATION.md
-for what *is* covered). None of these block the production status of the
-existing solvers — they are the next application frontiers.
-
-### Sampling methods (the biggest holes)
-
-- **Gibbs ensemble (Panagiotopoulos)** — two boxes with particle and volume
-  exchange; the standard tool for vapour–liquid phase equilibrium. We have
-  NPT and μVT but not the combination, so phase diagrams require workarounds.
-- **Configurational-bias MC (CBMC) / recoil growth** — the standard route to
-  chain-molecule and polymer insertion; without it long chains are effectively
-  impossible to insert into dense phases.
-- **Nested sampling** — complementary to Wang–Landau/multicanonical; directly
-  compresses phase-space volume, strong for first-order transitions and
-  density of states.
-- **Transition-matrix Monte Carlo (TMMC) / broad histogram** — a more stably
-  converging alternative to Wang–Landau.
-- **Invaded cluster / probability-changing cluster** — automatic
-  critical-point location.
-- **Luijten–Blöte long-range weighted cluster** — without it, long-range
-  models fall back to single-spin flips.
-
-### Dynamics and irreversible methods
-
-- **Momentum HMC / Langevin / Brownian-dynamics integrators** — molecular
-  systems are pure MC moves today; the HMC in MCMC.rs is statistical-posterior
-  HMC, not a physical momentum coupling.
-- **Geometric cluster algorithm (Dress–Krauth)** — global reflection moves
-  for hard disks/polygons; complements event chain, which covers hard
-  spheres only.
-- **Creutz demon / Q2R microcanonical dynamics** — a microcanonical family
-  distinct from the existing over-relaxation.
-
-### Model surface
-
-- **Clock models Z_q (q = 5, 6)** — discrete XY with ESR-type topological
-  transitions; Potts permutation symmetry cannot stand in for cyclic
-  symmetry.
-- **Anisotropic O(N)** — XXZ/easy-axis/easy-plane, single-ion terms,
-  Dzyaloshinskii–Moriya; `ONModel` currently carries an isotropic `j` only.
-- **Long-range interactions** — dipolar, 1/r^σ, Ewald summation. A gap on
-  both sides: no long-range lattice bonds, and the particle potentials are
-  Lennard-Jones (three cutoff treatments) and hard sphere — no Coulomb/Ewald.
-- **Edwards–Anderson spin glass** — ±J/Gaussian random bonds as a first-class
-  citizen with parallel-tempering coupling; the frustrated triangle is
-  validated, random-bond distributions are not.
-- **Vertex/ice models** — 6/8-vertex, F-model, spin ice, with the matching
-  loop/cluster algorithms; the worm currently serves the Ising HT graph only.
-- **Close-packed dimers** — the dimer model and a dimer worm.
-- **Diluted Ising, random-bond Potts** — workhorses for first-order-transition
-  studies.
-- **Anisotropic hard particles** — ellipsoids, Gay–Berne, polygonal disks.
-- **Lattice polymers / bond-fluctuation models** — practical only once CBMC
-  exists.
-
-Suggested priority if expansion continues: Gibbs ensemble → clock +
-anisotropic O(N) → Ewald long-range → CBMC — these map onto the four largest
-application fronts (phase equilibrium, magnetism, charged/dipolar systems,
-polymers) and each reuses the existing solver skeletons and validation
-framework.
+`try_run_one` propagates returned errors. It does not catch panics. In particular,
+`ClockModel::new` and `XxzModel::new` assert finite couplings (including the
+XXZ single-ion term), and Clock requires `2 <= q <= 2^53`. Validate external
+inputs before calling these constructors. A rejected trial is a normal sampling
+outcome. A successful run alone cannot establish equilibration or detect
+unvisited sectors.

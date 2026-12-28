@@ -8,7 +8,7 @@
 //!   4-site ring — ⟨E⟩, ⟨m²⟩ and the specific heat C = β²(⟨E²⟩ − ⟨E⟩²), 8
 //!   seeds each, |z| < 4 per seed, |z̄| < 2 per combo, pooled one-sided Σz
 //!   gate across the whole matrix.
-//! - **Composition boundary semantics** (the MCMC.rs-combinator pattern):
+//! - **Composition boundary semantics** (the StatMC.rs-combinator pattern):
 //!   same-seed determinism, `Hybrid(A, B)` ≡ manual `A; B` sequencing
 //!   bit-for-bit, `repetitions(2, 3)` ≡ `A; A; B; B; B`, and the nested
 //!   combinator closure `Hybrid(A, Hybrid(B, C))` ≡ `A; B; C`.
