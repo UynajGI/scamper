@@ -140,6 +140,40 @@ pub enum InvasionMode {
     Bond,
 }
 
+/// A newly discovered frontier entry, after site or bond deduplication.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InvasionCandidate {
+    /// Determines the threshold domain and tie-break key.
+    pub mode: InvasionMode,
+    /// Already invaded vertex that discovered this entry.
+    pub from: usize,
+    /// Uninvaded target vertex (site key).
+    pub vertex: usize,
+    /// Connecting physical edge (bond key).
+    pub edge: usize,
+    /// Original finite field value, retained for all measurements.
+    pub threshold: f64,
+}
+
+/// Assign a finite heap key once at insertion, including for bonds that
+/// later become stale. Smaller keys win under `f64::total_cmp`, then lower
+/// site or bond IDs. Existing entries are never rescored. Random inputs
+/// should be frozen before growth. Closures can implement the rule directly.
+pub trait InvasionPriorityRule {
+    /// Compute the candidate's priority without changing its threshold.
+    fn priority(&self, candidate: InvasionCandidate) -> f64;
+}
+
+impl<F: Fn(InvasionCandidate) -> f64> InvasionPriorityRule for F {
+    fn priority(&self, candidate: InvasionCandidate) -> f64 {
+        self(candidate)
+    }
+}
+
+fn threshold_priority(candidate: InvasionCandidate) -> f64 {
+    candidate.threshold
+}
+
 /// Explicit stop policy for one invasion realization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvasionStop {
@@ -366,13 +400,13 @@ pub struct InvasionOutcome {
 
 /// One frontier entry in the binary heap.
 ///
-/// Ordering is the documented tie policy: threshold under `total_cmp`,
+/// Ordering is the documented tie policy: priority under `total_cmp`,
 /// then dense ID ascending (vertex ID in site mode, edge ID in bond mode).
-/// Non-finite thresholds are rejected before any entry is built.
+/// Both the field and the computed priority must be finite.
 #[derive(Clone, Copy, Debug)]
 struct FrontierEntry {
-    /// The frozen threshold this entry competes with.
-    threshold: f64,
+    /// The original threshold remains available at `thresholds[id]`.
+    priority: f64,
     /// Tie-break key: vertex index (site mode) or edge index (bond mode).
     id: usize,
     /// The un-invaded vertex acceptance would add.
@@ -383,8 +417,8 @@ struct FrontierEntry {
 
 impl FrontierEntry {
     fn key_cmp(&self, other: &Self) -> Ordering {
-        self.threshold
-            .total_cmp(&other.threshold)
+        self.priority
+            .total_cmp(&other.priority)
             .then_with(|| self.id.cmp(&other.id))
     }
 }
@@ -590,46 +624,49 @@ impl InvasionWorkspace {
 
     /// Push the frontier entries created by invading `vertex` (its
     /// incidences into un-invaded territory), under the mode's entry rule.
-    fn push_growth<G: UndirectedGraphView>(
+    fn push_growth<G: UndirectedGraphView, R: InvasionPriorityRule + ?Sized>(
         &mut self,
         graph: &G,
         thresholds: &[f64],
         mode: InvasionMode,
         vertex: usize,
-    ) {
+        rule: &R,
+    ) -> Result<(), InvasionError> {
         for incidence in graph.incidences(VertexId::from_valid_index(vertex)) {
             let neighbor = incidence.neighbor.index();
             if self.parent[neighbor] != usize::MAX {
                 continue; // already invaded (self-loops land here too)
             }
             let edge = incidence.edge.index();
-            match mode {
-                InvasionMode::Site => {
-                    if self.vertex_pushed[neighbor] != 0 {
-                        continue; // already queued by an earlier invader
-                    }
-                    self.vertex_pushed[neighbor] = 1;
-                    self.heap.push(Reverse(FrontierEntry {
-                        threshold: thresholds[neighbor],
-                        id: neighbor,
-                        vertex: neighbor,
-                        edge,
-                    }));
-                }
-                InvasionMode::Bond => {
-                    if self.edge_pushed[edge] != 0 {
-                        continue;
-                    }
-                    self.edge_pushed[edge] = 1;
-                    self.heap.push(Reverse(FrontierEntry {
-                        threshold: thresholds[edge],
-                        id: edge,
-                        vertex: neighbor,
-                        edge,
-                    }));
-                }
+            let (id, pushed) = match mode {
+                InvasionMode::Site => (neighbor, &mut self.vertex_pushed[neighbor]),
+                InvasionMode::Bond => (edge, &mut self.edge_pushed[edge]),
+            };
+            if *pushed != 0 {
+                continue;
             }
+            let priority = rule.priority(InvasionCandidate {
+                mode,
+                from: vertex,
+                vertex: neighbor,
+                edge,
+                threshold: thresholds[id],
+            });
+            if !priority.is_finite() {
+                return Err(InvasionError::PriorityNotFinite {
+                    index: id,
+                    value: priority,
+                });
+            }
+            *pushed = 1;
+            self.heap.push(Reverse(FrontierEntry {
+                priority,
+                id,
+                vertex: neighbor,
+                edge,
+            }));
         }
+        Ok(())
     }
 }
 
@@ -673,6 +710,40 @@ where
     S: InvasionStopRule,
     P: InvasionTrappingRule,
 {
+    invasion_run_with_priority(
+        graph,
+        mode,
+        thresholds,
+        seeds,
+        stop,
+        trapping,
+        &threshold_priority,
+        workspace,
+    )
+}
+
+/// Run [`invasion_run`] with a custom frontier order. For example,
+/// `&|c: InvasionCandidate| -c.threshold` selects the largest threshold.
+/// Mode still determines field length, deduplication and ties. The accepted
+/// thresholds and barrier always use the original field. A non-finite key
+/// aborts growth and can leave a partial workspace, reusable on the next run.
+#[allow(clippy::too_many_arguments)]
+pub fn invasion_run_with_priority<G, S, P, R>(
+    graph: &G,
+    mode: InvasionMode,
+    thresholds: &[f64],
+    seeds: &[usize],
+    stop: S,
+    trapping: &P,
+    rule: &R,
+    workspace: &mut InvasionWorkspace,
+) -> Result<InvasionOutcome, InvasionError>
+where
+    G: UndirectedGraphView,
+    S: InvasionStopRule,
+    P: InvasionTrappingRule,
+    R: InvasionPriorityRule + ?Sized,
+{
     let vertices = graph.vertex_count();
     let edges = graph.edge_count();
     if vertices == 0 {
@@ -711,7 +782,7 @@ where
     }
 
     for &seed in seeds {
-        workspace.push_growth(graph, thresholds, mode, seed);
+        workspace.push_growth(graph, thresholds, mode, seed, rule)?;
     }
 
     let mut trapped_sites = 0_usize;
@@ -745,7 +816,7 @@ where
         workspace.parent[entry.vertex] = parent;
         workspace.order.push(entry.vertex);
         workspace.accepted_edges.push(entry.edge);
-        workspace.accepted_thresholds.push(entry.threshold);
+        workspace.accepted_thresholds.push(thresholds[entry.id]);
         workspace
             .substrate
             .activate_vertex(graph, VertexId::from_valid_index(entry.vertex), step)
@@ -754,7 +825,7 @@ where
             .substrate
             .activate_edge(graph, EdgeId::from_valid_index(entry.edge), step)
             .map_err(|error| InvasionError::Substrate(error.to_string()))?;
-        workspace.push_growth(graph, thresholds, mode, entry.vertex);
+        workspace.push_growth(graph, thresholds, mode, entry.vertex, rule)?;
 
         if let Some(reason) = stop.after_step(workspace, step) {
             return Ok(finished(workspace, trapped_sites, reason, step));
@@ -972,32 +1043,41 @@ where
     /// `0..E` (bond mode). Deterministic given the seed law and RNG
     /// stream; exposed for tests and RNG-free analysis paths.
     pub fn realize<R: Rng + ?Sized>(&mut self, rng: &mut R) {
+        self.try_realize_with_priority(rng, &threshold_priority)
+            .expect("constructor validated every domain");
+    }
+
+    /// Draw the same dense field as [`Self::realize`] and apply a custom
+    /// priority for this realization. On failure the field draws are spent
+    /// and the last realization is cleared. The adapter can be reused.
+    pub fn try_realize_with_priority<R: Rng + ?Sized, Q: InvasionPriorityRule + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        rule: &Q,
+    ) -> Result<(), InvasionError> {
         for slot in self.thresholds.iter_mut() {
             *slot = rng.random::<f64>();
         }
-        let outcome = {
-            let Self {
-                graph,
-                mode,
-                seeds,
-                stop,
-                trapping,
-                workspace,
-                thresholds,
-                ..
-            } = self;
-            invasion_run(
-                graph,
-                *mode,
-                thresholds,
-                seeds,
-                stop.clone(),
-                trapping,
-                workspace,
-            )
-            .expect("constructor validated every domain")
+        self.outcome = match invasion_run_with_priority(
+            &self.graph,
+            self.mode,
+            &self.thresholds,
+            &self.seeds,
+            self.stop.clone(),
+            &self.trapping,
+            rule,
+            &mut self.workspace,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.workspace.reset();
+                self.outcome =
+                    finished(&self.workspace, 0, InvasionStopReason::FrontierExhausted, 0);
+                self.history
+                    .fill(std::iter::empty(), SeriesPad::RepeatLast { fallback: 0.0 });
+                return Err(error);
+            }
         };
-        self.outcome = outcome;
         // Compress the accepted-threshold sequence into the fixed C0 shape:
         // entries past the growth length repeat the final accepted
         // threshold (zero acceptances fill 0.0).
@@ -1006,6 +1086,7 @@ where
             accepted.iter().copied(),
             SeriesPad::RepeatLast { fallback: 0.0 },
         );
+        Ok(())
     }
 }
 
@@ -1069,6 +1150,8 @@ pub enum InvasionError {
     },
     /// A NaN or infinite threshold (the heap ordering must be total).
     ThresholdNotFinite { index: usize, value: f64 },
+    /// A rule returned a non-finite priority for this site or bond index.
+    PriorityNotFinite { index: usize, value: f64 },
     /// A buffer reservation failure.
     Capacity(ProcessError),
     /// The driven G1 substrate refused an operation (a process bug, not a
@@ -1111,6 +1194,9 @@ impl core::fmt::Display for InvasionError {
             Self::ThresholdNotFinite { index, value } => write!(
                 formatter,
                 "threshold {value} at index {index} is not finite (non-finite values break the total heap order)"
+            ),
+            Self::PriorityNotFinite { index, value } => write!(
+                formatter, "invasion priority {value} at index {index} is not finite"
             ),
             Self::Capacity(source) => {
                 write!(formatter, "could not prepare invasion buffers: {source}")

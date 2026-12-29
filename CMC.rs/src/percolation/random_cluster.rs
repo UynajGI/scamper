@@ -40,7 +40,7 @@
 //! into a reused dense mask and analyzed via [`analyze_bonds`]
 //! ([`ExternalBondConfiguration`]), a different activity-plumbing path
 //! than `StaticPercolationMC`'s `StaticConfiguration`. Each realization is
-//! exposed as R1's owned [`BondSample`] record through
+//! exposed as R1's owned [`super::BondSample`] record through
 //! [`RandomClusterMC::realization`]; that surface — Bernoulli delegate in,
 //! `BondSample` + F3 `ObservablePlan` scalars out — is the contract R3
 //! (q = 2 Edwards-Sokal/Swendsen-Wang) replaces the delegate behind while
@@ -53,12 +53,13 @@
 
 use core::fmt;
 
+#[cfg(test)]
 use carlo_rs::{Context, MonteCarlo};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use super::recording::record_bond_analysis;
+use super::recording::{BondDynamics, BondMC};
 use super::{
-    BondBernoulli, BondSample, EdgeActivity, ObservablePlan, ObservablePlanError, Probability,
+    BondBernoulli, EdgeActivity, ObservablePlan, ObservablePlanError, Probability,
     ProbabilityError, ProbabilityField, SamplingError, StaticConfiguration,
 };
 use crate::{CsrLattice, GraphView, UndirectedGraphView};
@@ -117,14 +118,13 @@ impl fmt::Display for ClusterQ {
 /// `thermalization_sweeps = 0`. After `sweep()`, [`Self::mask`],
 /// [`Self::configuration`], and [`Self::realization`] describe one and
 /// the same realization.
-pub struct RandomClusterMC {
-    lattice: CsrLattice,
+pub type RandomClusterMC = BondMC<RandomClusterState>;
+
+/// Algorithm-specific state of [`RandomClusterMC`].
+pub struct RandomClusterState {
     cluster_q: ClusterQ,
     law: BondBernoulli<'static>,
     configuration: StaticConfiguration,
-    mask: Vec<bool>,
-    workspace: super::ComponentWorkspace,
-    plan: ObservablePlan,
 }
 
 impl RandomClusterMC {
@@ -216,91 +216,49 @@ impl RandomClusterMC {
             .map_err(|_| RandomClusterError::Capacity)?;
         Ok(Self {
             lattice,
-            cluster_q,
-            law: BondBernoulli::new(edges),
-            configuration,
-            mask,
+            open: mask,
+            state: RandomClusterState {
+                cluster_q,
+                law: BondBernoulli::new(edges),
+                configuration,
+            },
             workspace,
             plan,
         })
     }
 
-    /// The owned lattice under analysis.
-    pub const fn lattice(&self) -> &CsrLattice {
-        &self.lattice
-    }
-
     /// The cluster-weight parameter (always `q = 1` in R2).
     pub const fn cluster_q(&self) -> ClusterQ {
-        self.cluster_q
+        self.state.cluster_q
     }
 
     /// The F2 bond law every realization delegates to.
     pub const fn bond_law(&self) -> &BondBernoulli<'static> {
-        &self.law
-    }
-
-    /// The observable plan recorded by `measure()`.
-    pub const fn observable_plan(&self) -> &ObservablePlan {
-        &self.plan
+        &self.state.law
     }
 
     /// The last drawn configuration (for reduction tests).
     pub const fn configuration(&self) -> &StaticConfiguration {
-        &self.configuration
-    }
-
-    /// The dense mask view of the last drawn realization: one `bool` per
-    /// physical edge in dense `EdgeId` order, bitwise-equal to the
-    /// [`BondBernoulli`] draw and to the mask read back from
-    /// [`Self::configuration`].
-    #[inline]
-    pub fn mask(&self) -> &[bool] {
-        &self.mask
-    }
-
-    /// The last drawn realization as R1's owned open-edge record.
-    ///
-    /// This is the R3 contract surface: an Edwards-Sokal/Swendsen-Wang
-    /// adapter exposes its actual FK bond draw as the same `BondSample`.
-    /// Materialized on demand (`O(E)` plus one allocation) so the
-    /// scheduler's sweep/measure path stays allocation-free.
-    pub fn realization(&self) -> BondSample {
-        BondSample::from_mask(&self.lattice, &self.mask)
-            .expect("mask length pinned to the topology at construction")
+        &self.state.configuration
     }
 
     /// Mirror the configuration's bond draw into the dense mask view.
     fn sync_mask(&mut self) {
-        for (index, open) in self.mask.iter_mut().enumerate() {
+        for (index, open) in self.open.iter_mut().enumerate() {
             let edge = self.lattice.edge_id(index).expect("dense edge index");
-            *open = self.configuration.edge_active(edge);
+            *open = self.state.configuration.edge_active(edge);
         }
     }
 }
 
-impl MonteCarlo for RandomClusterMC {
-    type Rng = Xoshiro256PlusPlus;
-
-    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
-        self.law
-            .sample(&self.lattice, &mut self.configuration, &mut ctx.rng)
+impl BondDynamics for RandomClusterMC {
+    const NAME: &'static str = "RandomClusterQ1";
+    fn advance(&mut self, rng: &mut Xoshiro256PlusPlus) {
+        self.state
+            .law
+            .sample(&self.lattice, &mut self.state.configuration, rng)
             .expect("constructor validated the q = 1 law domain against the topology");
         self.sync_mask();
-    }
-
-    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        record_bond_analysis(
-            &self.lattice,
-            &self.mask,
-            &self.plan,
-            &mut self.workspace,
-            ctx,
-        );
-    }
-
-    fn name(&self) -> &'static str {
-        "RandomClusterQ1"
     }
 }
 

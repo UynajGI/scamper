@@ -145,7 +145,7 @@ pub enum CorrelatedThresholdError {
     },
     /// At least two samples are required (bootstrap intervals need more).
     Samples { samples: usize },
-    /// A rung is missing for the requested fit window.
+    /// The requested sizes leave too few points or a numerically singular fit.
     FitWindow {
         minimum_side: usize,
         available: Vec<usize>,
@@ -779,7 +779,11 @@ impl ThresholdLadder {
             .iter()
             .map(|&index| self.rungs[index].pseudo_critical.standard_error.max(1e-6))
             .collect();
-        let fit = weighted_line(&x, &y, &sigma).expect("three points define a line");
+        let fit =
+            weighted_line(&x, &y, &sigma).ok_or_else(|| CorrelatedThresholdError::FitWindow {
+                minimum_side,
+                available: used.iter().map(|&index| self.rungs[index].side).collect(),
+            })?;
         let scale = fit.reduced_chi_square.max(1.0).sqrt();
         let pc_infinity = IntervalEstimate {
             value: fit.intercept,
@@ -864,7 +868,11 @@ impl ThresholdLadder {
             y.push(direct.ln());
             sigma.push(error / direct);
         }
-        let fit = weighted_line(&x, &y, &sigma).expect("three points define a line");
+        let fit =
+            weighted_line(&x, &y, &sigma).ok_or_else(|| CorrelatedThresholdError::FitWindow {
+                minimum_side,
+                available: used.iter().map(|&index| self.rungs[index].side).collect(),
+            })?;
         let inverse_nu = fit.slope;
         if !(inverse_nu > 0.0) {
             return Err(CorrelatedThresholdError::FitExponent { nu: inverse_nu });
@@ -963,7 +971,11 @@ impl ThresholdLadder {
                 bias,
             });
         }
-        let fit = weighted_line(&x, &y, &sigma).expect("three points define a line");
+        let fit =
+            weighted_line(&x, &y, &sigma).ok_or_else(|| CorrelatedThresholdError::FitWindow {
+                minimum_side,
+                available: used.iter().map(|&index| self.rungs[index].side).collect(),
+            })?;
         let inverse_nu = -fit.slope;
         if !(inverse_nu > 0.0) {
             return Err(CorrelatedThresholdError::FitExponent { nu: inverse_nu });
@@ -1021,7 +1033,11 @@ impl ThresholdLadder {
             })
             .collect();
         let sigma = vec![1.0; used.len()];
-        let fit = weighted_line(&x, &y, &sigma).expect("three points define a line");
+        let fit =
+            weighted_line(&x, &y, &sigma).ok_or_else(|| CorrelatedThresholdError::FitWindow {
+                minimum_side,
+                available: used.iter().map(|&index| self.rungs[index].side).collect(),
+            })?;
         let scale = fit.reduced_chi_square.max(1.0).sqrt();
         Ok(FractalDimensionEstimate {
             dimension: IntervalEstimate {
@@ -1520,7 +1536,9 @@ fn weighted_line(x: &[f64], y: &[f64], sigma: &[f64]) -> Option<LinearFit> {
         sum_xy += weight * x * y;
     }
     let determinant = sum_w * sum_xx - sum_x * sum_x;
-    if !(determinant > 0.0) {
+    // Reject a determinant indistinguishable from cancellation in the normal equations.
+    let tolerance = 8.0 * x.len() as f64 * f64::EPSILON * sum_w * sum_xx;
+    if !determinant.is_finite() || determinant <= tolerance {
         return None;
     }
     let slope = (sum_w * sum_xy - sum_x * sum_y) / determinant;
@@ -1531,6 +1549,20 @@ fn weighted_line(x: &[f64], y: &[f64], sigma: &[f64]) -> Option<LinearFit> {
     for ((&x, &y), &sigma) in x.iter().zip(y).zip(sigma) {
         let residual = y - (intercept + slope * x);
         chi_square += (residual / sigma) * (residual / sigma);
+    }
+    if ![
+        slope,
+        intercept,
+        slope_variance,
+        intercept_variance,
+        chi_square,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || slope_variance <= 0.0
+        || intercept_variance <= 0.0
+    {
+        return None;
     }
     let degrees_of_freedom = x.len() - 2;
     Some(LinearFit {

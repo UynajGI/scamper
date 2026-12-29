@@ -23,19 +23,20 @@ pub use achlioptas::{
 };
 pub use bootstrap::{
     BootstrapDynamics, BootstrapError, BootstrapOutcome, BootstrapPercolationMC, BootstrapSeedRule,
-    BootstrapSeeds, BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace,
+    BootstrapSeeds, BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace, UpdateClock,
+    UpdateClockError, UpdateStep,
 };
 pub use incremental::{
     IncrementalError, IncrementalSummary, IncrementalUnionWorkspace, ProcessTrajectory,
 };
 pub use invasion::{
-    invasion_run, InvasionError, InvasionMode, InvasionOutcome, InvasionPercolationMC,
-    InvasionStop, InvasionStopReason, InvasionStopRule, InvasionTrapping, InvasionTrappingRule,
-    InvasionWorkspace,
+    invasion_run, invasion_run_with_priority, InvasionCandidate, InvasionError, InvasionMode,
+    InvasionOutcome, InvasionPercolationMC, InvasionPriorityRule, InvasionStop, InvasionStopReason,
+    InvasionStopRule, InvasionTrapping, InvasionTrappingRule, InvasionWorkspace,
 };
 pub use kcore::{
-    kcore_decompose, CoreThresholdRule, CoreThresholds, KCoreError, KCoreMC, KCoreSummary,
-    KCoreWorkspace,
+    kcore_decompose, kcore_decompose_with_clock, CoreThresholdRule, CoreThresholds, KCoreError,
+    KCoreMC, KCoreSummary, KCoreWorkspace,
 };
 
 /// Two-phase FIFO work queue over dense vertex indices.

@@ -62,6 +62,80 @@ fn parsed_edge_list_matches_builder_lattice() {
 }
 
 #[test]
+fn invalid_site_counts_fail_before_parsing_or_allocating() {
+    let slots = isize::MAX as usize / std::mem::size_of::<usize>();
+    let mut graph = cmc_rs::CsrLattice::from_edges(1, vec![]);
+    // Keep offsets structurally consistent for zero sites.
+    graph.offsets.truncate(1);
+    for vertex_count in [0, usize::MAX, slots, slots + 1] {
+        graph.n_sites = vertex_count;
+        assert!(graph.validate().is_err());
+        assert!(cmc_rs::CsrLattice::try_from_edges(vertex_count, vec![]).is_err());
+        for text in ["", "0 1", "bad"] {
+            assert_eq!(
+                csr_from_edge_list(EdgeListSpec::simple(vertex_count), text).unwrap_err(),
+                NetworkInputError::InvalidVertexCount { vertex_count }
+            );
+        }
+    }
+}
+
+#[test]
+fn owned_csr_rejects_invalid_bonds_and_corrupt_arrays() {
+    use cmc_rs::{Bond, BondType, CsrLattice};
+    let bond = Bond::new(0, 1, BondType::Generic, -2.0);
+    let graph =
+        CsrLattice::try_from_edges(3, vec![bond, bond, Bond::new(1, 1, BondType::Generic, 0.0)])
+            .unwrap();
+    graph.validate().unwrap();
+    for invalid in [
+        Bond {
+            source: usize::MAX,
+            ..bond
+        },
+        Bond { target: 3, ..bond },
+        Bond {
+            weight: f64::NAN,
+            ..bond
+        },
+        Bond {
+            weight: f64::INFINITY,
+            ..bond
+        },
+        Bond {
+            weight: f64::NEG_INFINITY,
+            ..bond
+        },
+    ] {
+        assert!(CsrLattice::try_from_edges(3, vec![invalid]).is_err());
+        let mut broken = graph.clone();
+        broken.edges[0] = invalid;
+        assert!(broken.validate().is_err());
+    }
+    let corruptions: &[fn(&mut CsrLattice)] = &[
+        |g| g.offsets.clear(),
+        |g| g.offsets[0] = 1,
+        |g| g.offsets[1] = usize::MAX,
+        |g| g.offsets[3] = usize::MAX,
+        |g| g.offsets[1] = 3,
+        |g| g.neighbors.clear(),
+        |g| g.neighbors[0] = usize::MAX,
+        |g| g.neighbors[0] = 2,
+        |g| g.edge_ids.clear(),
+        |g| g.edge_ids[0] = usize::MAX,
+        |g| g.edge_ids[0] = 1,
+        |g| g.edge_ids = vec![0, 0, 1, 1, 2, 2],
+        |g| g.edges.clear(),
+        |g| g.n_bonds = usize::MAX,
+    ];
+    for (index, corrupt) in corruptions.iter().enumerate() {
+        let mut broken = graph.clone();
+        corrupt(&mut broken);
+        assert!(broken.validate().is_err(), "corruption {index}");
+    }
+}
+
+#[test]
 fn rejections_are_typed_with_line_numbers() {
     let spec = EdgeListSpec::simple(10);
 
@@ -133,6 +207,10 @@ fn policies_keep_parallel_edges_and_self_loops_when_allowed() {
 
     let multi = csr_from_edge_list(EdgeListSpec::multigraph(5), text).expect("multigraph");
     assert_eq!(multi.edge_count(), 4);
+    // Hand-counted incidences in input order, including the isolated row 0.
+    assert_eq!(multi.offsets, [0, 0, 2, 4, 7, 8]);
+    assert_eq!(multi.neighbors, [2, 2, 1, 1, 4, 3, 3, 3]);
+    assert_eq!(multi.edge_ids, [0, 2, 0, 2, 1, 3, 3, 1]);
     // The self-loop contributes two incidences at vertex 3 (CSR
     // convention), so its original degree is 3, not 2.
     let profile = NetworkProfile::from_graph(&multi).unwrap();

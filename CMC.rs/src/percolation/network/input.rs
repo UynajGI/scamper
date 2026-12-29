@@ -73,13 +73,11 @@ impl EdgeListSpec {
     }
 }
 
-/// Typed edge-list rejection, always carrying the offending line (1-based)
-/// or a construction-level reason.
+/// Text errors carry a one-based physical line. Layer projection uses the
+/// zero-based document edge index when no source line exists.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NetworkInputError {
-    /// The spec declared zero vertices: no graph can be built. (Review
-    /// follow-up 2026-10-22: this used to fall through to a construction
-    /// panic.)
+    /// The vertex count is zero or the CSR site arrays cannot be allocated.
     InvalidVertexCount { vertex_count: usize },
     /// A line is not `left right` with two integer endpoints.
     Parse { line: usize, reason: &'static str },
@@ -105,7 +103,7 @@ impl core::fmt::Display for NetworkInputError {
             Self::InvalidVertexCount { vertex_count } => {
                 write!(
                     formatter,
-                    "vertex count must be at least 1, got {vertex_count}"
+                    "cannot build CSR for vertex count {vertex_count}"
                 )
             }
             Self::Parse { line, reason } => {
@@ -139,6 +137,11 @@ impl std::error::Error for NetworkInputError {}
 /// endpoints. Validation is line-local and typed: nothing is silently
 /// dropped or merged.
 pub fn csr_from_edge_list(spec: EdgeListSpec, text: &str) -> Result<CsrLattice, NetworkInputError> {
+    if !CsrLattice::valid_site_count(spec.vertex_count) {
+        return Err(NetworkInputError::InvalidVertexCount {
+            vertex_count: spec.vertex_count,
+        });
+    }
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     let mut edges: Vec<Bond> = Vec::new();
     for (index, raw_line) in text.lines().enumerate() {
@@ -196,5 +199,9 @@ pub fn csr_from_edge_list(spec: EdgeListSpec, text: &str) -> Result<CsrLattice, 
             1.0,
         ));
     }
-    Ok(CsrLattice::from_edges(spec.vertex_count, edges))
+    CsrLattice::try_from_edges(spec.vertex_count, edges).map_err(|_| {
+        NetworkInputError::InvalidVertexCount {
+            vertex_count: spec.vertex_count,
+        }
+    })
 }

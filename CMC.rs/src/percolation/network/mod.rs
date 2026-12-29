@@ -7,6 +7,7 @@ mod failure;
 mod input;
 #[cfg(feature = "io")]
 mod io;
+pub mod multilayer;
 mod multiplex;
 mod profile;
 

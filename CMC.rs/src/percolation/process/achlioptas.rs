@@ -280,37 +280,12 @@ pub enum AchlioptasGrid {
     At { edges: Vec<usize> },
 }
 
-impl AchlioptasGrid {
-    /// Checkpoint occupied-edge counts for a universe of `permitted` edges.
-    fn checkpoints(&self, permitted: usize) -> Result<Vec<usize>, AchlioptasError> {
+impl crate::percolation::CheckpointGrid for AchlioptasGrid {
+    fn points(self, limit: usize) -> Result<Vec<usize>, &'static str> {
         match self {
-            Self::Full => Ok((0..=permitted).collect()),
-            Self::Every { step } => {
-                if *step == 0 {
-                    return Err(AchlioptasError::InvalidGrid("step must be >= 1"));
-                }
-                let mut points: Vec<usize> = (0..=permitted).step_by(*step).collect();
-                if points.last() != Some(&permitted) {
-                    points.push(permitted);
-                }
-                Ok(points)
-            }
-            Self::At { edges } => {
-                if edges.is_empty() {
-                    return Err(AchlioptasError::InvalidGrid(
-                        "at least one checkpoint is required",
-                    ));
-                }
-                let mut points = edges.clone();
-                points.sort_unstable();
-                points.dedup();
-                if let Some(&edges) = points.last() {
-                    if edges > permitted {
-                        return Err(AchlioptasError::GridDomain { edges, permitted });
-                    }
-                }
-                Ok(points)
-            }
+            Self::Full => Ok((0..=limit).collect()),
+            Self::Every { step } => super::super::checkpoint::every(limit, step),
+            Self::At { edges } => Ok(edges),
         }
     }
 }
@@ -388,8 +363,8 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> AchlioptasProcessMC<Rule, Tie> {
         sampling: CandidateSampling,
         candidates_per_step: usize,
         tie: Tie,
-        universe: EdgeUniverse,
-        grid: AchlioptasGrid,
+        universe: impl Into<EdgeUniverse>,
+        grid: impl crate::percolation::CheckpointGrid,
     ) -> Result<Self, AchlioptasError> {
         lattice
             .validate()
@@ -404,7 +379,9 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> AchlioptasProcessMC<Rule, Tie> {
                 requested: candidates_per_step,
             });
         }
-        let universe = match universe {
+        // Resolve external policies once, before any draws. All subsets
+        // share the preset's domain checks and ascending reference order.
+        let universe = match universe.into() {
             EdgeUniverse::AllEdges => (0..edge_count).collect(),
             EdgeUniverse::Subset(mut indices) => {
                 if let Some(&edge) = indices.iter().find(|&&edge| edge >= edge_count) {
@@ -427,7 +404,12 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> AchlioptasProcessMC<Rule, Tie> {
             return Err(AchlioptasError::EmptyUniverse);
         }
         let permitted = universe.len();
-        let checkpoints = grid.checkpoints(permitted)?;
+        let checkpoints = super::super::checkpoint::resolve(
+            grid,
+            permitted,
+            AchlioptasError::InvalidGrid,
+            |edges| AchlioptasError::GridDomain { edges, permitted },
+        )?;
         let mut workspace = IncrementalUnionWorkspace::new();
         workspace.prepare(vertices, edge_count)?;
         let mut pool = Vec::new();
@@ -570,14 +552,59 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> AchlioptasProcessMC<Rule, Tie> {
     /// Deterministic given the RNG state. Exposed for tests and for callers
     /// running the process without a Carlo.rs context.
     pub fn run_realization<R: Rng + ?Sized>(&mut self, rng: &mut R) {
+        self.try_run_with_draw(rng, usize::MAX, |rng, edges| {
+            rng.random_range(0..edges.len())
+        })
+        .expect("uniform draws always select an available slot");
+    }
+
+    /// Run a fresh realization with a caller-defined candidate distribution.
+    /// `draw` returns a slot in the supplied dense-edge slice, once per draw
+    /// in proposal order. Without replacement the slice is the shrinking
+    /// Fisher-Yates prefix. With replacement it is the full sorted universe,
+    /// including occupied edges. The step budget counts null steps too.
+    ///
+    /// Only `draw` consumes RNG. An invalid slot aborts before scoring that
+    /// step. Prior draws and pool permutations are retained until the next
+    /// reset. The scheduler continues to use the uniform preset.
+    pub fn try_run_with_draw<R: Rng + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        max_steps: usize,
+        mut draw: impl FnMut(&mut R, &[usize]) -> usize,
+    ) -> Result<(), AchlioptasError> {
         self.begin_realization();
         while self.added < self.universe.len() {
-            let count = self.draw_candidates(rng);
+            if self.steps == max_steps {
+                return Err(AchlioptasError::StepLimit {
+                    steps: self.steps,
+                    added: self.added,
+                });
+            }
+            let count = self.draw_candidates(rng, &mut draw)?;
             let (winner, draw_position) = self.select_winner(count);
             self.commit_with_hint(winner, draw_position, count);
         }
         debug_assert_eq!(self.next_checkpoint, self.checkpoints.len());
         debug_assert_eq!(self.accepted.len(), self.universe.len());
+        Ok(())
+    }
+
+    /// Run this policy on every Carlo sweep, publishing only complete realizations.
+    pub fn with_candidate_draw<F>(
+        self,
+        max_steps: usize,
+        draw: F,
+    ) -> impl MonteCarlo<Rng = Xoshiro256PlusPlus>
+    where
+        F: FnMut(&mut Xoshiro256PlusPlus, &[usize]) -> usize,
+    {
+        CandidateProcess {
+            process: self,
+            draw,
+            max_steps,
+            error: None,
+        }
     }
 
     /// Drive ONE process step from a caller-supplied candidate list,
@@ -671,25 +698,37 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> AchlioptasProcessMC<Rule, Tie> {
     /// `L-1-j`, so after the draws the candidates sit in the pool tail in
     /// reverse draw order. `WithReplacement`: `m` iid
     /// `random_range(0..U)` draws through the static universe table.
-    fn draw_candidates<R: Rng + ?Sized>(&mut self, rng: &mut R) -> usize {
+    fn draw_candidates<R: Rng + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        draw: &mut impl FnMut(&mut R, &[usize]) -> usize,
+    ) -> Result<usize, AchlioptasError> {
+        let mut slot = |edges: &[usize]| {
+            let index = draw(rng, edges);
+            if index >= edges.len() {
+                return Err(AchlioptasError::DrawOutOfBounds {
+                    index,
+                    available: edges.len(),
+                });
+            }
+            Ok(index)
+        };
         match self.sampling {
             CandidateSampling::WithoutReplacement => {
                 let count = self.candidates_per_step.min(self.pool_len);
-                for draw in 0..count {
-                    let remaining = self.pool_len - draw;
-                    let index = rng.random_range(0..remaining);
-                    self.candidates[draw] = self.pool[index];
+                for j in 0..count {
+                    let remaining = self.pool_len - j;
+                    let index = slot(&self.pool[..remaining])?;
+                    self.candidates[j] = self.pool[index];
                     self.pool.swap(index, remaining - 1);
                 }
-                count
+                Ok(count)
             }
             CandidateSampling::WithReplacement => {
-                let permitted = self.universe.len();
-                for draw in 0..self.candidates_per_step {
-                    let position = rng.random_range(0..permitted);
-                    self.candidates[draw] = self.universe[position];
+                for candidate in &mut self.candidates {
+                    *candidate = self.universe[slot(&self.universe)?];
                 }
-                self.candidates_per_step
+                Ok(self.candidates_per_step)
             }
         }
     }
@@ -826,6 +865,49 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> MonteCarlo for AchlioptasProcess
     }
 }
 
+struct CandidateProcess<Rule: AchlioptasScore, Tie: AchlioptasTie, F> {
+    process: AchlioptasProcessMC<Rule, Tie>,
+    draw: F,
+    max_steps: usize,
+    error: Option<AchlioptasError>,
+}
+
+impl<Rule: AchlioptasScore, Tie: AchlioptasTie, F> MonteCarlo for CandidateProcess<Rule, Tie, F>
+where
+    F: FnMut(&mut Xoshiro256PlusPlus, &[usize]) -> usize,
+{
+    type Rng = Xoshiro256PlusPlus;
+
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        if self.error.is_none() {
+            self.error = self
+                .process
+                .try_run_with_draw(&mut ctx.rng, self.max_steps, &mut self.draw)
+                .err();
+        }
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        if self.error.is_none() && self.process.added == self.process.universe.len() {
+            self.process.measure(ctx);
+        }
+    }
+
+    fn check_runtime(&self) -> Result<(), carlo_rs::CarloError> {
+        if let Some(error) = &self.error {
+            return Err(carlo_rs::CarloError::InvalidConfig {
+                field: "candidate_draw".into(),
+                reason: error.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "AchlioptasCustomDraw"
+    }
+}
+
 /// Failure of an Achlioptas-process operation.
 #[derive(Debug)]
 pub enum AchlioptasError {
@@ -847,6 +929,10 @@ pub enum AchlioptasError {
     InvalidGrid(&'static str),
     /// A grid checkpoint lies beyond the universe.
     GridDomain { edges: usize, permitted: usize },
+    /// The candidate policy exhausted its budget before filling the universe.
+    StepLimit { steps: usize, added: usize },
+    /// A custom draw returned a slot outside the offered edge slice.
+    DrawOutOfBounds { index: usize, available: usize },
     /// A caller-supplied candidate step was empty.
     EmptyCandidateStep,
     /// A caller-supplied candidate step exceeded the candidate count.
@@ -905,6 +991,14 @@ impl fmt::Display for AchlioptasError {
             Self::GridDomain { edges, permitted } => write!(
                 formatter,
                 "grid checkpoint {edges} exceeds the {permitted} permitted edges"
+            ),
+            Self::StepLimit { steps, added } => write!(
+                formatter,
+                "step limit {steps} reached with {added} occupied edges"
+            ),
+            Self::DrawOutOfBounds { index, available } => write!(
+                formatter,
+                "candidate slot {index} is outside 0..{available}"
             ),
             Self::EmptyCandidateStep => {
                 write!(formatter, "a candidate step needs at least one edge")

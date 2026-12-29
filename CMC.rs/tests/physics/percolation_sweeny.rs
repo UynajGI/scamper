@@ -49,6 +49,61 @@ fn component_count(lattice: &cmc_rs::CsrLattice, mask: usize) -> usize {
     components
 }
 
+#[test]
+fn scheduled_bond_sweeps_replay_direct_updates_and_record_current_components() {
+    use cmc_rs::StaticObservable;
+
+    let lattice = build_square(3, 3, false);
+    let plan = || ObservablePlan::new([StaticObservable::ComponentCount], vec![]);
+    let sweeny = || {
+        SweenyMC::new(
+            lattice.clone(),
+            1.5,
+            0.47,
+            SweenyAcceptance::HeatBath,
+            plan(),
+        )
+        .expect("Sweeny")
+    };
+    let chayes = || ChayesMachtaMC::new(lattice.clone(), 3, 0.47, plan()).expect("Chayes-Machta");
+    let (mut sw, mut sw_direct) = (sweeny(), sweeny());
+    let (mut cm, mut cm_direct) = (chayes(), chayes());
+    assert_eq!(sw.name(), "Sweeny");
+    assert_eq!(cm.name(), "ChayesMachta");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51EE_A300);
+    let mut ctx = Context::new_with_binsize(rng.clone(), 0, 1);
+    let check = |ctx: &Context<Xoshiro256PlusPlus>, mask: &[bool], direct: &Xoshiro256PlusPlus| {
+        let bits = mask
+            .iter()
+            .enumerate()
+            .fold(0usize, |bits, (i, &open)| bits | ((open as usize) << i));
+        let values = ctx.finalize_measurements();
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values["ComponentCount"].mean,
+            component_count(&lattice, bits) as f64
+        );
+        assert_eq!(&ctx.rng, direct);
+    };
+    for _ in 0..24 {
+        sweep_once(&mut sw_direct, &mut rng);
+        sw.sweep(&mut ctx);
+        sw.measure(&mut ctx);
+        assert_eq!(sw.mask(), sw_direct.mask());
+        check(&ctx, sw.mask(), &rng);
+        ctx = Context::new_with_binsize(ctx.rng, 0, 1);
+
+        cm_direct.step(&mut rng);
+        cm.sweep(&mut ctx);
+        cm.measure(&mut ctx);
+        assert_eq!(cm.mask(), cm_direct.mask());
+        assert_eq!(cm.colors(), cm_direct.colors());
+        assert_eq!(cm.next_active_color(), cm_direct.next_active_color());
+        check(&ctx, cm.mask(), &rng);
+        ctx = Context::new_with_binsize(ctx.rng, 0, 1);
+    }
+}
+
 /// Exact unnormalized FK weights and the moments of `|A|` and `k(A)`.
 fn exact_moments(lattice: &cmc_rs::CsrLattice, q: f64, p: f64) -> (f64, f64, f64, f64) {
     let edge_count = lattice.edge_count();

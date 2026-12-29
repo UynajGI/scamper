@@ -214,6 +214,101 @@ pub enum BootstrapDynamics {
     QueueClosure,
 }
 
+/// One clock tick over a nonempty frontier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateStep {
+    /// One asynchronous update, counted as a bootstrap event.
+    Event,
+    /// Simultaneous updates, counted as one bootstrap round even for size one.
+    Batch(usize),
+}
+
+impl UpdateStep {
+    pub(super) fn size(self) -> usize {
+        match self {
+            Self::Event => 1,
+            Self::Batch(size) => size,
+        }
+    }
+}
+
+/// Scheduling policy for bootstrap activation and k-core deletion.
+/// The default is synchronous FIFO. Each tick freezes its selections before
+/// propagation. Unselected vertices retain their order ahead of new arrivals.
+/// The engine consumes no randomness and allocates no scheduling scratch.
+/// Stateful policies are caller-owned and retain state across runs.
+pub trait UpdateClock {
+    /// Choose an event or a batch of 1..=ready.len() dense vertices.
+    fn step(&mut self, ready: &[usize]) -> UpdateStep {
+        UpdateStep::Batch(ready.len())
+    }
+    /// Return a position in the remaining nonempty frontier for each selection.
+    /// FIFO costs O(1). Choosing position i moves i earlier entries in place.
+    fn select(&mut self, _ready: &[usize]) -> usize {
+        0
+    }
+}
+
+impl UpdateClock for BootstrapDynamics {
+    fn step(&mut self, ready: &[usize]) -> UpdateStep {
+        match self {
+            Self::SynchronousRounds => UpdateStep::Batch(ready.len()),
+            Self::QueueClosure => UpdateStep::Event,
+        }
+    }
+}
+
+/// Rejected policy decision before applying a tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateClockError {
+    /// Empty or oversized batch.
+    InvalidBatch { size: usize, available: usize },
+    /// Offset outside the remaining candidates.
+    InvalidSelection { index: usize, available: usize },
+}
+impl core::fmt::Display for UpdateClockError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidBatch { size, available } => {
+                write!(f, "update batch size {size} outside 1..={available}")
+            }
+            Self::InvalidSelection { index, available } => {
+                write!(f, "update index {index} outside 0..{available}")
+            }
+        }
+    }
+}
+impl std::error::Error for UpdateClockError {}
+
+pub(super) fn schedule(
+    queue: &mut ProcessQueue,
+    clock: &mut (impl UpdateClock + ?Sized),
+) -> Result<UpdateStep, UpdateClockError> {
+    let ready = &mut queue.items[queue.head..];
+    let step = clock.step(ready);
+    let size = step.size();
+    if size == 0 || size > ready.len() {
+        return Err(UpdateClockError::InvalidBatch {
+            size,
+            available: ready.len(),
+        });
+    }
+    for offset in 0..size {
+        let remaining = &mut ready[offset..];
+        let index = clock.select(remaining);
+        if index >= remaining.len() {
+            return Err(UpdateClockError::InvalidSelection {
+                index,
+                available: remaining.len(),
+            });
+        }
+        if index != 0 {
+            remaining[..=index].rotate_right(1);
+        }
+    }
+    Ok(step)
+}
+
 /// Summary of one closure realization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BootstrapOutcome {
@@ -242,9 +337,9 @@ pub struct BootstrapOutcome {
 /// scheduler plumbing.
 #[derive(Debug, Default)]
 pub struct BootstrapWorkspace {
-    /// Synchronous: current-round sources. Asynchronous: the closure queue.
+    /// Sources selected for propagation, initially the seeds.
     queue: ProcessQueue,
-    /// Synchronous: next-round candidates (unused by queue closure).
+    /// Eligible rule activations awaiting selection.
     next: ProcessQueue,
     counters: NeighborCounters,
     flags: StampFlags,
@@ -358,65 +453,13 @@ impl BootstrapWorkspace {
         V: VertexActivity,
         T: BootstrapThresholdRule + ?Sized,
     {
-        let vertices = graph.vertex_count();
-        self.prepare(vertices)?;
-        self.materialize(thresholds, vertices)?;
-        let seed_count = self.plant_seeds(seeds, vertices)?;
-
-        self.queue.reset();
-        self.next.reset();
-        for index in 0..vertices {
-            if self.flags.is_marked(index) {
-                self.queue.push(index);
-            } else if self.thresholds[index] == 0 {
-                // Zero threshold needs no neighbor information: the vertex
-                // qualifies for the first update round from the start.
-                self.next.push(index);
-            }
-        }
-
-        let mut active = seed_count;
-        let mut rounds = 0usize;
-        trajectory.clear();
-        trajectory.push(active);
-        loop {
-            // Propagate the current round's activations; first crossings
-            // (counter == threshold, exact equality fires once) collect in
-            // `next` as the next round's candidates.
-            while let Some(source) = self.queue.pop() {
-                for incidence in graph.incidences(VertexId::from_valid_index(source)) {
-                    let neighbor = incidence.neighbor.index();
-                    if !self.flags.is_marked(neighbor) {
-                        self.counters.increment(neighbor, 1);
-                        if self.counters.get(neighbor) == self.thresholds[neighbor] {
-                            self.next.push(neighbor);
-                        }
-                    }
-                }
-            }
-            if self.next.is_empty() {
-                break;
-            }
-            // Promote: every candidate activates this round and becomes a
-            // source of the next.
-            rounds += 1;
-            while let Some(candidate) = self.next.pop() {
-                if !self.flags.is_marked(candidate) {
-                    self.flags.mark(candidate);
-                    active += 1;
-                    self.queue.push(candidate);
-                }
-            }
-            trajectory.push(active);
-        }
-
-        Ok(BootstrapOutcome {
-            seed_count,
-            final_active: active,
-            activated_total: active - seed_count,
-            rounds,
-            events: 0,
-        })
+        self.run_with_clock(
+            graph,
+            seeds,
+            thresholds,
+            trajectory,
+            &mut BootstrapDynamics::SynchronousRounds,
+        )
     }
 
     /// Asynchronous FIFO monotone closure.
@@ -438,50 +481,91 @@ impl BootstrapWorkspace {
         V: VertexActivity,
         T: BootstrapThresholdRule + ?Sized,
     {
+        self.run_with_clock(
+            graph,
+            seeds,
+            thresholds,
+            trajectory,
+            &mut BootstrapDynamics::QueueClosure,
+        )
+    }
+
+    /// Propagate seeds in dense order before scheduling rule activations.
+    /// Initially zero thresholds precede crossings in seed incidence order.
+    /// Each tick appends one count. Mixed clocks count batches in rounds and
+    /// individual events in events. On clock rejection the trajectory is
+    /// cleared and workspace queries are invalid until the next successful run.
+    pub fn run_with_clock<
+        G: UndirectedGraphView,
+        V: VertexActivity,
+        T: BootstrapThresholdRule + ?Sized,
+        C: UpdateClock + ?Sized,
+    >(
+        &mut self,
+        graph: &G,
+        seeds: &V,
+        thresholds: &T,
+        trajectory: &mut Vec<usize>,
+        clock: &mut C,
+    ) -> Result<BootstrapOutcome, BootstrapError> {
         let vertices = graph.vertex_count();
         self.prepare(vertices)?;
         self.materialize(thresholds, vertices)?;
         let seed_count = self.plant_seeds(seeds, vertices)?;
 
         self.queue.reset();
+        self.next.reset();
         for index in 0..vertices {
             if self.flags.is_marked(index) {
                 self.queue.push(index);
-            }
-        }
-        for index in 0..vertices {
-            if !self.flags.is_marked(index) && self.thresholds[index] == 0 {
-                self.queue.push(index);
+            } else if self.thresholds[index] == 0 {
+                // Zero threshold needs no neighbor information: the vertex
+                // qualifies for the first update round from the start.
+                self.next.push(index);
             }
         }
 
         let mut active = seed_count;
-        let mut events = 0usize;
+        let mut rounds = 0;
+        let mut events = 0;
         trajectory.clear();
         trajectory.push(active);
-        while let Some(item) = self.queue.pop() {
-            if !self.flags.is_marked(item) {
-                self.flags.mark(item);
-                active += 1;
-                events += 1;
-                trajectory.push(active);
-            }
-            for incidence in graph.incidences(VertexId::from_valid_index(item)) {
-                let neighbor = incidence.neighbor.index();
-                if !self.flags.is_marked(neighbor) {
-                    self.counters.increment(neighbor, 1);
-                    if self.counters.get(neighbor) == self.thresholds[neighbor] {
-                        self.queue.push(neighbor);
+        loop {
+            while let Some(source) = self.queue.pop() {
+                for incidence in graph.incidences(VertexId::from_valid_index(source)) {
+                    let neighbor = incidence.neighbor.index();
+                    if !self.flags.is_marked(neighbor) {
+                        self.counters.increment(neighbor, 1);
+                        if self.counters.get(neighbor) == self.thresholds[neighbor] {
+                            self.next.push(neighbor);
+                        }
                     }
                 }
             }
+            if self.next.is_empty() {
+                break;
+            }
+            let step = schedule(&mut self.next, clock).map_err(|error| {
+                trajectory.clear();
+                BootstrapError::Clock(error)
+            })?;
+            match step {
+                UpdateStep::Event => events += 1,
+                UpdateStep::Batch(_) => rounds += 1,
+            }
+            for _ in 0..step.size() {
+                let candidate = self.next.pop().expect("validated batch");
+                self.flags.mark(candidate);
+                self.queue.push(candidate);
+            }
+            active += step.size();
+            trajectory.push(active);
         }
-
         Ok(BootstrapOutcome {
             seed_count,
             final_active: active,
             activated_total: active - seed_count,
-            rounds: 0,
+            rounds,
             events,
         })
     }
@@ -713,6 +797,8 @@ where
 /// Typed rejections for bootstrap percolation.
 #[derive(Debug)]
 pub enum BootstrapError {
+    /// Invalid external scheduling decision.
+    Clock(UpdateClockError),
     /// A graph with zero vertices (the closure would be vacuous; the
     /// roadmap asks for typed semantics rather than a silent empty pass).
     EmptyGraph,
@@ -733,6 +819,7 @@ pub enum BootstrapError {
 impl core::fmt::Display for BootstrapError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Clock(error) => error.fmt(formatter),
             Self::EmptyGraph => write!(formatter, "bootstrap percolation needs at least one vertex"),
             Self::NoSteps => write!(formatter, "at least one recorded step is required"),
             Self::ThresholdLengthMismatch { expected, actual } => write!(
@@ -752,7 +839,14 @@ impl core::fmt::Display for BootstrapError {
     }
 }
 
-impl std::error::Error for BootstrapError {}
+impl std::error::Error for BootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Clock(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

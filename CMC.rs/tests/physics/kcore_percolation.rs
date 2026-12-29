@@ -456,6 +456,49 @@ fn final_core_is_independent_of_queue_order() {
 // ─────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn external_peeling_clock_changes_order_and_respects_frozen_batches() {
+    use cmc_rs::{
+        kcore_decompose_with_clock, KCoreError, UpdateClock, UpdateClockError, UpdateStep,
+    };
+    struct Reverse(usize);
+    impl UpdateClock for Reverse {
+        fn step(&mut self, ready: &[usize]) -> UpdateStep {
+            UpdateStep::Batch(self.0.min(ready.len()))
+        }
+        fn select(&mut self, ready: &[usize]) -> usize {
+            ready.len() - 1
+        }
+    }
+    let graph = path_lattice(6);
+    let rule = CoreThresholds::uniform(2).unwrap();
+    let mut ws = KCoreWorkspace::default();
+    let active = [true; 6];
+    let reference = kcore_decompose(&graph, &rule, &active, &mut ws).unwrap();
+    assert_eq!(ws.deletion_order(), &[0, 5, 1, 4, 2, 3]);
+    let reverse =
+        kcore_decompose_with_clock(&graph, &rule, &active, &mut ws, &mut Reverse(2)).unwrap();
+    assert_eq!(reverse, reference);
+    assert_eq!(ws.deletion_order(), &[5, 0, 1, 4, 3, 2]);
+    assert_eq!(ws.round_survivors(), &[6., 4., 2., 0.]);
+    let serial =
+        kcore_decompose_with_clock(&graph, &rule, &active, &mut ws, &mut Reverse(1)).unwrap();
+    assert_eq!(serial.peeling_rounds, 6);
+    assert_eq!(ws.deletion_order(), &[5, 4, 3, 2, 1, 0]);
+    assert_eq!(ws.deletion_round(0), Some(6));
+    assert!(matches!(
+        kcore_decompose_with_clock(&graph, &rule, &active, &mut ws, &mut Reverse(0)),
+        Err(KCoreError::Clock(UpdateClockError::InvalidBatch {
+            size: 0,
+            available: 2
+        }))
+    ));
+    assert_eq!(
+        kcore_decompose(&graph, &rule, &active, &mut ws).unwrap(),
+        reference
+    );
+}
+
+#[test]
 fn heterogeneous_thresholds_hand_worked_examples() {
     let mut workspace = KCoreWorkspace::default();
 

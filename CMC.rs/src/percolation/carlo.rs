@@ -181,7 +181,6 @@ impl<G: UndirectedGraphView> OccupationLaw<G> for StaticLaw {
     }
 }
 
-/// Owned convenience adapter for i.i.d. site, bond, or mixed percolation with
 /// Generic owned percolation adapter for independent occupation laws on a
 /// [`CsrLattice`].
 ///
@@ -195,10 +194,10 @@ impl<G: UndirectedGraphView> OccupationLaw<G> for StaticLaw {
 /// the F2 law-error vocabulary: the adapter constructor surfaces
 /// `validate_domain` rejections as [`StaticPercolationError::LawDomain`] and
 /// `sweep` treats a post-validation sampling error as a contract violation
-/// (a panic, exactly as the uniform preset did). Laws with richer error
-/// contracts (for example the correlated field geometry) keep dedicated
-/// adapters.
+/// (a panic, exactly as the uniform preset did). [`Self::correlated`]
+/// preserves the correlated preset's geometry checks and scheduler name.
 pub struct PercolationAdapter<L = StaticLaw> {
+    name: &'static str,
     lattice: CsrLattice,
     embedding: Option<LatticeEmbedding>,
     law: L,
@@ -264,6 +263,61 @@ where
             lattice.edge_count(),
         )
         .map_err(StaticPercolationError::LawDomain)?;
+        Self::prepare(lattice, embedding, law, plan, "StaticPercolation")
+    }
+}
+
+impl PercolationAdapter<super::CorrelatedSiteLaw> {
+    /// Use the correlated preset's topology, field and plan contracts.
+    /// Materialize the site mask before the first scheduler sweep.
+    pub fn correlated(
+        lattice: CsrLattice,
+        law: super::CorrelatedSiteLaw,
+        plan: ObservablePlan,
+    ) -> Result<Self, super::CorrelatedError> {
+        use super::CorrelatedError;
+        if plan.requests_winding() {
+            return Err(CorrelatedError::WindingUnsupported);
+        }
+        lattice
+            .validate()
+            .map_err(|error| CorrelatedError::Topology(error.to_string()))?;
+        if lattice.vertex_count() != law.spec().vertices() {
+            return Err(CorrelatedError::GeometryMismatch {
+                expected: law.spec().vertices(),
+                actual: lattice.vertex_count(),
+            });
+        }
+        let mut adapter = Self::prepare(lattice, None, law, plan, "CorrelatedPercolation")
+            .map_err(|error| match error {
+                StaticPercolationError::Observable(source) => CorrelatedError::Observable(source),
+                StaticPercolationError::QueryDomain {
+                    query,
+                    expected,
+                    actual,
+                } => CorrelatedError::QueryDomain {
+                    query,
+                    expected,
+                    actual,
+                },
+                StaticPercolationError::Capacity => CorrelatedError::Capacity,
+                _ => unreachable!(
+                    "no embedding or law checks during correlated workspace preparation"
+                ),
+            })?;
+        adapter.configuration.vertex_mask_mut().dense_mut();
+        Ok(adapter)
+    }
+}
+
+impl<L> PercolationAdapter<L> {
+    fn prepare(
+        lattice: CsrLattice,
+        embedding: Option<LatticeEmbedding>,
+        law: L,
+        plan: ObservablePlan,
+        name: &'static str,
+    ) -> Result<Self, StaticPercolationError> {
         plan.validate(lattice.vertex_count())
             .map_err(StaticPercolationError::Observable)?;
         for (index, query) in plan.boundary_queries().iter().enumerate() {
@@ -306,6 +360,7 @@ where
                 .map_err(|_| StaticPercolationError::Capacity)?;
         }
         Ok(Self {
+            name,
             lattice,
             embedding,
             law,
@@ -364,7 +419,8 @@ fn max_abs_displacement(
 
 impl<L> MonteCarlo for PercolationAdapter<L>
 where
-    L: OccupationLaw<CsrLattice, Error = SamplingError>,
+    L: OccupationLaw<CsrLattice>,
+    L::Error: fmt::Debug,
 {
     type Rng = Xoshiro256PlusPlus;
 
@@ -410,7 +466,7 @@ where
     }
 
     fn name(&self) -> &'static str {
-        "StaticPercolation"
+        self.name
     }
 }
 

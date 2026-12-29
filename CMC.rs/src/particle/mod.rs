@@ -6,6 +6,7 @@ mod cell;
 mod cell_list;
 mod configuration;
 mod error;
+pub mod gibbs;
 mod grand;
 mod mc;
 mod mixture;

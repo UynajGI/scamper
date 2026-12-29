@@ -619,6 +619,84 @@ fn queue_closure_fixed_point_is_order_independent() {
 // ─────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn external_bootstrap_clock_controls_frontier_and_step_boundaries() {
+    use cmc_rs::{UpdateClock, UpdateStep};
+    #[derive(Default)]
+    struct Stack(Vec<usize>);
+    impl UpdateClock for Stack {
+        fn step(&mut self, _: &[usize]) -> UpdateStep {
+            UpdateStep::Event
+        }
+        fn select(&mut self, ready: &[usize]) -> usize {
+            self.0.push(*ready.last().unwrap());
+            ready.len() - 1
+        }
+    }
+    let (_, graph) = path_parts(6);
+    let seeds = MaskSeeds::new(&[1, 0, 0, 0, 0, 1]);
+    let rule = BootstrapThreshold::Heterogeneous {
+        values: vec![1, 1, 0, 1, 1, 1],
+    };
+    let mut ws = BootstrapWorkspace::new();
+    let mut curve = Vec::with_capacity(7);
+    let sync = ws
+        .synchronous_rounds(&graph, &seeds, &rule, &mut curve)
+        .unwrap();
+    assert_eq!(curve, [2, 5, 6]);
+    assert_eq!((sync.rounds, sync.events), (2, 0));
+    let fifo = ws.queue_closure(&graph, &seeds, &rule, &mut curve).unwrap();
+    assert_eq!(curve, [2, 3, 4, 5, 6]);
+    // Counts alone cannot distinguish FIFO from a stack. Trace the actual
+    // preset selections, including zero-threshold and seed crossings.
+    struct Trace(BootstrapDynamics, Vec<usize>);
+    impl UpdateClock for Trace {
+        fn step(&mut self, ready: &[usize]) -> UpdateStep {
+            self.0.step(ready)
+        }
+        fn select(&mut self, ready: &[usize]) -> usize {
+            let index = self.0.select(ready);
+            self.1.push(ready[index]);
+            index
+        }
+    }
+    for (preset, expected) in [
+        (BootstrapDynamics::SynchronousRounds, sync),
+        (BootstrapDynamics::QueueClosure, fifo),
+    ] {
+        let mut trace = Trace(preset, Vec::new());
+        assert_eq!(
+            ws.run_with_clock(&graph, &seeds, &rule, &mut curve, &mut trace)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(trace.1, [2, 1, 4, 3]);
+    }
+    let mut stack = Stack::default();
+    let result = ws
+        .run_with_clock(&graph, &seeds, &rule, &mut curve, &mut stack)
+        .unwrap();
+    assert_eq!(stack.0, [4, 3, 1, 2]);
+    assert_eq!(result, fifo);
+    assert_eq!(curve, [2, 3, 4, 5, 6]);
+    struct Invalid;
+    impl UpdateClock for Invalid {
+        fn select(&mut self, ready: &[usize]) -> usize {
+            ready.len()
+        }
+    }
+    assert!(matches!(
+        ws.run_with_clock(&graph, &seeds, &rule, &mut curve, &mut Invalid),
+        Err(BootstrapError::Clock(
+            cmc_rs::UpdateClockError::InvalidSelection {
+                index: 3,
+                available: 3
+            }
+        ))
+    ));
+    assert!(curve.is_empty());
+}
+
+#[test]
 fn heterogeneous_hand_worked_example() {
     // Path 0-1-2-3-4, thresholds [2,1,1,2,3], seeds {0,4}:
     //   round 1: v1 (1 >= 1);

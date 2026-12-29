@@ -76,12 +76,11 @@
 
 use core::fmt;
 
-use carlo_rs::{Context, MonteCarlo};
 use rand::{Rng, RngExt};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use super::recording::record_bond_analysis;
-use super::{BondSample, ComponentWorkspace, ObservablePlan, ObservablePlanError};
+use super::recording::{BondDynamics, BondMC};
+use super::{ComponentWorkspace, ObservablePlan, ObservablePlanError};
 use crate::{CsrLattice, GraphView, UndirectedGraphView};
 
 const UNASSIGNED: usize = usize::MAX;
@@ -92,13 +91,14 @@ const UNASSIGNED: usize = usize::MAX;
 /// strictly inside `(0, 1)`. The chain starts all-closed with every vertex in
 /// colour `0`; the first sweep resamples colours and bonds. The current bond
 /// mask is exposed through [`Self::mask`] and [`Self::realization`], and
-/// [`MonteCarlo::measure`] analyzes that same mask through the shared F3
+/// [`carlo_rs::MonteCarlo::measure`] analyzes that same mask through the shared F3
 /// analyzer and the [`ObservablePlan`].
-pub struct ChayesMachtaMC {
-    lattice: CsrLattice,
+pub type ChayesMachtaMC = BondMC<ChayesMachtaState>;
+
+/// Algorithm-specific state of [`ChayesMachtaMC`].
+pub struct ChayesMachtaState {
     q: usize,
     probability: f64,
-    open: Vec<bool>,
     colors: Vec<usize>,
     parent: Vec<usize>,
     rank: Vec<u8>,
@@ -106,8 +106,6 @@ pub struct ChayesMachtaMC {
     open_count: usize,
     component_count: usize,
     sweep_index: usize,
-    workspace: ComponentWorkspace,
-    plan: ObservablePlan,
 }
 
 impl ChayesMachtaMC {
@@ -153,93 +151,74 @@ impl ChayesMachtaMC {
         let edge_count = lattice.edge_count();
         Ok(Self {
             lattice,
-            q,
-            probability,
             open: vec![false; edge_count],
-            colors: vec![0; vertex_count],
-            parent: (0..vertex_count).collect(),
-            rank: vec![0; vertex_count],
-            root_color: vec![UNASSIGNED; vertex_count],
-            open_count: 0,
-            component_count: vertex_count,
-            sweep_index: 0,
+            state: ChayesMachtaState {
+                q,
+                probability,
+                colors: vec![0; vertex_count],
+                parent: (0..vertex_count).collect(),
+                rank: vec![0; vertex_count],
+                root_color: vec![UNASSIGNED; vertex_count],
+                open_count: 0,
+                component_count: vertex_count,
+                sweep_index: 0,
+            },
             workspace,
             plan,
         })
     }
 
-    /// The owned topology.
-    pub const fn lattice(&self) -> &CsrLattice {
-        &self.lattice
-    }
-
     /// The integer colour count `q`.
     pub const fn q(&self) -> usize {
-        self.q
+        self.state.q
     }
 
     /// The bond probability `p`.
     pub const fn probability(&self) -> f64 {
-        self.probability
-    }
-
-    /// The current dense bond mask.
-    #[inline]
-    pub fn mask(&self) -> &[bool] {
-        &self.open
+        self.state.probability
     }
 
     /// The current per-vertex colour (`0..q`).
     #[inline]
     pub fn colors(&self) -> &[usize] {
-        &self.colors
+        &self.state.colors
     }
 
     /// Number of open bonds.
     #[inline]
     pub const fn open_edge_count(&self) -> usize {
-        self.open_count
+        self.state.open_count
     }
 
     /// Number of connected components of the current bond configuration.
     #[inline]
     pub const fn component_count(&self) -> usize {
-        self.component_count
+        self.state.component_count
     }
 
     /// The active colour of the next sweep.
     #[inline]
     pub const fn next_active_color(&self) -> usize {
-        self.sweep_index
-    }
-
-    /// The observable plan recorded by `measure()`.
-    pub const fn observable_plan(&self) -> &ObservablePlan {
-        &self.plan
-    }
-
-    /// The current configuration as R1's owned open-edge record.
-    pub fn realization(&self) -> BondSample {
-        BondSample::from_mask(&self.lattice, &self.open)
-            .expect("mask length pinned to the topology at construction")
+        self.state.sweep_index
     }
 
     /// One Chayes-Machta sweep (colour resampling + awake bond update).
     ///
     /// Exposed as an inherent method so unit tests can drive a sequence of
-    /// sweeps without a scheduler context; [`MonteCarlo::sweep`] delegates
+    /// sweeps without a scheduler context; [`carlo_rs::MonteCarlo::sweep`] delegates
     /// here.
     pub fn step<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         self.rebuild_components();
         self.assign_colors(rng);
-        let active = self.sweep_index;
-        self.sweep_index = (self.sweep_index + 1) % self.q;
+        let active = self.state.sweep_index;
+        self.state.sweep_index = (self.state.sweep_index + 1) % self.state.q;
         for edge in 0..self.lattice.edge_count() {
             let bond = self.lattice.edges[edge];
-            if self.colors[bond.source] == active && self.colors[bond.target] == active {
+            if self.state.colors[bond.source] == active && self.state.colors[bond.target] == active
+            {
                 // Awake edge: remove and re-add as an independent Bernoulli(p)
                 // draw. One uniform per awake edge.
-                self.open[edge] = rng.random::<f64>() < self.probability;
+                self.open[edge] = rng.random::<f64>() < self.state.probability;
             }
         }
         self.rebuild_components();
@@ -249,67 +228,60 @@ impl ChayesMachtaMC {
     fn rebuild_components(&mut self) {
         let vertex_count = self.lattice.vertex_count();
         for vertex in 0..vertex_count {
-            self.parent[vertex] = vertex;
-            self.rank[vertex] = 0;
+            self.state.parent[vertex] = vertex;
+            self.state.rank[vertex] = 0;
         }
         for edge in 0..self.lattice.edge_count() {
             if self.open[edge] {
                 let bond = self.lattice.edges[edge];
-                union(&mut self.parent, &mut self.rank, bond.source, bond.target);
+                union(
+                    &mut self.state.parent,
+                    &mut self.state.rank,
+                    bond.source,
+                    bond.target,
+                );
             }
         }
         let mut components = 0usize;
         for vertex in 0..vertex_count {
-            if find(&mut self.parent, vertex) == vertex {
+            if find(&mut self.state.parent, vertex) == vertex {
                 components += 1;
             }
         }
-        self.component_count = components;
-        self.open_count = self.open.iter().filter(|&&open| open).count();
+        self.state.component_count = components;
+        self.state.open_count = self.open.iter().filter(|&&open| open).count();
     }
 
     /// Resample one colour per current component, in ascending minimum-vertex
     /// order, and mirror it into `colors`.
     fn assign_colors<R: Rng + ?Sized>(&mut self, rng: &mut R) {
-        self.root_color.fill(UNASSIGNED);
+        self.state.root_color.fill(UNASSIGNED);
         let vertex_count = self.lattice.vertex_count();
         for vertex in 0..vertex_count {
-            let root = find(&mut self.parent, vertex);
-            if self.root_color[root] == UNASSIGNED {
-                self.root_color[root] = if self.q == 1 {
+            let root = find(&mut self.state.parent, vertex);
+            if self.state.root_color[root] == UNASSIGNED {
+                self.state.root_color[root] = if self.state.q == 1 {
                     0
                 } else {
-                    rng.random_range(0..self.q)
+                    rng.random_range(0..self.state.q)
                 };
             }
-            self.colors[vertex] = self.root_color[root];
+            self.state.colors[vertex] = self.state.root_color[root];
         }
     }
 }
 
-impl MonteCarlo for ChayesMachtaMC {
-    type Rng = Xoshiro256PlusPlus;
-
-    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
-        self.step(&mut ctx.rng);
+impl BondDynamics for ChayesMachtaMC {
+    const NAME: &'static str = "ChayesMachta";
+    fn advance(&mut self, rng: &mut Xoshiro256PlusPlus) {
+        self.step(rng);
     }
 
-    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let summary = record_bond_analysis(
-            &self.lattice,
-            &self.open,
-            &self.plan,
-            &mut self.workspace,
-            ctx,
-        );
+    fn check_summary(&self, summary: super::ComponentSummary) {
         debug_assert_eq!(
-            summary.component_count, self.component_count,
+            summary.component_count, self.state.component_count,
             "union-find count must match the analyzer"
         );
-    }
-
-    fn name(&self) -> &'static str {
-        "ChayesMachta"
     }
 }
 
@@ -486,14 +458,17 @@ mod tests {
             for _ in 0..40 {
                 mc.step(&mut rng);
                 let (components, labels) = reference_components(&lattice, &mc.open);
-                assert_eq!(mc.component_count, components);
-                assert_eq!(mc.open_count, mc.open.iter().filter(|&&open| open).count());
+                assert_eq!(mc.state.component_count, components);
+                assert_eq!(
+                    mc.state.open_count,
+                    mc.open.iter().filter(|&&open| open).count()
+                );
                 // Every open edge joins equal colours and every component is
                 // monochromatic.
                 for (edge, bond) in lattice.edges.iter().enumerate() {
                     if mc.open[edge] {
                         assert_eq!(
-                            mc.colors[bond.source], mc.colors[bond.target],
+                            mc.state.colors[bond.source], mc.state.colors[bond.target],
                             "open edge {edge} joins different colours"
                         );
                     }
@@ -504,10 +479,10 @@ mod tests {
                     let root = labels[vertex];
                     match colors_by_component.entry(root) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(mc.colors[vertex]);
+                            entry.insert(mc.state.colors[vertex]);
                         }
                         std::collections::hash_map::Entry::Occupied(entry) => {
-                            assert_eq!(*entry.get(), mc.colors[vertex]);
+                            assert_eq!(*entry.get(), mc.state.colors[vertex]);
                         }
                     }
                 }

@@ -340,37 +340,12 @@ pub enum AttackGrid {
     At { removals: Vec<usize> },
 }
 
-impl AttackGrid {
-    /// Checkpoint removal counts for a graph with `vertices` vertices.
-    fn checkpoints(&self, vertices: usize) -> Result<Vec<usize>, NetworkPercolationError> {
+impl crate::percolation::CheckpointGrid for AttackGrid {
+    fn points(self, limit: usize) -> Result<Vec<usize>, &'static str> {
         match self {
-            Self::Full => Ok((0..=vertices).collect()),
-            Self::Every { step } => {
-                if *step == 0 {
-                    return Err(NetworkPercolationError::InvalidGrid("step must be >= 1"));
-                }
-                let mut points: Vec<usize> = (0..=vertices).step_by(*step).collect();
-                if points.last() != Some(&vertices) {
-                    points.push(vertices);
-                }
-                Ok(points)
-            }
-            Self::At { removals } => {
-                if removals.is_empty() {
-                    return Err(NetworkPercolationError::InvalidGrid(
-                        "at least one checkpoint is required",
-                    ));
-                }
-                let mut points = removals.clone();
-                points.sort_unstable();
-                points.dedup();
-                if let Some(&removal) = points.last() {
-                    if removal > vertices {
-                        return Err(NetworkPercolationError::GridDomain { removal, vertices });
-                    }
-                }
-                Ok(points)
-            }
+            Self::Full => Ok((0..=limit).collect()),
+            Self::Every { step } => super::super::checkpoint::every(limit, step),
+            Self::At { removals } => Ok(removals),
         }
     }
 }
@@ -417,7 +392,7 @@ impl<P: AttackOrder> DegreeAttackMC<P> {
     pub fn new(
         lattice: CsrLattice,
         policy: P,
-        grid: AttackGrid,
+        grid: impl crate::percolation::CheckpointGrid,
     ) -> Result<Self, NetworkPercolationError> {
         let vertices = lattice.vertex_count();
         lattice
@@ -435,7 +410,12 @@ impl<P: AttackOrder> DegreeAttackMC<P> {
         }
         let profile =
             NetworkProfile::from_graph(&lattice).map_err(|_| NetworkPercolationError::Capacity)?;
-        let checkpoints = grid.checkpoints(vertices)?;
+        let checkpoints = super::super::checkpoint::resolve(
+            grid,
+            vertices,
+            NetworkPercolationError::InvalidGrid,
+            |removal| NetworkPercolationError::GridDomain { removal, vertices },
+        )?;
         let configuration = StaticConfiguration::new(vertices, lattice.edge_count());
         let mut workspace = ComponentWorkspace::new();
         workspace

@@ -29,6 +29,7 @@ mod bonds;
 mod boolean;
 mod carlo;
 mod chayes_machta;
+mod checkpoint;
 mod configuration;
 mod continuum;
 mod continuum_winding;
@@ -41,11 +42,13 @@ mod first_passage;
 mod first_passage_observables;
 mod first_passage_shape;
 mod fss;
+#[cfg(feature = "hypergraph")]
 mod hypergraph;
 mod law;
 mod long_range;
 mod long_range_diameter;
 mod long_range_distances;
+mod multiplex_spec;
 mod network;
 mod observable;
 mod potts_phase;
@@ -54,13 +57,14 @@ mod process;
 mod query;
 mod random_cluster;
 mod recording;
+mod replay_json;
 mod scan;
 mod series;
 mod spec;
 mod summary;
 mod sweeny;
 #[cfg(feature = "temporal")]
-mod temporal;
+pub mod temporal;
 mod weinrib_halperin;
 mod workspace;
 
@@ -79,6 +83,7 @@ pub use boolean::{
 };
 pub use carlo::{PercolationAdapter, StaticLaw, StaticPercolationError, StaticPercolationMC};
 pub use chayes_machta::{ChayesMachtaError, ChayesMachtaMC};
+pub use checkpoint::CheckpointGrid;
 pub use configuration::StaticConfiguration;
 pub use continuum::{
     candidate_pairs_from_configuration, candidate_pairs_with_cell_list, CandidatePairGraph,
@@ -120,7 +125,11 @@ pub use fss::{
     BinderEstimator, BootstrapInterval, CollapsePoint, CollapseQuality, CorrelationPoint,
     CrossingEstimate, FssCurve, FssError, FssPoint, ScalingWindow,
 };
-pub use hypergraph::{Hypergraph, HypergraphError, HypergraphSummary};
+#[cfg(feature = "hypergraph")]
+pub use hypergraph::{
+    Hypergraph, HypergraphError, HypergraphSummary, SimplicialComplex, SimplicialError,
+    SimplicialSummary,
+};
 pub use law::{BondBernoulli, MixedBernoulli, OccupationLaw, SamplingError, SiteBernoulli};
 pub use long_range::{
     long_range_run, LongRangeBox, LongRangeError, LongRangeOutcome, LongRangePercolationMC,
@@ -134,6 +143,8 @@ pub use long_range_distances::{
     ChemicalDistanceEstimator, ChemicalDistanceOutcome, ChemicalDistanceSampler,
     ChemicalDistanceWorkspace, DiameterTracking, DIAMETER_VERTEX_CAP,
 };
+pub use multiplex_spec::{MultilayerCascadeMC, MultilayerCascadeSpec, MultiplexCascadeSpec};
+pub use network::multilayer;
 pub use network::{
     csr_from_edge_list, multiplex_from_edges, AttackGrid, AttackOrder, AttackOrderContext,
     AttackPolicy, DegreeAttackMC, DegreeScratch, DuplicateEdgePolicy, EdgeListSpec,
@@ -155,15 +166,17 @@ pub use potts_phase::{
 };
 pub use probability::{Probability, ProbabilityError, ProbabilityField};
 pub use process::{
-    invasion_run, kcore_decompose, AchlioptasError, AchlioptasGrid, AchlioptasProcessMC,
-    AchlioptasRule, AchlioptasScore, AchlioptasStepRecord, AchlioptasTie, BootstrapDynamics,
-    BootstrapError, BootstrapOutcome, BootstrapPercolationMC, BootstrapSeedRule, BootstrapSeeds,
-    BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace, CandidateSampling,
-    CoreThresholdRule, CoreThresholds, EdgeUniverse, IncrementalError, IncrementalSummary,
-    IncrementalUnionWorkspace, InvasionError, InvasionMode, InvasionOutcome, InvasionPercolationMC,
-    InvasionStop, InvasionStopReason, InvasionStopRule, InvasionTrapping, InvasionTrappingRule,
-    InvasionWorkspace, KCoreError, KCoreMC, KCoreSummary, KCoreWorkspace, NeighborCounters,
-    ProcessError, ProcessQueue, ProcessTrajectory, StampFlags, TiePolicy,
+    invasion_run, invasion_run_with_priority, kcore_decompose, kcore_decompose_with_clock,
+    AchlioptasError, AchlioptasGrid, AchlioptasProcessMC, AchlioptasRule, AchlioptasScore,
+    AchlioptasStepRecord, AchlioptasTie, BootstrapDynamics, BootstrapError, BootstrapOutcome,
+    BootstrapPercolationMC, BootstrapSeedRule, BootstrapSeeds, BootstrapThreshold,
+    BootstrapThresholdRule, BootstrapWorkspace, CandidateSampling, CoreThresholdRule,
+    CoreThresholds, EdgeUniverse, IncrementalError, IncrementalSummary, IncrementalUnionWorkspace,
+    InvasionCandidate, InvasionError, InvasionMode, InvasionOutcome, InvasionPercolationMC,
+    InvasionPriorityRule, InvasionStop, InvasionStopReason, InvasionStopRule, InvasionTrapping,
+    InvasionTrappingRule, InvasionWorkspace, KCoreError, KCoreMC, KCoreSummary, KCoreWorkspace,
+    NeighborCounters, ProcessError, ProcessQueue, ProcessTrajectory, StampFlags, TiePolicy,
+    UpdateClock, UpdateClockError, UpdateStep,
 };
 pub use query::{BoundaryQuery, BoundaryQueryError};
 pub use random_cluster::{ClusterQ, RandomClusterError, RandomClusterMC};

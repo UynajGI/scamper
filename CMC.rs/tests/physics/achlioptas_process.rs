@@ -46,6 +46,149 @@ use cmc_rs::{
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+#[test]
+fn external_edge_universe_is_canonicalized_and_validated() {
+    struct Stride {
+        first: usize,
+        step: usize,
+    }
+    impl From<Stride> for EdgeUniverse {
+        fn from(policy: Stride) -> Self {
+            Self::Subset(
+                (0..3)
+                    .rev()
+                    .map(|i| policy.first + i * policy.step)
+                    .collect(),
+            )
+        }
+    }
+    let make = |first, step| {
+        AchlioptasProcessMC::new(
+            build_chain(6, false),
+            AchlioptasRule::Product,
+            CandidateSampling::WithoutReplacement,
+            2,
+            TiePolicy::EarliestDraw,
+            Stride { first, step },
+            AchlioptasGrid::Full,
+        )
+    };
+    assert_eq!(make(0, 2).unwrap().remaining_edges(), &[0, 2, 4]);
+    assert!(matches!(
+        make(1, 0),
+        Err(cmc_rs::AchlioptasError::DuplicateUniverseEdge { edge: 1 })
+    ));
+    assert!(matches!(
+        make(1, 2),
+        Err(cmc_rs::AchlioptasError::UniverseEdgeOutOfBounds {
+            requested: 5,
+            edges: 5
+        })
+    ));
+}
+
+#[test]
+fn custom_candidate_draw_preserves_reference_order_and_rng() {
+    for sampling in [
+        CandidateSampling::WithoutReplacement,
+        CandidateSampling::WithReplacement,
+    ] {
+        let make = || {
+            AchlioptasProcessMC::new(
+                build_chain(9, false),
+                AchlioptasRule::Product,
+                sampling,
+                3,
+                TiePolicy::EarliestDraw,
+                EdgeUniverse::Subset(vec![7, 1, 4, 3, 0]),
+                AchlioptasGrid::Full,
+            )
+            .unwrap()
+        };
+        let (mut preset, mut custom) = (make(), make());
+        let mut a = Xoshiro256PlusPlus::seed_from_u64(412);
+        let mut b = a.clone();
+        for _ in 0..4 {
+            preset.run_realization(&mut a);
+            custom
+                .try_run_with_draw(&mut b, 100_000, |rng, edges| {
+                    rng.random_range(0..edges.len())
+                })
+                .unwrap();
+            assert_eq!(custom.accepted_edges(), preset.accepted_edges());
+            assert_eq!(custom.largest_curve(), preset.largest_curve());
+            assert_eq!(custom.occupied_coordinates(), preset.occupied_coordinates());
+            assert_eq!(custom.null_steps(), preset.null_steps());
+            assert_eq!(a.random::<u64>(), b.random::<u64>());
+        }
+    }
+}
+
+#[test]
+fn stalled_custom_draw_terminates_without_recording_a_partial_curve() {
+    use carlo_rs::{Context, MonteCarlo};
+    let mut process = AchlioptasProcessMC::new(
+        build_chain(4, false),
+        AchlioptasRule::Product,
+        CandidateSampling::WithReplacement,
+        1,
+        TiePolicy::EarliestDraw,
+        EdgeUniverse::AllEdges,
+        AchlioptasGrid::Full,
+    )
+    .unwrap();
+    let mut ctx = Context::new_with_binsize(Xoshiro256PlusPlus::seed_from_u64(91), 0, 1);
+    assert!(matches!(
+        process.try_run_with_draw(&mut ctx.rng, 5, |_, _| 0),
+        Err(cmc_rs::AchlioptasError::StepLimit { steps: 5, added: 1 })
+    ));
+    assert_eq!(process.null_steps(), 4);
+    let mut stalled = process.with_candidate_draw(5, |_, _| 0);
+    stalled.sweep(&mut ctx);
+    assert!(stalled.check_runtime().is_err());
+    stalled.measure(&mut ctx);
+    let (scalars, vectors) = ctx.finalize_measurements_split();
+    assert!(scalars.is_empty() && vectors.is_empty());
+}
+
+#[test]
+fn custom_candidate_draw_can_bias_selection_and_reject_invalid_slots() {
+    let mut process = AchlioptasProcessMC::new(
+        build_chain(6, false),
+        AchlioptasRule::Sum,
+        CandidateSampling::WithoutReplacement,
+        1,
+        TiePolicy::LowestEdgeIndex,
+        EdgeUniverse::Subset(vec![4, 0, 2]),
+        AchlioptasGrid::Full,
+    )
+    .unwrap();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(414);
+    let mut untouched = rng.clone();
+    assert!(matches!(
+        process.try_run_with_draw(&mut rng, 3, |_, edges| edges.len()),
+        Err(cmc_rs::AchlioptasError::DrawOutOfBounds {
+            index: 3,
+            available: 3
+        })
+    ));
+    assert!(process.accepted_edges().is_empty());
+    process
+        .try_run_with_draw(&mut rng, 3, |_, edges| edges.len() - 1)
+        .unwrap();
+    assert_eq!(process.accepted_edges(), &[4, 2, 0]);
+    assert_eq!(rng.random::<u64>(), untouched.random::<u64>());
+    use carlo_rs::{Context, MonteCarlo};
+    let mut ctx = Context::new_with_binsize(rng, 0, 1);
+    let mut custom = process.with_candidate_draw(3, |_, edges| edges.len() - 1);
+    custom.sweep(&mut ctx);
+    custom.check_runtime().unwrap();
+    custom.measure(&mut ctx);
+    let (scalars, vectors) = ctx.finalize_measurements_split();
+    assert_eq!(scalars["AchlioptasSteps"].mean, 3.0);
+    assert_eq!(vectors.len(), 2);
+}
+
 // ── topology helpers ──────────────────────────────────────────────────────
 
 fn random_graph(seed: u64) -> CsrLattice {

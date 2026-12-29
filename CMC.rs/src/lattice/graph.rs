@@ -126,16 +126,24 @@ pub struct CsrLattice {
 }
 
 impl CsrLattice {
-    /// Build an arbitrary graph from physical bonds.
-    ///
-    /// Parallel bonds and self-loops are supported.  A self-loop contributes
-    /// two incidences to preserve the usual graph-theoretic degree convention.
-    pub fn try_from_edges(n_sites: usize, edges: Vec<Bond>) -> Result<Self, String> {
-        if n_sites == 0 {
-            return Err("lattice must contain at least one site".to_string());
-        }
+    /// The offsets allocation needs one extra usize for the end sentinel.
+    pub(crate) fn valid_site_count(n_sites: usize) -> bool {
+        n_sites > 0 && n_sites < isize::MAX as usize / std::mem::size_of::<usize>()
+    }
 
-        let mut degree = vec![0usize; n_sites];
+    fn filled_array<T: Copy>(len: usize, value: T) -> Result<Vec<T>, String> {
+        let mut array = Vec::new();
+        array
+            .try_reserve_exact(len)
+            .map_err(|err| err.to_string())?;
+        array.resize(len, value);
+        Ok(array)
+    }
+
+    fn validate_edges(n_sites: usize, edges: &[Bond]) -> Result<(), String> {
+        if !Self::valid_site_count(n_sites) {
+            return Err(format!("invalid CSR site count: {n_sites}"));
+        }
         for (edge_id, edge) in edges.iter().enumerate() {
             if edge.source >= n_sites || edge.target >= n_sites {
                 return Err(format!(
@@ -146,20 +154,33 @@ impl CsrLattice {
             if !edge.weight.is_finite() {
                 return Err(format!("edge {edge_id} has non-finite weight"));
             }
-            degree[edge.source] += 1;
-            degree[edge.target] += 1;
         }
+        Ok(())
+    }
 
-        let mut offsets = Vec::with_capacity(n_sites + 1);
-        offsets.push(0);
-        for d in degree {
-            offsets.push(offsets.last().copied().unwrap_or(0) + d);
+    /// Build an arbitrary graph from physical bonds.
+    ///
+    /// Parallel bonds and self-loops are supported.  A self-loop contributes
+    /// two incidences to preserve the usual graph-theoretic degree convention.
+    pub fn try_from_edges(n_sites: usize, edges: Vec<Bond>) -> Result<Self, String> {
+        Self::validate_edges(n_sites, &edges)?;
+        let mut cursor = Vec::new();
+        cursor
+            .try_reserve_exact(n_sites)
+            .map_err(|err| err.to_string())?;
+        let mut offsets = Self::filled_array(n_sites + 1, 0usize)?;
+        for edge in &edges {
+            offsets[edge.source + 1] += 1;
+            offsets[edge.target + 1] += 1;
         }
+        for site in 0..n_sites {
+            offsets[site + 1] += offsets[site];
+        }
+        cursor.extend_from_slice(&offsets[..n_sites]);
 
         let n_bonds = offsets[n_sites];
-        let mut neighbors = vec![0usize; n_bonds];
-        let mut edge_ids = vec![0usize; n_bonds];
-        let mut cursor = offsets[..n_sites].to_vec();
+        let mut neighbors = Self::filled_array(n_bonds, 0usize)?;
+        let mut edge_ids = Self::filled_array(n_bonds, 0usize)?;
 
         for (edge_id, edge) in edges.iter().enumerate() {
             let left = cursor[edge.source];
@@ -259,9 +280,7 @@ impl CsrLattice {
 
     /// Validate all CSR and physical-edge invariants.
     pub fn validate(&self) -> Result<(), String> {
-        if self.n_sites == 0 {
-            return Err("n_sites must be positive".to_string());
-        }
+        Self::validate_edges(self.n_sites, &self.edges)?;
         if self.offsets.len() != self.n_sites + 1 {
             return Err(format!(
                 "offset length mismatch: expected {}, got {}",
@@ -282,8 +301,8 @@ impl CsrLattice {
             return Err("last offset must equal n_bonds".to_string());
         }
 
-        let mut incidence_counts = vec![0usize; self.edges.len()];
-        let mut endpoint_counts = vec![[0usize; 2]; self.edges.len()];
+        let mut incidence_counts = Self::filled_array(self.edges.len(), 0usize)?;
+        let mut endpoint_counts = Self::filled_array(self.edges.len(), [0usize; 2])?;
         for site in 0..self.n_sites {
             for incidence in self.offsets[site]..self.offsets[site + 1] {
                 let neighbor = self.neighbors[incidence];

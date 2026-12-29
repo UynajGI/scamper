@@ -15,7 +15,7 @@ allocation-counter = { version = "0.8", optional = true }
 carlo-rs = { workspace = true }
 rand = "0.10.0"
 rand_xoshiro = "0.8"
-serde = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = "1"
 
@@ -146,9 +146,10 @@ name = "random_cluster_q1"
 harness = false
 
 [features]
-default = []
+default = ["hypergraph"]
+hypergraph = []
 allocation-probe = ["dep:allocation-counter"]
-io = ["dep:serde"]
+io = []
 temporal = []
 cache-audit = []
 hdf5 = ["carlo-rs/hdf5"]

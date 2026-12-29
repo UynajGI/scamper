@@ -6,18 +6,34 @@
 //!
 //! # Quick start
 //!
-//! ```ignore
-//! use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
+//! This short run checks that the default observables include energy.
+//!
+//! ```rust
+//! use carlo_rs::{CarloError, Params, RayonBackend, RunConfig, Scheduler};
 //! use cmc_rs::{ClassicalMC, IsingModel, MetropolisCore};
 //!
-//! type Simulation = ClassicalMC<IsingModel, MetropolisCore>;
-//! let mut params = Params::new();
-//! params.set("Lx", 16);
-//! params.set("Ly", 16);
-//! params.set("beta", 0.44);
-//! let results = Scheduler::new(RayonBackend::new(1), RunConfig::default())
-//!     .run_one::<Simulation>(&params);
+//! fn main() -> Result<(), CarloError> {
+//!     type IsingMC = ClassicalMC<IsingModel, MetropolisCore>;
+//!     let mut params = Params::new();
+//!     params.set("lattice_type", "square");
+//!     params.set("Lx", 4usize);
+//!     params.set("Ly", 4usize);
+//!     params.set("beta", 0.44_f64);
+//!
+//!     let config = RunConfig {
+//!         thermalization_sweeps: 16,
+//!         measurement_sweeps: 64,
+//!         binsize: 4,
+//!         ..RunConfig::default()
+//!     };
+//!     let results = Scheduler::new(RayonBackend::new(1), config).try_run_one::<IsingMC>(&params)?;
+//!     assert!(results.get("Energy").is_some());
+//!     Ok(())
+//! }
 //! ```
+//!
+//! `Scheduler::try_run_one` returns `Result<Results, CarloError>`. Use `?` to propagate
+//! configuration and runtime errors. The convenience method `run_one` panics on error.
 //!
 //! # Module structure
 //!
@@ -27,7 +43,18 @@
 //! | [`lattice`] | Graph topology, physical state, Hamiltonian traits, models, proposals |
 //! | [`algorithms`] | Update kernels (Metropolis, Wolff, SW, heat bath, microcanonical, hybrid) |
 //! | [`observables`] | Measurement traits and built-in lattice observables |
-//! | [`particle`] | Periodic particles, Lennard-Jones potentials, molecular moves and NVT/NPT/μVT kernels |
+//! | [`particle`] | Periodic particles, rigid molecules and NVT/NPT/μVT kernels |
+//! | [`particle::gibbs`] | Two-box particle and volume exchanges |
+//! | [`lattice::anisotropic`], [`lattice::spin_glass`] | Clock, XXZ and Edwards–Anderson models |
+//! | [`generalized`] | Adaptive and frozen biases, relative densities of states via [`generalized::transition`] |
+//! | [`worm`], [`dynamics`] | Persistent worms, spin exchange and event-driven kernels |
+//! | [`topology`], [`percolation`] | Graph views, component analysis and percolation processes |
+//! | [`postprocess`], [`statistics`] | Derived observables and statistical efficiency |
+//!
+//! Only `hypergraph` is enabled by default. `io` and `temporal` enable network
+//! formats and temporal processes. `cache-audit` enables automatic checks in
+//! optimized builds. `allocation-probe` supports allocation benchmarks.
+//! `hdf5` and `mpi` forward to Carlo.rs.
 //!
 //! # Extensibility
 //!
@@ -134,32 +161,34 @@ pub use percolation::{
     analyze_weak_components, analyze_winding, analyze_with_labels,
     candidate_pairs_from_configuration, candidate_pairs_with_cell_list, chemical_distance_run,
     csr_from_edge_list, first_passage_run, geodesic_aging, geodesic_count_run, geodesic_path,
-    invasion_run, kcore_decompose, long_range_run, measure_diameter_ladder, overlap_pairs,
-    overlap_pairs_from_configuration, reachable, reweight, reweight_heterogeneous,
-    reweight_heterogeneous_with, reweight_with, scan_bond, scan_site, AchlioptasError,
-    AchlioptasGrid, AchlioptasProcessMC, AchlioptasRule, AchlioptasScore, AchlioptasStepRecord,
-    AchlioptasTie, AllActiveVertices, AnalysisError, AnalysisResult, AttackGrid, AttackOrder,
-    AttackOrderContext, AttackPolicy, BinderCumulant, BinderEstimator, BondBernoulli,
-    BondConfigurationError, BondSample, BooleanError, BooleanPercolationMC, BootstrapDynamics,
-    BootstrapError, BootstrapInterval, BootstrapOutcome, BootstrapPercolationMC, BootstrapSeedRule,
-    BootstrapSeeds, BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace, BoundaryQuery,
-    BoundaryQueryError, BoundarySets, CandidatePairGraph, CandidateSampling, ChemicalDistanceError,
-    ChemicalDistanceEstimate, ChemicalDistanceEstimator, ChemicalDistanceOutcome,
-    ChemicalDistanceSampler, ChemicalDistanceWorkspace, ClusterQ, CollapsePoint, CollapseQuality,
-    ComponentLabel, ComponentSummary, ComponentWinding, ComponentWorkspace, ContinuumEmbedding,
-    ContinuumError, ContinuumWindingError, CoreThresholdRule, CoreThresholds, CorrelationPoint,
-    CrossingEstimate, DegreeAttackMC, DegreeScratch, DiameterLadder, DiameterLadderError,
-    DiameterRegime, DiameterRow, DiameterTracking, DirectedAnalysisError, Direction,
-    DpProcessError, DpSeedPolicy, DuplicateEdgePolicy, EdgeActivity, EdgeListSpec, EdgeUniverse,
-    EdgeWeightLaw, EdwardsSokalError, EdwardsSokalMC, EstimatorSpec, ExternalBondConfiguration,
-    FirstPassageError, FirstPassageOutcome, FirstPassageWorkspace, FixedSeries, FssCurve, FssError,
-    FssPoint, GeodesicAging, GeodesicCountOutcome, GeodesicCountWorkspace, GeodesicPathOutcome,
+    invasion_run, invasion_run_with_priority, kcore_decompose, kcore_decompose_with_clock,
+    long_range_run, measure_diameter_ladder, overlap_pairs, overlap_pairs_from_configuration,
+    reachable, reweight, reweight_heterogeneous, reweight_heterogeneous_with, reweight_with,
+    scan_bond, scan_site, AchlioptasError, AchlioptasGrid, AchlioptasProcessMC, AchlioptasRule,
+    AchlioptasScore, AchlioptasStepRecord, AchlioptasTie, AllActiveVertices, AnalysisError,
+    AnalysisResult, AttackGrid, AttackOrder, AttackOrderContext, AttackPolicy, BinderCumulant,
+    BinderEstimator, BondBernoulli, BondConfigurationError, BondSample, BooleanError,
+    BooleanPercolationMC, BootstrapDynamics, BootstrapError, BootstrapInterval, BootstrapOutcome,
+    BootstrapPercolationMC, BootstrapSeedRule, BootstrapSeeds, BootstrapThreshold,
+    BootstrapThresholdRule, BootstrapWorkspace, BoundaryQuery, BoundaryQueryError, BoundarySets,
+    CandidatePairGraph, CandidateSampling, ChemicalDistanceError, ChemicalDistanceEstimate,
+    ChemicalDistanceEstimator, ChemicalDistanceOutcome, ChemicalDistanceSampler,
+    ChemicalDistanceWorkspace, ClusterQ, CollapsePoint, CollapseQuality, ComponentLabel,
+    ComponentSummary, ComponentWinding, ComponentWorkspace, ContinuumEmbedding, ContinuumError,
+    ContinuumWindingError, CoreThresholdRule, CoreThresholds, CorrelationPoint, CrossingEstimate,
+    DegreeAttackMC, DegreeScratch, DiameterLadder, DiameterLadderError, DiameterRegime,
+    DiameterRow, DiameterTracking, DirectedAnalysisError, Direction, DpProcessError, DpSeedPolicy,
+    DuplicateEdgePolicy, EdgeActivity, EdgeListSpec, EdgeUniverse, EdgeWeightLaw,
+    EdwardsSokalError, EdwardsSokalMC, EstimatorSpec, ExternalBondConfiguration, FirstPassageError,
+    FirstPassageOutcome, FirstPassageWorkspace, FixedSeries, FssCurve, FssError, FssPoint,
+    GeodesicAging, GeodesicCountOutcome, GeodesicCountWorkspace, GeodesicPathOutcome,
     GeodesicTracking, HetReweightResult, HetReweightWorkspace, IncrementalError,
-    IncrementalSummary, IncrementalUnionWorkspace, InvasionError, InvasionMode, InvasionOutcome,
-    InvasionPercolationMC, InvasionStop, InvasionStopReason, InvasionStopRule, InvasionTrapping,
-    InvasionTrappingRule, InvasionWorkspace, KCoreError, KCoreMC, KCoreSummary, KCoreWorkspace,
-    LatticeKind, LayeredDirectedPercolationMC, LongRangeBox, LongRangeError, LongRangeOutcome,
-    LongRangePercolationMC, LongRangeWorkspace, MixedBernoulli, Moments, MultiplexCascadeMC,
+    IncrementalSummary, IncrementalUnionWorkspace, InvasionCandidate, InvasionError, InvasionMode,
+    InvasionOutcome, InvasionPercolationMC, InvasionPriorityRule, InvasionStop, InvasionStopReason,
+    InvasionStopRule, InvasionTrapping, InvasionTrappingRule, InvasionWorkspace, KCoreError,
+    KCoreMC, KCoreSummary, KCoreWorkspace, LatticeKind, LayeredDirectedPercolationMC, LongRangeBox,
+    LongRangeError, LongRangeOutcome, LongRangePercolationMC, LongRangeWorkspace, MixedBernoulli,
+    Moments, MultilayerCascadeMC, MultilayerCascadeSpec, MultiplexCascadeMC, MultiplexCascadeSpec,
     MultiplexError, MultiplexNetwork, MutualComponent, NetworkError, NetworkInputError,
     NetworkPercolationError, NetworkProfile, NewmanZiffWorkspace, ObservablePlan,
     ObservablePlanError, ObservableSpec, OccupationLaw, OverlapGraph, PairGraph, PassageEstimate,
@@ -172,9 +201,10 @@ pub use percolation::{
     ShapeEstimate, ShapeEstimator, ShapeGeometry, ShapeSampler, ShapeTarget, SiteBernoulli,
     SpecError, StaticConfiguration, StaticLaw, StaticObservable, StaticPercolationError,
     StaticPercolationMC, StrongComponentResult, StrongComponentSummary, StrongComponentWorkspace,
-    TiePolicy, TopologySpec, VertexActivity, WeakComponentResult, WeakComponentSummary,
-    WeakComponentWorkspace, WeightLaw, WindingError, WindingResult, WindingSummary,
-    WindingWorkspace, DIAMETER_VERTEX_CAP, NO_PREDECESSOR, SHAPE_SIDE_CAP,
+    TiePolicy, TopologySpec, UpdateClock, UpdateClockError, UpdateStep, VertexActivity,
+    WeakComponentResult, WeakComponentSummary, WeakComponentWorkspace, WeightLaw, WindingError,
+    WindingResult, WindingSummary, WindingWorkspace, DIAMETER_VERTEX_CAP, NO_PREDECESSOR,
+    SHAPE_SIDE_CAP,
 };
 pub use percolation::{
     bootstrap, bracket, collapse_residual, critical_probability, crossing, flip_bracket,
@@ -182,12 +212,11 @@ pub use percolation::{
     second_moment_correlation_length, two_mode_estimate, ChayesMachtaError, ChayesMachtaMC,
     CorrelatedError, CorrelatedFieldSpec, CorrelatedGaussianField, CorrelatedPercolationMC,
     CorrelatedSiteLaw, CorrelatedThresholdError, FlipBracket, FractalDimensionEstimate,
-    HarrisBracket, Hypergraph, HypergraphError, HypergraphSummary, IntervalEstimate, LinearFit,
-    NuEstimate, PcExtrapolation, PcShiftNuEstimate, PcShiftRung, PottsPhaseError,
-    PottsPhaseEstimate, PottsPhaseSamples, PottsPhaseSpec, RungObservables, RungSlope,
-    SweenyAcceptance, SweenyError, SweenyMC, SweenyProposal, SweenyRates, ThresholdLadder,
-    ThresholdLadderSpec, TwoModeEstimate, WeinribHalperinError, WeinribHalperinMap,
-    BOOTSTRAP_RESAMPLES, PEAK_FIT_RADIUS,
+    HarrisBracket, IntervalEstimate, LinearFit, NuEstimate, PcExtrapolation, PcShiftNuEstimate,
+    PcShiftRung, PottsPhaseError, PottsPhaseEstimate, PottsPhaseSamples, PottsPhaseSpec,
+    RungObservables, RungSlope, SweenyAcceptance, SweenyError, SweenyMC, SweenyProposal,
+    SweenyRates, ThresholdLadder, ThresholdLadderSpec, TwoModeEstimate, WeinribHalperinError,
+    WeinribHalperinMap, BOOTSTRAP_RESAMPLES, PEAK_FIT_RADIUS,
 };
 #[cfg(feature = "temporal")]
 pub use percolation::{
@@ -198,6 +227,11 @@ pub use percolation::{
 #[doc(hidden)]
 pub use percolation::{
     HetReweightCapacityAudit, ReweightCapacityAudit, WorkspaceScanCapacityAudit,
+};
+#[cfg(feature = "hypergraph")]
+pub use percolation::{
+    Hypergraph, HypergraphError, HypergraphSummary, SimplicialComplex, SimplicialError,
+    SimplicialSummary,
 };
 #[cfg(feature = "io")]
 pub use percolation::{

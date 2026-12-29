@@ -17,13 +17,15 @@
 //! Both layers share one dense vertex set; layer edges are independent. A
 //! vertex survives exactly when it belongs to both layers' surviving giants.
 //! Ties in the largest component use the analyzer's canonical rule (the
-//! lowest vertex ID), so the result is deterministic. Random initial
-//! failures and more than two layers are outside X2's first slice.
+//! lowest vertex ID). This ordered A-then-B cascade can discard the global
+//! maximum. For an order-independent largest set connected in every layer,
+//! use `MultilayerNetwork::largest_mutually_connected_from`.
 
 use carlo_rs::{Context, MonteCarlo};
 use rand::{Rng, RngExt};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::percolation::multiplex_spec::CascadeObservable;
 use crate::percolation::{Probability, ProbabilityError};
 use crate::{
     analyze_with_labels, Bond, BondType, ComponentWorkspace, CsrLattice, EdgeActivity, GraphView,
@@ -51,6 +53,10 @@ pub enum MultiplexError {
     VertexCount { first: usize, second: usize },
     /// A network with no vertices has no mutual component to analyze.
     EmptyNetwork,
+    /// The CSR offsets cannot represent this many vertices.
+    InvalidVertexCount { vertices: usize },
+    /// Invalid CSR at a zero-based layer index (A = 0, B = 1).
+    InvalidLayer { layer: usize, reason: String },
     /// An input edge endpoint lies outside the dense vertex range.
     Endpoint {
         layer: &'static str,
@@ -74,6 +80,12 @@ impl core::fmt::Display for MultiplexError {
                 "layers cover different vertex counts ({first} vs {second})"
             ),
             Self::EmptyNetwork => write!(formatter, "multiplex network has no vertices"),
+            Self::InvalidVertexCount { vertices } => {
+                write!(formatter, "invalid CSR vertex count: {vertices}")
+            }
+            Self::InvalidLayer { layer, reason } => {
+                write!(formatter, "invalid CSR in layer {layer}: {reason}")
+            }
             Self::Endpoint {
                 layer,
                 source,
@@ -111,14 +123,19 @@ impl MultiplexNetwork {
     /// Build the two-layer network; both layers must cover the same dense
     /// vertex set.
     pub fn new(layer_a: CsrLattice, layer_b: CsrLattice) -> Result<Self, MultiplexError> {
+        if layer_a.vertex_count() == 0 && layer_b.vertex_count() == 0 {
+            return Err(MultiplexError::EmptyNetwork);
+        }
+        for (layer, graph) in [&layer_a, &layer_b].into_iter().enumerate() {
+            graph
+                .validate()
+                .map_err(|reason| MultiplexError::InvalidLayer { layer, reason })?;
+        }
         if layer_a.vertex_count() != layer_b.vertex_count() {
             return Err(MultiplexError::VertexCount {
                 first: layer_a.vertex_count(),
                 second: layer_b.vertex_count(),
             });
-        }
-        if layer_a.vertex_count() == 0 {
-            return Err(MultiplexError::EmptyNetwork);
         }
         Ok(Self { layer_a, layer_b })
     }
@@ -225,7 +242,7 @@ impl MutualComponent {
         &self.active
     }
 
-    /// Layer contractions performed before the fixed point.
+    /// Layer contractions, including both passes of the final unchanged round.
     pub fn iterations(&self) -> usize {
         self.iterations
     }
@@ -293,8 +310,9 @@ fn largest_component(
 /// mutual-component cascade.
 ///
 /// One `sweep()` draws one survival mask (one `f64` per vertex in ascending
-/// dense order; vertex survives iff `draw < survival`), runs the cascade to
-/// its fixed point, and stores the outcome. One `measure()` records
+/// dense order; an initially active vertex survives iff `draw < survival`),
+/// runs the cascade to its fixed point, and stores the outcome. By default
+/// all vertices start active and `measure()` records
 /// `MultiplexMutualFraction` (mutual vertices / total vertices),
 /// `MultiplexMutualVertices`, `MultiplexInitialVertices`, and
 /// `MultiplexCascadeIterations`.
@@ -305,6 +323,8 @@ fn largest_component(
 pub struct MultiplexCascadeMC {
     network: MultiplexNetwork,
     survival: Probability,
+    initial_activity: Option<Vec<bool>>,
+    observables: std::borrow::Cow<'static, [CascadeObservable]>,
     initial: Vec<bool>,
     mutual_vertices: usize,
     initial_vertices: usize,
@@ -315,10 +335,34 @@ impl MultiplexCascadeMC {
     /// Build the adapter; the network must be non-empty and `survival` valid.
     pub fn new(network: MultiplexNetwork, survival: f64) -> Result<Self, MultiplexError> {
         let survival = Probability::new(survival).map_err(MultiplexError::Probability)?;
+        Self::configured(
+            network,
+            survival,
+            None,
+            std::borrow::Cow::Borrowed(&CascadeObservable::ALL),
+        )
+    }
+
+    pub(in crate::percolation) fn configured(
+        network: MultiplexNetwork,
+        survival: Probability,
+        initial_activity: Option<Vec<bool>>,
+        observables: std::borrow::Cow<'static, [CascadeObservable]>,
+    ) -> Result<Self, MultiplexError> {
+        if let Some(mask) = &initial_activity {
+            if mask.len() != network.vertices() {
+                return Err(MultiplexError::ActivityDomain {
+                    expected: network.vertices(),
+                    actual: mask.len(),
+                });
+            }
+        }
         let initial = vec![false; network.vertices()];
         Ok(Self {
             network,
             survival,
+            initial_activity,
+            observables,
             initial,
             mutual_vertices: 0,
             initial_vertices: 0,
@@ -356,8 +400,13 @@ impl MultiplexCascadeMC {
     /// realization per call. Exposed for deterministic replay.
     pub fn realize<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         let survival = self.survival.get();
-        for slot in self.initial.iter_mut() {
-            *slot = rng.random::<f64>() < survival;
+        for (vertex, slot) in self.initial.iter_mut().enumerate() {
+            // Even disabled vertices consume their draw to preserve the stream.
+            *slot = rng.random::<f64>() < survival
+                && self
+                    .initial_activity
+                    .as_ref()
+                    .is_none_or(|mask| mask[vertex]);
         }
         self.initial_vertices = self.initial.iter().filter(|&&alive| alive).count();
         let mutual = self
@@ -377,14 +426,17 @@ impl MonteCarlo for MultiplexCascadeMC {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let vertices = self.network.vertices();
-        ctx.measure(
-            "MultiplexMutualFraction",
-            self.mutual_vertices as f64 / vertices as f64,
-        );
-        ctx.measure("MultiplexMutualVertices", self.mutual_vertices as f64);
-        ctx.measure("MultiplexInitialVertices", self.initial_vertices as f64);
-        ctx.measure("MultiplexCascadeIterations", self.iterations as f64);
+        for &observable in self.observables.iter() {
+            let value = match observable {
+                CascadeObservable::MutualFraction => {
+                    self.mutual_vertices as f64 / self.network.vertices() as f64
+                }
+                CascadeObservable::MutualVertices => self.mutual_vertices as f64,
+                CascadeObservable::InitialVertices => self.initial_vertices as f64,
+                CascadeObservable::Iterations => self.iterations as f64,
+            };
+            ctx.measure(observable.name(), value);
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -401,8 +453,19 @@ pub fn multiplex_from_edges(
     layer_a: impl IntoIterator<Item = (usize, usize)>,
     layer_b: impl IntoIterator<Item = (usize, usize)>,
 ) -> Result<MultiplexNetwork, MultiplexError> {
-    let build = |edges: Vec<(usize, usize)>, layer: &'static str| {
-        for &(source, target) in &edges {
+    if vertices == 0 {
+        return Err(MultiplexError::EmptyNetwork);
+    }
+    if !CsrLattice::valid_site_count(vertices) {
+        return Err(MultiplexError::InvalidVertexCount { vertices });
+    }
+    fn build(
+        vertices: usize,
+        edges: impl IntoIterator<Item = (usize, usize)>,
+        layer: &'static str,
+    ) -> Result<CsrLattice, MultiplexError> {
+        let mut bonds = Vec::new();
+        for (source, target) in edges {
             if source >= vertices || target >= vertices {
                 return Err(MultiplexError::Endpoint {
                     layer,
@@ -411,23 +474,21 @@ pub fn multiplex_from_edges(
                     vertices,
                 });
             }
+            bonds.push(Bond::new(
+                source.min(target),
+                source.max(target),
+                BondType::Generic,
+                1.0,
+            ));
         }
-        let bonds: Vec<Bond> = edges
-            .into_iter()
-            .map(|(source, target)| {
-                Bond::new(
-                    source.min(target),
-                    source.max(target),
-                    BondType::Generic,
-                    1.0,
-                )
-            })
-            .collect();
-        Ok(CsrLattice::from_edges(vertices, bonds))
-    };
+        CsrLattice::try_from_edges(vertices, bonds).map_err(|reason| MultiplexError::InvalidLayer {
+            layer: usize::from(layer == "B"),
+            reason,
+        })
+    }
     MultiplexNetwork::new(
-        build(layer_a.into_iter().collect(), "A")?,
-        build(layer_b.into_iter().collect(), "B")?,
+        build(vertices, layer_a, "A")?,
+        build(vertices, layer_b, "B")?,
     )
 }
 

@@ -378,19 +378,28 @@ where
         }
         values.push(value);
     }
-    let mut moments = Moments::new();
-    for &value in &values {
-        moments.add(value);
+    let scale = crate::statistics::power_of_two_scale(&values);
+    let origin = values[0] / scale;
+    let offsets = values.iter().map(|x| x / scale - origin);
+    let offset = crate::statistics::compensated_sum(offsets.clone()) / resamples as f64;
+    // A common origin protects the spread but can erase small observations
+    // when opposite signs cancel in the mean.
+    let mean = crate::statistics::compensated_sum(values.iter().map(|x| x / scale))
+        / resamples as f64
+        * scale;
+    let m2 = offsets.map(|x| (x - offset).powi(2)).sum::<f64>();
+    let standard_error = (m2 / (resamples - 1) as f64).sqrt() * scale;
+    for value in [mean, standard_error] {
+        if !value.is_finite() {
+            return Err(FssError::Statistic { value });
+        }
     }
-    let mean = moments.mean().expect("resamples >= 2");
-    let standard_error = moments.standard_error().expect("resamples >= 2");
     values.sort_by(f64::total_cmp);
-    let last = values.len() - 1;
     Ok(BootstrapInterval {
         mean,
         standard_error,
-        lower: values[(0.025 * last as f64).floor() as usize],
-        upper: values[(0.975 * last as f64).ceil() as usize],
+        lower: values[resamples.div_ceil(40) - 1],
+        upper: values[resamples - 1 - resamples / 40],
         resamples,
     })
 }

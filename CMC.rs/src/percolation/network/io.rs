@@ -3,9 +3,11 @@
 //! Exactly two formats are supported, both explicit about their version:
 //!
 //! - **Edge-list v1** (text): the first line must be
-//!   `# cmc-edge-list v1`. Required directives are `# nodes N` and
-//!   `# layer NAME` (exactly once each); other `#` lines are comments.
-//!   Each remaining line is `source target weight`, whitespace-separated.
+//!   `# cmc-edge-list v1`. Declare `# nodes N` once and `# layer NAME` once
+//!   per layer in index order. Names are unique and contain no whitespace.
+//!   Other `#` lines are comments. Rows are `source target weight [layers]`.
+//!   The last column lists strictly increasing zero-based indices separated
+//!   by commas without spaces. Only single-layer rows may omit it.
 //!   The graph is undirected; a line order within a pair is irrelevant for
 //!   topology conversion but preserved for round-tripping.
 //! - **Network JSON v1**: a document with `format: "cmc.network"`,
@@ -21,8 +23,10 @@
 //! a document can faithfully represent a multigraph.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{DuplicateEdgePolicy, EdgeListSpec, NetworkInputError, SelfLoopPolicy};
 use crate::{Bond, BondType, CsrLattice};
@@ -38,8 +42,7 @@ pub const EDGE_LIST_HEADER_V1: &str = "# cmc-edge-list v1";
 ///
 /// `layers` is a strictly increasing list of indices into
 /// [`NetworkDocument::layers`]; an edge belongs to every listed layer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NetworkEdge {
     pub source: usize,
     pub target: usize,
@@ -61,31 +64,145 @@ impl NetworkEdge {
             weight,
             layers: layers.into(),
         };
-        if !weight.is_finite() || weight < 0.0 {
+        edge.validate_shape(0)?;
+        Ok(edge)
+    }
+
+    fn validate_shape(&self, index: usize) -> Result<(), NetworkIoError> {
+        if !self.weight.is_finite() || self.weight < 0.0 {
             return Err(NetworkIoError::EdgeWeight {
-                edge: 0,
-                value: weight,
+                edge: index,
+                value: self.weight,
             });
         }
-        if edge.layers.is_empty() {
-            return Err(NetworkIoError::EmptyEdgeLayers { edge: 0 });
+        if self.layers.is_empty() {
+            return Err(NetworkIoError::EmptyEdgeLayers { edge: index });
         }
-        if !edge.layers.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(NetworkIoError::EdgeLayerOrder { edge: 0 });
+        if !self.layers.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(NetworkIoError::EdgeLayerOrder { edge: index });
         }
-        Ok(edge)
+        Ok(())
+    }
+}
+
+// Public fields may have changed since construction. In particular, JSON
+// would otherwise silently turn a non-finite weight into null.
+impl Serialize for NetworkEdge {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        self.validate_shape(0).map_err(serde::ser::Error::custom)?;
+        let mut state = serializer.serialize_struct("NetworkEdge", 4)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("weight", &self.weight)?;
+        state.serialize_field("layers", &self.layers)?;
+        state.end()
+    }
+}
+
+// Derived struct visitors also accept positional arrays. Forward only maps,
+// keeping duplicate keys visible to serde's field checks.
+struct Named<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("an object with named fields")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEdge {
+    source: usize,
+    target: usize,
+    weight: f64,
+    layers: Vec<usize>,
+}
+
+impl<'de> Deserialize<'de> for NetworkEdge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Named(edge) = Named::<RawEdge>::deserialize(deserializer)?;
+        Self::new(edge.source, edge.target, edge.weight, edge.layers).map_err(de::Error::custom)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDocument {
+    format: String,
+    version: u32,
+    nodes: usize,
+    layers: Vec<String>,
+    edges: Vec<Named<RawEdge>>,
+}
+
+impl RawDocument {
+    // Defer semantic checks to preserve typed errors and document edge indices.
+    fn validated(self) -> Result<NetworkDocument, NetworkIoError> {
+        let document = NetworkDocument {
+            format: self.format,
+            version: self.version,
+            nodes: self.nodes,
+            layers: self.layers,
+            edges: self
+                .edges
+                .into_iter()
+                .map(|Named(edge)| NetworkEdge {
+                    source: edge.source,
+                    target: edge.target,
+                    weight: edge.weight,
+                    layers: edge.layers,
+                })
+                .collect(),
+            edge_lines: Vec::new(),
+        };
+        document.validate()?;
+        Ok(document)
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkDocument {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Named(raw) = Named::<RawDocument>::deserialize(deserializer)?;
+        raw.validated().map_err(de::Error::custom)
     }
 }
 
 /// Validated multiplex network document (the in-memory form of both formats).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NetworkDocument {
     format: String,
     version: u32,
     nodes: usize,
     layers: Vec<String>,
     edges: Vec<NetworkEdge>,
+    // Physical lines for the prefix read from text, excluding appended edges.
+    #[serde(skip)]
+    edge_lines: Vec<usize>,
+}
+
+impl PartialEq for NetworkDocument {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.version == other.version
+            && self.nodes == other.nodes
+            && self.layers == other.layers
+            && self.edges == other.edges
+    }
 }
 
 impl NetworkDocument {
@@ -94,15 +211,44 @@ impl NetworkDocument {
         nodes: usize,
         layers: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<Self, NetworkIoError> {
-        let document = Self {
+        if !CsrLattice::valid_site_count(nodes) {
+            return Err(NetworkIoError::NodeCount { nodes });
+        }
+        // Keep one copy of each name while validating the stream, then
+        // restore declaration order for the layer indices.
+        let mut names = std::collections::HashMap::new();
+        for (index, layer) in layers.into_iter().enumerate() {
+            let name: String = layer.into();
+            if name.is_empty() {
+                return Err(NetworkIoError::EmptyLayerName { layer: index });
+            }
+            use std::collections::hash_map::Entry;
+            match names.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                Entry::Occupied(entry) => {
+                    return Err(NetworkIoError::DuplicateLayerName {
+                        name: entry.remove_entry().0,
+                    })
+                }
+            }
+        }
+        if names.is_empty() {
+            return Err(NetworkIoError::NoLayers);
+        }
+        let mut ordered = vec![String::new(); names.len()];
+        for (name, index) in names {
+            ordered[index] = name;
+        }
+        Ok(Self {
             format: NETWORK_JSON_FORMAT.to_owned(),
             version: NETWORK_JSON_VERSION,
             nodes,
-            layers: layers.into_iter().map(Into::into).collect(),
+            layers: ordered,
             edges: Vec::new(),
-        };
-        document.validate()?;
-        Ok(document)
+            edge_lines: Vec::new(),
+        })
     }
 
     /// Append an edge after checking weight, layer-list shape, and all
@@ -141,8 +287,8 @@ impl NetworkDocument {
                 actual: self.version,
             });
         }
-        if self.nodes == 0 {
-            return Err(NetworkIoError::NodeCount { nodes: 0 });
+        if !CsrLattice::valid_site_count(self.nodes) {
+            return Err(NetworkIoError::NodeCount { nodes: self.nodes });
         }
         if self.layers.is_empty() {
             return Err(NetworkIoError::NoLayers);
@@ -157,9 +303,13 @@ impl NetworkDocument {
             }
         }
         for (index, edge) in self.edges.iter().enumerate() {
-            self.check_edge(index, edge)?;
+            self.check_edge(self.edge_location(index), edge)?;
         }
         Ok(())
+    }
+
+    fn edge_location(&self, index: usize) -> usize {
+        self.edge_lines.get(index).copied().unwrap_or(index)
     }
 
     fn check_edge(&self, index: usize, edge: &NetworkEdge) -> Result<(), NetworkIoError> {
@@ -172,18 +322,7 @@ impl NetworkDocument {
                 });
             }
         }
-        if !edge.weight.is_finite() || edge.weight < 0.0 {
-            return Err(NetworkIoError::EdgeWeight {
-                edge: index,
-                value: edge.weight,
-            });
-        }
-        if edge.layers.is_empty() {
-            return Err(NetworkIoError::EmptyEdgeLayers { edge: index });
-        }
-        if !edge.layers.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(NetworkIoError::EdgeLayerOrder { edge: index });
-        }
+        edge.validate_shape(index)?;
         for &layer in &edge.layers {
             if layer >= self.layers.len() {
                 return Err(NetworkIoError::EdgeLayer {
@@ -205,36 +344,40 @@ impl NetworkDocument {
 
     /// Parse and fully validate a JSON document.
     pub fn from_json(text: &str) -> Result<Self, NetworkIoError> {
-        let document: Self = serde_json::from_str(text)
+        let Named(raw) = serde_json::from_str::<Named<RawDocument>>(text)
             .map_err(|source| NetworkIoError::Json(source.to_string()))?;
-        document.validate()?;
-        Ok(document)
+        raw.validated()
     }
 
-    /// Serialize a single-layer document as edge-list v1 text.
+    /// Serialize edge-list v1 text, omitting the layer column for one layer.
     pub fn to_edge_list_v1(&self) -> Result<String, NetworkIoError> {
         self.validate()?;
-        if self.layers.len() != 1 {
-            return Err(NetworkIoError::SingleLayerOnly {
-                layers: self.layers.len(),
-            });
+        let mut text = format!("{EDGE_LIST_HEADER_V1}\n# nodes {}\n", self.nodes);
+        for (index, name) in self.layers.iter().enumerate() {
+            if name.contains(char::is_whitespace) {
+                return Err(NetworkIoError::EdgeListLine {
+                    line: index + 3,
+                    reason: "edge-list v1 layer names cannot contain whitespace",
+                });
+            }
+            writeln!(text, "# layer {name}").expect("writing to String cannot fail");
         }
-        let mut text = String::new();
-        text.push_str(EDGE_LIST_HEADER_V1);
-        text.push('\n');
-        text.push_str(&format!("# nodes {}\n", self.nodes));
-        text.push_str(&format!("# layer {}\n", self.layers[0]));
         for edge in &self.edges {
             // Debug formatting is the shortest round-tripping `f64` form.
-            text.push_str(&format!(
-                "{} {} {:?}\n",
-                edge.source, edge.target, edge.weight
-            ));
+            write!(text, "{} {} {:?}", edge.source, edge.target, edge.weight)
+                .expect("writing to String cannot fail");
+            if self.layers.len() > 1 {
+                for (index, layer) in edge.layers.iter().enumerate() {
+                    text.push(if index == 0 { ' ' } else { ',' });
+                    write!(text, "{layer}").expect("writing to String cannot fail");
+                }
+            }
+            text.push('\n');
         }
         Ok(text)
     }
 
-    /// Parse edge-list v1 text into a single-layer document.
+    /// Parse edge-list v1 text, assigning layer indices in declaration order.
     pub fn from_edge_list_v1(text: &str) -> Result<Self, NetworkIoError> {
         let mut lines = text.lines();
         let header = lines.next().ok_or(NetworkIoError::EdgeListHeader {
@@ -248,15 +391,18 @@ impl NetworkDocument {
             });
         }
         let mut nodes = None;
-        let mut layer = None;
+        let mut layers = Vec::new();
+        let mut layer_names = HashSet::new();
+        let mut first_implicit_layer = None;
         let mut edges = Vec::new();
+        let mut edge_lines = Vec::new();
         for (index, raw_line) in lines.enumerate() {
             let line = index + 2;
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(directive) = trimmed.strip_prefix('#') {
+            if let Some(directive) = raw_line.trim_start().strip_prefix('#') {
                 let tokens: Vec<&str> = directive.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["nodes", ..] if tokens.len() != 2 => {
@@ -286,13 +432,23 @@ impl NetworkDocument {
                         })?);
                     }
                     ["layer", name] => {
-                        if layer.is_some() {
+                        if !layer_names.insert(*name) {
                             return Err(NetworkIoError::DuplicateDirective {
                                 line,
                                 name: "layer",
                             });
                         }
-                        layer = Some((*name).to_owned());
+                        // Only the first separator belongs to the directive.
+                        // Check the untrimmed suffix so a name cannot be silently shortened.
+                        if directive.trim_start().split_once(char::is_whitespace)
+                            != Some(("layer", *name))
+                        {
+                            return Err(NetworkIoError::EdgeListLine {
+                                line,
+                                reason: "edge-list v1 layer names cannot contain whitespace",
+                            });
+                        }
+                        layers.push((*name).to_owned());
                     }
                     _ => {
                         // Plain comment line.
@@ -301,10 +457,10 @@ impl NetworkDocument {
                 continue;
             }
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            let [source, target, weight] = tokens.as_slice() else {
+            let [source, target, weight, rest @ ..] = tokens.as_slice() else {
                 return Err(NetworkIoError::EdgeListLine {
                     line,
-                    reason: "expected `source target weight`",
+                    reason: "expected `source target weight [layers]`",
                 });
             };
             let parse_index = |token: &str| {
@@ -321,21 +477,57 @@ impl NetworkDocument {
                     line,
                     reason: "weight must be a decimal number",
                 })?;
+            let edge_layers = match rest {
+                [] => {
+                    first_implicit_layer.get_or_insert(line);
+                    vec![0]
+                }
+                [column] => column
+                    .split(',')
+                    .map(|token| {
+                        token
+                            .parse::<usize>()
+                            .map_err(|_| NetworkIoError::EdgeListLine {
+                                line,
+                                reason: "expected comma-separated non-negative layer indices",
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => {
+                    return Err(NetworkIoError::EdgeListLine {
+                        line,
+                        reason: "expected at most one layer column",
+                    })
+                }
+            };
+            edge_lines.push(line);
             edges.push(NetworkEdge {
                 source: parse_index(source)?,
                 target: parse_index(target)?,
                 weight,
-                layers: vec![0],
+                layers: edge_layers,
             });
         }
         let nodes = nodes.ok_or(NetworkIoError::MissingDirective { name: "nodes" })?;
-        let layer = layer.ok_or(NetworkIoError::MissingDirective { name: "layer" })?;
+        if layers.is_empty() {
+            return Err(NetworkIoError::MissingDirective { name: "layer" });
+        }
+        // Directives may follow edges, so only now is the layer count known.
+        if layers.len() > 1 {
+            if let Some(line) = first_implicit_layer {
+                return Err(NetworkIoError::EdgeListLine {
+                    line,
+                    reason: "multiplex edges require an explicit layer column",
+                });
+            }
+        }
         let document = Self {
             format: NETWORK_JSON_FORMAT.to_owned(),
             version: NETWORK_JSON_VERSION,
             nodes,
-            layers: vec![layer],
+            layers,
             edges,
+            edge_lines,
         };
         document.validate()?;
         Ok(document)
@@ -370,7 +562,7 @@ impl NetworkDocument {
             if !edge.layers.contains(&layer) {
                 continue;
             }
-            let line = index + 1;
+            let line = self.edge_location(index);
             if edge.source == edge.target && spec.self_loop_policy == SelfLoopPolicy::Reject {
                 return Err(NetworkIoError::Csr(NetworkInputError::SelfLoop {
                     line,
@@ -387,11 +579,14 @@ impl NetworkDocument {
             }
             bonds.push(Bond::new(pair.0, pair.1, BondType::Generic, edge.weight));
         }
-        Ok(CsrLattice::from_edges(spec.vertex_count, bonds))
+        CsrLattice::try_from_edges(self.nodes, bonds)
+            .map_err(|_| NetworkIoError::NodeCount { nodes: self.nodes })
     }
 }
 
 /// Typed network-I/O rejection; nothing is silently repaired.
+/// For edge-list v1 input, semantic edge errors identify the one-based
+/// physical line in `edge`. JSON and programmatic errors use zero-based indices.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetworkIoError {
     Format {
@@ -440,6 +635,8 @@ pub enum NetworkIoError {
         document: usize,
         spec: usize,
     },
+    /// Retained for API compatibility. Edge-list v1 supports multiple layers.
+    #[doc(hidden)]
     SingleLayerOnly {
         layers: usize,
     },
@@ -477,9 +674,13 @@ impl core::fmt::Display for NetworkIoError {
                     "unsupported network schema version {actual} (supported {supported})"
                 )
             }
-            Self::NodeCount { nodes } => {
-                write!(formatter, "node count must be at least 1, got {nodes}")
+            Self::NodeCount { nodes: 0 } => {
+                write!(formatter, "node count must be at least 1, got 0")
             }
+            Self::NodeCount { nodes } if !CsrLattice::valid_site_count(*nodes) => {
+                write!(formatter, "node count {nodes} exceeds CSR offset capacity")
+            }
+            Self::NodeCount { nodes } => write!(formatter, "cannot allocate CSR for {nodes} nodes"),
             Self::NoLayers => write!(formatter, "a network document needs at least one layer"),
             Self::EmptyLayerName { layer } => write!(formatter, "layer {layer} has an empty name"),
             Self::DuplicateLayerName { name } => write!(formatter, "duplicate layer name {name:?}"),
@@ -516,10 +717,9 @@ impl core::fmt::Display for NetworkIoError {
                 formatter,
                 "edge-list spec declares {spec} vertices but the document has {document}"
             ),
-            Self::SingleLayerOnly { layers } => write!(
-                formatter,
-                "edge-list v1 supports one layer, document has {layers}"
-            ),
+            Self::SingleLayerOnly { layers } => {
+                write!(formatter, "legacy single-layer error for {layers} layers")
+            }
             Self::MissingDirective { name } => {
                 write!(
                     formatter,
@@ -712,10 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn multi_layer_documents_reject_edge_list_serialization() {
-        assert!(matches!(
-            document().to_edge_list_v1(),
-            Err(NetworkIoError::SingleLayerOnly { layers: 2 })
-        ));
+    fn multi_layer_documents_preserve_shared_edges_in_text() {
+        let doc = document();
+        let text = doc.to_edge_list_v1().expect("serialize");
+        assert_eq!(
+            NetworkDocument::from_edge_list_v1(&text).expect("parse"),
+            doc
+        );
     }
 }

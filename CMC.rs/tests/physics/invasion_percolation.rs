@@ -40,9 +40,10 @@
 use std::cmp::Ordering;
 
 use cmc_rs::{
-    build_chain, build_square, invasion_run, Bond, BondType, BorrowedUndirectedCsr, CsrLattice,
-    GraphView, InvasionError, InvasionMode, InvasionOutcome, InvasionPercolationMC, InvasionStop,
-    InvasionStopReason, InvasionTrapping, InvasionWorkspace,
+    build_chain, build_square, invasion_run, invasion_run_with_priority, Bond, BondType,
+    BorrowedUndirectedCsr, CsrLattice, GraphView, InvasionCandidate, InvasionError, InvasionMode,
+    InvasionOutcome, InvasionPercolationMC, InvasionPriorityRule, InvasionStop, InvasionStopReason,
+    InvasionTrapping, InvasionWorkspace,
 };
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -82,6 +83,193 @@ const HAND_BOND_THRESHOLDS: [f64; 9] = [0.50, 0.20, 0.70, 0.35, 0.60, 0.90, 0.10
 
 /// Hand-assigned site thresholds (the seed's entry is never read).
 const HAND_SITE_THRESHOLDS: [f64; 7] = [0.00, 0.55, 0.30, 0.15, 0.65, 0.25, 0.85];
+
+#[test]
+fn external_priority_scores_each_new_candidate_once_and_preserves_raw_thresholds() {
+    struct PreferRoute(std::cell::RefCell<Vec<InvasionCandidate>>);
+    impl InvasionPriorityRule for PreferRoute {
+        fn priority(&self, c: InvasionCandidate) -> f64 {
+            self.0.borrow_mut().push(c);
+            match (c.from, c.vertex, c.edge) {
+                (0, 1, _) | (1, 3, 3) => c.threshold - 1.0,
+                _ => c.threshold,
+            }
+        }
+    }
+    let graph = hand_graph();
+    let mut ws = InvasionWorkspace::new();
+    for (mode, field, edges, raw, calls) in [
+        (
+            InvasionMode::Site,
+            &HAND_SITE_THRESHOLDS[..],
+            [0, 2, 1, 6, 7, 8],
+            [0.55, 0.15, 0.30, 0.65, 0.25, 0.85],
+            6,
+        ),
+        (
+            InvasionMode::Bond,
+            &HAND_BOND_THRESHOLDS[..],
+            [0, 3, 6, 1, 7, 8],
+            [0.50, 0.35, 0.10, 0.20, 0.45, 0.80],
+            8,
+        ),
+    ] {
+        let rule = PreferRoute(Default::default());
+        let result = invasion_run_with_priority(
+            &graph,
+            mode,
+            field,
+            &[0],
+            InvasionStop::GrowAll,
+            &NON_TRAPPING,
+            &rule,
+            &mut ws,
+        )
+        .unwrap();
+        let order = match mode {
+            InvasionMode::Site => [0, 1, 3, 2, 4, 5, 6],
+            InvasionMode::Bond => [0, 1, 3, 4, 2, 5, 6],
+        };
+        assert_eq!(ws.invaded_order(), order);
+        assert_eq!(ws.accepted_edges(), edges);
+        assert_eq!(ws.accepted_thresholds(), raw);
+        assert_eq!(result.max_accepted_threshold, raw[5]);
+        let seen = rule.0.into_inner();
+        assert_eq!(seen.len(), calls);
+        let mut ids = std::collections::HashSet::new();
+        for c in seen {
+            assert_eq!(c.mode, mode);
+            assert_ne!(c.edge, 5);
+            let id = if mode == InvasionMode::Site {
+                c.vertex
+            } else {
+                c.edge
+            };
+            assert!(ids.insert(id));
+            assert_eq!(c.threshold, field[id]);
+        }
+    }
+}
+
+#[test]
+fn priority_rejects_nonfinite_keys_and_checks_field_before_scoring() {
+    let graph = star();
+    let mut ws = InvasionWorkspace::new();
+    for (mode, len, index) in [(InvasionMode::Site, 4, 2), (InvasionMode::Bond, 3, 1)] {
+        let mut run = |field: &[f64], value: f64| {
+            invasion_run_with_priority(
+                &graph,
+                mode,
+                field,
+                &[0],
+                InvasionStop::GrowAll,
+                &NON_TRAPPING,
+                &|c: InvasionCandidate| if c.vertex == 2 { value } else { 0.0 },
+                &mut ws,
+            )
+        };
+        let mut field = vec![1.0; len];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(run(&field, bad), Err(InvasionError::PriorityNotFinite { index: i, value }) if i == index && value.to_bits() == bad.to_bits())
+            );
+        }
+        assert!(
+            matches!(run(&field[1..], f64::NAN), Err(InvasionError::ThresholdLengthMismatch { expected, .. }) if expected == len)
+        );
+        field[len - 1] = f64::INFINITY;
+        assert!(matches!(
+            run(&field, f64::NAN),
+            Err(InvasionError::ThresholdNotFinite { .. })
+        ));
+        run(&[0.5, 0.4, 0.3, 0.2][..len], 0.0).unwrap();
+        assert_eq!(ws.invaded_order(), &[0, 1, 2, 3]);
+    }
+}
+
+#[test]
+fn adapter_custom_priority_reorders_and_recovers_after_invalid_key() {
+    let mut adapter = InvasionPercolationMC::new(
+        star(),
+        InvasionMode::Bond,
+        vec![0],
+        InvasionStop::GrowAll,
+        NON_TRAPPING,
+        3,
+    )
+    .unwrap();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+    adapter.realize(&mut rng);
+    assert!(matches!(
+        adapter.try_realize_with_priority(&mut rng, &|_| f64::NAN),
+        Err(InvasionError::PriorityNotFinite { .. })
+    ));
+    assert!(adapter.last_order().is_empty());
+    assert_eq!(adapter.last_outcome().accepted_total, 0);
+    assert_eq!(adapter.last_history(), &[0.0; 3]);
+    adapter
+        .try_realize_with_priority(&mut rng, &|c: InvasionCandidate| -(c.vertex as f64))
+        .unwrap();
+    assert_eq!(adapter.last_order(), &[0, 3, 2, 1]);
+    assert_eq!(adapter.last_accepted_edges(), &[2, 1, 0]);
+}
+
+#[cfg(feature = "allocation-probe")]
+#[test]
+fn prepared_priority_runs_reuse_all_buffers() {
+    for mode in [InvasionMode::Site, InvasionMode::Bond] {
+        let mut adapter = InvasionPercolationMC::new(
+            hand_graph(),
+            mode,
+            vec![0],
+            InvasionStop::Steps(3),
+            NON_TRAPPING,
+            6,
+        )
+        .unwrap();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..8 {
+                adapter.realize(&mut rng);
+                adapter
+                    .try_realize_with_priority(&mut rng, &|c: InvasionCandidate| -c.threshold)
+                    .unwrap();
+            }
+        });
+        assert_eq!(allocations.count_total, 0, "{mode:?}");
+    }
+}
+
+#[test]
+fn identity_priority_replays_preset_and_rng_stream() {
+    for mode in [InvasionMode::Site, InvasionMode::Bond] {
+        let make = || {
+            InvasionPercolationMC::new(
+                hand_graph(),
+                mode,
+                vec![0],
+                InvasionStop::Steps(4),
+                trapping(&[6]),
+                6,
+            )
+            .unwrap()
+        };
+        let (mut preset, mut custom) = (make(), make());
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let mut replay = rng.clone();
+        for _ in 0..8 {
+            preset.realize(&mut rng);
+            custom
+                .try_realize_with_priority(&mut replay, &|c: InvasionCandidate| c.threshold)
+                .unwrap();
+            assert_eq!(preset.last_order(), custom.last_order());
+            assert_eq!(preset.last_accepted_edges(), custom.last_accepted_edges());
+            assert_eq!(preset.last_outcome(), custom.last_outcome());
+            assert_eq!(preset.last_history(), custom.last_history());
+            assert_eq!(rng.random::<u64>(), replay.random::<u64>());
+        }
+    }
+}
 
 /// Star: e0(0,1), e1(0,2), e2(0,3) — the tie-policy fixture.
 fn star() -> CsrLattice {

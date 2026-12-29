@@ -1,7 +1,7 @@
 use cmc_rs::{
-    build_square, enumerate_ising_density_of_states, statistical_efficiency, Algorithm,
-    BatchEnergyPatch, BatchSpinMove, CellList, CutoffTreatment, IsingModel, LennardJones,
-    MetropolisCore, OrthorhombicCell, ParticleAlgorithm, ParticleConfiguration,
+    build_square, enumerate_ising_density_of_states, statistics::checked_statistical_efficiency,
+    Algorithm, BatchEnergyPatch, BatchSpinMove, CellList, CutoffTreatment, IsingModel,
+    LennardJones, MetropolisCore, OrthorhombicCell, ParticleAlgorithm, ParticleConfiguration,
     ParticleMetropolisCore, ParticleSystem, SWCore, SimulationPhase, System, TrialEvaluator,
     WangLandauConfig, WangLandauCore, WolffCore,
 };
@@ -49,7 +49,10 @@ fn lj_system() -> (ParticleSystem<3>, LennardJones) {
 }
 
 fn print_efficiency(name: &str, samples: &[f64], elapsed: f64) {
-    let result = statistical_efficiency(samples, elapsed);
+    let Some(result) = checked_statistical_efficiency(samples, elapsed) else {
+        eprintln!("STAT_EFF {name} status=unavailable");
+        return;
+    };
     eprintln!(
         "STAT_EFF {name} tau_int={:.6} ess={:.3} ess_per_second={:.3}",
         result.integrated_autocorrelation_time,
@@ -236,8 +239,23 @@ fn bench_checkpoint_serialization(criterion: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "hypergraph")]
+fn bench_hypergraph(criterion: &mut Criterion) {
+    let graph = cmc_rs::Hypergraph::new(4096, (0..4094).map(|i| vec![i, i + 1, i + 2])).unwrap();
+    let active: Vec<_> = (0..4094).map(|i| i % 5 != 0).collect();
+    criterion.bench_function("hypergraph/4096", |b| {
+        b.iter(|| black_box(graph.analyze(&[true; 4096], &active).unwrap()));
+    });
+}
+
+fn bench_percolation(_criterion: &mut Criterion) {
+    #[cfg(feature = "hypergraph")]
+    bench_hypergraph(_criterion);
+}
+
 criterion_group!(
     benches,
+    bench_percolation,
     bench_lattice_updates,
     bench_particle_paths,
     bench_batch_delta_energy,

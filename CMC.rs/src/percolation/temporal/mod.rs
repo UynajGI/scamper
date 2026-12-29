@@ -11,8 +11,7 @@
 //! existing [`crate::dynamics::RejectionFreeModel`] /
 //! [`crate::dynamics::GillespieKernel`] substrate. Every rate is recomputed
 //! per event, so the recorded event order is the direct-method reference
-//! order. Temporal-network input (time-varying edge activity) and a
-//! scheduler adapter remain X4b.
+//! order. [`schedule`] supports piecewise-constant network snapshots.
 //!
 //! Non-equilibrium caveats: the reported quantities are finite-time,
 //! finite-size survival fractions and densities, never a
@@ -21,6 +20,7 @@
 //! quasi-stationary activity.
 
 mod contact;
+pub mod schedule;
 
 pub use contact::{
     contact_ensemble, contact_process_run, ContactEnsemble, ContactError, ContactPatch,

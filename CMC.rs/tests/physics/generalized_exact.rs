@@ -1,7 +1,89 @@
 use super::common::{assert_close, exact_ising_moments};
 use cmc_rs::{
-    build_chain, canonical_reweight, enumerate_ising_density_of_states, LogDensityOfStates,
+    build_chain, canonical_reweight, enumerate_ising_density_of_states, DiscreteAxis,
+    LogDensityOfStates,
 };
+
+const OFFSET: f64 = (1_u64 << 30) as f64;
+
+fn assert_shifted_moments(
+    result: &cmc_rs::CanonicalReweighting,
+    shift: f64,
+    log_z: f64,
+    mean: f64,
+    second: f64,
+) {
+    // Subtracting the offset cannot recover bits lost when storing the raw moments.
+    let spacing = 4.0 * f64::EPSILON * shift.abs();
+    assert_close(
+        result.log_partition_function() - log_z,
+        -result.beta() * shift,
+        spacing,
+    );
+    assert_close(result.mean_energy() - mean, shift, spacing);
+    assert_close(
+        result.mean_energy_squared(),
+        shift * shift + 2.0 * shift * mean + second,
+        spacing * shift.abs(),
+    );
+}
+
+#[test]
+fn extreme_reweighting_preserves_resolvable_splittings() {
+    let p = 1.0 / (1.0 + 1.0_f64.exp());
+    for (gap, gauge) in [(1.0, 1e24), (1e-180, 0.0)] {
+        let axis = DiscreteAxis::with_tolerance(vec![0.0, gap], 0.0, 0.0).unwrap();
+        let dos = LogDensityOfStates::from_values(vec![gauge; 2], vec![true; 2]).unwrap();
+        let result = canonical_reweight(&axis, &dos, 1.0 / gap).unwrap();
+        assert_close(result.probabilities()[1], p, 1e-14);
+        assert_close(result.heat_capacity(), p * (1.0 - p), 1e-14);
+    }
+}
+
+#[test]
+fn extreme_reweighting_rejects_unrepresentable_raw_moments() {
+    let dos = LogDensityOfStates::from_values(vec![0.0; 2], vec![true; 2]).unwrap();
+    let axis = DiscreteAxis::new(vec![1e200, 2e200]).unwrap();
+    assert!(canonical_reweight(&axis, &dos, 0.0).is_err());
+}
+
+#[test]
+fn two_level_reweighting_is_independent_of_energy_origin() {
+    let dos = LogDensityOfStates::from_values(vec![0.0; 2], vec![true; 2]).unwrap();
+    for beta in [0.0_f64, 0.37, 1.0] {
+        let p = 1.0 / (1.0 + beta.exp());
+        let log_z = (-beta).exp().ln_1p();
+        for shift in [0.0, OFFSET, -OFFSET] {
+            let axis = DiscreteAxis::new(vec![shift, shift + 1.0]).unwrap();
+            let result = canonical_reweight(&axis, &dos, beta).unwrap();
+            assert_close(result.probabilities()[0], 1.0 - p, 1e-12);
+            assert_close(result.probabilities()[1], p, 1e-12);
+            assert_close(result.heat_capacity(), beta * beta * p * (1.0 - p), 1e-12);
+            if shift == 0.0 {
+                assert_close(result.log_partition_function(), log_z, 1e-14);
+                assert_close(result.mean_energy(), p, 1e-14);
+                assert_close(result.mean_energy_squared(), p, 1e-14);
+            } else {
+                assert_shifted_moments(&result, shift, log_z, p, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_visited_level_has_unit_probability_and_zero_heat_capacity() {
+    let axis = DiscreteAxis::new(vec![-OFFSET, OFFSET, OFFSET + 1.0]).unwrap();
+    let dos =
+        LogDensityOfStates::from_values(vec![0.0, 2.0, 0.0], vec![false, true, false]).unwrap();
+    for beta in [0.0, 1.0] {
+        let result = canonical_reweight(&axis, &dos, beta).unwrap();
+        assert_eq!(result.probabilities(), &[0.0, 1.0, 0.0]);
+        assert_eq!(result.heat_capacity(), 0.0);
+        assert_eq!(result.log_partition_function(), 2.0 - beta * OFFSET);
+        assert_eq!(result.mean_energy(), OFFSET);
+        assert_eq!(result.mean_energy_squared(), OFFSET * OFFSET);
+    }
+}
 
 #[test]
 fn exact_ising_dos_counts_every_microstate_once() {
@@ -22,7 +104,26 @@ fn discrete_dos_reweighting_matches_direct_microstate_enumeration() {
     let dos = exact.log_density().unwrap();
     for beta in [0.0, 0.17, 0.63, 1.4] {
         let reweighted = canonical_reweight(&axis, &dos, beta).unwrap();
-        let (_, mean_e, mean_e2, _) = exact_ising_moments(&lattice, 1.0, beta);
+        let (z, mean_e, mean_e2, _) = exact_ising_moments(&lattice, 1.0, beta);
+        assert_close(reweighted.log_partition_function(), z.ln(), 3e-13);
+        for shift in [OFFSET, -OFFSET] {
+            let shifted_axis =
+                DiscreteAxis::new(exact.energies().iter().map(|e| e + shift).collect()).unwrap();
+            let shifted = canonical_reweight(&shifted_axis, &dos, beta).unwrap();
+            assert_shifted_moments(&shifted, shift, z.ln(), mean_e, mean_e2);
+            for (&p, &q) in shifted
+                .probabilities()
+                .iter()
+                .zip(reweighted.probabilities())
+            {
+                assert_close(p, q, 1e-12);
+            }
+            assert_close(
+                shifted.heat_capacity(),
+                beta * beta * (mean_e2 - mean_e * mean_e),
+                4e-12,
+            );
+        }
         assert_close(reweighted.mean_energy(), mean_e, 3e-13);
         assert_close(reweighted.mean_energy_squared(), mean_e2, 3e-12);
         assert_close(reweighted.probabilities().iter().sum(), 1.0, 3e-15);

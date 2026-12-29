@@ -8,6 +8,7 @@ mod histogram;
 mod macrostate;
 mod multicanonical;
 mod reweight;
+pub mod transition;
 mod wang_landau;
 
 pub use axis::{BinnedAxis, DiscreteAxis, MacrostateAxis};

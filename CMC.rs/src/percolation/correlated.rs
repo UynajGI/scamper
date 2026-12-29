@@ -124,12 +124,13 @@ use carlo_rs::{Context, MonteCarlo};
 use rand::{Rng, RngExt};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use super::recording::record_component_analysis;
+#[cfg(test)]
+use super::ComponentWorkspace;
 use super::{
-    ComponentWorkspace, ObservablePlan, ObservablePlanError, OccupationLaw, Probability,
-    ProbabilityError, SamplingError, SiteBernoulli, StaticConfiguration,
+    ObservablePlan, ObservablePlanError, OccupationLaw, Probability, ProbabilityError,
+    SamplingError, SiteBernoulli, StaticConfiguration,
 };
-use crate::{CsrLattice, GraphView, UndirectedGraphView};
+use crate::{CsrLattice, UndirectedGraphView};
 
 /// Failure to build a correlated field, a correlated law, or its adapter.
 #[derive(Clone, Debug, PartialEq)]
@@ -845,83 +846,31 @@ impl<G: UndirectedGraphView> OccupationLaw<G> for CorrelatedSiteLaw {
 /// Winding observables are rejected (use the core analyzer with an
 /// embedding). Construction materializes every buffer, so steady-state
 /// sweeps and measurements allocate nothing.
-pub struct CorrelatedPercolationMC {
-    lattice: CsrLattice,
-    law: CorrelatedSiteLaw,
-    configuration: StaticConfiguration,
-    workspace: ComponentWorkspace,
-    plan: ObservablePlan,
-}
+pub struct CorrelatedPercolationMC(super::PercolationAdapter<CorrelatedSiteLaw>);
 
 impl CorrelatedPercolationMC {
-    /// Build the adapter; validates topology, geometry, plan, and queries.
     pub fn new(
         lattice: CsrLattice,
         law: CorrelatedSiteLaw,
         plan: ObservablePlan,
     ) -> Result<Self, CorrelatedError> {
-        if plan.requests_winding() {
-            return Err(CorrelatedError::WindingUnsupported);
-        }
-        lattice
-            .validate()
-            .map_err(|error| CorrelatedError::Topology(error.to_string()))?;
-        if lattice.vertex_count() != law.spec().vertices() {
-            return Err(CorrelatedError::GeometryMismatch {
-                expected: law.spec().vertices(),
-                actual: lattice.vertex_count(),
-            });
-        }
-        plan.validate(lattice.vertex_count())
-            .map_err(CorrelatedError::Observable)?;
-        for (index, query) in plan.boundary_queries().iter().enumerate() {
-            if query.vertex_count() != lattice.vertex_count() {
-                return Err(CorrelatedError::QueryDomain {
-                    query: index,
-                    expected: lattice.vertex_count(),
-                    actual: query.vertex_count(),
-                });
-            }
-        }
-        let mut configuration =
-            StaticConfiguration::new(lattice.vertex_count(), lattice.edge_count());
-        // Materialize the dense mask now so steady-state sweeps only write.
-        configuration.vertex_mask_mut().dense_mut();
-        let mut workspace = ComponentWorkspace::new();
-        workspace
-            .prepare(lattice.vertex_count(), plan.boundary_queries().len(), false)
-            .map_err(|_| CorrelatedError::Capacity)?;
-        Ok(Self {
-            lattice,
-            law,
-            configuration,
-            workspace,
-            plan,
-        })
+        super::PercolationAdapter::correlated(lattice, law, plan).map(Self)
     }
 
-    /// The adapter topology.
-    #[inline]
     pub const fn lattice(&self) -> &CsrLattice {
-        &self.lattice
+        self.0.lattice()
     }
 
-    /// The correlated occupation law.
-    #[inline]
     pub const fn law(&self) -> &CorrelatedSiteLaw {
-        &self.law
+        self.0.law()
     }
 
-    /// The current configuration (the last drawn realization).
-    #[inline]
     pub const fn configuration(&self) -> &StaticConfiguration {
-        &self.configuration
+        self.0.configuration()
     }
 
-    /// The explicit observable plan.
-    #[inline]
     pub const fn observable_plan(&self) -> &ObservablePlan {
-        &self.plan
+        self.0.observable_plan()
     }
 }
 
@@ -929,25 +878,15 @@ impl MonteCarlo for CorrelatedPercolationMC {
     type Rng = Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
-        self.law
-            .sample(&self.lattice, &mut self.configuration, &mut ctx.rng)
-            .expect("constructor validated the geometry and configuration domains");
+        self.0.sweep(ctx);
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        record_component_analysis(
-            &self.lattice,
-            &self.configuration,
-            &self.configuration,
-            &self.plan,
-            &mut self.workspace,
-            None,
-            ctx,
-        );
+        self.0.measure(ctx);
     }
 
     fn name(&self) -> &'static str {
-        "CorrelatedPercolation"
+        self.0.name()
     }
 }
 

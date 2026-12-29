@@ -126,12 +126,13 @@
 
 use core::fmt;
 
+#[cfg(test)]
 use carlo_rs::{Context, MonteCarlo};
 use rand::{Rng, RngExt};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use super::recording::record_bond_analysis;
-use super::{BondSample, ComponentWorkspace, ObservablePlan, ObservablePlanError};
+use super::recording::{BondDynamics, BondMC};
+use super::{ComponentWorkspace, ObservablePlan, ObservablePlanError};
 use crate::{CsrLattice, GraphView, UndirectedGraphView};
 
 /// Sentinel for "no edge / no parent / no colour".
@@ -292,26 +293,25 @@ pub struct SweenyProposal {
 
 /// Sweeny single-bond random-cluster sampler.
 ///
-/// The chain starts all-closed. One [`MonteCarlo::sweep`] is one ascending
+/// The chain starts all-closed. One [`carlo_rs::MonteCarlo::sweep`] is one ascending
 /// pass over every physical edge; the current bond configuration is exposed
-/// as a dense mask ([`Self::mask`]) and as an R1 [`BondSample`]
-/// ([`Self::realization`]), and [`MonteCarlo::measure`] analyzes that same
+/// as a dense mask ([`Self::mask`]) and as an R1 [`super::BondSample`]
+/// ([`Self::realization`]), and [`carlo_rs::MonteCarlo::measure`] analyzes that same
 /// mask through the shared F3 analyzer and records the [`ObservablePlan`].
 ///
 /// This is a Markov chain: thermalize before measuring. Winding observables
 /// are a typed rejection (no embedding), like the other FK adapters.
-pub struct SweenyMC {
-    lattice: CsrLattice,
+pub type SweenyMC = BondMC<SweenyState>;
+
+/// Algorithm-specific state of [`SweenyMC`].
+pub struct SweenyState {
     rates: SweenyRates,
     acceptance: SweenyAcceptance,
-    open: Vec<bool>,
     forest: SpanningForest,
     open_count: usize,
     component_count: usize,
     proposal_count: u64,
     delta_n_queries: u64,
-    workspace: ComponentWorkspace,
-    plan: ObservablePlan,
 }
 
 impl SweenyMC {
@@ -354,61 +354,47 @@ impl SweenyMC {
         let edge_count = lattice.edge_count();
         Ok(Self {
             lattice,
-            rates,
-            acceptance,
             open: vec![false; edge_count],
-            forest,
-            open_count: 0,
-            component_count: vertex_count,
-            proposal_count: 0,
-            delta_n_queries: 0,
+            state: SweenyState {
+                rates,
+                acceptance,
+                forest,
+                open_count: 0,
+                component_count: vertex_count,
+                proposal_count: 0,
+                delta_n_queries: 0,
+            },
             workspace,
             plan,
         })
     }
 
-    /// The owned topology.
-    pub const fn lattice(&self) -> &CsrLattice {
-        &self.lattice
-    }
-
     /// The validated `(q, p, v)` rates.
     pub const fn rates(&self) -> SweenyRates {
-        self.rates
+        self.state.rates
     }
 
     /// The selected acceptance rule.
     pub const fn acceptance(&self) -> SweenyAcceptance {
-        self.acceptance
-    }
-
-    /// The observable plan recorded by `measure()`.
-    pub const fn observable_plan(&self) -> &ObservablePlan {
-        &self.plan
-    }
-
-    /// The dense bond mask of the current configuration.
-    #[inline]
-    pub fn mask(&self) -> &[bool] {
-        &self.open
+        self.state.acceptance
     }
 
     /// Number of open bonds `|A|`.
     #[inline]
     pub const fn open_edge_count(&self) -> usize {
-        self.open_count
+        self.state.open_count
     }
 
     /// Number of connected components `k(A)` of the current configuration.
     #[inline]
     pub const fn component_count(&self) -> usize {
-        self.component_count
+        self.state.component_count
     }
 
     /// Proposals executed since construction (or the last [`Self::reset`]).
     #[inline]
     pub const fn proposal_count(&self) -> u64 {
-        self.proposal_count
+        self.state.proposal_count
     }
 
     /// `Δn` queries executed since construction (or the last reset): an
@@ -416,13 +402,7 @@ impl SweenyMC {
     /// the unconditional shortcut this can be below the proposal count.
     #[inline]
     pub const fn delta_n_queries(&self) -> u64 {
-        self.delta_n_queries
-    }
-
-    /// The current configuration as R1's owned open-edge record.
-    pub fn realization(&self) -> BondSample {
-        BondSample::from_mask(&self.lattice, &self.open)
-            .expect("mask length pinned to the topology at construction")
+        self.state.delta_n_queries
     }
 
     /// Restore the all-closed start state and clear the proposal counters.
@@ -430,17 +410,17 @@ impl SweenyMC {
     /// The forest and analyzer workspace keep their reservations.
     pub fn reset(&mut self) {
         self.open.fill(false);
-        self.open_count = 0;
-        self.component_count = self.lattice.vertex_count();
-        self.forest.reset(&self.lattice);
-        self.proposal_count = 0;
-        self.delta_n_queries = 0;
+        self.state.open_count = 0;
+        self.state.component_count = self.lattice.vertex_count();
+        self.state.forest.reset(&self.lattice);
+        self.state.proposal_count = 0;
+        self.state.delta_n_queries = 0;
     }
 
     /// One single-bond proposal on `edge_index`, consuming exactly one
     /// uniform.
     ///
-    /// This is the low-level step used by [`MonteCarlo::sweep`] and by the
+    /// This is the low-level step used by [`carlo_rs::MonteCarlo::sweep`] and by the
     /// update-correctness fuzz; it is not normally called by users. The
     /// returned record documents whether the move was accepted, its actual
     /// `Δn` when known, and whether connectivity was consulted.
@@ -471,7 +451,7 @@ impl SweenyMC {
         let p_high = p_first.max(p_second);
 
         let draw = rng.random::<f64>();
-        self.proposal_count += 1;
+        self.state.proposal_count += 1;
 
         let mut delta_n = None;
         let mut connectivity_queried = false;
@@ -485,14 +465,17 @@ impl SweenyMC {
         } else {
             // The ambiguous interval genuinely needs Δn.
             connectivity_queried = true;
-            self.delta_n_queries += 1;
+            self.state.delta_n_queries += 1;
             if insertion {
-                let connected = self.forest.connected(source, target);
+                let connected = self.state.forest.connected(source, target);
                 let actual = if connected { 0 } else { -1 };
                 delta_n = Some(actual);
                 draw < self.acceptance_value(actual, delta_b)
-            } else if self.forest.is_tree(edge_index) {
-                let plan = self.forest.plan_cut(edge_index, &self.lattice, &self.open);
+            } else if self.state.forest.is_tree(edge_index) {
+                let plan = self
+                    .state
+                    .forest
+                    .plan_cut(edge_index, &self.lattice, &self.open);
                 let split = plan.replacement.is_none();
                 let actual = if split { 1 } else { 0 };
                 delta_n = Some(actual);
@@ -510,7 +493,7 @@ impl SweenyMC {
         if accepted {
             if insertion {
                 self.open[edge_index] = true;
-                self.open_count += 1;
+                self.state.open_count += 1;
                 // If the decision did not query connectivity, the state
                 // update still must know whether to link or to store a
                 // non-tree edge.
@@ -518,8 +501,8 @@ impl SweenyMC {
                     Some(value) => value,
                     None => {
                         connectivity_queried = true;
-                        self.delta_n_queries += 1;
-                        if self.forest.connected(source, target) {
+                        self.state.delta_n_queries += 1;
+                        if self.state.forest.connected(source, target) {
                             0
                         } else {
                             -1
@@ -527,34 +510,36 @@ impl SweenyMC {
                     }
                 };
                 if actual == 0 {
-                    self.forest.add_non_tree(edge_index);
+                    self.state.forest.add_non_tree(edge_index);
                 } else {
                     debug_assert_eq!(actual, -1);
-                    self.forest.link(source, target, edge_index);
-                    self.component_count -= 1;
+                    self.state.forest.link(source, target, edge_index);
+                    self.state.component_count -= 1;
                 }
                 delta_n = Some(actual);
             } else {
                 self.open[edge_index] = false;
-                self.open_count -= 1;
-                let split = if self.forest.is_tree(edge_index) {
+                self.state.open_count -= 1;
+                let split = if self.state.forest.is_tree(edge_index) {
                     let plan = match pending_cut.take() {
                         Some(plan) => plan,
                         None => {
                             connectivity_queried = true;
-                            self.delta_n_queries += 1;
-                            self.forest.plan_cut(edge_index, &self.lattice, &self.open)
+                            self.state.delta_n_queries += 1;
+                            self.state
+                                .forest
+                                .plan_cut(edge_index, &self.lattice, &self.open)
                         }
                     };
                     let split = plan.replacement.is_none();
-                    self.forest.apply_cut(edge_index, plan);
+                    self.state.forest.apply_cut(edge_index, plan);
                     split
                 } else {
-                    self.forest.remove_non_tree(edge_index);
+                    self.state.forest.remove_non_tree(edge_index);
                     false
                 };
                 if split {
-                    self.component_count += 1;
+                    self.state.component_count += 1;
                     delta_n = Some(1);
                 } else {
                     delta_n = Some(0);
@@ -574,43 +559,31 @@ impl SweenyMC {
 
     #[inline]
     fn acceptance_value(&self, delta_n: i32, delta_b: i32) -> f64 {
-        match self.acceptance {
-            SweenyAcceptance::HeatBath => self.rates.heat_bath(delta_n, delta_b),
-            SweenyAcceptance::Metropolis => self.rates.metropolis(delta_n, delta_b),
+        match self.state.acceptance {
+            SweenyAcceptance::HeatBath => self.state.rates.heat_bath(delta_n, delta_b),
+            SweenyAcceptance::Metropolis => self.state.rates.metropolis(delta_n, delta_b),
         }
     }
 }
 
-impl MonteCarlo for SweenyMC {
-    type Rng = Xoshiro256PlusPlus;
-
-    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+impl BondDynamics for SweenyMC {
+    const NAME: &'static str = "Sweeny";
+    fn advance(&mut self, rng: &mut Xoshiro256PlusPlus) {
         for edge in 0..self.lattice.edge_count() {
-            self.propose(edge, &mut ctx.rng)
+            self.propose(edge, rng)
                 .expect("dense edge index inside the topology");
         }
     }
 
-    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let summary = record_bond_analysis(
-            &self.lattice,
-            &self.open,
-            &self.plan,
-            &mut self.workspace,
-            ctx,
-        );
+    fn check_summary(&self, summary: super::ComponentSummary) {
         debug_assert_eq!(
-            summary.component_count, self.component_count,
+            summary.component_count, self.state.component_count,
             "incremental component count must match the analyzer"
         );
         debug_assert_eq!(
-            summary.active_edge_count, self.open_count,
+            summary.active_edge_count, self.state.open_count,
             "incremental open count must match the analyzer"
         );
-    }
-
-    fn name(&self) -> &'static str {
-        "Sweeny"
     }
 }
 
@@ -1110,7 +1083,7 @@ mod tests {
     }
 
     fn assert_forest_invariants(mc: &SweenyMC) {
-        let forest = &mc.forest;
+        let forest = &mc.state.forest;
         let vertex_count = mc.lattice.vertex_count();
         let mut tree_edges = 0usize;
         for (edge, &is_tree) in forest.tree_edge.iter().enumerate() {
@@ -1126,7 +1099,7 @@ mod tests {
         }
         assert_eq!(
             tree_edges,
-            vertex_count - mc.component_count,
+            vertex_count - mc.state.component_count,
             "spanning forest must have V - k tree edges"
         );
         for vertex in 0..vertex_count {
@@ -1321,13 +1294,16 @@ mod tests {
                 let edge = rng.random_range(0..lattice.edge_count());
                 mc.propose(edge, &mut rng).expect("in-domain proposal");
                 let (components, labels) = independent_components(&lattice, &mc.open);
-                assert_eq!(mc.component_count, components, "seed {seed} step {step}");
                 assert_eq!(
-                    mc.open_count,
+                    mc.state.component_count, components,
+                    "seed {seed} step {step}"
+                );
+                assert_eq!(
+                    mc.state.open_count,
                     mc.open.iter().filter(|&&open| open).count(),
                     "seed {seed} step {step}"
                 );
-                let forest_labels = forest_partition(&mc.forest, lattice.vertex_count());
+                let forest_labels = forest_partition(&mc.state.forest, lattice.vertex_count());
                 assert_same_partition(&forest_labels, &labels);
                 assert_forest_invariants(&mc);
             }

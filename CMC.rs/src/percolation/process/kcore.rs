@@ -54,6 +54,7 @@ use carlo_rs::{Context, MonteCarlo};
 use rand::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use super::bootstrap::{schedule, UpdateClock, UpdateClockError};
 use super::{NeighborCounters, ProcessError, ProcessQueue, StampFlags};
 use crate::percolation::{
     FixedSeries, Probability, ProbabilityError, ProbabilityField, SeriesPad, SiteBernoulli,
@@ -140,7 +141,7 @@ pub struct KCoreSummary {
     pub core_edge_count: usize,
     /// Largest connected component inside the final core.
     pub largest_core_size: usize,
-    /// Synchronous peeling rounds that deleted at least one vertex.
+    /// Nonempty peeling ticks (synchronous rounds for the default clock).
     pub peeling_rounds: usize,
     /// Vertices deleted by peeling (initially inactive vertices excluded).
     pub deleted_total: usize,
@@ -159,7 +160,7 @@ pub struct KCoreWorkspace {
     visited: StampFlags,
     /// Per-vertex thresholds loaded for the current run.
     thresholds: Vec<u32>,
-    /// Synchronous deletion round per vertex (valid for deleted vertices).
+    /// Deletion tick per vertex (valid for deleted vertices).
     wave: Vec<u32>,
     /// Dense vertex indices in deletion (pop) order.
     deletion_order: Vec<usize>,
@@ -193,7 +194,7 @@ impl KCoreWorkspace {
         &self.deletion_order
     }
 
-    /// Synchronous-round survivor curve of the last run: element `r` is the
+    /// Survivor curve of the last run. Element `r` is the
     /// active-vertex count after peeling round `r` (`0` = initial
     /// activity). Length `peeling_rounds + 1`.
     pub fn round_survivors(&self) -> &[f64] {
@@ -205,7 +206,7 @@ impl KCoreWorkspace {
         self.active.get(index).copied().unwrap_or(false) && !self.deleted.is_marked(index)
     }
 
-    /// Synchronous round in which `index` was deleted (`None` for
+    /// Clock tick in which `index` was deleted (`None` for
     /// survivors and initially inactive vertices).
     pub fn deletion_round(&self, index: usize) -> Option<usize> {
         if index >= self.wave.len() || self.in_core(index) || !self.active[index] {
@@ -248,6 +249,33 @@ pub fn kcore_decompose<G: UndirectedGraphView, T: CoreThresholdRule + ?Sized>(
     thresholds: &T,
     initial_active: &[bool],
     workspace: &mut KCoreWorkspace,
+) -> Result<KCoreSummary, KCoreError> {
+    struct Synchronous;
+    impl UpdateClock for Synchronous {}
+    kcore_decompose_with_clock(
+        graph,
+        thresholds,
+        initial_active,
+        workspace,
+        &mut Synchronous,
+    )
+}
+
+/// Peel initially deficient vertices (ascending dense order) and later
+/// crossings (incidence order) using a caller-supplied clock. Each event or
+/// batch advances the deletion round by one. Newly deficient vertices become
+/// eligible at the next tick. The final core scan always uses FIFO.
+/// After rejection, reuse the workspace with a fresh run before querying it.
+pub fn kcore_decompose_with_clock<
+    G: UndirectedGraphView,
+    T: CoreThresholdRule + ?Sized,
+    C: UpdateClock + ?Sized,
+>(
+    graph: &G,
+    thresholds: &T,
+    initial_active: &[bool],
+    workspace: &mut KCoreWorkspace,
+    clock: &mut C,
 ) -> Result<KCoreSummary, KCoreError> {
     let vertices = graph.vertex_count();
     if initial_active.len() != vertices {
@@ -319,13 +347,18 @@ pub fn kcore_decompose<G: UndirectedGraphView, T: CoreThresholdRule + ?Sized>(
         }
     }
 
-    // Peeling: one queue segment per synchronous round.
+    // Freeze a prefix before deletion can append new crossings.
     let mut deleted_total = 0usize;
     let mut rounds = 0usize;
     while queue.pending() > 0 {
         rounds += 1;
         let round = rounds as u32;
-        for _ in 0..queue.pending() {
+        let step = schedule(queue, clock).map_err(|error| {
+            deletion_order.clear();
+            round_survivors.clear();
+            KCoreError::Clock(error)
+        })?;
+        for _ in 0..step.size() {
             let victim = queue.pop().expect("pending() guards the pop");
             wave[victim] = round;
             deletion_order.push(victim);
@@ -565,6 +598,8 @@ impl<T: CoreThresholdRule> MonteCarlo for KCoreMC<T> {
 /// Typed rejections for the k-core analysis and adapter.
 #[derive(Debug)]
 pub enum KCoreError {
+    /// Invalid external scheduling decision.
+    Clock(UpdateClockError),
     /// A buffer could not be reserved.
     Capacity(ProcessError),
     /// Heterogeneous thresholds do not match the vertex count.
@@ -600,6 +635,7 @@ impl From<TryReserveError> for KCoreError {
 impl core::fmt::Display for KCoreError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Clock(error) => error.fmt(formatter),
             Self::Capacity(source) => {
                 write!(formatter, "could not reserve k-core buffers: {source}")
             }
@@ -634,6 +670,7 @@ impl core::fmt::Display for KCoreError {
 impl std::error::Error for KCoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Clock(error) => Some(error),
             Self::Capacity(source) => Some(source),
             Self::Probability(source) => Some(source),
             _ => None,

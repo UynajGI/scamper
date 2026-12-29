@@ -71,6 +71,55 @@ fn cascade_fraction(vertices: usize, mean: f64, seed: u64) -> (f64, f64) {
 }
 
 #[test]
+#[ignore = "three-layer Poisson finite-size bracket"]
+fn three_layer_poisson_brackets_mutual_connectivity() {
+    use cmc_rs::percolation::multilayer::MultilayerNetwork;
+
+    // At tangency x = cS solves exp(x) = 1 + 3x, with x > 0.
+    let (mut lo, mut hi) = (1.0_f64, 3.0_f64);
+    for _ in 0..60 {
+        let x = (lo + hi) / 2.;
+        if x.exp_m1() < 3. * x {
+            lo = x;
+        } else {
+            hi = x;
+        }
+    }
+    let threshold = lo / (-(-lo).exp_m1()).powi(3);
+    assert!((3.08..3.10).contains(&threshold));
+    for n in [1024, 4096] {
+        for (side, c) in [2.7, 3.5].into_iter().enumerate() {
+            let mut degree = 0.;
+            let mut global = 0.;
+            let mut ordered = 0.;
+            for i in 0..24 {
+                let seed = 17_000_000 + 100 * n + 24 * side + i;
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed as u64);
+                let layers: Vec<_> = (0..3).map(|_| er_layer(n, c, &mut rng)).collect();
+                degree += layers
+                    .iter()
+                    .map(|g| 2. * g.edge_count() as f64 / n as f64)
+                    .sum::<f64>()
+                    / 72.;
+                let graph = MultilayerNetwork::new(layers).unwrap();
+                let largest = graph.largest_mutually_connected().unwrap();
+                let cascade = graph.mutual_component().unwrap();
+                assert!(largest.active_vertices() >= cascade.active_vertices());
+                global += largest.fraction() / 24.;
+                ordered += cascade.fraction() / 24.;
+            }
+            eprintln!("three-layer n={n} c={c} threshold={threshold:.6} degree={degree:.6} global={global:.6} ordered={ordered:.6}");
+            assert!((degree - c).abs() < 0.1);
+            if c < threshold {
+                assert!(global < 0.1);
+            } else {
+                assert!(global > 0.5);
+            }
+        }
+    }
+}
+
+#[test]
 fn two_layer_er_cascade_brackets_the_buldyrev_threshold() {
     let vertices = 1024;
     let seeds = 10u64;

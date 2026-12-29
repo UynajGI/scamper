@@ -48,12 +48,16 @@ mod worm_stage5;
 
 #[path = "physics/achlioptas_process.rs"]
 mod achlioptas_process;
+#[path = "physics/anisotropic.rs"]
+mod anisotropic;
 #[path = "physics/bkl_gillespie_equilibrium.rs"]
 mod bkl_gillespie_equilibrium;
 #[path = "physics/boolean_percolation.rs"]
 mod boolean_percolation;
 #[path = "physics/bootstrap_percolation.rs"]
 mod bootstrap_percolation;
+#[path = "physics/checkpoint_grid.rs"]
+mod checkpoint_grid;
 #[path = "physics/common.rs"]
 mod common;
 #[path = "physics/connectivity.rs"]
@@ -74,6 +78,8 @@ mod directed_process;
 mod dynamics_exact;
 #[path = "physics/edwards_sokal.rs"]
 mod edwards_sokal;
+#[path = "physics/energy_moments.rs"]
+mod energy_moments;
 #[path = "physics/ergodicity.rs"]
 mod ergodicity;
 #[path = "physics/ergodicity_extended.rs"]
@@ -92,10 +98,15 @@ mod first_passage_shape;
 mod fss_brackets;
 #[path = "physics/generalized_exact.rs"]
 mod generalized_exact;
+#[path = "physics/gibbs.rs"]
+mod gibbs;
 #[path = "physics/heat_bath_exact.rs"]
 mod heat_bath_exact;
 #[path = "physics/hybrid_compositions.rs"]
 mod hybrid_compositions;
+#[cfg(feature = "hypergraph")]
+#[path = "physics/hypergraph.rs"]
+mod hypergraph;
 #[path = "physics/incremental_process.rs"]
 mod incremental_process;
 #[path = "physics/input_validation.rs"]
@@ -122,6 +133,8 @@ mod molecule_equilibrium;
 mod molecule_external_field;
 #[path = "physics/multicanonical_exact.rs"]
 mod multicanonical_exact;
+#[path = "physics/multilayer.rs"]
+mod multilayer;
 #[path = "physics/multispin_cross_solver.rs"]
 mod multispin_cross_solver;
 #[path = "physics/observables_exact.rs"]
@@ -160,6 +173,9 @@ mod percolation_multiplex_bracket;
 mod percolation_network;
 #[path = "physics/percolation_network_input.rs"]
 mod percolation_network_input;
+#[cfg(feature = "io")]
+#[path = "physics/percolation_network_io.rs"]
+mod percolation_network_io;
 #[path = "physics/percolation_policy_extension.rs"]
 mod percolation_policy_extension;
 #[path = "physics/percolation_potts_phase.rs"]
@@ -185,14 +201,21 @@ mod percolation_zscore;
 mod potts_exact;
 #[path = "physics/random_cluster_q1.rs"]
 mod random_cluster_q1;
+#[path = "physics/spin_glass.rs"]
+mod spin_glass;
 #[path = "physics/statistical_regression.rs"]
 mod statistical_regression;
 #[path = "physics/sw_continuous.rs"]
 mod sw_continuous;
+#[cfg(feature = "temporal")]
+#[path = "physics/temporal_schedule.rs"]
+mod temporal_schedule;
 #[path = "physics/topology_directed.rs"]
 mod topology_directed;
 #[path = "physics/topology_view.rs"]
 mod topology_view;
+#[path = "physics/transition.rs"]
+mod transition;
 #[path = "physics/transition_balance.rs"]
 mod transition_balance;
 #[path = "physics/usage_exact.rs"]

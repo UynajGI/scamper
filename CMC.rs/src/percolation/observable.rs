@@ -99,6 +99,7 @@ pub struct SampleView<'a> {
     boundary_outcomes: &'a [bool],
     winding: Option<WindingSummary>,
     labels: Option<&'a [ComponentLabel]>,
+    layer: Option<(usize, usize)>,
 }
 
 impl<'a> SampleView<'a> {
@@ -119,7 +120,18 @@ impl<'a> SampleView<'a> {
             boundary_outcomes,
             winding,
             labels,
+            layer: None,
         }
+    }
+
+    /// Zero-based (round, layer) for a cascade input, absent for single graphs.
+    pub const fn layer(&self) -> Option<(usize, usize)> {
+        self.layer
+    }
+
+    pub(crate) const fn in_layer(mut self, round: usize, layer: usize) -> Self {
+        self.layer = Some((round, layer));
+        self
     }
 
     /// Borrow every field of an analyzer result into one view.
