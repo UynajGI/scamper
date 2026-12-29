@@ -52,6 +52,7 @@ use qmc_rs::lattice::worm::WormHeisenbergSampler;
 use qmc_rs::lattice::LatticeQmcError;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
+use rayon::prelude::*;
 
 // ─── Exact reference: dense `2^N` diagonalisation ────────────────────────
 
@@ -270,7 +271,7 @@ fn ensemble(
     sweeps: usize,
 ) -> Vec<WormHeisenbergSampler> {
     seeds
-        .iter()
+        .par_iter()
         .map(|seed| {
             run(
                 graph.clone(),
