@@ -340,10 +340,9 @@ impl<M: PositiveOperatorModel> SseBondMatrixSampler<M> {
                         cutoff - configuration.order,
                     );
                     if rng.random::<f64>()
-                        < bias.as_ref().map_or_else(
-                            || ratio,
-                            |b| b.ratio(configuration.order, configuration.order + 1, ratio.ln()),
-                        )
+                        < bias.as_ref().map_or(ratio, |b| {
+                            b.ratio(configuration.order, configuration.order + 1, ratio.ln())
+                        })
                     {
                         *slot = Some(SseOperator {
                             term: term_id,

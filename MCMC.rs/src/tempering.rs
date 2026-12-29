@@ -90,7 +90,10 @@ pub struct ExchangeEdgeDiagnostics {
 
 impl ExchangeEdgeDiagnostics {
     pub fn acceptance_rate(&self) -> Option<f64> {
-        (self.attempts > 0).then(|| self.acceptances as f64 / self.attempts as f64)
+        if self.attempts == 0 {
+            return None;
+        }
+        Some(self.acceptances as f64 / self.attempts as f64)
     }
 }
 

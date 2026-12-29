@@ -129,119 +129,6 @@ impl StabilizedProduct {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rotation(angle: f64) -> DMatrix<f64> {
-        let cosine = angle.cos();
-        let sine = angle.sin();
-        DMatrix::from_row_slice(2, 2, &[cosine, -sine, sine, cosine])
-    }
-
-    #[test]
-    fn tracks_the_determinant_of_a_known_product() {
-        let mut product = StabilizedProduct::new(2, 4).expect("product");
-        product
-            .push(&DMatrix::from_row_slice(2, 2, &[-2.0, 0.0, 0.0, 3.0]))
-            .expect("push");
-        product.push(&rotation(0.7)).expect("push");
-        let (sign, log_abs) = product.sign_and_log_abs_determinant();
-        assert!((sign + 1.0).abs() < 1e-12);
-        assert!((log_abs - 6.0_f64.ln()).abs() < 1e-12);
-        let determinant = product.product().determinant();
-        assert!((determinant + 6.0).abs() < 1e-10);
-        assert_eq!(product.steps(), 2);
-    }
-
-    #[test]
-    fn ill_conditioned_product_stays_finite() {
-        let mut product = StabilizedProduct::new(2, 8).expect("product");
-        let mut exact = DMatrix::<f64>::identity(2, 2);
-        for step in 0..100 {
-            let factor = rotation(0.31 * step as f64)
-                * DMatrix::from_row_slice(2, 2, &[0.8, 0.0, 0.0, 1.25]);
-            product.push(&factor).expect("push");
-            exact = factor * exact;
-        }
-        let (sign, log_abs) = product.sign_and_log_abs_determinant();
-        let exact_determinant = exact.determinant();
-        assert_eq!(sign, exact_determinant.signum());
-        assert!(
-            (log_abs - exact_determinant.abs().ln()).abs() < 1e-6,
-            "log determinant {} vs {}",
-            log_abs,
-            exact_determinant.abs().ln()
-        );
-        let recovered = product.product();
-        for row in 0..2 {
-            for column in 0..2 {
-                let scale = exact[(row, column)].abs().max(1.0);
-                assert!(
-                    (recovered[(row, column)] - exact[(row, column)]).abs() <= 1e-8 * scale,
-                    "entry ({row},{column}): {} vs {}",
-                    recovered[(row, column)],
-                    exact[(row, column)]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn right_push_tracks_the_product() {
-        let factors = [
-            rotation(0.3),
-            DMatrix::from_row_slice(2, 2, &[2.0, 0.5, 0.0, 1.5]),
-            rotation(-0.9),
-        ];
-        let mut product = StabilizedProduct::new(2, 2).expect("product");
-        let mut exact = DMatrix::<f64>::identity(2, 2);
-        for factor in &factors {
-            product.push_right(factor).expect("push");
-            exact = &exact * factor;
-        }
-        let (sign, log_abs) = product.sign_and_log_abs_determinant();
-        let determinant = exact.determinant();
-        assert_eq!(sign, determinant.signum());
-        assert!((log_abs - determinant.abs().ln()).abs() < 1e-12);
-        let recovered = product.product();
-        for row in 0..2 {
-            for column in 0..2 {
-                assert!(
-                    (recovered[(row, column)] - exact[(row, column)]).abs() < 1e-12,
-                    "entry ({row},{column}): {} vs {}",
-                    recovered[(row, column)],
-                    exact[(row, column)]
-                );
-            }
-        }
-        assert_eq!(product.steps(), 3);
-        // `push` and `push_right` commute with the matrix order they build.
-        let mut left = StabilizedProduct::new(2, 2).expect("product");
-        let mut right = StabilizedProduct::new(2, 2).expect("product");
-        for factor in &factors {
-            left.push(factor).expect("push");
-        }
-        for factor in factors.iter().rev() {
-            right.push_right(factor).expect("push");
-        }
-        assert!((left.product() - right.product()).amax() < 1e-12);
-    }
-
-    #[test]
-    fn rejects_invalid_dimensions() {
-        assert!(StabilizedProduct::new(0, 1).is_err());
-        assert!(StabilizedProduct::new(2, 0).is_err());
-        let mut product = StabilizedProduct::new(2, 2).expect("product");
-        assert!(product
-            .push(&DMatrix::from_row_slice(3, 3, &[0.0; 9]))
-            .is_err());
-        assert!(product
-            .push(&DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 0.0]))
-            .is_err());
-    }
-}
-
 /// The many-electron propagator: the `N`-body weight of a time-ordered
 /// product of single-particle slice matrices.
 ///
@@ -529,4 +416,117 @@ pub(super) fn dense_from_nalgebra(matrix: &DMatrix<f64>) -> DenseMatrix {
 /// nalgebra view of a crate matrix, for the QR helpers.
 pub(super) fn nalgebra_from_dense(matrix: &DenseMatrix) -> DMatrix<f64> {
     DMatrix::from_row_slice(matrix.rows(), matrix.columns(), matrix.data())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rotation(angle: f64) -> DMatrix<f64> {
+        let cosine = angle.cos();
+        let sine = angle.sin();
+        DMatrix::from_row_slice(2, 2, &[cosine, -sine, sine, cosine])
+    }
+
+    #[test]
+    fn tracks_the_determinant_of_a_known_product() {
+        let mut product = StabilizedProduct::new(2, 4).expect("product");
+        product
+            .push(&DMatrix::from_row_slice(2, 2, &[-2.0, 0.0, 0.0, 3.0]))
+            .expect("push");
+        product.push(&rotation(0.7)).expect("push");
+        let (sign, log_abs) = product.sign_and_log_abs_determinant();
+        assert!((sign + 1.0).abs() < 1e-12);
+        assert!((log_abs - 6.0_f64.ln()).abs() < 1e-12);
+        let determinant = product.product().determinant();
+        assert!((determinant + 6.0).abs() < 1e-10);
+        assert_eq!(product.steps(), 2);
+    }
+
+    #[test]
+    fn ill_conditioned_product_stays_finite() {
+        let mut product = StabilizedProduct::new(2, 8).expect("product");
+        let mut exact = DMatrix::<f64>::identity(2, 2);
+        for step in 0..100 {
+            let factor = rotation(0.31 * step as f64)
+                * DMatrix::from_row_slice(2, 2, &[0.8, 0.0, 0.0, 1.25]);
+            product.push(&factor).expect("push");
+            exact = factor * exact;
+        }
+        let (sign, log_abs) = product.sign_and_log_abs_determinant();
+        let exact_determinant = exact.determinant();
+        assert_eq!(sign, exact_determinant.signum());
+        assert!(
+            (log_abs - exact_determinant.abs().ln()).abs() < 1e-6,
+            "log determinant {} vs {}",
+            log_abs,
+            exact_determinant.abs().ln()
+        );
+        let recovered = product.product();
+        for row in 0..2 {
+            for column in 0..2 {
+                let scale = exact[(row, column)].abs().max(1.0);
+                assert!(
+                    (recovered[(row, column)] - exact[(row, column)]).abs() <= 1e-8 * scale,
+                    "entry ({row},{column}): {} vs {}",
+                    recovered[(row, column)],
+                    exact[(row, column)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn right_push_tracks_the_product() {
+        let factors = [
+            rotation(0.3),
+            DMatrix::from_row_slice(2, 2, &[2.0, 0.5, 0.0, 1.5]),
+            rotation(-0.9),
+        ];
+        let mut product = StabilizedProduct::new(2, 2).expect("product");
+        let mut exact = DMatrix::<f64>::identity(2, 2);
+        for factor in &factors {
+            product.push_right(factor).expect("push");
+            exact = &exact * factor;
+        }
+        let (sign, log_abs) = product.sign_and_log_abs_determinant();
+        let determinant = exact.determinant();
+        assert_eq!(sign, determinant.signum());
+        assert!((log_abs - determinant.abs().ln()).abs() < 1e-12);
+        let recovered = product.product();
+        for row in 0..2 {
+            for column in 0..2 {
+                assert!(
+                    (recovered[(row, column)] - exact[(row, column)]).abs() < 1e-12,
+                    "entry ({row},{column}): {} vs {}",
+                    recovered[(row, column)],
+                    exact[(row, column)]
+                );
+            }
+        }
+        assert_eq!(product.steps(), 3);
+        // `push` and `push_right` commute with the matrix order they build.
+        let mut left = StabilizedProduct::new(2, 2).expect("product");
+        let mut right = StabilizedProduct::new(2, 2).expect("product");
+        for factor in &factors {
+            left.push(factor).expect("push");
+        }
+        for factor in factors.iter().rev() {
+            right.push_right(factor).expect("push");
+        }
+        assert!((left.product() - right.product()).amax() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions() {
+        assert!(StabilizedProduct::new(0, 1).is_err());
+        assert!(StabilizedProduct::new(2, 0).is_err());
+        let mut product = StabilizedProduct::new(2, 2).expect("product");
+        assert!(product
+            .push(&DMatrix::from_row_slice(3, 3, &[0.0; 9]))
+            .is_err());
+        assert!(product
+            .push(&DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 0.0]))
+            .is_err());
+    }
 }
