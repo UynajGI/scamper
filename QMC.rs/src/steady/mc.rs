@@ -623,17 +623,17 @@ fn publish_keldysh(
         .unzip();
     let greater: Vec<f64> = result.greater().iter().map(|est| est.mean().re).collect();
     let greater_imag: Vec<f64> = result.greater().iter().map(|est| est.mean().im).collect();
-    ctx.measure_array("KeldyshLesser", &lesser)?;
-    ctx.measure_array("KeldyshLesserImag", &lesser_imag)?;
-    ctx.measure_array("KeldyshGreater", &greater)?;
-    ctx.measure_array("KeldyshGreaterImag", &greater_imag)?;
+    ctx.try_measure_array("KeldyshLesser", &lesser)?;
+    ctx.try_measure_array("KeldyshLesserImag", &lesser_imag)?;
+    ctx.try_measure_array("KeldyshGreater", &greater)?;
+    ctx.try_measure_array("KeldyshGreaterImag", &greater_imag)?;
     let (retarded, retarded_imag): (Vec<_>, Vec<_>) = result
         .retarded()
         .iter()
         .map(|est| (est.mean().re, est.mean().im))
         .unzip();
-    ctx.measure_array("KeldyshRetarded", &retarded)?;
-    ctx.measure_array("KeldyshRetardedImag", &retarded_imag)?;
+    ctx.try_measure_array("KeldyshRetarded", &retarded)?;
+    ctx.try_measure_array("KeldyshRetardedImag", &retarded_imag)?;
     ctx.measure("KeldyshDensity", result.occupation().mean().re);
     ctx.measure("KeldyshAveragePhase", result.mean_phase());
     ctx.measure("KeldyshOrder", result.mean_order());

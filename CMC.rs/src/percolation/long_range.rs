@@ -605,7 +605,7 @@ impl MonteCarlo for LongRangePercolationMC {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("LongRangeLargestSize", self.history.as_slice())
+        ctx.try_measure_array("LongRangeLargestSize", self.history.as_slice())
             .expect("array shape is fixed at construction");
         ctx.measure("LongRangeAddedEdges", self.outcome.added_edges as f64);
         ctx.measure(

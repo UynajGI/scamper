@@ -1,7 +1,10 @@
 # CMC.rs — Physics Validation & Validated Domain
 
-> Updated 2026-10-09. Validation snapshot; current implementation status is
-> tracked separately in [PERCOLATION.md](PERCOLATION.md).
+## Library acceptance
+
+Run `bash CMC.rs/check-library.sh` from a clean checkout with the workspace toolchain, MPI and HDF5 development libraries. The script checks formatting, minimal features, lint, the default and full Rust suites, example tests, and an independent Cargo application built from the README. It exits on the first failure. All inputs come from the checkout and Cargo dependencies. See [PERCOLATION.md](PERCOLATION.md) for validation by family.
+
+The experiments below document applications and their limits. `examples/cmc_release.py` retains the historical name, input hashes and decisions for the C04, C05 and C07 studies. Its `passed` field applies only to those studies. Exit 1 records a rejected scientific criterion and exit 2 identifies missing or invalid data. Library acceptance depends on the executable checks above, including exact finite systems, detailed balance, error handling and reproducibility. It has no dependency on the archived experiments or their scientific conclusions.
 
 ## CMC updates (2026-12-26)
 

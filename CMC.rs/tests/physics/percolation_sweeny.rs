@@ -33,9 +33,8 @@ fn component_count(lattice: &cmc_rs::CsrLattice, mask: usize) -> usize {
         vertex
     }
     let mut components = vertex_count;
-    for edge in 0..lattice.edge_count() {
+    for (edge, bond) in lattice.edges.iter().enumerate() {
         if (mask >> edge) & 1 == 1 {
-            let bond = &lattice.edges[edge];
             let (left, right) = (
                 find(&mut parent, bond.source),
                 find(&mut parent, bond.target),
@@ -428,9 +427,8 @@ fn component_labels(lattice: &cmc_rs::CsrLattice, mask: usize) -> Vec<usize> {
         }
         vertex
     }
-    for edge in 0..lattice.edge_count() {
+    for (edge, bond) in lattice.edges.iter().enumerate() {
         if (mask >> edge) & 1 == 1 {
-            let bond = &lattice.edges[edge];
             let (left, right) = (
                 find(&mut parent, bond.source),
                 find(&mut parent, bond.target),

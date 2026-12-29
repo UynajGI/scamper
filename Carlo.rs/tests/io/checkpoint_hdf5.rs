@@ -359,7 +359,7 @@ fn hdf5_checkpoint_roundtrip_preserves_array_finalize() {
     ctx.enter_phase(carlo_rs::RunPhase::Measurement);
     for i in 0..5 {
         let x = i as f64;
-        ctx.measure_array("Curve", &[x, 10.0 * x])
+        ctx.try_measure_array("Curve", &[x, 10.0 * x])
             .expect("curve length is fixed");
         ctx.advance_sweep();
     }

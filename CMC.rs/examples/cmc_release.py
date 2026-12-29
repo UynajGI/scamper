@@ -1,4 +1,4 @@
-"""Verify the frozen C04, C05 and C07 scientific prerequisites."""
+"""Replay the archived C04, C05 and C07 research criteria. For library checks run CMC.rs/check-library.sh."""
 import argparse
 import hashlib
 import json

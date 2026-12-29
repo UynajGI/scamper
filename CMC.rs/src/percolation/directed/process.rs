@@ -202,9 +202,9 @@ impl MonteCarlo for LayeredDirectedPercolationMC {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("DpLayerActive", &self.layer_active)
+        ctx.try_measure_array("DpLayerActive", &self.layer_active)
             .expect("layer count is fixed at construction");
-        ctx.measure_array("DpSurvival", &self.layer_survival)
+        ctx.try_measure_array("DpSurvival", &self.layer_survival)
             .expect("layer count is fixed at construction");
         ctx.measure("DpExtinctionTime", self.extinction_time as f64);
     }

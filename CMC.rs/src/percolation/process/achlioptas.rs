@@ -845,9 +845,9 @@ impl<Rule: AchlioptasScore, Tie: AchlioptasTie> MonteCarlo for AchlioptasProcess
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("AchlioptasLargestSize", &self.largest_curve)
+        ctx.try_measure_array("AchlioptasLargestSize", &self.largest_curve)
             .expect("checkpoint count is fixed by the grid");
-        ctx.measure_array("AchlioptasOccupiedEdges", &self.coordinates)
+        ctx.try_measure_array("AchlioptasOccupiedEdges", &self.coordinates)
             .expect("checkpoint count is fixed by the grid");
         ctx.measure(
             "AchlioptasGiantReached",

@@ -1147,8 +1147,8 @@ fn kruskal_mst_of_seed_component(
     let vertices = graph.vertex_count();
     // Component membership by flood fill.
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); vertices];
-    for edge in 0..graph.n_edges() {
-        let [left, right] = [graph.edges[edge].source, graph.edges[edge].target];
+    for edge in &graph.edges {
+        let [left, right] = [edge.source, edge.target];
         if left != right {
             adjacency[left].push(right);
             adjacency[right].push(left);

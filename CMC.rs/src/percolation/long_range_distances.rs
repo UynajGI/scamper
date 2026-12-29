@@ -362,8 +362,12 @@ pub fn chemical_distance_run(
 
     // Probability per ℓ1 distance — the pinned L1 expression evaluated
     // once per distance (bit-identical to the per-pair evaluation).
-    for distance in 1..=distance_range {
-        workspace.probability[distance] = LongRangeBox::pair_probability(distance, beta, s);
+    for (distance, probability) in workspace.probability[..=distance_range]
+        .iter_mut()
+        .enumerate()
+        .skip(1)
+    {
+        *probability = LongRangeBox::pair_probability(distance, beta, s);
     }
 
     // Occupancy pass 1: degrees. The pair scan is the L1 consideration

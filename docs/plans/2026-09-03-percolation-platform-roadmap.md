@@ -5,8 +5,8 @@
 > The philosophy is normative; this roadmap may change as benchmarks and
 > validation evidence accumulate.
 
-**Status:** Approved implementation roadmap  
-**Established:** 2026-09-03  
+**Status:** Approved implementation roadmap\
+**Established:** 2026-09-03\
 **Target:** CPU-first, Carlo.rs-compatible layered percolation platform
 
 ## 1. Current Branch and PR #4
@@ -83,7 +83,7 @@ for C0.
 
 ## 3. F0: Freeze Semantics and Measure the Baseline
 
-**PR type:** documentation and benchmark baseline  
+**PR type:** documentation and benchmark baseline\
 **Blocks:** no production code, but establishes review criteria for every
 subsequent PR
 
@@ -117,7 +117,7 @@ subsequent PR
 
 ## 4. F1: Read-Only Topology Capabilities
 
-**PR 1**  
+**PR 1**\
 **Files:**
 
 - `CMC.rs/src/topology/id.rs`
@@ -190,7 +190,7 @@ hard threshold.
 
 ## 5. F2: Configuration, Activity, and Bernoulli Laws
 
-**PR 2**  
+**PR 2**\
 **Files:**
 
 - `CMC.rs/src/percolation/activity.rs`
@@ -247,7 +247,7 @@ state.
 
 ## 6. F3: Undirected Component Analyzer and Reusable Workspace
 
-**PR 3**  
+**PR 3**\
 **Files:**
 
 - `CMC.rs/src/percolation/analyzer/components.rs`
@@ -307,7 +307,7 @@ Migrate the PR #4 validation assets:
 
 ## 7. F4: Scientific Observables and Carlo.rs Adapter
 
-**PR 4**  
+**PR 4**\
 **Files:**
 
 - `CMC.rs/src/percolation/observable.rs`

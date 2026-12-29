@@ -4,14 +4,14 @@ use carlo_rs::Accumulator;
 fn two_complete_bins_determine_sample_covariance() {
     let mut acc = Accumulator::with_shape(2, &[2]);
     for x in [0., 2., 2.] {
-        acc.add_array(&[x, -3. * x]).unwrap();
+        acc.try_add_array(&[x, -3. * x]).unwrap();
     }
     assert!(acc.covariance().is_none());
-    acc.add_array(&[4., -12.]).unwrap();
+    acc.try_add_array(&[4., -12.]).unwrap();
     // Bin means [1, -3] and [3, -9], with one degree of freedom.
     let expected = ndarray::array![[2., -6.], [-6., 18.]].into_dyn();
     assert_eq!(acc.covariance().unwrap(), expected);
-    acc.add_array(&[100., 500.]).unwrap();
+    acc.try_add_array(&[100., 500.]).unwrap();
     assert_eq!(acc.covariance().unwrap(), expected);
     assert_eq!(acc.finalize_array().unwrap().element(0).unwrap().n_bins, 3);
 }
@@ -26,7 +26,7 @@ mod files {
         for i in 0..count {
             let x = if count < 5 || i >= 10 { 1. } else { 0. };
             m.add_sample("x", x);
-            m.add_sample_array("pair", &[x, -3. * x]).unwrap();
+            m.try_add_sample_array("pair", &[x, -3. * x]).unwrap();
             m.add_sample_complex("z", x, -3. * x);
         }
         m

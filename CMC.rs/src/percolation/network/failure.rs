@@ -231,7 +231,7 @@ impl RandomFailureMC {
 
         let bins = profile.bins();
         let mut record = |name: &str, values: &[f64]| {
-            ctx.measure_array(name, values)
+            ctx.try_measure_array(name, values)
                 .expect("degree-bin shape is fixed by the profile");
         };
 

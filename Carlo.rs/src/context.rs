@@ -175,13 +175,27 @@ impl<R: Rng + SeedableRng> Context<R> {
 
     /// Record an array observable sample.
     ///
+    /// # Panics
+    /// Panics on an inconsistent array length. Use [`Self::try_measure_array`] to handle the error.
+    pub fn measure_array(&mut self, name: &str, values: &[f64]) {
+        self.try_measure_array(name, values)
+            .expect("inconsistent observable shape");
+    }
+
+    /// Record an array observable sample.
+    ///
     /// The shape is determined by the first call for each observable name.
     /// A later sample whose length disagrees returns
     /// [`CarloError::ShapeMismatch`](crate::CarloError::ShapeMismatch)
     /// naming the observable instead of silently truncating.
-    pub fn measure_array(&mut self, name: &str, values: &[f64]) -> Result<(), crate::CarloError> {
+    pub fn try_measure_array(
+        &mut self,
+        name: &str,
+        values: &[f64],
+    ) -> Result<(), crate::CarloError> {
         let name = self.qualified_measurement_name(name);
-        self.measurements.add_sample_array(name.as_ref(), values)
+        self.measurements
+            .try_add_sample_array(name.as_ref(), values)
     }
 
     /// Record a complex observable sample.

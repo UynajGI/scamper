@@ -40,13 +40,13 @@ fn test_measurements_register_scalar() {
 #[test]
 fn test_measurements_add_sample_array() {
     let mut meas = Measurements::new(2);
-    meas.add_sample_array("Correlation", &[1.0, 2.0, 3.0])
+    meas.try_add_sample_array("Correlation", &[1.0, 2.0, 3.0])
         .unwrap();
-    meas.add_sample_array("Correlation", &[4.0, 5.0, 6.0])
+    meas.try_add_sample_array("Correlation", &[4.0, 5.0, 6.0])
         .unwrap();
-    meas.add_sample_array("Correlation", &[7.0, 8.0, 9.0])
+    meas.try_add_sample_array("Correlation", &[7.0, 8.0, 9.0])
         .unwrap();
-    meas.add_sample_array("Correlation", &[10.0, 11.0, 12.0])
+    meas.try_add_sample_array("Correlation", &[10.0, 11.0, 12.0])
         .unwrap();
 
     let results = meas.finalize();
@@ -60,9 +60,9 @@ fn test_measurements_register_array() {
     let mut meas = Measurements::new(1);
     meas.register_array("SpinProfile", 1, &[4]);
 
-    meas.add_sample_array("SpinProfile", &[1.0, 2.0, 3.0, 4.0])
+    meas.try_add_sample_array("SpinProfile", &[1.0, 2.0, 3.0, 4.0])
         .unwrap();
-    meas.add_sample_array("SpinProfile", &[5.0, 6.0, 7.0, 8.0])
+    meas.try_add_sample_array("SpinProfile", &[5.0, 6.0, 7.0, 8.0])
         .unwrap();
 
     let results = meas.finalize();
@@ -158,11 +158,11 @@ fn test_add_sample_array_mismatch_names_observable() {
     use carlo_rs::CarloError;
 
     let mut meas = Measurements::new(10);
-    meas.add_sample_array("Correlation", &[1.0, 2.0, 3.0])
+    meas.try_add_sample_array("Correlation", &[1.0, 2.0, 3.0])
         .unwrap();
 
     let err = meas
-        .add_sample_array("Correlation", &[1.0, 2.0])
+        .try_add_sample_array("Correlation", &[1.0, 2.0])
         .unwrap_err();
     match &err {
         CarloError::ShapeMismatch { observable, .. } => {
@@ -172,7 +172,7 @@ fn test_add_sample_array_mismatch_names_observable() {
     }
 
     // Empty samples never auto-create a degenerate observable.
-    meas.add_sample_array("Empty", &[]).unwrap();
+    meas.try_add_sample_array("Empty", &[]).unwrap();
     assert!(meas.observables().get("Empty").is_none());
 }
 
@@ -183,7 +183,8 @@ fn test_finalize_split_separates_scalars_and_arrays() {
     meas.add_sample("Energy", 2.0);
     for i in 0..4 {
         let i = i as f64;
-        meas.add_sample_array("Profile", &[i, 10.0 * i]).unwrap();
+        meas.try_add_sample_array("Profile", &[i, 10.0 * i])
+            .unwrap();
     }
 
     let (scalars, arrays) = meas.finalize_split();

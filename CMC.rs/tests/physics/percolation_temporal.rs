@@ -184,7 +184,11 @@ fn contact_process_activity_bracket_is_finite_time() {
         .find_map(|pair| {
             let (l0, d0) = pair[0];
             let (l1, d1) = pair[1];
-            (d0 < 0.05 && d1 >= 0.05).then(|| l0 + (0.05 - d0) / (d1 - d0) * (l1 - l0))
+            if d0 < 0.05 && d1 >= 0.05 {
+                Some(l0 + (0.05 - d0) / (d1 - d0) * (l1 - l0))
+            } else {
+                None
+            }
         })
         .expect("density crosses 0.05 inside the ladder");
     eprintln!(

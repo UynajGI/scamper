@@ -772,7 +772,7 @@ where
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("BootstrapActiveCount", self.history.as_slice())
+        ctx.try_measure_array("BootstrapActiveCount", self.history.as_slice())
             .expect("array shape is fixed at construction");
         ctx.measure("BootstrapFinalActive", self.outcome.final_active as f64);
         ctx.measure(

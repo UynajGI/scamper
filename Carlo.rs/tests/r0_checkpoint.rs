@@ -23,7 +23,7 @@ impl MonteCarlo for Walk {
         let x = (self.0 % 991) as f64 / 17.;
         ctx.measure("x", x);
         ctx.measure_complex("z", x, -x);
-        ctx.measure_array("pair", &[x, -x]).unwrap();
+        ctx.try_measure_array("pair", &[x, -x]).unwrap();
     }
     fn checkpoint_schema() -> Option<&'static str> {
         Some("walk/v1")

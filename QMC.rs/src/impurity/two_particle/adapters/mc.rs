@@ -199,7 +199,7 @@ impl G4Sampler {
         for bin in bins {
             let deleted = model.evaluate(&std::array::from_fn(|i| (sum[i] - bin[i]) / (n - 1.)))?;
             let row: [f64; 6] = std::array::from_fn(|i| n * full[i] - (n - 1.) * deleted[i]);
-            pseudo.add_array(&row)?;
+            pseudo.try_add_array(&row)?;
         }
         let cov = pseudo
             .covariance()
@@ -253,12 +253,12 @@ impl MonteCarlo for G4Sampler {
                     .get("MatsubaraG4")
                     .is_some_and(|acc| acc.shape() == [10])
                 {
-                    return ctx.measure_array("MatsubaraG4", &row);
+                    return ctx.try_measure_array("MatsubaraG4", &row);
                 }
                 let mut measured = [0.; 11];
                 measured[..10].copy_from_slice(&row);
                 measured[10] = f64::from(first);
-                ctx.measure_array("MatsubaraG4", &measured)
+                ctx.try_measure_array("MatsubaraG4", &measured)
             });
         if let Err(e) = result {
             self.failure = Some(e.to_string());

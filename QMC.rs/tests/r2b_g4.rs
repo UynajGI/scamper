@@ -299,7 +299,7 @@ mod checkpoints {
             row[..10].copy_from_slice(&bin.as_slice().unwrap()[..10]);
             row[10] = f64::from(ctx.sweep_count() == 1);
             ctx.rng = single.rng;
-            ctx.measure_array("MatsubaraG4", &row[..WIDTH]).unwrap();
+            ctx.try_measure_array("MatsubaraG4", &row[..WIDTH]).unwrap();
         }
 
         fn checkpoint_schema() -> Option<&'static str> {
@@ -341,7 +341,7 @@ mod checkpoints {
         old.try_run(13).unwrap();
         if seed == 0 {
             old.context_mut()
-                .measure_array("MatsubaraG4", &[0.; WIDTH])
+                .try_measure_array("MatsubaraG4", &[0.; WIDTH])
                 .unwrap();
         }
         old.write_checkpoint(&path).unwrap();

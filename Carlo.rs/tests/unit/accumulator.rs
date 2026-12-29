@@ -42,7 +42,7 @@ fn partial_bin_sample_weights() {
     for i in 0..12 {
         let x = if i < 10 { 0.0 } else { 1.0 };
         scalar.add(x);
-        array.add_array(&[x, -3.0 * x]).unwrap();
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
         complex.add(x, -3.0 * x);
     }
     let s = scalar.finalize();
@@ -69,7 +69,7 @@ fn partial_bin_only_then_complete() {
     let mut array = Accumulator::new(3);
     let mut complex = carlo_rs::ComplexAccumulator::new(3);
     for x in [1.0, 3.0] {
-        array.add_array(&[x, -3.0 * x]).unwrap();
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
         complex.add(x, -3.0 * x);
     }
     let elements = array.finalize_array().unwrap();
@@ -86,7 +86,7 @@ fn partial_bin_only_then_complete() {
     }
     assert_eq!((array.num_bins(), complex.num_bins()), (0, 0));
     for x in [5.0, 9.0, 9.0, 9.0] {
-        array.add_array(&[x, -3.0 * x]).unwrap();
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
         complex.add(x, -3.0 * x);
     }
     // Two complete bins with collapsed means -3 and -9.
@@ -102,7 +102,7 @@ fn partial_bin_only_then_complete() {
 fn partial_bin_excluded_from_array_covariance() {
     let mut array = Accumulator::new(2);
     for x in [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 100.0] {
-        array.add_array(&[x, -3.0 * x]).unwrap();
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
     }
     // Complete first-column means 1, 2, 3 have sample variance 1.
     let cov = array.covariance().unwrap();
@@ -237,7 +237,7 @@ fn test_accumulator_with_shape_2d() {
 #[test]
 fn test_accumulator_add_array_basic() {
     let mut acc = Accumulator::new(2);
-    acc.add_array(&[1.0, 2.0, 3.0]).unwrap();
+    acc.try_add_array(&[1.0, 2.0, 3.0]).unwrap();
 
     assert_eq!(acc.shape(), &[3]);
     assert_eq!(acc.total_count(), 1);
@@ -250,12 +250,12 @@ fn test_accumulator_add_array_completes_bins() {
 
     // Fill two bins (4 samples)
     for _ in 0..2 {
-        acc.add_array(&[1.0, 2.0]).unwrap();
+        acc.try_add_array(&[1.0, 2.0]).unwrap();
     }
     assert_eq!(acc.num_bins(), 1);
 
     for _ in 0..2 {
-        acc.add_array(&[3.0, 4.0]).unwrap();
+        acc.try_add_array(&[3.0, 4.0]).unwrap();
     }
     assert_eq!(acc.num_bins(), 2);
 }
@@ -266,8 +266,8 @@ fn test_accumulator_add_array_finalize() {
     let mut acc = Accumulator::new(bin_size);
 
     // Fill one bin: each sample is [10.0, 20.0]
-    acc.add_array(&[10.0, 20.0]).unwrap();
-    acc.add_array(&[10.0, 20.0]).unwrap();
+    acc.try_add_array(&[10.0, 20.0]).unwrap();
+    acc.try_add_array(&[10.0, 20.0]).unwrap();
 
     let est = acc.finalize();
     // Each bin stores mean per component: [10, 20]
@@ -280,7 +280,7 @@ fn test_accumulator_add_array_finalize() {
 #[test]
 fn test_accumulator_add_array_empty_ignored() {
     let mut acc = Accumulator::new(2);
-    acc.add_array(&[]).unwrap();
+    acc.try_add_array(&[]).unwrap();
     assert_eq!(acc.total_count(), 0);
     assert!(acc.shape().is_empty());
 }
@@ -325,10 +325,10 @@ fn test_accumulator_rebin_means_empty() {
 #[test]
 fn test_accumulator_bin_matrix() {
     let mut acc = Accumulator::new(2);
-    acc.add_array(&[1.0, 2.0]).unwrap();
-    acc.add_array(&[3.0, 4.0]).unwrap(); // completes bin 0: [2, 3]
-    acc.add_array(&[5.0, 6.0]).unwrap();
-    acc.add_array(&[7.0, 8.0]).unwrap(); // completes bin 1: [6, 7]
+    acc.try_add_array(&[1.0, 2.0]).unwrap();
+    acc.try_add_array(&[3.0, 4.0]).unwrap(); // completes bin 0: [2, 3]
+    acc.try_add_array(&[5.0, 6.0]).unwrap();
+    acc.try_add_array(&[7.0, 8.0]).unwrap(); // completes bin 1: [6, 7]
 
     let matrix = acc.bin_matrix();
     assert_eq!(matrix.shape(), &[2, 2]);
@@ -373,10 +373,10 @@ fn test_accumulator_covariance_returns_none_for_scalar() {
 fn test_accumulator_covariance_array() {
     let mut acc = Accumulator::with_shape(1, &[2]);
     // 4 samples with 2 components each
-    acc.add_array(&[1.0, 2.0]).unwrap();
-    acc.add_array(&[3.0, 4.0]).unwrap();
-    acc.add_array(&[5.0, 6.0]).unwrap();
-    acc.add_array(&[7.0, 8.0]).unwrap();
+    acc.try_add_array(&[1.0, 2.0]).unwrap();
+    acc.try_add_array(&[3.0, 4.0]).unwrap();
+    acc.try_add_array(&[5.0, 6.0]).unwrap();
+    acc.try_add_array(&[7.0, 8.0]).unwrap();
 
     let cov = acc.covariance();
     assert!(cov.is_some());
@@ -387,8 +387,8 @@ fn test_accumulator_covariance_array() {
 #[test]
 fn test_accumulator_covariance_insufficient_bins() {
     let mut acc = Accumulator::with_shape(10, &[2]);
-    acc.add_array(&[1.0, 2.0]).unwrap();
-    acc.add_array(&[3.0, 4.0]).unwrap();
+    acc.try_add_array(&[1.0, 2.0]).unwrap();
+    acc.try_add_array(&[3.0, 4.0]).unwrap();
     // Only 0 complete bins
     assert!(acc.covariance().is_none());
 }
@@ -410,11 +410,11 @@ fn test_add_array_shape_mismatch_is_explicit_error() {
     use carlo_rs::CarloError;
 
     let mut acc = Accumulator::new(10);
-    acc.add_array(&[1.0, 2.0]).unwrap();
+    acc.try_add_array(&[1.0, 2.0]).unwrap();
 
     // A shorter sample must be rejected, not silently zipped/truncated —
     // in every build profile (this check is not a debug_assert).
-    let err = acc.add_array(&[3.0]).unwrap_err();
+    let err = acc.try_add_array(&[3.0]).unwrap_err();
     match &err {
         CarloError::ShapeMismatch {
             expected_len,
@@ -432,7 +432,7 @@ fn test_add_array_shape_mismatch_is_explicit_error() {
     assert_eq!(acc.shape(), &[2]);
 
     // Empty samples remain no-ops.
-    assert!(acc.add_array(&[]).is_ok());
+    assert!(acc.try_add_array(&[]).is_ok());
     assert_eq!(acc.total_count(), 1);
 }
 
@@ -461,7 +461,7 @@ fn test_finalize_array_matches_independent_scalar_accumulators() {
     let mut scalar_a = Accumulator::new(2);
     let mut scalar_b = Accumulator::new(2);
     for [a, b] in &samples {
-        acc.add_array(&[*a, *b]).unwrap();
+        acc.try_add_array(&[*a, *b]).unwrap();
         scalar_a.add(*a);
         scalar_b.add(*b);
     }
@@ -486,13 +486,13 @@ fn test_finalize_array_matches_independent_scalar_accumulators() {
 #[test]
 fn test_finalize_array_partial_bin_included_per_element() {
     // 5 samples with bin capacity 2 → 2 complete bins + 1 partial sample.
-    // The partial bin must join each element's column as a normalized mean.
+    // The partial bin contributes one sample to each element mean.
     let mut acc = Accumulator::new(2);
-    acc.add_array(&[4.0, 8.0]).unwrap();
-    acc.add_array(&[4.0, 8.0]).unwrap(); // bin 0 mean: [4, 8]
-    acc.add_array(&[2.0, 6.0]).unwrap();
-    acc.add_array(&[2.0, 6.0]).unwrap(); // bin 1 mean: [2, 6]
-    acc.add_array(&[9.0, 3.0]).unwrap(); // partial: [9, 3]
+    acc.try_add_array(&[4.0, 8.0]).unwrap();
+    acc.try_add_array(&[4.0, 8.0]).unwrap(); // bin 0 mean: [4, 8]
+    acc.try_add_array(&[2.0, 6.0]).unwrap();
+    acc.try_add_array(&[2.0, 6.0]).unwrap(); // bin 1 mean: [2, 6]
+    acc.try_add_array(&[9.0, 3.0]).unwrap(); // partial: [9, 3]
 
     let array = acc.finalize_array().expect("array accumulator");
     let est = array.element(0).unwrap();
@@ -518,11 +518,11 @@ fn test_finalize_array_tau_ignores_partial_bin_like_scalar_path() {
     for round in 0..4_u32 {
         let value = f64::from(round % 2);
         for _ in 0..2 {
-            acc.add_array(&[value, -value]).unwrap();
+            acc.try_add_array(&[value, -value]).unwrap();
             scalar.add(value);
         }
     }
-    acc.add_array(&[500.0, -500.0]).unwrap();
+    acc.try_add_array(&[500.0, -500.0]).unwrap();
     scalar.add(500.0);
 
     let array = acc.finalize_array().expect("array accumulator");

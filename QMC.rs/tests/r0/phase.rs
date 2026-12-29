@@ -26,7 +26,10 @@ fn merged_fft_bins_match_explicit_deletions() {
                 let s = sampler.configuration_weight().signed_phase();
                 let n = sampler.momentum_histogram(0)[0];
                 measurements
-                    .add_sample_array("signed_occupation_phase", &[n * s.re, n * s.im, s.re, s.im])
+                    .try_add_sample_array(
+                        "signed_occupation_phase",
+                        &[n * s.re, n * s.im, s.re, s.im],
+                    )
                     .unwrap();
             }
         }

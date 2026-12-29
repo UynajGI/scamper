@@ -169,7 +169,7 @@ impl MonteCarlo for CtiSiam {
             .green_function_grid(&taus)
             .unwrap_or_else(|error| panic!("CT-INT Green's function failed: {error}"));
         let signed_green: Vec<f64> = green.iter().map(|value| sign * value).collect();
-        ctx.measure_array("CtiGreen", &signed_green)
+        ctx.try_measure_array("CtiGreen", &signed_green)
             .expect("CtiGreen length changed mid-run");
     }
 
@@ -268,7 +268,7 @@ impl MonteCarlo for CauxSiam {
             .green_function_grid(&taus)
             .unwrap_or_else(|error| panic!("CT-AUX Green's function failed: {error}"));
         let signed_green: Vec<f64> = green.iter().map(|value| sign * value).collect();
-        ctx.measure_array("CauxGreen", &signed_green)
+        ctx.try_measure_array("CauxGreen", &signed_green)
             .expect("CauxGreen length changed mid-run");
     }
 
@@ -366,7 +366,7 @@ impl MonteCarlo for CthybSiam {
             .green_function_grid(&taus)
             .unwrap_or_else(|error| panic!("CT-HYB Green's function failed: {error}"));
         let signed_green: Vec<f64> = green.iter().map(|value| sign * value).collect();
-        ctx.measure_array("CthybGreen", &signed_green)
+        ctx.try_measure_array("CthybGreen", &signed_green)
             .expect("CthybGreen length changed mid-run");
     }
 

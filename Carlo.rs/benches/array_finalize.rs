@@ -18,7 +18,7 @@ fn populated(bin_capacity: usize, shape: &[usize], n_samples: usize) -> Accumula
         for (i, value) in sample.iter_mut().enumerate() {
             *value = (s % 97) as f64 + i as f64 * 1e-3;
         }
-        acc.add_array(&sample).expect("fixed shape");
+        acc.try_add_array(&sample).expect("fixed shape");
     }
     acc
 }
@@ -75,7 +75,7 @@ fn bench_array_finalize(c: &mut Criterion) {
                             for (i, value) in sample.iter_mut().enumerate() {
                                 *value = phase + i as f64 * 1e-3 + (s % 13) as f64;
                             }
-                            acc.add_array(&sample).expect("fixed shape");
+                            acc.try_add_array(&sample).expect("fixed shape");
                         }
                         criterion::black_box(acc.finalize_array())
                     },

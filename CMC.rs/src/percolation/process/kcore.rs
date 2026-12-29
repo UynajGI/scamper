@@ -583,7 +583,7 @@ impl<T: CoreThresholdRule> MonteCarlo for KCoreMC<T> {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("KCoreSurvivorCount", self.survivors.as_slice())
+        ctx.try_measure_array("KCoreSurvivorCount", self.survivors.as_slice())
             .expect("recorded-round budget is fixed at construction");
         ctx.measure("KCoreFinalSize", self.summary.core_vertex_count as f64);
         ctx.measure("KCoreRounds", self.summary.peeling_rounds as f64);

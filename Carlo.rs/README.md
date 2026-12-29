@@ -103,9 +103,10 @@ For convergence-driven warmup, `Scheduler::run_controlled` accepts an `AdaptiveR
 
 ## Array observables and provenance
 
-`Context::measure_array(name, &values)` records one vector sample per sweep (correlation
+`Context::try_measure_array(name, &values)` records one vector sample per sweep (correlation
 profiles, robustness curves, survival probabilities). A later sample whose length disagrees
-returns `CarloError::ShapeMismatch` naming the observable — it is never silently truncated.
+returns `CarloError::ShapeMismatch` naming the observable. The original `measure_array`
+method returns `()` and panics on a length mismatch.
 At finalize time the `Run`/`Scheduler`/PT chains split measurements so that:
 
 - scalar observables land in `Results::estimates` (unchanged semantics);

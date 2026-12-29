@@ -119,12 +119,11 @@ Unblocks vector-measurement adapters N3/D3/E2/E3/G2/G3 in CMC.rs.
   `Measurements::finalize_arrays()`/`finalize_split()`; `Results::from_measurements_with_arrays`,
   `add_array`/`get_array`, and `array_observables` JSON. Scalar finalize and scalar JSON output
   are unchanged (no `array_observables` key when empty).
-- **Shape errors are explicit:** `Accumulator::add_array`, `Measurements::add_sample_array`,
-  and `Context::measure_array` return `Result<(), CarloError>`; mismatches produce
-  `CarloError::ShapeMismatch { observable, expected_len, got_len }` in every profile and leave
-  the accumulator untouched. Empty samples remain no-ops and no longer auto-create a
-  degenerate observable. In-workspace callers (CMC multi_spin/worm, QMC spin_boson
-  cluster/wormhole/occupation) updated to `expect` with named messages.
+- `Accumulator::try_add_array`, `Measurements::try_add_sample_array` and
+  `Context::try_measure_array` return `Result<(), CarloError>`. A length mismatch returns
+  `CarloError::ShapeMismatch { observable, expected_len, got_len }` in every profile and leaves
+  the accumulator untouched. Empty samples do not create observables. The original methods
+  retain their unit return types and panic on inconsistent lengths.
 - **Merge/readback:** `Results::merge` merges arrays element-wise with the exact scalar
   weighting (factored into `merge_weighted`); shape-disagreeing observables are skipped with a
   `tracing::warn` instead of flattened; `Results::from_json` round-trips the `to_json` format

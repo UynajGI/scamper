@@ -1103,7 +1103,7 @@ where
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        ctx.measure_array("InvasionThresholdOrder", self.history.as_slice())
+        ctx.try_measure_array("InvasionThresholdOrder", self.history.as_slice())
             .expect("array shape is fixed at construction");
         ctx.measure("InvasionAcceptedTotal", self.outcome.accepted_total as f64);
         ctx.measure(

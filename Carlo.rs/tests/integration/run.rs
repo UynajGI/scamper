@@ -321,7 +321,7 @@ impl MonteCarlo for CurveMC {
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
         let x = self.sweep_index as f64;
         ctx.measure("LastSweep", x);
-        ctx.measure_array("RobustnessCurve", &[x, 2.0 * x, 4.0 * x])
+        ctx.try_measure_array("RobustnessCurve", &[x, 2.0 * x, 4.0 * x])
             .expect("curve length is fixed");
     }
 }

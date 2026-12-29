@@ -136,12 +136,21 @@ impl Accumulator {
 
     /// Add an array sample (flat slice, row-major).
     ///
+    /// # Panics
+    /// Panics on an inconsistent array length. Use [`Self::try_add_array`] to handle the error.
+    pub fn add_array(&mut self, values: &[f64]) {
+        self.try_add_array(values)
+            .expect("inconsistent observable shape");
+    }
+
+    /// Add an array sample (flat slice, row-major).
+    ///
     /// Shape is determined by the first call; later samples must carry the
     /// same element count. A mismatch is an explicit
     /// [`CarloError::ShapeMismatch`](crate::CarloError::ShapeMismatch) in
     /// every build profile — it is never silently truncated. Empty slices
     /// are no-ops.
-    pub fn add_array(&mut self, values: &[f64]) -> Result<(), crate::CarloError> {
+    pub fn try_add_array(&mut self, values: &[f64]) -> Result<(), crate::CarloError> {
         if values.is_empty() {
             return Ok(());
         }
@@ -489,10 +498,19 @@ impl Measurements {
 
     /// Add an array sample to an observable (auto-create if needed).
     ///
+    /// # Panics
+    /// Panics on an inconsistent array length. Use [`Self::try_add_sample_array`] to handle the error.
+    pub fn add_sample_array(&mut self, name: &str, values: &[f64]) {
+        self.try_add_sample_array(name, values)
+            .expect("inconsistent observable shape");
+    }
+
+    /// Add an array sample to an observable (auto-create if needed).
+    ///
     /// The first sample fixes the element count; later samples with a
     /// different length return [`CarloError::ShapeMismatch`](crate::CarloError::ShapeMismatch)
     /// naming this observable.
-    pub fn add_sample_array(
+    pub fn try_add_sample_array(
         &mut self,
         name: &str,
         values: &[f64],
@@ -509,7 +527,7 @@ impl Measurements {
         self.observables
             .get_mut(name)
             .expect("observable just inserted")
-            .add_array(values)
+            .try_add_array(values)
             .map_err(|err| match err {
                 crate::CarloError::ShapeMismatch {
                     expected_len,

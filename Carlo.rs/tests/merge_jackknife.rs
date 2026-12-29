@@ -30,7 +30,9 @@ fn merge_native_arrays_with_an_explicit_bin_axis() {
     let dir = tempfile::tempdir().unwrap();
     let mut measurements = carlo_rs::Measurements::new(2);
     for x in [0., 2., 1., 3., 2., 4.] {
-        measurements.add_sample_array("v", &[x, 10. * x]).unwrap();
+        measurements
+            .try_add_sample_array("v", &[x, 10. * x])
+            .unwrap();
     }
     let file = hdf5::File::create(dir.path().join("native.meas.h5")).unwrap();
     measurements
@@ -72,7 +74,7 @@ fn reject_zero_width_and_incompatible_native_arrays() {
     assert!(merge_task_results(&dir.path().to_owned(), &zero, |_| {}).is_err());
     let mut other = carlo_rs::Measurements::new(4);
     for _ in 0..8 {
-        other.add_sample_array("v", &[1., 2., 3.]).unwrap();
+        other.try_add_sample_array("v", &[1., 2., 3.]).unwrap();
         other.add_sample("x", 1.);
     }
     let file = hdf5::File::create(dir.path().join("other.meas.h5")).unwrap();

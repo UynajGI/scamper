@@ -87,9 +87,9 @@ impl MonteCarlo for MatrixCthyb {
         ctx.measure("MatrixSign", m.sign);
         ctx.measure("MatrixDenominator", m.denominator);
         ctx.measure("MatrixOrder", m.order as f64 * m.denominator);
-        ctx.measure_array("MatrixOccupations", &m.occupations)
+        ctx.try_measure_array("MatrixOccupations", &m.occupations)
             .expect("fixed occupation shape");
-        ctx.measure_array("MatrixGreen", &m.green)
+        ctx.try_measure_array("MatrixGreen", &m.green)
             .expect("fixed Green shape");
     }
 

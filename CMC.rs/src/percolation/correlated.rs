@@ -369,8 +369,7 @@ fn transform_1d(re: &mut [f64], im: &mut [f64], axis: &AxisTransform, inverse: b
     let n = axis.length;
     debug_assert_eq!(re.len(), n);
     debug_assert_eq!(im.len(), n);
-    for index in 0..n {
-        let reversed = axis.reversed[index];
+    for (index, &reversed) in axis.reversed[..n].iter().enumerate() {
         if index < reversed {
             re.swap(index, reversed);
             im.swap(index, reversed);

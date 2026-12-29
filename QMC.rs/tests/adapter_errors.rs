@@ -166,7 +166,7 @@ fn incompatible_array() {
     let atom = LocalMatrixTrace::new(1., 2, DMatrix::zeros(4, 4)).unwrap();
     let model = G4Sampler::new(atom, (0, 0), (1, 0), 0).unwrap();
     reject(model, "G4", |ctx| {
-        ctx.measure_array("MatsubaraG4", &[0.]).unwrap()
+        ctx.try_measure_array("MatsubaraG4", &[0.]).unwrap()
     });
 }
 

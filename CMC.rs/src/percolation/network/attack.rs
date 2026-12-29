@@ -605,16 +605,16 @@ impl<P: AttackOrder> MonteCarlo for DegreeAttackMC<P> {
         let order = std::mem::take(&mut self.order);
         self.walk_trajectory(&order);
         self.order = order;
-        ctx.measure_array("RobustnessCurve", &self.curve)
+        ctx.try_measure_array("RobustnessCurve", &self.curve)
             .expect("checkpoint count is fixed by the grid");
-        ctx.measure_array("RobustnessRemovedFraction", &self.coordinates)
+        ctx.try_measure_array("RobustnessRemovedFraction", &self.coordinates)
             .expect("checkpoint count is fixed by the grid");
         ctx.measure(
             "RobustnessSusceptibilityDefined",
             f64::from(u8::from(self.all_susceptibility_defined)),
         );
         if self.all_susceptibility_defined {
-            ctx.measure_array("RobustnessSusceptibility", &self.susceptibility)
+            ctx.try_measure_array("RobustnessSusceptibility", &self.susceptibility)
                 .expect("checkpoint count is fixed by the grid");
         }
     }

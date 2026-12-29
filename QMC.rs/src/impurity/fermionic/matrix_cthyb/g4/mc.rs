@@ -100,7 +100,7 @@ impl MonteCarlo for MatrixG4 {
             return;
         };
         let [re, im] = row.numerator;
-        if let Err(e) = ctx.measure_array("MatrixG4", &[re, im, row.denominator, 0.]) {
+        if let Err(e) = ctx.try_measure_array("MatrixG4", &[re, im, row.denominator, 0.]) {
             self.core.fail(&e.to_string());
         }
     }
