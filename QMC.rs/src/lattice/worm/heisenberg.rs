@@ -782,6 +782,82 @@ impl WormHeisenbergSampler {
         self.delete_ok += 1;
     }
 
+    // Pre-8800a5d replay fingerprints include the entire dense workspace,
+    // including unused rows left by earlier, longer operator strings.
+    #[cfg(feature = "hdf5")]
+    fn replay_dense_toggle(&mut self, rng: &mut impl Rng) {
+        self.toggle_tried += 1;
+        let n = self.terms.len();
+        let sites = self.sigma.len();
+        if n == 0 {
+            return;
+        }
+        let nodes = n * sites;
+        if self.loop_parent.len() < nodes {
+            self.loop_parent.resize(nodes, 0);
+            self.loop_decided.resize(nodes, false);
+            self.loop_flipped.resize(nodes, false);
+        }
+        let parent = &mut self.loop_parent[..nodes];
+        for (node, slot) in parent.iter_mut().enumerate() {
+            *slot = node;
+        }
+        for (slot, term) in self.terms.iter().enumerate() {
+            let input = slot * sites;
+            let output = (slot + 1) % n * sites;
+            let edge = self.graph.edge(term.bond as usize);
+            loop_union(parent, input + edge.source, input + edge.target);
+            loop_union(parent, output + edge.source, output + edge.target);
+            for site in 0..sites {
+                if site != edge.source && site != edge.target {
+                    loop_union(parent, input + site, output + site);
+                }
+            }
+        }
+        let decided = &mut self.loop_decided[..nodes];
+        let flipped = &mut self.loop_flipped[..nodes];
+        decided.fill(false);
+        for node in 0..nodes {
+            let root = loop_find(parent, node);
+            if !decided[root] {
+                decided[root] = true;
+                flipped[root] = rng.random::<bool>();
+            }
+        }
+        for node in 0..nodes {
+            let root = loop_find(parent, node);
+            flipped[node] = flipped[root];
+        }
+        if !flipped.iter().any(|&flip| flip) {
+            return;
+        }
+        let apply = |terms: &mut [Term], sigma: &mut [i8]| {
+            for (slot, term) in terms.iter_mut().enumerate() {
+                let site = self.graph.edge(term.bond as usize).source;
+                term.exchange ^=
+                    flipped[slot * sites + site] != flipped[(slot + 1) % n * sites + site];
+            }
+            for (spin, &flip) in sigma.iter_mut().zip(flipped.iter()) {
+                if flip {
+                    *spin = -*spin;
+                }
+            }
+        };
+        apply(&mut self.terms, &mut self.sigma);
+        if !propagates(
+            &self.graph,
+            self.tail,
+            &self.terms,
+            None,
+            &self.sigma,
+            &mut self.scratch,
+        ) {
+            apply(&mut self.terms, &mut self.sigma);
+            return;
+        }
+        self.toggle_ok += 1;
+    }
+
     /// Loop-segment flip of the operator types (weight neutral, `alpha = 1`).
     ///
     /// The `n` operator gaps of the closed string are the time slices of the
@@ -1043,12 +1119,28 @@ impl WormHeisenbergSampler {
     /// One sweep: one closed-sector measurement, the closed-sector Metropolis
     /// updates, and one worm walk with its open-sector insertion probe.
     pub fn sweep(&mut self, rng: &mut impl Rng) {
+        self.sweep_with_toggle(rng, Self::try_toggle);
+    }
+
+    #[cfg(feature = "hdf5")]
+    pub(super) fn replay_dense_sweep(&mut self, rng: &mut impl Rng) {
+        self.sweep_with_toggle(rng, Self::replay_dense_toggle);
+    }
+
+    #[cfg(feature = "hdf5")]
+    pub(super) fn dense_replay_debug(&mut self) -> String {
+        // Only this disposable verifier predates the proposal buffer.
+        self.proposed_terms.clear();
+        format!("{self:?}").replacen(", proposed_terms: []", "", 1)
+    }
+
+    fn sweep_with_toggle<R: Rng>(&mut self, rng: &mut R, toggle: impl Fn(&mut Self, &mut R)) {
         let moves = self.closed_moves;
         for _ in 0..moves {
             match rng.random_range(0..8u8) {
                 0 => self.try_insert(rng),
                 1 => self.try_delete(rng),
-                2 => self.try_toggle(rng),
+                2 => toggle(self, rng),
                 3 => self.try_flip(rng),
                 4 => self.try_toggle_set(rng),
                 5 => self.try_flip_and_retoggle(rng),

@@ -194,7 +194,20 @@ impl MonteCarlo for WormHeisenberg {
             candidate.sampler.sweep(rng);
         })?;
         candidate.steps = legacy.steps;
-        verify_state(candidate.legacy_bytes(&legacy)?, bytes)?;
+        let current = candidate.legacy_bytes(&legacy)?;
+        if current != bytes {
+            // Older v1 writers fingerprinted dense loop buffers. Verify those
+            // independently, keeping the compact state for direct-v2 resumes.
+            let mut dense = WormHeisenbergSampler::new(
+                self.sampler.graph().clone(),
+                self.sampler.coupling(),
+                self.sampler.beta(),
+            )
+            .map_err(corrupt)?;
+            let history = Replay::load(bytes, |_, rng| dense.replay_dense_sweep(rng))?;
+            let state = format!("{} {:?}", dense.dense_replay_debug(), candidate.correlation);
+            verify_state(history.save(state)?, bytes)?;
+        }
         *self = candidate;
         Ok(())
     }
@@ -260,6 +273,40 @@ impl FromParams for WormHeisenberg {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "hdf5"))]
+#[test]
+fn dense_replay_rejects_corrupt_workspace_atomically() {
+    use rand::SeedableRng;
+
+    let mut params = Params::new();
+    params.set("topology", "chain");
+    params.set("L", 4);
+    params.set("pbc", false);
+    params.set("beta", 2.0);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+    let mut model = WormHeisenberg::from_params(&params, &mut rng).unwrap();
+    let before = model.checkpoint_bytes().unwrap();
+    let mut dense = model.sampler.clone();
+    let start = rng.clone();
+    for _ in 0..32 {
+        dense.replay_dense_sweep(&mut rng);
+    }
+    let state = format!("{} (0, 1)", dense.dense_replay_debug());
+    let encode = |s: &str| serde_json::to_vec(&([(&start, 32)], Some(&rng), 32, s)).unwrap();
+    let index = state.find("loop_parent: [").unwrap() + "loop_parent: [".len();
+    let digit = state.as_bytes()[index];
+    assert!(digit.is_ascii_digit());
+    let mut damaged = state.clone();
+    damaged.replace_range(index..=index, if digit == b'0' { "1" } else { "0" });
+    assert!(matches!(
+        model.restore_checkpoint_bytes(&encode(&damaged)),
+        Err(CarloError::CheckpointCorrupted { .. })
+    ));
+    assert_eq!(model.checkpoint_bytes().unwrap(), before);
+    model.restore_checkpoint_bytes(&encode(&state)).unwrap();
+    assert_eq!(model.steps, 32);
 }
 
 /// Parse a two-site pair such as `0,1` or `0-1`.
