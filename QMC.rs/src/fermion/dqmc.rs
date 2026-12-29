@@ -824,6 +824,8 @@ impl DqmcSampler {
             ) else {
                 continue;
             };
+            // Retrying an overflow would condition the initial field distribution on its weight.
+            checked_weight(&greens)?;
             let half_hop_columns = (0..model.site_count())
                 .map(|site| model.half_hop_column(site))
                 .collect();
@@ -1084,6 +1086,12 @@ impl DqmcSampler {
         }
     }
 
+    /// Check that the absolute weight remains representable after updates.
+    pub fn try_measure(&self) -> Result<DqmcObservables, MatrixError> {
+        checked_weight(&self.greens)?;
+        Ok(self.measure())
+    }
+
     /// Measure the current configuration from the cached Green's functions.
     pub fn measure(&self) -> DqmcObservables {
         self.model
@@ -1207,6 +1215,15 @@ fn recover_cached(
         record_drift(counters, &greens[SPIN_DOWN], &fresh);
         greens[SPIN_DOWN] = fresh;
     }
+}
+
+fn checked_weight(greens: &[InverseMatrix; 2]) -> Result<f64, MatrixError> {
+    let log_abs_weight = greens[SPIN_UP].log_abs_det() + greens[SPIN_DOWN].log_abs_det();
+    let weight = log_abs_weight.exp();
+    if weight.is_finite() && weight > 0.0 {
+        return Ok(weight);
+    }
+    Err(MatrixError::WeightOutOfRange { log_abs_weight })
 }
 
 fn build_state(

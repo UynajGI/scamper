@@ -1,3 +1,8 @@
+set dotenv-path := ".env/test"
+
+tool_bin := env('SCAMPER_TOOL_BIN', '')
+export PATH := if tool_bin == '' { env('PATH') } else { tool_bin + ':' + env('PATH') }
+
 # Install lefthook git hooks (pre-commit, commit-msg, pre-push)
 hooks:
     lefthook install
@@ -17,7 +22,7 @@ hooks-disable:
 check:
     cargo fmt --check
     cargo clippy --all-targets --workspace
-    cargo test --workspace
+    python3 .github/scripts/test-parallel.py --profile test-fast --workspace
 
 # Format code
 fmt:
@@ -35,52 +40,50 @@ build-mpi:
 # are CI-only by default; run them locally with `just test-long`.
 test: test-fast
 
-# Quick tests, parallel across crates: build every test binary once, then run
-# each crate's suite concurrently. Tests inside a binary already use libtest's
-# thread pool, so this only adds the cross-crate dimension.
-test-fast:
-    #!/usr/bin/env bash
-    set -uo pipefail
+# Optimized native tests with debug assertions. TEST_JOBS limits parallel binaries.
+[positional-arguments]
+test-fast *args:
+    if [ "$#" -eq 0 ]; then set -- --workspace; fi; python3 .github/scripts/test-parallel.py --profile test-fast "$@"
 
-    if ! cargo test --workspace --no-run; then
-        exit 1
-    fi
+# Release regression for production packages, with optional Cargo target selection.
+[positional-arguments]
+test-release *args:
+    if [ "$#" -eq 0 ]; then set -- -p carlo-rs -p cmc-rs -p qmc-rs -p scamper; fi; python3 .github/scripts/test-parallel.py --release --all-features "$@"
 
-    crates=(carlo-rs cmc-rs qmc-rs statmc-rs scamper)
-    pids=()
-    for crate in "${crates[@]}"; do
-        cargo test -p "$crate" --no-fail-fast &
-        pids+=("$!")
-    done
+# Inspect local changes against HEAD, or give explicit paths or --base REF.
+[positional-arguments]
+test-plan *args:
+    @python3 -B .github/scripts/test-changed.py --plan "$@"
 
-    status=0
-    for pid in "${pids[@]}"; do
-        wait "$pid" || status=1
-    done
-    exit "$status"
+# Type-check affected targets without linking or executing tests.
+[positional-arguments]
+check-changed *args:
+    @python3 -B .github/scripts/test-changed.py --check-only "$@"
 
-# Quick tests for the crates touched since the upstream merge base. Falls back
-# to the full quick suite when no crate maps (lockfile-only or docs changes).
-test-changed:
-    #!/usr/bin/env bash
-    set -euo pipefail
+# Check first, then run the selected tests. Use test-fast for full coverage.
+[positional-arguments]
+test-changed *args:
+    @python3 -B .github/scripts/test-changed.py "$@"
 
-    base="$(git merge-base HEAD '@{upstream}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
-    if [ -n "$base" ]; then
-        changed="$(git diff --name-only --diff-filter=ACMR "$base" -- '*.rs' '*/Cargo.toml' || true)"
-    else
-        changed="$(git diff --name-only --diff-filter=ACMR HEAD -- '*.rs' '*/Cargo.toml' || true)"
-    fi
-    changed="$(printf '%s\n%s\n' "$changed" "$(git ls-files --others --exclude-standard -- '*.rs' '*/Cargo.toml')" | sed '/^$/d')"
+# Compare with the last successful incremental run. The first run compares with HEAD.
+[positional-arguments]
+test-incremental *args:
+    @python3 -B .github/scripts/test-changed.py --incremental "$@"
 
-    flags="$(./.lefthook/affected-crates.sh $changed)"
-    if [ -z "$flags" ]; then
-        echo "No crate-scoped changes; running the full quick suite."
-        just test-fast
-    else
-        echo "Testing affected crates: ${flags//-p /}"
-        cargo test $flags --no-fail-fast
-    fi
+# Optional per-test process isolation. Native tests only. Use test-fast for doctests.
+[positional-arguments]
+test-nextest *args:
+    if [ "$#" -eq 0 ]; then set -- --workspace; fi; RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-4}" cargo nextest run --locked --cargo-profile test-fast --no-fail-fast --test-threads "${TEST_JOBS:-8}" "$@"
+
+# Launch an isolated regression. Modes are fast, all, release and long.
+[positional-arguments]
+test-bg mode="fast" *args:
+    @python3 -B .github/scripts/test-background.py "$@"
+
+# Show the latest regression or a previous run by ID.
+[positional-arguments]
+test-status *args:
+    @python3 -B .github/scripts/test-background.py status "$@"
 
 # Long #[ignore] physics tests (release, all features). CI runs these in
 # nightly.yml; locally they need libhdf5/libopenmpi (`just install-deps`).
@@ -90,7 +93,7 @@ test-long:
 # Quick tests with every optional feature enabled (hdf5, mpi, allocation
 # probe). Requires the system libraries installed by `just install-deps`.
 test-all:
-    cargo test --workspace --all-features --no-fail-fast
+    python3 .github/scripts/test-parallel.py --profile test-fast --workspace --all-features
 
 # Test unit tests only
 test-unit:
@@ -147,9 +150,9 @@ mpi-test np="2":
 # `zscore-monitor` job (P2.8). Raises the seed count of every z-score test
 # via SCUTTLE_ZSCORE_SEEDS. Usage: just nightly-zscore [seeds=64]
 nightly-zscore seeds="64":
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p cmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p qmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p qmc-rs --all-features --test suite ergodicity_multi_seed -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p cmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p qmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p qmc-rs --all-features --test suite ergodicity_multi_seed -- --nocapture --include-ignored
 
 # Generate docs
 doc:
@@ -170,7 +173,7 @@ deny:
     cargo deny --all-features check advisories licenses
 
 # Spelling check (config: .typos.toml). Requires typos:
-#   cargo install typos-cli
+# cargo install typos-cli
 typos:
     typos
 

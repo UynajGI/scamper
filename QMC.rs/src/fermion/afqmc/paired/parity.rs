@@ -37,19 +37,68 @@ impl<'a> Parity<'a> {
         })
     }
 
-    // B = H D H is symmetric, so this also applies to a reversed bra slice.
-    // Only recognize the untouched trial or the exact representation we emit.
+    fn half_hop(&self, v: &mut [f64]) {
+        let a = 0.5 * (v[0] + v[3]);
+        let b = 0.5 * (v[1] + v[2]);
+        let da = (self.c - 1.).mul_add(a, self.s * b);
+        let db = (self.c - 1.).mul_add(b, self.s * a);
+        v[0] += da;
+        v[3] += da;
+        v[1] += db;
+        v[2] += db;
+    }
+
+    // After a symmetry-breaking field both columns need all four components.
+    fn full_step(&self, q: &mut DMatrix<f64>, fields: &[i8], spin: f64) -> f64 {
+        let diagonal = [0, 1, 2, 3].map(|i| (spin * self.lambda * f64::from(fields[i])).exp());
+        for mut col in q.column_iter_mut() {
+            let v = col.as_mut_slice();
+            self.half_hop(v);
+            for (entry, scale) in v.iter_mut().zip(diagonal) {
+                *entry *= scale;
+            }
+            self.half_hop(v);
+        }
+        let (first, second) = q.as_mut_slice().split_at_mut(4);
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let a = norm(first);
+        for x in first.iter_mut() {
+            *x /= a;
+        }
+        for _ in 0..2 {
+            let dot = first
+                .iter()
+                .zip(second.iter())
+                .map(|(x, y)| x * y)
+                .sum::<f64>();
+            for (&x, y) in first.iter().zip(second.iter_mut()) {
+                *y = (-dot).mul_add(x, *y);
+            }
+        }
+        let b = norm(second);
+        for y in second {
+            *y /= b;
+        }
+        a * b
+    }
+
     // A tolerance here could erase a physical odd component after a long path.
     pub(super) fn step(
         &self,
         fields: &[i8],
         up: &mut DMatrix<f64>,
         down: &mut DMatrix<f64>,
-    ) -> Option<[f64; 2]> {
-        if fields[0] != fields[3] || fields[1] != fields[2] {
-            return None;
+    ) -> [f64; 2] {
+        if up == self.trial[0] && down == self.trial[1] {
+            self.initialize(up, down);
         }
-        let initial = up == self.trial[0] && down == self.trial[1];
+        [
+            self.full_step(up, fields, 1.),
+            self.full_step(down, fields, -1.),
+        ]
+    }
+
+    fn initialize(&self, up: &mut DMatrix<f64>, down: &mut DMatrix<f64>) {
         // The dominant two-row minor fixes the orientation of each trial determinant.
         let amplitude = |q: &DMatrix<f64>, a: usize, b: usize| {
             let minor = q[(a, 0)] * q[(b, 1)] - q[(a, 1)] * q[(b, 0)];
@@ -57,46 +106,13 @@ impl<'a> Parity<'a> {
         };
         let u = amplitude(self.trial[0], 1, 2);
         let d = amplitude(self.trial[1], 0, 3);
-        let odd = [0., u, -u, 0.];
-        let other = [d, 0., 0., -d];
-        if !initial {
-            for (q, expected) in [(&*up, odd), (&*down, other)] {
-                if q[(0, 0)] != q[(3, 0)]
-                    || q[(1, 0)] != q[(2, 0)]
-                    || q.column(1).as_slice() != expected
-                {
-                    return None;
-                }
-            }
-        }
-        let half = |x, y| (self.c * x + self.s * y, self.s * x + self.c * y);
-        let mut norms = [0.; 2];
-        for (i, (q, spin, difference)) in
-            [(up, 1., odd), (down, -1., other)].into_iter().enumerate()
-        {
-            let (x, y) = if initial {
-                // Use the larger eigenvector component to avoid cancellation.
-                let t = 2. * self.hopping;
-                let major = self.field.hypot(t) + self.field;
-                let scale = FRAC_1_SQRT_2 / t.hypot(major);
-                if i == 0 {
-                    (t * scale, major * scale)
-                } else {
-                    (major * scale, t * scale)
-                }
-            } else {
-                (q[(0, 0)], q[(1, 0)])
-            };
-            let a = (spin * self.lambda * f64::from(fields[0])).exp();
-            let b = (spin * self.lambda * f64::from(fields[1])).exp();
-            let (u, v) = half(x, y);
-            let (p, r) = half(a * u, b * v);
-            let even_norm = std::f64::consts::SQRT_2 * p.hypot(r);
-            norms[i] = even_norm * if i == 0 { b } else { a };
-            let (x, y) = (p / even_norm, r / even_norm);
-            q.column_mut(0).copy_from_slice(&[x, y, y, x]);
-            q.column_mut(1).copy_from_slice(&difference);
-        }
-        Some(norms)
+        let t = 2. * self.hopping;
+        let major = self.field.hypot(t) + self.field;
+        let scale = FRAC_1_SQRT_2 / t.hypot(major);
+        let (x, y) = (t * scale, major * scale);
+        up.column_mut(0).copy_from_slice(&[x, y, y, x]);
+        up.column_mut(1).copy_from_slice(&[0., u, -u, 0.]);
+        down.column_mut(0).copy_from_slice(&[y, x, x, y]);
+        down.column_mut(1).copy_from_slice(&[d, 0., 0., -d]);
     }
 }

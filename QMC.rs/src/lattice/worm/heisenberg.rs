@@ -156,7 +156,7 @@
 //!   that operator's bond;
 //! * **loop-segment type flip** (replaces the single-operator toggle): build the
 //!   link decomposition of the `n` operator gaps — gap `n` is gap `0`, the trace
-//!   closure — as a union-find with one node per `(gap, site)`. Each operator
+//!   closure — as a union-find over segments of unchanged sites. Each operator
 //!   merges its two endpoints inside its input gap and inside its output gap and
 //!   forwards every other site unchanged. The components are the loops of the
 //!   deterministic-loop sampler, and a single loop is negated (Swendsen-Wang:
@@ -265,9 +265,8 @@
 //!   by string consistency, so the autocorrelation time grows with `beta`
 //!   (it is not a bias: the four-chain means agree with ED, but the single-chain
 //!   numbers wander by a few percent at `beta = 4`);
-//! * the closed-sector update re-propagates the whole string for every
-//!   proposal, `O(n N)` per move, which is fine at validation scale
-//!   (`n ~ beta sum_b J_b`) but not the fast path a production code would use;
+//! * closed-sector proposals still cost up to `O(n + N)` for propagation
+//!   plus nearly linear union-find work on `n + N` nodes for a loop flip;
 //! * the `tau != 0` open-sector histogram
 //!   ([`WormHeisenbergSampler::head_visits`]) is exposed but is not part of the
 //!   validated anchor (only `tau = 0` is checked).
@@ -398,7 +397,9 @@ pub struct WormHeisenbergSampler {
     config_diagonal: Vec<f64>,
     /// Scratch buffer for re-propagation.
     scratch: Vec<i8>,
-    /// Union-find parents for the loop-segment type flip, `order * sites` long.
+    /// Random subset proposal, fully overwritten before use and never checkpointed.
+    proposed_terms: Vec<Term>,
+    /// Union-find parents followed by current segments and operator inputs.
     loop_parent: Vec<usize>,
     /// One `decided` flag per loop root (same length as [`Self::loop_parent`]).
     loop_decided: Vec<bool>,
@@ -528,6 +529,7 @@ impl WormHeisenbergSampler {
         let walk_steps = (2.0 * expected_order).ceil().max(8.0) as usize;
         Ok(Self {
             scratch: vec![0; sites],
+            proposed_terms: Vec::new(),
             loop_parent: Vec::new(),
             loop_decided: Vec::new(),
             loop_flipped: Vec::new(),
@@ -819,83 +821,72 @@ impl WormHeisenbergSampler {
         if n == 0 {
             return;
         }
-        let nodes = n * sites;
-        if self.loop_parent.len() < nodes {
-            self.loop_parent.resize(nodes, 0);
-            self.loop_decided.resize(nodes, false);
-            self.loop_flipped.resize(nodes, false);
+        // Contract identity links on untouched sites. Each operator joins
+        // two current segments and starts one shared output segment.
+        let nodes = sites + n;
+        // Keep checkpoint arrays equally sized in whole rows of sites.
+        // The workspace also contains only valid node indices.
+        let size = (nodes + sites + n).next_multiple_of(sites);
+        if self.loop_parent.len() < size {
+            self.loop_parent.resize(size, 0);
+            self.loop_decided.resize(size, false);
+            self.loop_flipped.resize(size, false);
         }
-        {
-            let parent = &mut self.loop_parent[..nodes];
-            for (node, slot) in parent.iter_mut().enumerate() {
-                *slot = node;
-            }
-            for (slot, term) in self.terms.iter().enumerate() {
-                let next = if slot + 1 == n { 0 } else { slot + 1 };
-                let edge = self.graph.edge(term.bond as usize);
-                loop_union(
-                    parent,
-                    slot * sites + edge.source,
-                    slot * sites + edge.target,
-                );
-                loop_union(
-                    parent,
-                    next * sites + edge.source,
-                    next * sites + edge.target,
-                );
-                for site in 0..sites {
-                    if site != edge.source && site != edge.target {
-                        loop_union(parent, slot * sites + site, next * sites + site);
-                    }
-                }
-            }
-            let decided = &mut self.loop_decided[..nodes];
-            let flipped = &mut self.loop_flipped[..nodes];
-            decided.fill(false);
-            for node in 0..nodes {
-                let root = loop_find(parent, node);
-                if !decided[root] {
-                    decided[root] = true;
-                    flipped[root] = rng.random::<bool>();
-                }
-            }
-            for node in 0..nodes {
-                let root = loop_find(parent, node);
-                flipped[node] = flipped[root];
-            }
+        let (parent, work) = self.loop_parent.split_at_mut(nodes);
+        let (current, inputs) = work.split_at_mut(sites);
+        let inputs = &mut inputs[..n];
+        for (node, slot) in parent.iter_mut().enumerate() {
+            *slot = node;
         }
-        if !self.loop_flipped[..nodes].iter().any(|&flip| flip) {
+        current.copy_from_slice(&parent[..sites]);
+        for (slot, term) in self.terms.iter().enumerate() {
+            let edge = self.graph.edge(term.bond as usize);
+            inputs[slot] = current[edge.source];
+            loop_union(parent, inputs[slot], current[edge.target]);
+            current[edge.source] = sites + slot;
+            current[edge.target] = sites + slot;
+        }
+        for (site, &last) in current.iter().enumerate() {
+            loop_union(parent, site, last);
+        }
+
+        // Preserve the dense (gap, site) draw order. After gap zero only
+        // the preceding output can introduce a new loop. The last output
+        // is already joined to gap zero by trace closure.
+        let decided = &mut self.loop_decided[..nodes];
+        let flipped = &mut self.loop_flipped[..nodes];
+        decided.fill(false);
+        for node in 0..nodes {
+            let root = loop_find(parent, node);
+            if !decided[root] {
+                decided[root] = true;
+                flipped[root] = rng.random::<bool>();
+            }
+            flipped[node] = flipped[root];
+        }
+        if !flipped.iter().any(|&flip| flip) {
             return;
         }
-        for slot in 0..n {
-            let next = if slot + 1 == n { 0 } else { slot + 1 };
-            let edge = self.graph.edge(self.terms[slot].bond as usize);
-            let input_flipped = self.loop_flipped[slot * sites + edge.source];
-            let output_flipped = self.loop_flipped[next * sites + edge.source];
-            if input_flipped != output_flipped {
-                self.terms[slot].exchange = !self.terms[slot].exchange;
+        let apply = |terms: &mut [Term], sigma: &mut [i8]| {
+            for (slot, term) in terms.iter_mut().enumerate() {
+                term.exchange ^= flipped[inputs[slot]] != flipped[sites + slot];
             }
-        }
-        for site in 0..sites {
-            if self.loop_flipped[site] {
-                self.sigma[site] = -self.sigma[site];
-            }
-        }
-        if !self.closed_consistent() {
-            for slot in 0..n {
-                let next = if slot + 1 == n { 0 } else { slot + 1 };
-                let edge = self.graph.edge(self.terms[slot].bond as usize);
-                let input_flipped = self.loop_flipped[slot * sites + edge.source];
-                let output_flipped = self.loop_flipped[next * sites + edge.source];
-                if input_flipped != output_flipped {
-                    self.terms[slot].exchange = !self.terms[slot].exchange;
+            for (spin, &flip) in sigma.iter_mut().zip(flipped.iter()) {
+                if flip {
+                    *spin = -*spin;
                 }
             }
-            for site in 0..sites {
-                if self.loop_flipped[site] {
-                    self.sigma[site] = -self.sigma[site];
-                }
-            }
+        };
+        apply(&mut self.terms, &mut self.sigma);
+        if !propagates(
+            &self.graph,
+            self.tail,
+            &self.terms,
+            None,
+            &self.sigma,
+            &mut self.scratch,
+        ) {
+            apply(&mut self.terms, &mut self.sigma);
             return;
         }
         self.toggle_ok += 1;
@@ -990,28 +981,10 @@ impl WormHeisenbergSampler {
     /// operators at once, which the closure condition of a multi-bond lattice
     /// generally requires.
     fn try_toggle_set(&mut self, rng: &mut impl Rng) {
-        let n = self.terms.len();
-        if n == 0 {
-            return;
+        if self.retoggle(rng, None) {
+            self.toggle_ok += 1;
+            self.toggle_tried += 1;
         }
-        let mut flipped = Vec::new();
-        for index in 0..n {
-            if rng.random::<bool>() {
-                self.terms[index].exchange = !self.terms[index].exchange;
-                flipped.push(index);
-            }
-        }
-        if flipped.is_empty() {
-            return;
-        }
-        if !self.closed_consistent() {
-            for index in flipped {
-                self.terms[index].exchange = !self.terms[index].exchange;
-            }
-            return;
-        }
-        self.toggle_ok += 1;
-        self.toggle_tried += 1;
     }
 
     /// Change the trace state *and* the operator types together.
@@ -1023,26 +996,44 @@ impl WormHeisenbergSampler {
     /// a consistent string depends only on `n` and on the bond table, not on
     /// the type labels), so `alpha = 1` whenever the string still closes.
     fn try_flip_and_retoggle(&mut self, rng: &mut impl Rng) {
-        let sites = self.sigma.len();
-        let n = self.terms.len();
-        let site = rng.random_range(0..sites);
-        let mut flipped = Vec::new();
-        for index in 0..n {
-            if rng.random::<bool>() {
-                self.terms[index].exchange = !self.terms[index].exchange;
-                flipped.push(index);
-            }
+        let site = rng.random_range(0..self.sigma.len());
+        if self.retoggle(rng, Some(site)) {
+            self.flip_ok += 1;
+            self.flip_tried += 1;
         }
-        self.sigma[site] = -self.sigma[site];
-        if !self.closed_consistent() {
+    }
+
+    // Draw one bool per term even when the proposal will fail early. Build
+    // the candidate separately so rejection needs no index list or rollback.
+    fn retoggle(&mut self, rng: &mut impl Rng, site: Option<usize>) -> bool {
+        self.proposed_terms.clone_from(&self.terms);
+        let mut changed = false;
+        for term in &mut self.proposed_terms {
+            let flip = rng.random::<bool>();
+            term.exchange ^= flip;
+            changed |= flip;
+        }
+        if let Some(site) = site {
             self.sigma[site] = -self.sigma[site];
-            for index in flipped {
-                self.terms[index].exchange = !self.terms[index].exchange;
-            }
-            return;
+        } else if !changed {
+            return false;
         }
-        self.flip_ok += 1;
-        self.flip_tried += 1;
+        if propagates(
+            &self.graph,
+            self.tail,
+            &self.proposed_terms,
+            None,
+            &self.sigma,
+            &mut self.scratch,
+        ) {
+            self.terms.copy_from_slice(&self.proposed_terms);
+            true
+        } else {
+            if let Some(site) = site {
+                self.sigma[site] = -self.sigma[site];
+            }
+            false
+        }
     }
 
     fn closed_consistent(&mut self) -> bool {
