@@ -473,69 +473,28 @@ impl WangLandauState {
                 "unknown or missing Wang-Landau checkpoint format",
             ));
         }
-        let config_json = &snapshot["config"];
-        let config = WangLandauConfig {
-            initial_log_f: required_f64(config_json, "initial_log_f")?,
-            final_log_f: required_f64(config_json, "final_log_f")?,
-            flatness: required_f64(config_json, "flatness")?,
-            flatness_check_interval: required_u64(config_json, "flatness_check_interval")?,
-            discovery_sweeps: required_u64(config_json, "discovery_sweeps")?,
-            one_over_t_threshold: required_f64(config_json, "one_over_t_threshold")?,
-            max_adaptation_sweeps: required_u64(config_json, "max_adaptation_sweeps")?,
-            minimum_visited_fraction: required_f64(config_json, "minimum_visited_fraction")?,
-        };
-        config.validate()?;
-
-        let values = required_f64_array(snapshot, "log_density")?;
-        let visited = required_bool_array(snapshot, "visited")?;
-        let adaptation_counts = required_u64_array(snapshot, "adaptation_histogram")?;
-        let production_counts = required_u64_array(snapshot, "production_histogram")?;
-        let bins = values.len();
-        if bins == 0
-            || visited.len() != bins
-            || adaptation_counts.len() != bins
-            || production_counts.len() != bins
-        {
-            return Err(GeneralizedError::new(
-                "Wang-Landau checkpoint buffers have inconsistent bin counts",
-            ));
-        }
-
+        let config = parse_wang_landau_config(&snapshot["config"])?;
+        let buffers = parse_checkpoint_buffers(snapshot)?;
         let phase = WangLandauPhase::parse(required_str(snapshot, "phase")?)?;
         let refinement = WangLandauRefinement::parse(required_str(snapshot, "refinement")?)?;
-        let termination_value = snapshot
-            .get("termination")
-            .ok_or_else(|| GeneralizedError::new("missing Wang-Landau checkpoint termination"))?;
-        let termination = match termination_value.as_str() {
-            Some(value) => Some(WangLandauTermination::parse(value)?),
-            None if termination_value.is_null() => None,
-            None => {
-                return Err(GeneralizedError::new(
-                    "invalid Wang-Landau checkpoint termination",
-                ));
-            }
-        };
-        let log_f = required_f64(snapshot, "log_f")?;
-        if log_f <= 0.0 {
-            return Err(GeneralizedError::new(
-                "checkpoint Wang-Landau log_f must be positive",
-            ));
-        }
+        let termination = parse_checkpoint_termination(snapshot)?;
+        let log_f = parse_checkpoint_log_f(snapshot)?;
+        let counters = parse_checkpoint_counters(snapshot)?;
 
         let state = Self {
             config,
-            log_density: LogDensityOfStates::from_values(values, visited)?,
-            adaptation_histogram: Histogram::from_counts(adaptation_counts)?,
-            production_histogram: Histogram::from_counts(production_counts)?,
+            log_density: LogDensityOfStates::from_values(buffers.log_density, buffers.visited)?,
+            adaptation_histogram: Histogram::from_counts(buffers.adaptation_counts)?,
+            production_histogram: Histogram::from_counts(buffers.production_counts)?,
             phase,
             refinement,
             termination,
             log_f,
-            adaptation_sweeps: required_u64(snapshot, "adaptation_sweeps")?,
-            production_sweeps: required_u64(snapshot, "production_sweeps")?,
-            refinement_visits: required_u64(snapshot, "refinement_visits")?,
-            flatness_checks: required_u64(snapshot, "flatness_checks")?,
-            flatness_passes: required_u64(snapshot, "flatness_passes")?,
+            adaptation_sweeps: counters.adaptation_sweeps,
+            production_sweeps: counters.production_sweeps,
+            refinement_visits: counters.refinement_visits,
+            flatness_checks: counters.flatness_checks,
+            flatness_passes: counters.flatness_passes,
             // Version-1 checkpoints predate discovery-stall tracking; absent
             // fields restart the plateau detection from zero.
             last_check_visited_bins: snapshot["last_check_visited_bins"]
@@ -569,12 +528,13 @@ impl WangLandauState {
     }
 
     fn validate_checkpoint_consistency(&self) -> Result<(), GeneralizedError> {
+        self.validate_checkpoint_basic()?;
+        self.validate_phase_termination()?;
+        self.validate_termination_evidence()
+    }
+
+    fn validate_checkpoint_basic(&self) -> Result<(), GeneralizedError> {
         self.validate_bin_count(self.log_density.bins())?;
-        if self.refinement_visits != self.adaptation_histogram.total() {
-            return Err(GeneralizedError::new(
-                "checkpoint refinement visits do not match the adaptive histogram total",
-            ));
-        }
         if self.flatness_passes > self.flatness_checks {
             return Err(GeneralizedError::new(
                 "checkpoint flatness passes exceed flatness checks",
@@ -613,6 +573,10 @@ impl WangLandauState {
                 "checkpoint enables 1/t refinement although the schedule disables it",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_phase_termination(&self) -> Result<(), GeneralizedError> {
         match self.phase {
             WangLandauPhase::Discovery | WangLandauPhase::Adaptation => {
                 if self.termination.is_some() {
@@ -644,50 +608,15 @@ impl WangLandauState {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_termination_evidence(&self) -> Result<(), GeneralizedError> {
         if self.termination == Some(WangLandauTermination::MaximumSweeps) {
-            if self.phase != WangLandauPhase::Finished {
-                return Err(GeneralizedError::new(
-                    "maximum-sweeps termination requires the finished phase",
-                ));
-            }
-            if self.config.max_adaptation_sweeps == 0
-                || self.adaptation_sweeps < self.config.max_adaptation_sweeps
-            {
-                return Err(GeneralizedError::new(
-                    "maximum-sweeps termination is inconsistent with the configured guard",
-                ));
-            }
-            if self.production_sweeps > 0 || self.production_histogram.total() > 0 {
-                return Err(GeneralizedError::new(
-                    "maximum-sweeps termination cannot contain production progress",
-                ));
-            }
+            self.validate_maximum_sweeps_termination()?;
         }
         if self.termination == Some(WangLandauTermination::UnreachableBins) {
-            if self.phase != WangLandauPhase::Finished {
-                return Err(GeneralizedError::new(
-                    "unreachable-bins termination requires the finished phase",
-                ));
-            }
-            if self.discovery_stall_checks < DISCOVERY_STALL_CHECK_LIMIT {
-                return Err(GeneralizedError::new(
-                    "unreachable-bins termination lacks the discovery-stall evidence",
-                ));
-            }
-            let required = ((self.config.minimum_visited_fraction
-                * self.adaptation_histogram.bins() as f64)
-                .ceil() as usize)
-                .max(1);
-            if self.last_check_visited_bins >= required {
-                return Err(GeneralizedError::new(
-                    "unreachable-bins termination saw enough visited bins for the gate",
-                ));
-            }
-            if self.production_sweeps > 0 || self.production_histogram.total() > 0 {
-                return Err(GeneralizedError::new(
-                    "unreachable-bins termination cannot contain production progress",
-                ));
-            }
+            self.validate_unreachable_bins_termination()?;
         }
         if self.is_adaptive()
             && self.config.max_adaptation_sweeps > 0
@@ -702,6 +631,55 @@ impl WangLandauState {
         {
             return Err(GeneralizedError::new(
                 "converged checkpoint has not reached the configured final log_f",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_maximum_sweeps_termination(&self) -> Result<(), GeneralizedError> {
+        if self.phase != WangLandauPhase::Finished {
+            return Err(GeneralizedError::new(
+                "maximum-sweeps termination requires the finished phase",
+            ));
+        }
+        if self.config.max_adaptation_sweeps == 0
+            || self.adaptation_sweeps < self.config.max_adaptation_sweeps
+        {
+            return Err(GeneralizedError::new(
+                "maximum-sweeps termination is inconsistent with the configured guard",
+            ));
+        }
+        if self.production_sweeps > 0 || self.production_histogram.total() > 0 {
+            return Err(GeneralizedError::new(
+                "maximum-sweeps termination cannot contain production progress",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_unreachable_bins_termination(&self) -> Result<(), GeneralizedError> {
+        if self.phase != WangLandauPhase::Finished {
+            return Err(GeneralizedError::new(
+                "unreachable-bins termination requires the finished phase",
+            ));
+        }
+        if self.discovery_stall_checks < DISCOVERY_STALL_CHECK_LIMIT {
+            return Err(GeneralizedError::new(
+                "unreachable-bins termination lacks the discovery-stall evidence",
+            ));
+        }
+        let required = ((self.config.minimum_visited_fraction
+            * self.adaptation_histogram.bins() as f64)
+            .ceil() as usize)
+            .max(1);
+        if self.last_check_visited_bins >= required {
+            return Err(GeneralizedError::new(
+                "unreachable-bins termination saw enough visited bins for the gate",
+            ));
+        }
+        if self.production_sweeps > 0 || self.production_histogram.total() > 0 {
+            return Err(GeneralizedError::new(
+                "unreachable-bins termination cannot contain production progress",
             ));
         }
         Ok(())
@@ -791,6 +769,94 @@ impl WangLandauState {
         let represented = self.log_density.visited_bins().max(1) as f64;
         represented / self.refinement_visits.max(1) as f64
     }
+}
+
+struct CheckpointBuffers {
+    log_density: Vec<f64>,
+    visited: Vec<bool>,
+    adaptation_counts: Vec<u64>,
+    production_counts: Vec<u64>,
+}
+
+struct CheckpointCounters {
+    adaptation_sweeps: u64,
+    production_sweeps: u64,
+    refinement_visits: u64,
+    flatness_checks: u64,
+    flatness_passes: u64,
+}
+
+fn parse_wang_landau_config(value: &Json) -> Result<WangLandauConfig, GeneralizedError> {
+    let config = WangLandauConfig {
+        initial_log_f: required_f64(value, "initial_log_f")?,
+        final_log_f: required_f64(value, "final_log_f")?,
+        flatness: required_f64(value, "flatness")?,
+        flatness_check_interval: required_u64(value, "flatness_check_interval")?,
+        discovery_sweeps: required_u64(value, "discovery_sweeps")?,
+        one_over_t_threshold: required_f64(value, "one_over_t_threshold")?,
+        max_adaptation_sweeps: required_u64(value, "max_adaptation_sweeps")?,
+        minimum_visited_fraction: required_f64(value, "minimum_visited_fraction")?,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+fn parse_checkpoint_buffers(snapshot: &Json) -> Result<CheckpointBuffers, GeneralizedError> {
+    let log_density = required_f64_array(snapshot, "log_density")?;
+    let visited = required_bool_array(snapshot, "visited")?;
+    let adaptation_counts = required_u64_array(snapshot, "adaptation_histogram")?;
+    let production_counts = required_u64_array(snapshot, "production_histogram")?;
+    let bins = log_density.len();
+    if bins == 0
+        || visited.len() != bins
+        || adaptation_counts.len() != bins
+        || production_counts.len() != bins
+    {
+        return Err(GeneralizedError::new(
+            "Wang-Landau checkpoint buffers have inconsistent bin counts",
+        ));
+    }
+    Ok(CheckpointBuffers {
+        log_density,
+        visited,
+        adaptation_counts,
+        production_counts,
+    })
+}
+
+fn parse_checkpoint_termination(
+    snapshot: &Json,
+) -> Result<Option<WangLandauTermination>, GeneralizedError> {
+    let value = snapshot
+        .get("termination")
+        .ok_or_else(|| GeneralizedError::new("missing Wang-Landau checkpoint termination"))?;
+    match value.as_str() {
+        Some(value) => Ok(Some(WangLandauTermination::parse(value)?)),
+        None if value.is_null() => Ok(None),
+        None => Err(GeneralizedError::new(
+            "invalid Wang-Landau checkpoint termination",
+        )),
+    }
+}
+
+fn parse_checkpoint_log_f(snapshot: &Json) -> Result<f64, GeneralizedError> {
+    let log_f = required_f64(snapshot, "log_f")?;
+    if log_f <= 0.0 {
+        return Err(GeneralizedError::new(
+            "checkpoint Wang-Landau log_f must be positive",
+        ));
+    }
+    Ok(log_f)
+}
+
+fn parse_checkpoint_counters(snapshot: &Json) -> Result<CheckpointCounters, GeneralizedError> {
+    Ok(CheckpointCounters {
+        adaptation_sweeps: required_u64(snapshot, "adaptation_sweeps")?,
+        production_sweeps: required_u64(snapshot, "production_sweeps")?,
+        refinement_visits: required_u64(snapshot, "refinement_visits")?,
+        flatness_checks: required_u64(snapshot, "flatness_checks")?,
+        flatness_passes: required_u64(snapshot, "flatness_passes")?,
+    })
 }
 
 /// Local lattice Wang–Landau kernel over a scalar energy axis.

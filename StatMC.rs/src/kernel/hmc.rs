@@ -264,75 +264,13 @@ where
             self.prepare_sampling()?;
         }
         state.validate()?;
-        let dimension = state.dimension();
-        self.ensure_workspace(dimension)?;
+        self.ensure_workspace(state.dimension())?;
 
-        let mut target_evaluations = 0_u32;
-        let mut gradient_evaluations = 0_u32;
-        if let Some(gradient) = state.cache().gradient() {
-            self.current_gradient.copy_from_slice(gradient);
-        } else {
-            let log_density =
-                target.log_density_and_gradient(state.position(), &mut self.current_gradient);
-            target_evaluations = target_evaluations.saturating_add(1);
-            gradient_evaluations = gradient_evaluations.saturating_add(1);
-            if !log_density.is_finite()
-                || self.current_gradient.iter().any(|value| !value.is_finite())
-            {
-                return Err(McmcError::InvalidConfig(
-                    "differentiable target returned a non-finite accepted-state gradient"
-                        .to_string(),
-                ));
-            }
-            state.synchronize_gradient(log_density, &self.current_gradient)?;
-        }
-
-        if let Some(search) = self.step_size_search {
-            if self.step_size_search_complete {
-                // already searched; skip
-            } else if phase != SamplingPhase::Warmup || self.warmup.is_none() {
-                return Err(McmcError::InvalidConfig(
-                    "automatic HMC step-size search requires configured warmup".to_string(),
-                ));
-            } else {
-                let result = find_reasonable_step_size(
-                    target,
-                    &self.metric,
-                    state.position(),
-                    state.log_density(),
-                    &self.current_gradient,
-                    self.step_size,
-                    search,
-                    rng,
-                    &mut self.integrator,
-                )?;
-                target_evaluations = target_evaluations.saturating_add(result.target_evaluations);
-                gradient_evaluations =
-                    gradient_evaluations.saturating_add(result.gradient_evaluations);
-                self.step_size = result.step_size;
-                self.warmup
-                    .as_mut()
-                    .expect("checked HMC warmup")
-                    .restart_step_size(result.step_size)?;
-                self.step_size_search_complete = true;
-            }
-        }
+        let mut evaluations = Evaluations::default();
+        self.prepare_gradient(target, state, &mut evaluations)?;
+        self.maybe_search_step_size(target, state, rng, phase, &mut evaluations)?;
         let used_step_size = self.step_size;
-
-        self.phase_point.position.copy_from_slice(state.position());
-        self.phase_point
-            .gradient
-            .copy_from_slice(&self.current_gradient);
-        self.phase_point.log_density = state.log_density();
-        self.metric
-            .sample_momentum(&mut self.phase_point.momentum, rng)?;
-        let initial_kinetic = self.metric.kinetic_energy(&self.phase_point.momentum)?;
-        let initial_energy = -state.log_density() + initial_kinetic;
-        if !initial_energy.is_finite() {
-            return Err(McmcError::InvalidConfig(
-                "HMC initial Hamiltonian is non-finite".to_string(),
-            ));
-        }
+        let initial_energy = self.initialize_phase_point(state, rng)?;
 
         let integration = self.integrator.integrate(
             target,
@@ -341,75 +279,26 @@ where
             used_step_size,
             self.leapfrog_steps,
         )?;
-        target_evaluations = target_evaluations.saturating_add(integration.target_evaluations);
-        gradient_evaluations =
-            gradient_evaluations.saturating_add(integration.gradient_evaluations);
+        evaluations.add(
+            integration.target_evaluations,
+            integration.gradient_evaluations,
+        );
 
-        let mut divergent = integration.invalid_trajectory;
-        let mut energy_error = None;
-        let mut log_acceptance_probability = None;
-        let mut acceptance_probability = 0.0;
-        if !divergent {
-            let final_kinetic = self.metric.kinetic_energy(&self.phase_point.momentum)?;
-            let final_energy = -self.phase_point.log_density + final_kinetic;
-            let difference = final_energy - initial_energy;
-            if difference.is_finite() {
-                energy_error = Some(difference);
-                divergent = difference.abs() > self.max_energy_error;
-                if !divergent {
-                    let log_acceptance = (-difference).min(0.0);
-                    log_acceptance_probability = Some(log_acceptance);
-                    acceptance_probability = log_acceptance.exp();
-                }
-            } else {
-                divergent = true;
-            }
-        }
-
-        let accepted = !divergent
-            && (acceptance_probability >= 1.0
-                || rng.random::<f64>().max(f64::MIN_POSITIVE).ln()
-                    < log_acceptance_probability.unwrap_or(f64::NEG_INFINITY));
-        if accepted {
-            state.commit_hamiltonian_proposal(
-                &mut self.phase_point.position,
-                self.phase_point.log_density,
-                &self.phase_point.gradient,
-            )?;
-        } else {
-            state.mark_rejected_transition();
-        }
-
-        if phase == SamplingPhase::Warmup {
-            let mut metric_updated = false;
-            if let Some(warmup) = &mut self.warmup {
-                let observation = warmup.observe(acceptance_probability, state.position())?;
-                self.step_size = observation.step_size;
-                if let Some(update) = observation.metric_update {
-                    self.apply_metric_update(update)?;
-                    metric_updated = true;
-                }
-            }
-            if metric_updated
-                && self
-                    .step_size_search
-                    .is_some_and(|search| search.repeat_after_metric_update)
-            {
-                self.step_size_search_complete = false;
-            }
-        }
+        let decision = self.diagnose(initial_energy, integration.invalid_trajectory)?;
+        let accepted = self.accept_or_reject(state, &decision, rng)?;
+        self.adapt_after_transition(state, decision.acceptance_probability, phase)?;
 
         Ok(TransitionReport {
             accepted: Some(accepted),
-            log_acceptance_probability,
-            acceptance_statistic: Some(acceptance_probability),
+            log_acceptance_probability: decision.log_acceptance_probability,
+            acceptance_statistic: Some(decision.acceptance_probability),
             proposals: 1,
             acceptances: if accepted { 1 } else { 0 },
-            target_evaluations,
-            gradient_evaluations,
-            divergent,
+            target_evaluations: evaluations.target,
+            gradient_evaluations: evaluations.gradient,
+            divergent: decision.divergent,
             energy: Some(initial_energy),
-            energy_error,
+            energy_error: decision.energy_error,
             leapfrog_steps: integration.completed_steps,
             tree_depth: None,
             max_tree_depth_reached: false,
@@ -445,6 +334,213 @@ where
     fn name(&self, _target: &T) -> &'static str {
         "StaticHmc"
     }
+}
+
+impl<M> StaticHmc<M>
+where
+    M: Metric,
+{
+    fn prepare_gradient<T>(
+        &mut self,
+        target: &mut T,
+        state: &mut EuclideanState,
+        evaluations: &mut Evaluations,
+    ) -> Result<(), McmcError>
+    where
+        T: DifferentiableLogDensity + ?Sized,
+    {
+        if let Some(gradient) = state.cache().gradient() {
+            self.current_gradient.copy_from_slice(gradient);
+            return Ok(());
+        }
+        let log_density =
+            target.log_density_and_gradient(state.position(), &mut self.current_gradient);
+        evaluations.add(1, 1);
+        if !log_density.is_finite() || self.current_gradient.iter().any(|value| !value.is_finite())
+        {
+            return Err(McmcError::InvalidConfig(
+                "differentiable target returned a non-finite accepted-state gradient".to_string(),
+            ));
+        }
+        state.synchronize_gradient(log_density, &self.current_gradient)
+    }
+
+    fn maybe_search_step_size<T, R>(
+        &mut self,
+        target: &mut T,
+        state: &EuclideanState,
+        rng: &mut R,
+        phase: SamplingPhase,
+        evaluations: &mut Evaluations,
+    ) -> Result<(), McmcError>
+    where
+        T: DifferentiableLogDensity + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let Some(search) = self.step_size_search else {
+            return Ok(());
+        };
+        if self.step_size_search_complete {
+            return Ok(());
+        }
+        if phase != SamplingPhase::Warmup || self.warmup.is_none() {
+            return Err(McmcError::InvalidConfig(
+                "automatic HMC step-size search requires configured warmup".to_string(),
+            ));
+        }
+        let result = find_reasonable_step_size(
+            target,
+            &self.metric,
+            state.position(),
+            state.log_density(),
+            &self.current_gradient,
+            self.step_size,
+            search,
+            rng,
+            &mut self.integrator,
+        )?;
+        evaluations.add(result.target_evaluations, result.gradient_evaluations);
+        self.step_size = result.step_size;
+        self.warmup
+            .as_mut()
+            .expect("checked HMC warmup")
+            .restart_step_size(result.step_size)?;
+        self.step_size_search_complete = true;
+        Ok(())
+    }
+
+    fn initialize_phase_point<R>(
+        &mut self,
+        state: &EuclideanState,
+        rng: &mut R,
+    ) -> Result<f64, McmcError>
+    where
+        R: Rng + ?Sized,
+    {
+        self.phase_point.position.copy_from_slice(state.position());
+        self.phase_point
+            .gradient
+            .copy_from_slice(&self.current_gradient);
+        self.phase_point.log_density = state.log_density();
+        self.metric
+            .sample_momentum(&mut self.phase_point.momentum, rng)?;
+        let initial_kinetic = self.metric.kinetic_energy(&self.phase_point.momentum)?;
+        let initial_energy = -state.log_density() + initial_kinetic;
+        if !initial_energy.is_finite() {
+            return Err(McmcError::InvalidConfig(
+                "HMC initial Hamiltonian is non-finite".to_string(),
+            ));
+        }
+        Ok(initial_energy)
+    }
+
+    fn diagnose(
+        &mut self,
+        initial_energy: f64,
+        invalid_trajectory: bool,
+    ) -> Result<HamiltonianDecision, McmcError> {
+        let mut divergent = invalid_trajectory;
+        let mut energy_error = None;
+        let mut log_acceptance_probability = None;
+        let mut acceptance_probability = 0.0;
+        if !divergent {
+            let final_kinetic = self.metric.kinetic_energy(&self.phase_point.momentum)?;
+            let final_energy = -self.phase_point.log_density + final_kinetic;
+            let difference = final_energy - initial_energy;
+            if difference.is_finite() {
+                energy_error = Some(difference);
+                divergent = difference.abs() > self.max_energy_error;
+                if !divergent {
+                    let log_acceptance = (-difference).min(0.0);
+                    log_acceptance_probability = Some(log_acceptance);
+                    acceptance_probability = log_acceptance.exp();
+                }
+            } else {
+                divergent = true;
+            }
+        }
+        Ok(HamiltonianDecision {
+            divergent,
+            energy_error,
+            log_acceptance_probability,
+            acceptance_probability,
+        })
+    }
+
+    fn accept_or_reject<R>(
+        &mut self,
+        state: &mut EuclideanState,
+        decision: &HamiltonianDecision,
+        rng: &mut R,
+    ) -> Result<bool, McmcError>
+    where
+        R: Rng + ?Sized,
+    {
+        let accepted = !decision.divergent
+            && (decision.acceptance_probability >= 1.0
+                || rng.random::<f64>().max(f64::MIN_POSITIVE).ln()
+                    < decision
+                        .log_acceptance_probability
+                        .unwrap_or(f64::NEG_INFINITY));
+        if accepted {
+            state.commit_hamiltonian_proposal(
+                &mut self.phase_point.position,
+                self.phase_point.log_density,
+                &self.phase_point.gradient,
+            )?;
+        } else {
+            state.mark_rejected_transition();
+        }
+        Ok(accepted)
+    }
+
+    fn adapt_after_transition(
+        &mut self,
+        state: &EuclideanState,
+        acceptance_probability: f64,
+        phase: SamplingPhase,
+    ) -> Result<(), McmcError> {
+        if phase != SamplingPhase::Warmup {
+            return Ok(());
+        }
+        let mut metric_updated = false;
+        if let Some(warmup) = &mut self.warmup {
+            let observation = warmup.observe(acceptance_probability, state.position())?;
+            self.step_size = observation.step_size;
+            if let Some(update) = observation.metric_update {
+                self.apply_metric_update(update)?;
+                metric_updated = true;
+            }
+        }
+        if metric_updated
+            && self
+                .step_size_search
+                .is_some_and(|search| search.repeat_after_metric_update)
+        {
+            self.step_size_search_complete = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Evaluations {
+    target: u32,
+    gradient: u32,
+}
+
+impl Evaluations {
+    fn add(&mut self, target: u32, gradient: u32) {
+        self.target = self.target.saturating_add(target);
+        self.gradient = self.gradient.saturating_add(gradient);
+    }
+}
+
+struct HamiltonianDecision {
+    divergent: bool,
+    energy_error: Option<f64>,
+    log_acceptance_probability: Option<f64>,
+    acceptance_probability: f64,
 }
 
 const fn step_size_search_complete_default() -> bool {

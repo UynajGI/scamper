@@ -152,71 +152,8 @@ impl MemoryTrace {
     pub fn save_hdf5(&self, path: impl AsRef<Path>) -> Result<(), McmcError> {
         self.validate()?;
         let file = hdf5::File::create(path)?;
-        file.new_dataset::<u64>()
-            .shape([1])
-            .create("dimension")?
-            .write(&[self.dimension as u64])?;
-        file.new_dataset::<u64>()
-            .shape([1])
-            .create("thinning")?
-            .write(&[self.thinning as u64])?;
-        file.new_dataset::<u64>()
-            .shape([1])
-            .create("seen_iterations")?
-            .write(&[self.seen_iterations as u64])?;
-        file.new_dataset::<u64>()
-            .shape([1])
-            .create("chain_id")?
-            .write(&[self.chain_id.map_or(u64::MAX, |value| value as u64)])?;
-        file.new_dataset::<f64>()
-            .shape([self.positions.len()])
-            .create("positions")?
-            .write(self.positions.as_slice())?;
-        file.new_dataset::<f64>()
-            .shape([self.log_density.len()])
-            .create("log_density")?
-            .write(self.log_density.as_slice())?;
-        file.new_dataset::<i8>()
-            .shape([self.accepted.len()])
-            .create("accepted")?
-            .write(self.accepted.as_slice())?;
-        let acceptance_rate = self
-            .acceptance_rate
-            .iter()
-            .map(|value| value.unwrap_or(f64::NAN))
-            .collect::<Vec<_>>();
-        file.new_dataset::<f64>()
-            .shape([acceptance_rate.len()])
-            .create("acceptance_rate")?
-            .write(acceptance_rate.as_slice())?;
-        file.new_dataset::<u8>()
-            .shape([self.divergent.len()])
-            .create("divergent")?
-            .write(self.divergent.as_slice())?;
-        let energy_error = self
-            .energy_error
-            .iter()
-            .map(|value| value.unwrap_or(f64::NAN))
-            .collect::<Vec<_>>();
-        file.new_dataset::<f64>()
-            .shape([energy_error.len()])
-            .create("energy_error")?
-            .write(energy_error.as_slice())?;
-        let energy = normalized_optional_f64(&self.energy, self.len());
-        file.new_dataset::<f64>()
-            .shape([energy.len()])
-            .create("energy")?
-            .write(energy.as_slice())?;
-        let tree_depth = normalized_optional_u16(&self.tree_depth, self.len());
-        file.new_dataset::<u16>()
-            .shape([tree_depth.len()])
-            .create("tree_depth")?
-            .write(tree_depth.as_slice())?;
-        let max_tree_depth_reached = normalized_u8(&self.max_tree_depth_reached, self.len());
-        file.new_dataset::<u8>()
-            .shape([max_tree_depth_reached.len()])
-            .create("max_tree_depth_reached")?
-            .write(max_tree_depth_reached.as_slice())?;
+        write_trace_metadata(&file, self)?;
+        write_trace_columns(&file, self)?;
         Ok(())
     }
 
@@ -224,63 +161,29 @@ impl MemoryTrace {
     #[cfg(feature = "hdf5")]
     pub fn load_hdf5(path: impl AsRef<Path>) -> Result<Self, McmcError> {
         let file = hdf5::File::open(path)?;
-        let dimension = file.dataset("dimension")?.read_1d::<u64>()?[0] as usize;
-        let thinning = file.dataset("thinning")?.read_1d::<u64>()?[0] as usize;
-        let seen_iterations = file.dataset("seen_iterations")?.read_1d::<u64>()?[0] as usize;
-        let chain_id_value = file.dataset("chain_id")?.read_1d::<u64>()?[0];
+        let dimension = read_u64_scalar(&file, "dimension")? as usize;
+        let thinning = read_u64_scalar(&file, "thinning")? as usize;
+        let seen_iterations = read_u64_scalar(&file, "seen_iterations")? as usize;
+        let chain_id_value = read_u64_scalar(&file, "chain_id")?;
         let chain_id = (chain_id_value != u64::MAX).then_some(chain_id_value as usize);
         let trace = Self {
             dimension,
             thinning,
-            positions: file.dataset("positions")?.read_1d::<f64>()?.to_vec(),
-            log_density: file.dataset("log_density")?.read_1d::<f64>()?.to_vec(),
-            accepted: file.dataset("accepted")?.read_1d::<i8>()?.to_vec(),
-            acceptance_rate: file
-                .dataset("acceptance_rate")?
-                .read_1d::<f64>()?
-                .iter()
-                .map(|value| (!value.is_nan()).then_some(*value))
+            positions: read_f64_column(&file, "positions")?,
+            log_density: read_f64_column(&file, "log_density")?,
+            accepted: read_i8_column(&file, "accepted")?,
+            acceptance_rate: read_f64_column(&file, "acceptance_rate")?
+                .into_iter()
+                .map(|value| (!value.is_nan()).then_some(value))
                 .collect(),
-            divergent: file.dataset("divergent")?.read_1d::<u8>()?.to_vec(),
-            energy_error: file
-                .dataset("energy_error")?
-                .read_1d::<f64>()?
-                .iter()
-                .map(|value| (!value.is_nan()).then_some(*value))
+            divergent: read_u8_column(&file, "divergent")?,
+            energy_error: read_f64_column(&file, "energy_error")?
+                .into_iter()
+                .map(|value| (!value.is_nan()).then_some(value))
                 .collect(),
-            energy: file
-                .dataset("energy")
-                .ok()
-                .map_or_else(Vec::new, |dataset| {
-                    dataset
-                        .read_1d::<f64>()
-                        .map(|values| {
-                            values
-                                .iter()
-                                .map(|value| (!value.is_nan()).then_some(*value))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                }),
-            tree_depth: file
-                .dataset("tree_depth")
-                .ok()
-                .map_or_else(Vec::new, |dataset| {
-                    dataset
-                        .read_1d::<u16>()
-                        .map(|values| {
-                            values
-                                .iter()
-                                .map(|value| (*value != u16::MAX).then_some(*value))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                }),
-            max_tree_depth_reached: file
-                .dataset("max_tree_depth_reached")
-                .ok()
-                .and_then(|dataset| dataset.read_1d::<u8>().ok())
-                .map_or_else(Vec::new, |values| values.to_vec()),
+            energy: read_optional_f64_column(&file, "energy"),
+            tree_depth: read_optional_u16_column(&file, "tree_depth"),
+            max_tree_depth_reached: read_optional_u8_column(&file, "max_tree_depth_reached"),
             seen_iterations,
             chain_id,
         };
@@ -290,6 +193,11 @@ impl MemoryTrace {
 
     pub fn validate(&self) -> Result<(), McmcError> {
         let draws = self.log_density.len();
+        self.validate_column_lengths(draws)?;
+        self.validate_metadata(draws)
+    }
+
+    fn validate_column_lengths(&self, draws: usize) -> Result<(), McmcError> {
         if self.positions.len() != draws.saturating_mul(self.dimension)
             || self.accepted.len() != draws
             || self.acceptance_rate.len() != draws
@@ -303,6 +211,10 @@ impl MemoryTrace {
                 "trace columns have inconsistent lengths".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn validate_metadata(&self, draws: usize) -> Result<(), McmcError> {
         if self.dimension == 0 || self.thinning == 0 {
             return Err(McmcError::InvalidConfig(
                 "trace metadata is invalid".to_string(),
@@ -339,6 +251,154 @@ impl MemoryTrace {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "hdf5")]
+fn write_trace_metadata(file: &hdf5::File, trace: &MemoryTrace) -> Result<(), McmcError> {
+    write_u64_scalar(file, "dimension", trace.dimension as u64)?;
+    write_u64_scalar(file, "thinning", trace.thinning as u64)?;
+    write_u64_scalar(file, "seen_iterations", trace.seen_iterations as u64)?;
+    write_u64_scalar(
+        file,
+        "chain_id",
+        trace.chain_id.map_or(u64::MAX, |value| value as u64),
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_trace_columns(file: &hdf5::File, trace: &MemoryTrace) -> Result<(), McmcError> {
+    write_f64_column(file, "positions", trace.positions.as_slice())?;
+    write_f64_column(file, "log_density", trace.log_density.as_slice())?;
+    write_i8_column(file, "accepted", trace.accepted.as_slice())?;
+    let acceptance_rate: Vec<f64> = trace
+        .acceptance_rate
+        .iter()
+        .map(|value| value.unwrap_or(f64::NAN))
+        .collect();
+    write_f64_column(file, "acceptance_rate", &acceptance_rate)?;
+    write_u8_column(file, "divergent", trace.divergent.as_slice())?;
+    let energy_error: Vec<f64> = trace
+        .energy_error
+        .iter()
+        .map(|value| value.unwrap_or(f64::NAN))
+        .collect();
+    write_f64_column(file, "energy_error", &energy_error)?;
+    write_f64_column(
+        file,
+        "energy",
+        &normalized_optional_f64(&trace.energy, trace.len()),
+    )?;
+    write_u16_column(
+        file,
+        "tree_depth",
+        &normalized_optional_u16(&trace.tree_depth, trace.len()),
+    )?;
+    write_u8_column(
+        file,
+        "max_tree_depth_reached",
+        &normalized_u8(&trace.max_tree_depth_reached, trace.len()),
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_u64_scalar(file: &hdf5::File, name: &str, value: u64) -> Result<(), McmcError> {
+    file.new_dataset::<u64>()
+        .shape([1])
+        .create(name)?
+        .write(&[value])?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_f64_column(file: &hdf5::File, name: &str, values: &[f64]) -> Result<(), McmcError> {
+    file.new_dataset::<f64>()
+        .shape([values.len()])
+        .create(name)?
+        .write(values)?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_i8_column(file: &hdf5::File, name: &str, values: &[i8]) -> Result<(), McmcError> {
+    file.new_dataset::<i8>()
+        .shape([values.len()])
+        .create(name)?
+        .write(values)?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_u8_column(file: &hdf5::File, name: &str, values: &[u8]) -> Result<(), McmcError> {
+    file.new_dataset::<u8>()
+        .shape([values.len()])
+        .create(name)?
+        .write(values)?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_u16_column(file: &hdf5::File, name: &str, values: &[u16]) -> Result<(), McmcError> {
+    file.new_dataset::<u16>()
+        .shape([values.len()])
+        .create(name)?
+        .write(values)?;
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn read_u64_scalar(file: &hdf5::File, name: &str) -> Result<u64, McmcError> {
+    Ok(file.dataset(name)?.read_1d::<u64>()?[0])
+}
+
+#[cfg(feature = "hdf5")]
+fn read_f64_column(file: &hdf5::File, name: &str) -> Result<Vec<f64>, McmcError> {
+    Ok(file.dataset(name)?.read_1d::<f64>()?.to_vec())
+}
+
+#[cfg(feature = "hdf5")]
+fn read_i8_column(file: &hdf5::File, name: &str) -> Result<Vec<i8>, McmcError> {
+    Ok(file.dataset(name)?.read_1d::<i8>()?.to_vec())
+}
+
+#[cfg(feature = "hdf5")]
+fn read_u8_column(file: &hdf5::File, name: &str) -> Result<Vec<u8>, McmcError> {
+    Ok(file.dataset(name)?.read_1d::<u8>()?.to_vec())
+}
+
+#[cfg(feature = "hdf5")]
+fn read_optional_f64_column(file: &hdf5::File, name: &str) -> Vec<Option<f64>> {
+    file.dataset(name)
+        .ok()
+        .and_then(|dataset| dataset.read_1d::<f64>().ok())
+        .map_or_else(Vec::new, |values| {
+            values
+                .iter()
+                .map(|value| (!value.is_nan()).then_some(*value))
+                .collect()
+        })
+}
+
+#[cfg(feature = "hdf5")]
+fn read_optional_u16_column(file: &hdf5::File, name: &str) -> Vec<Option<u16>> {
+    file.dataset(name)
+        .ok()
+        .and_then(|dataset| dataset.read_1d::<u16>().ok())
+        .map_or_else(Vec::new, |values| {
+            values
+                .iter()
+                .map(|value| (*value != u16::MAX).then_some(*value))
+                .collect()
+        })
+}
+
+#[cfg(feature = "hdf5")]
+fn read_optional_u8_column(file: &hdf5::File, name: &str) -> Vec<u8> {
+    file.dataset(name)
+        .ok()
+        .and_then(|dataset| dataset.read_1d::<u8>().ok())
+        .map_or_else(Vec::new, |values| values.to_vec())
 }
 
 fn optional_column_length_is_valid(length: usize, draws: usize) -> bool {

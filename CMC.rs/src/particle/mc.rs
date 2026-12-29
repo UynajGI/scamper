@@ -242,72 +242,25 @@ fn parse_lj_params_impl<const D: usize>(
     params: &Params,
     allow_empty: bool,
 ) -> Result<ParsedLennardJones<D>, CarloError> {
-    if D == 0 {
-        return Err(invalid("dimension", "must be positive"));
-    }
-    let default_particles = if D >= 3 { 108usize } else { 64usize };
-    let n_particles = parse_param(params, "n_particles")?.unwrap_or(default_particles);
-    if !allow_empty && n_particles == 0 {
-        return Err(invalid("n_particles", "must be positive"));
-    }
+    let n_particles = parse_lj_particle_count::<D>(params, allow_empty)?;
     let beta = finite_non_negative(params, "beta", 1.0)?;
     let sigma = finite_positive(params, "sigma", 1.0)?;
     let epsilon = finite_non_negative(params, "epsilon", 1.0)?;
     let density = finite_positive(params, "density", 0.7)?;
-    let reference_particles = n_particles.max(default_particles);
-    let inferred_length = (reference_particles as f64 / density).powf(1.0 / D as f64);
-    let mut lengths = [0.0; D];
-    for (axis, length) in lengths.iter_mut().enumerate() {
-        let key = axis_key(axis);
-        *length = if params.contains(key) {
-            finite_positive(params, key, inferred_length)?
-        } else if params.contains("box_length") {
-            finite_positive(params, "box_length", inferred_length)?
-        } else {
-            inferred_length
-        };
-    }
+    let lengths = parse_lj_lengths::<D>(params, n_particles, density)?;
     let cutoff = finite_positive(params, "cutoff", 2.5 * sigma)?;
-    let treatment = match params
-        .get::<String>("cutoff_treatment")
-        .unwrap_or_else(|| "shifted_potential".to_string())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "truncated" => CutoffTreatment::Truncated,
-        "shifted" | "shifted_potential" => CutoffTreatment::ShiftedPotential,
-        "shifted_force" => CutoffTreatment::ShiftedForce,
-        _ => {
-            return Err(invalid(
-                "cutoff_treatment",
-                "expected truncated, shifted_potential, or shifted_force",
-            ))
-        }
-    };
+    let treatment = parse_cutoff_treatment(params)?;
     let max_displacement = finite_positive(params, "max_displacement", 0.1 * sigma)?;
     let target_acceptance = finite_open_unit(params, "target_acceptance", 0.5)?;
     let adaptation_interval = required_positive(params, "adaptation_interval", 20u64)?;
     let adaptation_gain = finite_positive(params, "adaptation_gain", 0.5)?;
-    let minimum_displacement =
-        finite_positive(params, "minimum_displacement", max_displacement * 1e-6)?;
-    let maximum_displacement =
-        finite_positive(params, "maximum_displacement", max_displacement * 1e6)?;
-    if maximum_displacement < minimum_displacement {
-        return Err(invalid(
-            "maximum_displacement",
-            "must be greater than or equal to minimum_displacement",
-        ));
-    }
+    let (minimum_displacement, maximum_displacement) =
+        parse_lj_displacement_bounds(params, max_displacement)?;
     let energy_check_interval = parse_param(params, "energy_check_interval")?.unwrap_or(0u64);
 
-    let cell = OrthorhombicCell::new(lengths).map_err(particle_config_error)?;
     let potential = LennardJones::with_treatment(sigma, epsilon, cutoff, treatment)
         .map_err(particle_config_error)?;
-    crate::particle::CellList::new(
-        &ParticleConfiguration::new(Vec::new(), Vec::new(), cell).map_err(particle_config_error)?,
-        <LennardJones as crate::particle::PairPotential>::cutoff_squared(&potential),
-    )
-    .map_err(particle_config_error)?;
+    validate_lj_cell::<D>(lengths, &potential)?;
 
     Ok(ParsedLennardJones {
         n_particles,
@@ -325,6 +278,101 @@ fn parse_lj_params_impl<const D: usize>(
         maximum_displacement,
         energy_check_interval,
     })
+}
+
+fn default_lj_particles<const D: usize>() -> usize {
+    if D >= 3 {
+        108
+    } else {
+        64
+    }
+}
+
+fn parse_lj_particle_count<const D: usize>(
+    params: &Params,
+    allow_empty: bool,
+) -> Result<usize, CarloError> {
+    if D == 0 {
+        return Err(invalid("dimension", "must be positive"));
+    }
+    let n_particles = parse_param(params, "n_particles")?.unwrap_or(default_lj_particles::<D>());
+    if !allow_empty && n_particles == 0 {
+        return Err(invalid("n_particles", "must be positive"));
+    }
+    Ok(n_particles)
+}
+
+fn parse_lj_lengths<const D: usize>(
+    params: &Params,
+    n_particles: usize,
+    density: f64,
+) -> Result<[f64; D], CarloError> {
+    let reference_particles = n_particles.max(default_lj_particles::<D>());
+    let inferred_length = (reference_particles as f64 / density).powf(1.0 / D as f64);
+    let mut lengths = [0.0; D];
+    for (axis, length) in lengths.iter_mut().enumerate() {
+        *length = parse_lj_axis_length(params, axis, inferred_length)?;
+    }
+    Ok(lengths)
+}
+
+fn parse_lj_axis_length(
+    params: &Params,
+    axis: usize,
+    inferred_length: f64,
+) -> Result<f64, CarloError> {
+    let key = axis_key(axis);
+    if params.contains(key) {
+        finite_positive(params, key, inferred_length)
+    } else if params.contains("box_length") {
+        finite_positive(params, "box_length", inferred_length)
+    } else {
+        Ok(inferred_length)
+    }
+}
+
+fn parse_cutoff_treatment(params: &Params) -> Result<CutoffTreatment, CarloError> {
+    let value = params
+        .get::<String>("cutoff_treatment")
+        .unwrap_or_else(|| "shifted_potential".to_string())
+        .to_ascii_lowercase();
+    match value.as_str() {
+        "truncated" => Ok(CutoffTreatment::Truncated),
+        "shifted" | "shifted_potential" => Ok(CutoffTreatment::ShiftedPotential),
+        "shifted_force" => Ok(CutoffTreatment::ShiftedForce),
+        _ => Err(invalid(
+            "cutoff_treatment",
+            "expected truncated, shifted_potential, or shifted_force",
+        )),
+    }
+}
+
+fn parse_lj_displacement_bounds(
+    params: &Params,
+    max_displacement: f64,
+) -> Result<(f64, f64), CarloError> {
+    let minimum = finite_positive(params, "minimum_displacement", max_displacement * 1e-6)?;
+    let maximum = finite_positive(params, "maximum_displacement", max_displacement * 1e6)?;
+    if maximum < minimum {
+        return Err(invalid(
+            "maximum_displacement",
+            "must be greater than or equal to minimum_displacement",
+        ));
+    }
+    Ok((minimum, maximum))
+}
+
+fn validate_lj_cell<const D: usize>(
+    lengths: [f64; D],
+    potential: &LennardJones,
+) -> Result<(), CarloError> {
+    let cell = OrthorhombicCell::new(lengths).map_err(particle_config_error)?;
+    crate::particle::CellList::new(
+        &ParticleConfiguration::new(Vec::new(), Vec::new(), cell).map_err(particle_config_error)?,
+        <LennardJones as crate::particle::PairPotential>::cutoff_squared(potential),
+    )
+    .map_err(particle_config_error)?;
+    Ok(())
 }
 
 fn build_lj_system<const D: usize>(
