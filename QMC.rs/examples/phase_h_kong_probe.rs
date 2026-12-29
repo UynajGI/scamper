@@ -7,7 +7,12 @@
 //! checkerboard fields for an equilibration check. `dqmc` runs the legacy
 //! startup diagnostic. `fft-phase-bound U` computes an equilibrium bound for
 //! the exact permutation-resolved modulus ensemble without Monte Carlo.
-//! Use `20` for strong coupling.
+//! Use `20` for strong coupling. `fft-block U LINKS WARM BLOCKS SIZE SEED`
+//! starts with random fields and diagonal paths, `fft-block-ordered` with
+//! static checkerboard fields and the same initial paths for a given seed.
+//! `fft-strict` and `fft-strict-ordered` take the same block arguments and
+//! preserve the exact support of binary fields without a link floor.
+//! The last two columns in these modes are unsigned diagnostics only.
 
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::dqmc_canonical::canonical_configuration;
@@ -178,13 +183,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x2173);
     let started = Instant::now();
     match method.as_str() {
-        "fft" => {
+        "fft" | "fft-block" | "fft-block-ordered" | "fft-strict" | "fft-strict-ordered" => {
+            let links = if method == "fft" {
+                None
+            } else {
+                Some(args.next().ok_or("expected FFBS link count")?.parse()?)
+            };
             let plan = MeasurementPlan::parse(&mut args, &mut rng)?;
             let grid = MomentumGrid::square(8, 8)?;
             let staggered = grid.index(&[4, 4]);
             let kernel = FourierKernel::from_hubbard(&model, grid)?;
             let mut sampler =
                 CoupledWorldlineSampler::new(kernel, 32, FieldUpdate::Gibbs, &mut rng)?;
+            if links.is_some() {
+                sampler.set_block_links(links)?;
+                // A checkerboard has sparse Fourier support. Start inside it,
+                // including at the endpoints pinned by the first FFBS pass.
+                let mut fields = sampler.fields().to_vec();
+                if method.ends_with("-ordered") {
+                    for (i, field) in fields.iter_mut().enumerate() {
+                        *field = if (i / 8 + i % 8) % 2 == 0 { 1 } else { -1 };
+                    }
+                }
+                let paths: Vec<_> = (0..2)
+                    .flat_map(|spin| sampler.momenta(spin))
+                    .map(|path| vec![path[0]; path.len()])
+                    .collect();
+                let image: Vec<_> = (0..32).cycle().take(64).collect();
+                sampler.set_configuration(&fields, &paths, &image)?;
+                if method.starts_with("fft-strict") {
+                    sampler.enable_strict_modulus()?;
+                }
+            }
             println!(
                 "U={interaction} init {:.3} s log modulus {}",
                 started.elapsed().as_secs_f64(),
@@ -200,7 +230,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sampler.sweep(&mut rng);
                 }
                 println!("# block index phase.re phase.im signed_step.re signed_step.im signed_Szz.re signed_Szz.im");
+                if links.is_some() {
+                    println!("# extra columns: unsigned_step unsigned_Szz");
+                }
                 for block in 1..=blocks {
+                    let mut unsigned_step = 0.0;
+                    let mut unsigned_spin = 0.0;
                     let mut phase_sum = C64::default();
                     let mut momentum_sum = C64::default();
                     let mut spin_sum = C64::default();
@@ -210,16 +245,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let up = sampler.momentum_histogram(0);
                         let down = sampler.momentum_histogram(1);
                         phase_sum += phase;
-                        momentum_sum +=
-                            phase.scale(up[0] + down[0] - up[staggered] - down[staggered]);
-                        spin_sum += phase.scale(sampler.spin_structure_factor_z(staggered)?);
+                        let step = up[0] + down[0] - up[staggered] - down[staggered];
+                        let factor = sampler.spin_structure_factor_z(staggered)?;
+                        unsigned_step += step;
+                        unsigned_spin += factor;
+                        momentum_sum += phase.scale(step);
+                        spin_sum += phase.scale(factor);
                     }
                     let normalize = 1.0 / f64::from(block_size);
                     let phase = phase_sum.scale(normalize);
                     let momentum = momentum_sum.scale(normalize);
                     let spin = spin_sum.scale(normalize);
+                    let extra = if links.is_some() {
+                        format!(
+                            " {:.12e} {:.12e}",
+                            unsigned_step * normalize,
+                            unsigned_spin * normalize
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "block {block} {:.12e} {:.12e} {:.12e} {:.12e} {:.12e} {:.12e}",
+                        "block {block} {:.12e} {:.12e} {:.12e} {:.12e} {:.12e} {:.12e}{extra}",
                         phase.re, phase.im, momentum.re, momentum.im, spin.re, spin.im
                     );
                 }

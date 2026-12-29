@@ -3317,19 +3317,11 @@ particles carry a momentum per slice, the fields are Metropolis-updated, and the
 weight is the product of the per-slice FFT transfer elements closed by a
 permutation.
 
-```rust,no_run
-use qmc_rs::fermion::fft::CoupledWorldlineSampler;
+Executable coverage: `tests/fermion_fft_reporting.rs` and `tests/fermion_fft_coupled.rs`.
+`RingRun` supports even Gibbs rings and HDF5 checkpoints with the `hdf5` feature.
+`try_resolved_ratio` accepts independent equal-budget replica means and reports
+`RatioError` when the estimate is unresolved.
 
-# fn build() -> Result<(), Box<dyn std::error::Error>> {
-let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(7);
-let mut sampler = CoupledWorldlineSampler::new(kernel, 2, field_update, &mut rng)?;
-sampler.sweep(&mut rng);
-println!("phase = {:?}", sampler.average_phase());
-# Ok(())
-# }
-```
-
-Validated (`tests/fermion_fft_coupled.rs`, 15 tests):
 
 | check | result |
 |---|---|
@@ -3357,7 +3349,7 @@ comparison with DQMC is deliberately labelled: this sampler is canonical
 `mu = 0` the two ensembles differ at the percent level even in the exact model.
 
 Limitations: no stabilisation, so strong coupling and low temperature are not
-reachable; no Carlo adapter; the FFT kernel is regression-checked against the
+reachable in the validated window. The FFT kernel is regression-checked against the
 dense determinant element to `1e-9`; the production-cost table is release-only
 (`tests/scale_fermion_fft.rs`) because twenty thousand sweeps per point is too
 slow for the debug gate.

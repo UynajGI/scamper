@@ -1,4 +1,5 @@
-//! Path-integral QMC for the transverse-field Ising model.
+//! Path-integral QMC for the transverse-field Ising model and, in
+//! [`continuum`], finite-temperature continuum bosons.
 //!
 //! The Hamiltonian-limit Trotter decomposition of Blote and Deng, with
 //! `exp(-2 K_t) = tanh(Delta_tau h)`, maps the quantum model onto a
@@ -8,6 +9,7 @@
 //! [`crate::graph::CsrGraph`] and the Carlo.rs hosting contract, not the
 //! continuous-time worldline state.
 
+pub mod continuum;
 pub mod mc;
 pub mod model;
 pub mod observables;

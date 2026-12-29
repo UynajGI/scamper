@@ -76,6 +76,12 @@ struct CacheDiagnostics {
 /// Runnable Hubbard DQMC.
 pub struct DqmcHubbard {
     sampler: DqmcSampler,
+    #[cfg(feature = "hdf5")]
+    initial: Xoshiro256PlusPlus,
+    #[cfg(feature = "hdf5")]
+    steps: u64,
+    #[cfg(feature = "hdf5")]
+    reset_at: Option<u64>,
     green_probe: Option<(f64, usize, usize)>,
     cache_diagnostics: Option<CacheDiagnostics>,
 }
@@ -107,6 +113,8 @@ impl DqmcHubbard {
         anchor_interval: usize,
         stabilize: bool,
     ) -> Result<Self, MatrixError> {
+        #[cfg(feature = "hdf5")]
+        let initial = rng.clone();
         let sampler = DqmcSampler::with_update_path(model, rng, path, anchor_interval, stabilize)?;
         let cache_diagnostics = match sampler.update_path() {
             DeterminantPath::Cached => Some(CacheDiagnostics {
@@ -117,6 +125,12 @@ impl DqmcHubbard {
         };
         Ok(Self {
             sampler,
+            #[cfg(feature = "hdf5")]
+            initial,
+            #[cfg(feature = "hdf5")]
+            steps: 0,
+            #[cfg(feature = "hdf5")]
+            reset_at: None,
             green_probe: None,
             cache_diagnostics,
         })
@@ -128,11 +142,142 @@ impl DqmcHubbard {
     }
 }
 
+#[cfg(feature = "hdf5")]
+impl DqmcHubbard {
+    fn identity(&self) -> Vec<u8> {
+        use crate::capabilities::snapshot::State;
+        let mut out = b"DqmcHubbard".to_vec();
+        self.sampler.model().checkpoint_identity(&mut out);
+        self.sampler.update_path().is_cached().put(&mut out);
+        self.sampler.anchor_interval().put(&mut out);
+        self.sampler.is_stabilized().put(&mut out);
+        self.green_probe.is_some().put(&mut out);
+        if let Some((spin, i, j)) = self.green_probe {
+            spin.put(&mut out);
+            [i, j].put(&mut out);
+        }
+        out
+    }
+    fn legacy_bytes(
+        &self,
+        history: &crate::adapters::carlo::Replay,
+    ) -> Result<Vec<u8>, CarloError> {
+        let s = &self.sampler;
+        let state = format!(
+            "{:?} {:?} {:?} {} {} {:?} {:?} {:?} {:?}",
+            s.model(),
+            self.green_probe,
+            s.update_path(),
+            s.anchor_interval(),
+            s.is_stabilized(),
+            s.fields(),
+            s.counters(),
+            s.acceptance(),
+            s.measure()
+        );
+        let reported = self.cache_diagnostics.as_ref().map(|d| d.anchor_rebuilds);
+        serde_json::to_vec(&(&self.initial, self.reset_at, reported, history.save(state)?))
+            .map_err(crate::adapters::carlo::corrupt)
+    }
+}
 impl MonteCarlo for DqmcHubbard {
     type Rng = Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
         self.sampler.sweep(&mut ctx.rng);
+        #[cfg(feature = "hdf5")]
+        {
+            self.steps += 1;
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    crate::adapters::carlo::direct_checkpoint!("DqmcHubbard");
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        crate::adapters::carlo::Clock {
+            steps: self.steps,
+            reset: self.reset_at,
+            reported: self.cache_diagnostics.as_ref().map(|d| d.anchor_rebuilds),
+        }
+        .encode(&self.identity(), &self.sampler)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        use crate::adapters::carlo::{corrupt, verify_state, Replay};
+        if !bytes.starts_with(b"[") {
+            let s = &self.sampler;
+            let mut candidate = Self::with_update_path(
+                s.model().clone(),
+                &mut self.initial.clone(),
+                s.update_path(),
+                s.anchor_interval(),
+                s.is_stabilized(),
+            )
+            .map_err(corrupt)?;
+            candidate.green_probe = self.green_probe;
+
+            let clock = crate::adapters::carlo::Clock::decode(
+                bytes,
+                &self.identity(),
+                &mut candidate.sampler,
+            )?;
+            candidate.steps = clock.steps;
+            if !candidate.sampler.valid_clock(clock.steps) {
+                return Err(corrupt("inconsistent DqmcHubbard state or clock"));
+            }
+            candidate.reset_at = clock.reset;
+            match (&mut candidate.cache_diagnostics, clock.reported) {
+                (Some(diag), Some(n)) if n <= candidate.sampler.counters().anchor_rebuilds => {
+                    diag.anchor_rebuilds = n
+                }
+                (None, None) => {}
+                _ => return Err(corrupt("invalid DQMC diagnostic state")),
+            }
+            *self = candidate;
+            return Ok(());
+        }
+        let (mut initial, reset, reported, history): (
+            Xoshiro256PlusPlus,
+            Option<u64>,
+            Option<u64>,
+            Vec<u8>,
+        ) = serde_json::from_slice(bytes).map_err(corrupt)?;
+        let s = &self.sampler;
+        let mut candidate = Self::with_update_path(
+            s.model().clone(),
+            &mut initial,
+            s.update_path(),
+            s.anchor_interval(),
+            s.is_stabilized(),
+        )
+        .map_err(corrupt)?;
+        candidate.green_probe = self.green_probe;
+        candidate.reset_at = reset;
+        let legacy = Replay::load(&history, |step, rng| {
+            if reset == Some(step) {
+                candidate.sampler.reset_counters();
+            }
+            candidate.sampler.sweep(rng);
+        })?;
+        if reset == Some(legacy.steps) {
+            candidate.sampler.reset_counters();
+        }
+        if reset.is_some_and(|step| step > legacy.steps || reported.is_none()) {
+            return Err(corrupt("invalid DQMC reset point"));
+        }
+        if let (Some(d), Some(n)) = (&mut candidate.cache_diagnostics, reported) {
+            if n > candidate.sampler.counters().anchor_rebuilds {
+                return Err(corrupt("invalid DQMC rebuild count"));
+            }
+            d.anchor_rebuilds = n;
+        }
+        candidate.steps = legacy.steps;
+        verify_state(candidate.legacy_bytes(&legacy)?, bytes)?;
+        *self = candidate;
+        Ok(())
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
@@ -175,6 +320,10 @@ impl MonteCarlo for DqmcHubbard {
             return;
         }
         if let Some(diagnostics) = self.cache_diagnostics.as_mut() {
+            #[cfg(feature = "hdf5")]
+            {
+                self.reset_at = Some(self.steps);
+            }
             self.sampler.reset_counters();
             diagnostics.anchor_rebuilds = 0;
         }
@@ -397,7 +546,8 @@ pub struct CtauxHubbard {
 }
 
 impl CtauxHubbard {
-    /// Construct from the shifted non-interacting model.
+    /// Use the model's mu directly for U (n_up - 1/2)(n_down - 1/2).
+    /// CtauxInteractionEnergySigned retains the order estimator without U/4.
     pub fn new(
         model: HubbardModel,
         k_parameter: f64,
@@ -451,17 +601,17 @@ impl FromParams for CtauxHubbard {
         let k_parameter = params
             .get::<f64>("K")
             .unwrap_or(0.5 * interaction * beta * sites);
-        let shifted = HubbardModel::new(
+        let model = HubbardModel::new(
             graph,
             hopping,
             interaction,
-            chemical_potential + 0.5 * interaction,
+            chemical_potential,
             beta,
             slices,
         )
         .map_err(model_error)?;
         let proposals = params.get::<usize>("proposals_per_sweep").unwrap_or(16);
-        Self::new(shifted, k_parameter, proposals).map_err(ctaux_error)
+        Self::new(model, k_parameter, proposals).map_err(ctaux_error)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {

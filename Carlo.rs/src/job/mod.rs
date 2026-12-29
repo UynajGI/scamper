@@ -17,8 +17,8 @@
 //!     "run_time": "24:00:00",
 //!     "checkpoint_time": "1:00:00",
 //!     "tasks": [
-//!         {"name": "L100_T2.0", "params": {"L": 100, "beta": 2.0}},
-//!         {"name": "L100_T2.5", "params": {"L": 100, "beta": 2.5}}
+//!         {"name": "L100_T2.0", "params": {"L": 100, "beta": 2.0, "sweeps": 1000, "thermalization": 100, "binsize": 10}},
+//!         {"name": "L100_T2.5", "params": {"L": 100, "beta": 2.5, "sweeps": 1000, "thermalization": 100, "binsize": 10}}
 //!     ]
 //! }
 //! ```

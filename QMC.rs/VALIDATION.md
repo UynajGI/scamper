@@ -1,5 +1,244 @@
 # QMC.rs — Physics Validation Task Tracker
 
+<a id="accept-0800"></a>
+## 2026-12-28 · R2c 双初态与分支复验
+
+[08:00 增量复验](../.qmc-overnight/accept-0800.md)沿用 05:28 公开库。严格 FFT 64 链接 32 链，四组分母均低于 3 SE。四站共祖先 285/294、群体差 21/21，独立热化 155/168、群体差 9/12。混合系综的强耦合极端样本经独立投影复核。汇总程序退出 1，F3-W1 和 F3-W3 保持 partial/no。
+
+<a id="accept-0745"></a>
+## 2026-12-28 · R2c 四站排序和固定自旋数
+
+[增量复验](../.qmc-overnight/accept-0745.md)沿用 05:28 冻结公开库。四站排序后每群体合并 160 链的标准误下降 23.9%–30.5%，分组 199/210，同种子双倍分支配对 207/210。8×8 直接固定自旋数的八切口原批、留出、合并均通过初态、漂移及独立方法对照，合并 Szz 为 0.78682 ± 0.02086、4.80307 ± 0.33107。单切口留出和合并漂移超限，原世界线分母和论文同扇区复现仍未过。第一阶段限定生产 38/40，第二阶段 11/12。
+
+<a id="accept-0702"></a>
+## 2026-12-28 · R2c 前缀分组和虚电荷场隔离复验
+
+[增量报告](../.qmc-overnight/accept-0702.md)沿用 05:28 公开冻结版。四站真实后代五批通过 204/210 组和 15/15 项群体差，六个失败均在八链组。8×8 虚电荷场随机相位首批在 U=20 的动量占据差超限，周期 QR 全分组谱逐场核验 6/6。[独立批](../.qmc-overnight/accept-0702.md#独立种子与八切口)的单切口和跨批统计通过，八切口 U=20 随机初态 Δn 漂移 +3.506 SE，原 113 扫数值恢复逐值一致。原世界线和公开约束相位的失败保留，F3-W1、F3-W3、R2c 维持部分通过。
+
+<a id="accept-0528"></a>
+## 2026-12-28 · 218 方格对称配对及开壳层验收
+
+[05:28 冻结版](../.qmc-overnight/accept-0528.md)沿用 02:35 快照的 CMC 等依赖，更新 6 个 AFQMC 源码和测试文件。101 个工作区目标按通过、失败、忽略统计，debug 为 2851、0、119，release 首次为 2977、1、125。保留 `scale_diagmc_prod` 阶数耗时非递减断言失败。原二进制单测五次及整目标通过，同一清单完整 release 复跑为 2978、0、125。`square-audit.stats` 核验 1030 个源码文件和全部 125 个忽略项，审计退出 0。长测 111/111、27 个 MPI 进程、两项示例、上游和 HDF5、MPI 历史恢复均通过。
+
+公开 `paired_projection_with_square_symmetry` 和 `with_square_symmetry` 限 4×4 开边界、512 行走者、β=0.1 和整周期边界。U=8 的 128 条链共 6144 窗、60 条汇总逐值复现。原批与留出各 33/33 组通过，八链分母合计 768/768，最小 3.093420 SE。`square01` 检查点通过热化周期内、测量半箱恢复和旧档互拒。四站 (2,1) 的四档有限投影中，普通释放相位通过 16/16 组，范数引导释放通过 14/16 组，默认约束通过 0/16 组。
+
+[四站真实后代](../.qmc-overnight/afqmc.md)在隔离实验中合并两种祖先分组，前三批 126/126 组通过，独立新留出 36/42 组通过，最大偏差 4.314 SE。[原无行列式 FFT](../.qmc-overnight/fft.md#2026-12-28-原世界线的平均相位界)的两档相位分母仍未达到 3 SE。带行列式正则热浴的 U=20 双初态 Szz 差为 24.449 SE。保留 F3-W1、F3-W3 与 R2c 的部分通过状态，限定生产第一阶段 38/40，第二阶段 11/12。
+
+<a id="accept-0235"></a>
+## 2026-12-28 · 218 开边界实自旋循环配对
+
+[02:35 增量验收](../.qmc-overnight/accept-0235.md)保留默认单配对，新增 `AfqmcSampler::paired_projection_with_rotations` 与 `AfqmcWindows::with_pair_rotations`。固定 16 次循环配对的公开重放中，4096 个窗和 40 条汇总或拒报记录与冻结探针逐值一致。4×4 开边界 U=8 四档参数的原 32 链、独立留出 32 链及合并 64 链共 12 组通过有限窗检查。4096 行走者 96 步合并能量偏差由 −3.003934 降至 +0.384372 SE。512 行走者 96 步原批失败分母从 4 个降至 0 个，拆成八链仍全部拒报。原后代、非配对约束与 8×8 无行列式相位限制保留。第一阶段限定生产 38/40，第二阶段 11/12。
+
+冻结后的[隔离数值复核](../.qmc-overnight/accept-0235.md)在 AFQMC 中保持原种子、链数、行走者数与判据，另计增加配对次数的成本。逐站点条件提议、带端点补偿的重采样和全配对使 512 行走者八链分母失败从 106/384 降至 0/384。24 个八链组通过 23 个，48 步留出第 2 组和整批能量偏 +3.180、+3.357 SE。四站后代完整增长加权 14/14 组通过，三种权重的综合统计 41/42，退出 1。8×8 带行列式的场采样按 16 个等距虚时切口复核，U=1、20 的 Szz 双初态差分别为 1.002、30.206 SE。以上隔离试验未合入公开接口。
+
+冻结工作区 debug 2848/0/119，release 首轮 2974/1/125，完整复跑 2975/0/125。QMC 对应 1321/0/78、1447/1/84、1448/0/84。首次 14→16 站耗时比 2.730 未达到大于 3 的要求，首轮调度退出 1。相同二进制单核复验五次和整目标 8/8 通过，保持原阈值的全量复跑退出 0。两种配置各核对 101 个目标，125 个忽略项逐名覆盖，111 项长测与 27 个 MPI 进程通过。严格 Clippy、架构、两示例、上游和历史恢复均通过。清单与 01:00 版只差五个 AFQMC 文件，沿用冻结的 CMC 版本。
+
+<a id="accept-2359"></a>
+## 2026-12-28 · 218 全量回归与生产验收
+
+[逐项验收、参数和成本](../.qmc-overnight/accept-2359.md)记录最终 01:00 冻结版及前两版。最终版在 23:59 基础上加入实自旋力偏置及对应测试，共改动 5 个文件。工作区 debug 2844/0/119，release 2971/0/125，QMC 分别为 1317/0/78 和 1444/0/84。01:58:59 全部阶段退出 0，125 项忽略测试另验通过，111 项长测和 27 个 MPI 进程均通过。周期 4×4 的 2304 个观测窗与独立探针逐值相同。开边界 U=8 的 4096 行走者长窗在合并 64 链后偏 −3.003934 SE，保留失败。8×8 FFT 的固定非平凡分组平均相位模上界低于 10⁻⁴⁸。两项均未扩大 R2c 的生产范围。
+
+12 月 27 日 23:59 冻结版另行核验。官方脚本及两个示例通过。工作区 debug 2841/0/119，release 2968/0/125，QMC 单包分别为 1314/0/78 和 1441/0/84，依次为通过、失败、忽略。严格 Clippy、架构、历史恢复、上游、111 项长测及 27 个 MPI 进程均通过，125 个忽略项已逐名覆盖。23:52 初版两次 Clippy 失败保留。两版均使用同一批 CMC 文件。
+
+第一阶段限定生产 38/40，第二阶段 11/12。R2a、R2b、R3a、R3b、R4c 新增的范围分别限于实测的投影辅助场、有限浴与团簇外循环、连续空间小体系、分子有限活性空间及有限浴实时等算例。DCA++ 的外循环重放与随机残差收敛分列，后者未达标。R2c 的 [FFT](../.qmc-overnight/fft.md) 和 [AFQMC](../.qmc-overnight/afqmc.md) 仍为部分验证。
+
+### 历史回归索引
+
+> [12 月 27 日回归](#accept-1117) · [生产验收与复现](../.qmc-overnight/accept-1227.md) · [10:39 快照](#accept-1039) · [00:07 官方复验](#accept-0007) · [前次全量回归](#accept-2353) · [分项验收](#overnight-2026-12-26)。
+
+<a id="accept-1117"></a>
+
+## 2026-12-27 11:17 冻结回归（218，UTC+8）
+
+`qmc-accept-1117` 覆盖显式 SSH 键方向及恢复检查。相对 10:39，QMC 非文档变更仅为 `src/fermion/auxiliary/models.rs`、`tests/auxiliary_fields.rs`、`tests/auxiliary_fields/ssh.rs`。`audit_1928.py` 逐文件核对 989 个源码与配置文件、清单和 ZIP，清单 SHA-256 为 `1b8240aa343b88394811d1701f7c35f083ec56cd404bf188c83933903b7df1e1`，ZIP 为 `4cd4892ef1952534723756dda22ed1ff58bc0e3bfbb803a75a3626c7e3752cfb`。冻结树运行前后相同，格式差异为空。首次完整审计时 QMC 非文档文件与主树一致，另有并行修改 `CMC.rs/examples/perc_shift.rs` 未纳入该快照。
+
+| 检查 | 工作区通过 / 失败 / 忽略 | 其中 QMC | 秒 | 峰值 KiB | 退出码 |
+|---|---:|---:|---:|---:|---:|
+| `bash QMC.rs/scripts/verify.sh` | 2811 / 0 / 115 | 1285 / 0 / 74 | 3586.04 | 1097836 | 0 |
+| release 首次 | 2937 / 1 / 121 | 1411 / 1 / 80 | 1888.91 | 1144888 | 101 |
+| release 固定 CPU 16–31 复验 | 2938 / 0 / 121 | 1412 / 0 / 80 | 1673.87 | 469428 | 0 |
+| 规模长测 | 105 / 2 / 0 | 两项失败均属 QMC | 1369.99 | 3289088 | 1 |
+
+双配置均核对 101 个目标。另按目标文件执行 `cargo test -p qmc-rs --release --all-features`，83 个目标共 1412 通过、0 失败、80 忽略。远端 `qmc-package.log` 记录 1893.31 s，374112 KiB，退出 0。SSH 客户端途中断开，重连后核对全部 989 项摘要，逐目标、名称、重数和状态核对 1492 项，均与工作区复验一致。见 `qmc-1227-0946/1117-package.stats`。该次审计时另有 12 个 `CMC.rs/examples` 文件相对快照发生变化，QMC 非文档差异为零。两个官方示例、严格 Clippy、目标发现、上游、文档、HDF5 和 MPI 旧档重放、27 个 MPI 进程检查均通过。首轮 release 唯一失败为 `scale_diagmc_prod::per_sweep_cost_is_non_decreasing_in_the_order_cutoff`，四阶测得 0.0008 ms/扫。相同二进制固定单核重跑五次，四个测试每次均通过。全工作区第二轮仅此项结果改变。原计时断言保留。
+
+按名称与重数核对所有 121 个 release 忽略项，119 个通过。长测包含其中 107 个，两个失败均延续自 10:39。无引导 `kinetic_trial_independent_projections` 的 512 行走者留出双占据偏 −3.31815 SE。`centered_long_strong` 的 16 链原预算末点误差为 0.101866，超过 0.01。原调度总退出 1。动能引导与扩大预算分别见[专项复验](../.qmc-overnight/accept-1227.md)。原始记录在 `/data/$USER/scuttle/qmc-accept-1117`，审计为同级 `qmc-1227-0946/1117-check.stats`。
+
+四项优先修复在本快照 debug 和 release 两种配置下均通过。Carlo `bin_outputs` 3/3 覆盖不齐分箱及 HDF5 往返，`jackknife_covariance` 2/2 覆盖对齐删箱及协方差。`steady_inchworm_keldysh` 7/7，实时统计按实际箱长计算比值残差，推迟格林函数在每个副本内先作差。`r2b_g4` 5/5，以独立写入器构造 v1、v2 档，8 条链续跑按箱、协方差及随机流核对。夜间检查另用 HDF5、MPI 两类历史归档。
+
+按[第二阶段第 5 节](../docs/plans/2026-11-26-qmc-rs-research-expansion-plan.md)，第一阶段实现 40/40、限定生产 38/40，第二阶段实现 12/12、限定生产 6/12。后者包括 R0、R1a、R1b、R1c、R4a、R4b。
+
+<a id="accept-1039"></a>
+
+## 2026-12-27 10:39 冻结回归（218，UTC+8）
+
+第一阶段 40/40 已实现，38/40 在限定范围内通过生产验收。第二阶段 12/12 已实现，R0、R1a、R1b、R1c、R4a、R4b 共 6/12 在限定范围内通过。新测度、物理参考与负对照分别见[专项复验](../.qmc-overnight/accept-1227.md)。
+
+`qmc-accept-1039` 的 988 个文件在冻结时与工作树一致，`format.diff` 为空。清单 SHA-256 为 `2196dd49b1d556dedda4937516ca191605544fa8ac50de86fa9596f605e4fe88`，源码 ZIP 为 `1b5cb32aed3f3e3c59225e052be9aaf7f999fb358149f072bad18ce9628094e3`。严格 Clippy、目标构建、发现、上游、文档、HDF5 和 MPI 旧档、MPI 专项均退出 0。规模长测 105/107，1235.99 s，3290708 KiB，退出 1。`kinetic_trial_independent_projections` 在 512 行走者留出组的双占据偏差为 −3.31815 SE。`centered_long_strong` 的原预算末点绝对误差 0.101866，门槛 0.01。扩大预算后的两组复验另列。
+
+`bash QMC.rs/scripts/verify.sh` 运行 3761.93 s，峰值 1102048 KiB，退出 0，两个示例通过。工作区 debug 2806/0/115，release 2933/0/121（通过/失败/忽略），release 耗时 1790.15 s，峰值 1092532 KiB，退出 0。QMC 子集分别为 1280/0/74 和 1407/0/80。双配置 101 个目标逐一匹配。独立重跑 release 忽略项 119/121，包含上述两项失败，调度总退出 1。`audit_1928.py` 校验了清单、源码、ZIP、逐目标计数、忽略项名称与重数、27 个 MPI 进程结果，详见 `qmc-1227-0946/1039-check.stats`。
+
+10:18 原快照保留。严格检查和官方入口均在 CMC `gibbs_widom.rs:53` 退出 101。release 2931/2/121，失败项是物理模块引用 Carlo 的架构测试和 14→16 站计时比 2.804。隔离副本只改 CMC 一行，严格检查通过后仍复现架构错误。随后把公开接口测试移至 `tests/afqmc_windows/spin_growth.rs`，独立 Gram 对照留在物理模块。原二进制固定单核运行五次，计时比 3.695–3.788，原断言全部通过。
+
+<a id="accept-0007"></a>
+
+## 2026-12-27 官方脚本复验
+
+`qmc-verify-0007` 在独立源码目录和构建目录运行 `bash QMC.rs/scripts/verify.sh`，工具链为 stable，rustc 1.98.0。格式、全工作区全目标全特性 Clippy、全特性 debug 和 `lattice_continuous`、`impurity_wormhole` 两示例全部通过。`verify.log` 末行记录 3762.84 s、1018308 KiB、退出 0。工作区 100 个目标通过 2788 项、失败 0 项、忽略 113 项，其中 QMC 82 个目标为 1262/0/72。两次 debug 逐目标计数和全部忽略项名称及重数一致。
+
+`audit_1928.py` 校验两个快照的源码、清单、ZIP 全部 923 个条目。00:07 的清单和 ZIP 摘要分别为 `1b073c108f8d1564d59e51c6c590ccc64be7f81226bd8e05d53ffcaa8d86c651` 和 `7c547c3514d7948b71dd84a157100c581a696cbc957786898c95512d043233ba`。相较 23:53 仅 `CMC.rs/tests/physics/percolation_correlated.rs`、`CMC.rs/examples/perc_shift.rs`、`gibbs_audit.py`、`spin_glass_audit.py` 及后两者各自的测试变化。之后工作树仍有并行 CMC 修改。release、严格 Clippy 和 119 个忽略项的独立复验采用 [23:53 快照](#accept-2353)，其中两项失败。
+
+[四站配对后代](../.qmc-overnight/afqmc.md)在 512 行走者、192 步、16 窗下，以 64 条链各四个分支重放 4096 条记录，能量及双占据与未插桩轨迹逐项相同。48 条留出链的等权四分支 D 标准误为单分支的 1.509 倍。按分母乘累计增长加权并整链删一，留出组 E、D 相对有限窗参考偏差为 +0.281、−0.410 SE，合并组为 +1.165、+0.695 SE。原八链仍有两窗分母低于 3 SE。插桩限隔离副本，保留全部 13 条负 D 记录和原公开入口的失败。
+
+新增种子 952001–952032，512 与 1024 行走者各 32 条四分支链。增长加权 E、D 的群体配对差为 −0.482、−0.149 SE。512 的八链分组共 4 窗分母失败，1024 的前 16 链 E 偏离 +3.754 SE。三种权重共七组失败。小重叠项自身的方差分别为总方差的 33.56%、52.51%，协方差另计。
+
+[FFT 两时刻分组](../.qmc-overnight/fft.md)保留向上自旋在半周期和周期末的零动量占据。在四站两片 U=1 和 20 各 256 个场中各有 110 个场含负项，六维独立投影最大差 2.34×10⁻¹⁵。8×8 六个固定场均出现负项。逐场完全求和得到的非负权重未延续到该分组。F3-W1、F3-W3 保持 partial/no。
+
+<a id="accept-2039"></a>
+
+## 2026-12-26 数据盘复验
+
+构建、临时目录、原始轨迹和日志位于 218 的 `/data/$USER/scuttle/`。`qmc-accept-1928`、`qmc-accept-2024`、`qmc-accept-2039` 分别冻结 913、915、915 个文件。各版单独保存 `live.sha256`、`files.sha256` 和 `format.diff`。验收使用 `.qmc-overnight/phase-split/final_run.py`，各快照隔离 `target` 与 `release-target`。原始证据保留在 `qmc-1226-1855`，下文所列脚本均在 `.qmc-overnight/phase-split/`。
+
+19:28 快照包含动能引导、原子热浴和分段核适配。全工作区 100 个目标，debug 2719 通过、0 失败、108 忽略，4205.88 s、989636 KiB。release 2846 通过、0 失败、114 忽略，2307.02 s、1145900 KiB。QMC 82 个目标分别为 1242/0/71、1369/0/77。忽略项逐名复核 113/114，失败为 `kinetic_trial_independent_projections` 的原 512 行走者留出组。严格 Clippy、两个示例、上游、HDF5 和 MPI 旧档重放、10 次 MPI 启动的 27 个进程通过。
+
+20:24 快照加入增长因子、整链 jackknife 和双侧交错试探态。官方 debug 在 CMC `multilayer::rejects_invalid_sizes_before_reading_edges_and_reports_corrupt_layers` 中两次退出 101。单测复现退出 134，`allocation-counter` 0.8.1 在分配失败前将接近 `isize::MAX` 的请求计入在用字节数，调试模式整数加法溢出。20:39 快照仅对该超大请求暂停计数，仍检查同一尺寸、返回错误和损坏层。默认及全特性 debug 精确复验各 1/1。
+
+20:24 的 release 通过 2855 项，忽略项独立复验通过 114/116。除原 AFQMC 留出组外，`distributed_errors` 在两个进程同时打印时收到 `restored restored 4` 和下一行 `4`，按子串计数只得到一次。20:39 同一测试通过。随后改用每次启动独立的临时目录，每个工作进程按进程号独占一份记录，父进程核对每个进程的恢复步数 4 和 8。debug、release 分别重跑三次，6/6 通过。
+
+20:39 的 `files.sha256` 摘要为 `eb5f689ac2fe94e593cf17d775fe4a3950882eb99b0eee7102ef394b0e9c1585`。`audit_1928.py` 核对 100 个目标，debug 2728 通过、0 失败、110 忽略，3925.45 s、1043732 KiB。release 2855 通过、0 失败、116 忽略，2144.12 s、1104092 KiB。QMC 82 个目标分别为 1247/0/71 和 1374/0/77。严格 Clippy、示例、上游、HDF5 和 MPI 重放及 27 个 MPI 进程记录通过。忽略项独立复验 115/116，`long` 用时 1666.66 s，峰值 3288244 KiB，退出 1。唯一失败为原 `kinetic_trial_independent_projections`，512 行走者留出组双占据 −3.318 SE。
+
+`qmc-accept-2153` 包含单键热浴、对易路径和 MPI 测试修复，采用 `final_run.py qmc-accept-2153 --cmc-2039`。CMC 文件固定为 20:39 快照，其余文件从当前工作树复制。`unpinned.sha256` 记录本次复制的非 CMC 文件。917 个文件的清单摘要为 `ed6dc07561fb881461205812cf7d022d51d9297656b96a1a4ae0d16f6e840001`。
+
+21:53 的 100 个目标按通过、失败、忽略计，debug 为 2736/0/110，3635.81 s、1002224 KiB，release 为 2863/0/116，1907.48 s、1085636 KiB。QMC 的 82 个目标分别为 1255/0/71、1382/0/77。忽略项通过 115/116，原 AFQMC 留出组仍失败。长测 1504.76 s、3287800 KiB。严格 Clippy、示例、上游、两种旧档重放和 MPI 的 27 个进程记录通过。`source.zip` 摘要为 `3bb5a28cdaf2bded23d03d34ed3e90e9525e1abdea341af00fb8ec1fc7ade2c5`。
+
+<a id="accept-2353"></a>
+
+23:53 快照 `qmc-accept-2353` 含 923 项，清单摘要 `51bde1634ae8f0365f9abc87830b4a3bb0f187195afe67b51b37bd6041cb0975`。工作区严格 Clippy 通过，官方脚本在 `CMC.rs/tests/physics/percolation_correlated.rs` 的 526、547、564、574、648 行格式检查退出 1。原快照单独运行工作区 debug 和两示例，日志为 `debug-direct.log`。另在 `qmc-verify-0007` 独立运行 `bash QMC.rs/scripts/verify.sh`。
+
+23:53 快照的 `source.zip` 摘要为 `6f28f1bfdb3b60920671cfa8954242d6dbb43ab171e040f7caed0ce50a9a358c`。直接运行 `cargo test --locked --workspace --all-features --no-fail-fast` 及两示例，debug 为 2788/0/113，QMC 为 1262/0/72，共 3905.66 s、1007916 KiB。两种构建的目标逐项一致。
+
+23:53 快照 release 的 100 个目标通过 2915 项，失败 0 项，忽略 119 项，2733.19 s、1146108 KiB。QMC 82 个目标为 1389/0/78。上游、旧档 HDF5 与 MPI、27 个 MPI 进程均通过。忽略项通过 117/119，其中独立长测 103/105，2400.63 s、3284132 KiB。`kinetic_trial_independent_projections` 原留出组 D 仍偏离 −3.318 SE。`correlated_crossing_free_shift` 缺少 `PERC_SHIFT_DIR`，原二进制补入数据盘 `target/cmc-1226-r9` 后，`PERC_SHIFT_BATCH=initial`、`extra`、`pooled` 分别退出 101、0、101。初始批 54784 行，额外批 164352 行，16 个输入文件复验前后摘要一致。初始与合并批均未通过大尺寸 R_h=0.10 的平移拟合稳定性检查。保留原调度退出 1。
+
+[FFT 逐场正则迹](../.qmc-overnight/fft.md)对 12 组长场核验，8×8 两初态共 16 条短链，棋盘场整片翻转 0/131，热化失败。[连续空间条件绕数](../.qmc-overnight/r3a.md)重现全部 32000 箱的闭合计数和绕数估计，延长预热后 N=24、32 八条链直接绕数全程为零。
+
+R4c 的 [固定积分非负最小二乘](../.qmc-overnight/r4c-spectrum.md)使用 `whiten_covariance` 后调用 `fixed_integral_nnls`。四档无噪声数据均达到原门槛，33 点谱值最大误差 3.17×10⁻¹²。噪声为 10⁻³ 时同一误差为 6.8306，χ² 为 7.30191。原 DEAC 的种子、迭代次数和失败样本保持不变。12 月 27 日另用 18 个节点的拉格朗日插值构造两条非负等积分谱，16 个虚时观测完全相同，最大谱密度差为 5.340011。原目标谱和加噪拟合谱的回代差经协方差白化后范数仅为 0.871276。
+
+<a id="accept-2231"></a>
+
+22:31 的 `qmc-accept-2231` 直接冻结完整工作区，含当前 CMC、绕数更新和四站环检验。918 项 `files.sha256` 摘要为 `0586f229c6a8311b97e477e9e86dc0027f38c62b0226dfbb387b7d81c87cba60`，`source.zip` 摘要为 `4478b6e682dd757fc017e39e6c7e2d68af8b9cdd3f0e550d8109a15feb894321`。`audit_1928.py` 分别打印清单原顺序和路径字符串排序的摘要，逐项验证相同路径下的内容。审计退出码表示日志是否与已知结果匹配，回归调度遇到任一失败仍退出 1。
+
+22:31 快照在 23:34 完成，918 个文件校验一致。工作区 100 个目标按通过、失败、忽略计，debug 为 2783/0/111，3800.60 s、1052948 KiB，release 为 2910/0/117，1915.62 s、1067848 KiB。QMC 的 82 个目标分别为 1257/0/72、1384/0/78。严格 Clippy、两示例、上游、HDF5 与 MPI 旧档、27 个 MPI 进程通过。忽略项逐名核对通过 116/117，其中单独调度的长测通过 102/103，1438.59 s、3286584 KiB。唯一失败为 `kinetic_trial_independent_projections` 的原 512 行走者留出组 D 偏离 −3.318 SE。`verify` 和 `release` 均退出 0，`long` 与总调度退出 1。快照不含后续 CMC、Carlo 和非负谱拟合改动。
+
+### R2c 四站环带符号迹
+
+`fermion_fft_coupled` 的 `grouped::rings::exterior::interacting` 增加周期四站环，半填充 (2,2)，t=1、μ=0、β=32、1024 片。逐片反对称化并对共享辅助场求和后，与独立实空间固定粒子数迹比较。U=1 和 20 的 ln Z 为 139.107366253053、659.336929776421，动量占据差为 1.962543780955、0.589383607844，交错 Szz 为 0.439778678283、0.656162846844。六项最大绝对误差 4.84×10⁻¹³ 以下，原阈值 10⁻⁹。8×8 原世界线抽样四组分母仍低于 3 SE，详见[专项复验](../.qmc-overnight/fft.md)。
+
+### R2c 独立相位投影
+
+`AfqmcWindows::independent_phase` 接 `.with_kinetic_guide(0.25)` 和 `.with_growth_tracking()`。选择概率乘以 Slater 态非对角动能的指数因子，重采样后对后代反向补偿。每窗 `AfqmcIndependentLogGrowth` 记录测量前右侧自初始化起的累计对数归一化量和本窗左侧的对数归一化量，不含重叠。箱宽必须为 1。对齐独立链的投影时间，`PhaseProjection::growth_replicas` 按每窗的重叠乘增长量归一化，每次删除一整条链再平均各时间窗。仅接受正重叠、正相位且每窗加权分母和相位达到 3 SE 的数据。能量输入按站点归一化。
+
+四站开边界，半填充，t=1，U=2，μ=0，Δτ=0.025。512 行走者，右侧先热化 240 步、每窗推进 96 步，ESS≤256 时重采样。独立左侧每窗投影 96 步，每步重采样。12001–12288 和 721001–721192 共 480 条链，后 192 条为独立确认组。12193–12288 曾用于无引导对照。以 `phase_growth.py` 的 36 态有限窗积分为参照，基态另用 E=−1.207106781186548、D=0.113270459830493，原阈值分别为 3 SE 与绝对差 0.008。
+
+| 窗数 | 每站能量 ± SE | 双占据 ± SE | 等权 D 偏差 / SE | 增长加权 D 偏差 / SE | 最小有效副本数 |
+|---|---|---|---:|---:|---:|
+| 16 | −1.207102659 ± 0.000018055 | 0.113301152 ± 0.000030800 | −2.256 | −0.897 | 465.37 |
+| 32 | −1.207109212 ± 0.000012688 | 0.113294411 ± 0.000022963 | −3.442 | −1.408 | 452.01 |
+| 64 | −1.207108389 ± 0.000008658 | 0.113315770 ± 0.000015594 | −3.785 | −0.638 | 426.54 |
+
+`growth_carlo.rs` 的最终运行用时 464.40 s，峰值 108324 KiB。15 条链各在第 121、240、271 扫恢复。`growth_audit.py` 核对 30720 个窗口，能量最大差 2.22×10⁻¹⁶，双占据、相位、重叠、增长量完全一致。27 组统计含独立确认组的六个 32 链子组，全部达到上述阈值。两种实现均值最大差 1.55×10⁻¹³，标准误最大差 5.56×10⁻¹⁶。最大单链权重份额 0.617% 指 480 链合并结果。原策略及等权失败保留。
+
+[双侧自适应对照](../.qmc-overnight/afqmc.md)无动能引导，独立复核 15360 窗。左右 ESS≤N/2 时重采样。原 512 行走者 96 链、64 窗的 D 偏差从等权 −3.329 SE 降至增长加权 −1.142 SE。48 组加权结果均通过原阈值，E、D 最大绝对偏差分别为 2.640、2.222 SE。各组合用部分种子和前缀。
+
+周期 4×4 采用相同 t、U、μ、Δτ 和半填充。`independent_staggered_phase` 对左右两侧使用场强 0.5 的配对交错轨道，左深度 24 或 96，右测量时刻为左深度的 10 至 25 倍。每步重采样和右侧 ESS 自适应各做 8 条链，种子 12001–12008。`periodic_growth.rs` 第 7 个测量窗后恢复，32 条链共 512 窗与隔离试验逐项一致，163.00 s、477704 KiB。四组相位为 1，重叠均通过。原动能试探态的四组分母仍不可分辨。
+
+[Anderson 等，表 IV](https://arxiv.org/abs/1207.4847) 的 *The second-order reduced density matrix method and the two-dimensional Hubbard model* 给出半填充、周期 4×4、最近邻 U/t=2 的精确对角化总能量 −18.0176 t。按中心化相互作用换算每站为 −18.0176/16−U/4=−1.6261 t。本地 [Lanczos](scripts/hubbard_lanczos.cpp) 每站 −1.626098232762519 t，逆换算总能量 −18.0175717242 t，舍入后相符。D=0.160846118714822 来自本地 Lanczos。Sciverse 文档标识 `84707202fdb4d2a73980ef6cbf4b7c4a6e4a499be9574a17c6e7e0b3c516b9f0`。
+
+独立实自旋通道 `spin_channel.rs` 使用相同试探态和投影时刻，每档 2×24 链，种子 731001–731024。512 与 4096 行走者分别用时 215.38 s、1052.73 s，峰值 19584、423360 KiB。96 步的群体配对差为 E +0.0050114 ± 0.0014030、D +0.0030289 ± 0.0006499。原 8 链加权电荷通道与实自旋 512 的双占据相差 4.953、3.997 个合并 SE，与 4096 相差 1.144、−1.341 个合并 SE。有限群体误差和有限投影时间须分别报告。
+
+周期交错态另用 91343001–91343032 的 32 条独立链重复四组实验。与原 8 链合并后，96 步自适应组的双占据比基态高 4.264 SE。192 步自适应组沿用这 40 个种子，640 个窗口，40 次恢复，671.59 s、252132 KiB。每站 E=−1.62604092 ± 0.00044648、D=0.16097336 ± 0.00012748，分别偏离基态 +0.128、+0.998 SE。独立 32 链分别偏离 +0.948、+1.385 SE。合并组最小有效副本数 29.48，单链最大权重 7.77%。整链删一修正使 E、D 分别变化 +0.00002100、+0.00000678。按种子配对的 192 减 96 步差值分别为 −0.0000664 ± 0.0005417、−0.0002766 ± 0.0001679。96 步与 512 实自旋的六项比较仍超限。
+
+`square_trial.py` 从交错场 ±0.5 的占据轨道构造试探态，`square_transfer.cpp` 在 (8,8) 固定粒子数空间利用点群、平移及奇平移时的自旋交换，将 165636900 个基矢约化为 1298081 维。逐步作用对称分解的多体转移矩阵，左右深度分别为 L、10L 至 25L。每窗先按重叠归一化再作 16 窗平均。动能半步用 12 阶和 16 阶展开，Krylov 子空间分别取 160 和 128 维。48 窗的能量和双占据两次最大差 1.03×10⁻¹⁴，两个子空间各缩小 32 维的最大变化也在此范围。计算用时 90.50、97.75 s，峰值 1925232、1600620 KiB。表中偏差使用有限投影参考，电荷各组为 40 链，实自旋各组为 24 链。
+
+| L | 参考 E / 站 | 参考 D | 电荷自适应 E、D 偏差 / SE | 实自旋 512 E、D 偏差 / SE | 实自旋 4096 E、D 偏差 / SE |
+|---:|---:|---:|---|---|---|
+| 24 | −1.6236562893 | 0.1631032413 | −0.335、−1.679 | −2.487、−0.015 | −0.472、+0.611 |
+| 96 | −1.6255357366 | 0.1613794476 | −1.232、−1.367 | −4.049、−4.994 | −3.305、−0.874 |
+| 192 | −1.6260022392 | 0.1609824412 | −0.087、−0.071 | −4.659、−2.776 | −2.326、−1.133 |
+
+原 8 链四组、独立 32 链四组、192 步 40 链一组分别恢复 32、128、40 次，均在第七窗后核对 RNG。独立 32 链用时 716.28 s、峰值 252344 KiB。`periodic_compare.py` 逐窗检查加权分母与相位，从 3200 窗复算九份 Rust 汇总，均值、标准误、有效副本数和最大权重份额的最大绝对差为 7.11×10⁻¹⁵。
+
+电荷原 8 链、独立 32 链和合并 40 链各五组，最大绝对偏差 2.323 SE。合并组复用了两批链。实自旋 192 步的两档群体按种子配对，能量差 +3.850 SE，双占据差 +2.356 SE。两档重叠小于 0.01 的比例为 83.40%、83.03%，对双占据的加性贡献为 0.01703、0.01262。运行用时 299.86、809.82 s，峰值 25344、637632 KiB。原留出组、实自旋及后代回放的失效区间仍保留。
+
+### R2a 与 R3a 的 Carlo 续跑
+
+`atomic_carlo.rs` 用 μ=0、无跃迁、J=2、Δτ=0.5 的单站 Kondo 原子，β=1、2、4、8、16、800，种子 244000–244002。`ProjectedChain::with_atomic_heat_bath` 在前五档每链抽 65536 次，末档 16384 次，共 1032192 次。场均值和切换数均与独立抽样相符，前五档双占据样本均值也相符。β=800 三条链切换 8142、8035、8199 次。`atomic_log_double()` 给出平衡态解析 ln D=−1199.306852819435，省略会下溢的双占据列和联合箱。运行 1.65 s、9216 KiB。局部 Metropolis 的低温混合失败保留。
+
+`atomic_bridge.rs` 独立使用四分量重要性抽样，逐路径复核对数权重，按整链删一估计 ln D。六档温度各 24 链，种子 244000–244023，共 2359296 条路径，最大残差 3.41×10⁻¹³，0.96 s、2304 KiB。六档最大偏差 2.284 SE，β=800 时 ln D=−1199.30550 ± 0.00359，相对误差 0.135%。该估计器仅用于独立诊断。
+
+二站 Z₂ 单键取 t=1、μ=0.3、h=0.7、两端电荷均为 +1。β=800、1600 片时，前后各 800 片取相反符号，旧 `scaled_trace` 给出 ln W=2102.64981995、D=0.334094。将跃迁在共同本征基合并并单独计数电场翻转后，ln W=1054.56947622、D=1。`z2_bridge.rs` 枚举 4、8 片全部路径，另检查 16、32、1600 片各六条路径。290 条路径的最大 ln W 残差由 1048.08 降至 4.55×10⁻¹³，D、电场最大残差为 4.59×10⁻¹⁴、8.88×10⁻¹⁶。
+
+`with_link_heat_bath()` 限二站单边、电荷 [+1,+1]，公共构造要求至少两片。`link_carlo.rs` 对 (β,L)=(1,4)、(4,8)、(8,16)、(16,32)、(800,1600) 各用 251001–251024，初态轮换全正、全负和正负各半。共 3342336 次整路径更新、26112 个完整箱、240 次箱内 HDF5 恢复，核对 RNG、下一步检查点和联合箱，9.80 s、29952 KiB。相对同片数物理扇区 ED 和零平均场，最大偏差 1.758 SE。β=800 各链 8192 次更新中变号 4038–4157 次，D=0.35628726 ± 0.00028511、电场=0.42463956 ± 0.00003177，同片数 ED 分别为 0.35615536、0.42462145。独立抽样 250001–250024 的最大偏差为 1.213 SE。原局部更新正负初态各 0/256 次换场的结果保留。
+
+`segmented_carlo.rs` 复用二维连续玻色模型，L=4，β=λ=bias=1，κ=2，M=16。N=12、16、24、32，各用种子 344、345、404、405，预热 5000 步，生产 100 万步，箱宽 500。`ContinuumSegmented` 的独立检查点在第 2501、505250 步恢复，比较模型状态和随机流。16 条链 32 次恢复、32000 箱，六项输出最大差 1.71×10⁻¹²，150.33 s、47216 KiB。N=24 的 344、404 和 N=32 的 345 全程绕数为零，开闭转换各有 16348、16466、13962 次。绕数混合仍未通过。
+
+`Segmented::with_cycle_winding()` 或 Carlo 参数 `cycle_winding=true` 在四分之一的步数尝试绕数更新。闭合扇区均匀选择置换环、起点、轴和方向，沿环线性平移，开扇区本次保持原状态。旧策略仍为默认，跨策略拒绝恢复。两粒子自由体系按置换分别核对绕数一阶和二阶矩。`winding_replay.sh` 保持原始 16 链参数及箱宽。32 次恢复、32000 箱、六列最大差 2.11×10⁻¹² 以下，Carlo 用时 97.52 s、82944 KiB。共开闭转换 213881 次。N=16 的 344 和 N=24 的 345、404 全程绕数为零，后两条的绕数差和标准误同时为零，未通过原严格不等式。N=24 的 344 由 0 步增加至 54 步，全部集中在首个 25000 步块。N=32 的非零绕数均在前两个块内。两种策略的全程零绕数链数均为三条。
+
+### 复核命令
+
+```bash
+s=.qmc-overnight/phase-split
+d=/data/$USER/scuttle/qmc-1226-1855
+export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+.venv/bin/python "$s/growth_audit.py" "$d" "$d/2024" open periodic
+.venv/bin/python "$s/atomic_bridge.py" "$d/2024/atomic_bridge.log"
+.venv/bin/python "$s/link_audit.py" "$d"
+python3 -B "$s/audit_1928.py" /data/$USER/scuttle/qmc-accept-2039
+python3 -B "$s/audit_1928.py" /data/$USER/scuttle/qmc-accept-2153
+python3 -B "$s/audit_1928.py" /data/$USER/scuttle/qmc-accept-2231
+python3 -B "$s/audit_1928.py" /data/$USER/scuttle/qmc-accept-2353 /data/$USER/scuttle/qmc-verify-0007
+.venv/bin/python "$s/fft_ph.py"
+.venv/bin/python "$s/fft_cyclic.py"
+.venv/bin/python "$s/fft_seams.py"
+.venv/bin/python "$s/square_audit.py" "$d"
+.venv/bin/python "$s/r4c_simplex.py"
+.venv/bin/python "$s/r4c_resolution.py"
+.venv/bin/python "$s/bilateral_audit.py"
+CYCLE_DATA="$d/cycle1" .venv/bin/python "$s/r3a-stats.py"
+.venv/bin/python "$s/periodic_compare.py" "$d" new long spin192 finite
+```
+
+最后三条分别在双侧等权、绕数和实自旋对照失败时返回 1。下列统计命令分别核对留存的轨迹，逐条运行并检查失败项。分母、初态或参考偏差超限时脚本返回 1。
+
+```bash
+.venv/bin/python "$s/fft_field_audit.py" "$d" fft-field-cyclic
+.venv/bin/python "$s/winding_images.py" "$d"
+.venv/bin/python "$s/spin_growth_audit.py" "$d"
+.venv/bin/python "$s/paired_descendants.py" "$d/descendants"
+.venv/bin/python "$s/descendant_audit.py" "$d"
+.venv/bin/python "$s/descendant_population.py" "$d/descendant-growth"
+```
+
+以下复算命令要求 `new` 指向数据盘尚未使用的目录。旧 Z₂ 失败基线保留在 `$d/2024/z2_bridge.log`，`link_audit.py` 需要将其与修复版输出分开读取。
+
+```bash
+bash "$s/carlo_replay.sh" "$new" atomic_carlo segmented_carlo spin_channel
+bash "$s/carlo_replay.sh" "$new/2024" atomic_bridge periodic_growth growth_carlo
+bash "$s/carlo_replay.sh" "$new/link-carlo" link_carlo z2_bridge
+SPIN_WALKERS=4096 bash "$s/carlo_replay.sh" "$new/large-spin" spin_channel
+SPIN_DEPTH=192 bash "$s/carlo_replay.sh" "$new/short-pop-long-spin" spin_channel
+SPIN_DEPTH=192 SPIN_WALKERS=4096 bash "$s/carlo_replay.sh" "$new/long-spin" spin_channel
+PERIODIC_GROUP=independent bash "$s/carlo_replay.sh" "$new/periodic-new" periodic_growth
+PERIODIC_GROUP=long bash "$s/carlo_replay.sh" "$new/periodic-long" periodic_growth
+bash "$s/square_transfer.sh" "$new" 12 160
+bash "$s/square_transfer.sh" "$new" 16 128
+bash "$s/winding_replay.sh" "$new/cycle1"
+bash "$s/winding_images.sh" "$new"
+bash "$s/spin_growth.sh" "$new/spin-growth"
+bash "$s/descendant_growth.sh" "$new/descendants" baseline
+bash "$s/descendant_growth.sh" "$new/descendant-growth"
+bash "$s/descendant_growth.sh" "$new/descendant-growth" population
+bash "$s/fft_field.sh" "$new/fft-field-cyclic"
+```
 > Updated 2026-11-18 (HEAD `dabfdbe`, the Phase F production anchors). Branch: `feat/qmc-federated-families`.
 
 ## Test suite summary
@@ -48,7 +287,7 @@
 | SU(N) directed loop (`lattice::directed_loop`) | `tests/lattice/loop_su_n.rs::{su2_degenerates_to_the_spin_half_worm_sampler,su3_matches_dense_exact_diagonalization,su4_matches_dense_exact_diagonalization,sum_rule_and_normalization,same_seed_is_bitwise_reproducible,rejects_invalid_input}` (6 passed) | passed: continuous-time operator-list sampler for `H = J sum_b P_b` (unnormalised convention), no Trotter error and no order truncation; `N = 2` uses the sublattice-rotation expansion (`average_sign == 1`) and `N >= 3` the permutation expansion with `(-1)^n` reweighting. Four-site periodic ring vs dense colour-basis ED (`dim 81` for N=3, `dim 256` for N=4): N=2 beta=2 `E = -1.86658(3097)` vs `-1.887006` (z=0.66) and four bond correlators z<=0.83; N=2 beta=4 `-1.99822(2343)` vs `-1.997986` (z=0.01); N=3 beta=1 `-1.41182(8167)` vs `-1.489009` (z=0.95); N=4 beta=1 `-1.82271(4870)` vs `-1.851480` (z=0.59). `average_sign` matches the exact `Z_AFM/Z_FM`: `0.10064(344)` vs `0.101227` (N=3) and `0.17763(286)` vs `0.179027` (N=4); `sum_b <P_b> = <H>` at z<1.5; `<P_ii> = 1`; same-seed bitwise in both expansions. Limitations: `N >= 3` has a structural sign problem (no unitary product basis makes every swap matrix element non-positive for `N >= 3`), so `average_sign` falls to `0.0144` (N=3) and `0.0523` (N=4) at beta=2 and to `2.7e-4` / `0.0290` at beta=4; `N = 2` needs a bipartite graph; frustrated `N >= 3` is accepted but unvalidated; single-bond correlators are ratios of signed sums and can leave `[-1, 1]` when the sign is small (bond averages are quoted); no field, general spin `S`, bond-dependent `J` or worm sector |
 | Resonant valence-bond wavefunction (`variational::wavefunction::valence_bond`) | `tests/variational/valence_bond.rs` (14 passed): `{two_site_singlet_matches_analytic,four_site_ring_is_the_exact_ground_state,six_site_ring_has_a_positive_gap,coverings_are_complete_distinct_and_guarded,normalisation_matches_the_covering_overlap_algebra,variational_bound_holds_across_the_theta_family,monte_carlo_reproduces_exact_weights,sampling_is_bit_reproducible}` | passed: `\|psi> = sum_C exp(theta (L(C) - L_max)) \|C>` over exactly enumerated perfect matchings, `\|C> = prod (up_a dn_b - dn_a up_b)/sqrt 2`, with the Marshall-consistent even->odd (A->B) dimer orientation — the naive `i < j` orientation puts the equal-weight four-site superposition in the `E = 0` excited state. Two-site energy and correlation exact; four-site ring `E = -2.000000000000` vs ED `-2.000000000000` with `\|<RVB\|ED>\|^2 = 1` and `Z = 3.000000000000001`; six-site ring `-2.700000000000` vs `-2.802775637732` (3.67% above, overlap^2 `0.9715`, per-bond `0.0171`); normalisation vs an independent covering-overlap algorithm to `1.5e-16` for N=2,4,6,8; the variational bound holds for every tested theta; MC energy `-2.699219(2269)` (z=0.34) and two configuration probabilities at z=-0.11 and -0.50; SR drives the four-site state from `theta = +0.5, E = -0.577530811545` to `theta = -10.405071, E = -2.000000000000`. Limitations: `(N-1)!!` covering enumeration, `MAX_COVERINGS = 200_000` and `N <= 16` (practical `N <~ 10-12`); `S^z = 0` sector with real amplitudes only; not the exact ground state beyond two and four sites; VMC only, no projection |
 | Power-method projection (`variational::kernel::power`) | `tests/variational_power.rs` (8 passed): {two_site_projector_reproduces_singlet_and_triplet,four_ring_matches_dense_ed,walker_projection_improves_a_variational_trial,monte_carlo_estimator_matches_the_variational_energy,shift_and_step_budget,local_energy_agrees_with_the_rvb_implementation,marshall_guards,synthetic_start_is_normalised_and_non_zero} | passed: `(Lambda - H)^k` projection plus Gram–Schmidt against already-converged lower states, in a fixed `S^z` sector with a rigorous spectral bound for `Lambda`. Two sites: `E0 = -0.750000000000` / `E1 = +0.250000000000` (exact), `abs overlap = 1.1e-16`. Four-site ring: `E0 = -2.000000000000` / `E1 = -1.000000000000` (dense ED identical), `abs overlap = 8.6e-17`, residual `1.3e-17`. Six-site ring walker at `tau = 0.02`: `E = -2.7996 +- 0.0154` vs `-2.80278` (`z = 0.20`, acceptance `0.039`, `ESS = 0.82`); four-site ring from a rough trial `-1.95772 -> -1.99812 +- 0.0211` (`z = 0.09`). `Lambda`/`k` table for `Lambda = 3.5, 5, 13` and `k = 5, 20, 100` converges exponentially once `Lambda` exceeds the spectral bound. Limitations: fixed shift (large `k` wasteful), single Gram–Schmidt sweep, walker variant only on 4/6-site rings, fixed `S^z` sector, no Carlo adapter |
-| Coupled determinant-free FFT sampler (`fermion::fft::CoupledWorldlineSampler`) | `tests/fermion_fft_coupled.rs` (9 passed): {references_agree_up_to_the_trotter_bias,coupled_weight_enumeration_is_exactly_canonical,free_kernel_phase_matches_the_free_propagator,coupled_sampler_reproduces_the_exact_canonical_ensemble,coupled_configuration_stays_in_the_canonical_sector,phase_efficiency_marks_the_low_temperature_boundary,fft_kernel_matches_the_dense_determinant_element,dqmc_samples_the_grand_canonical_ensemble,shipped_coupled_sampler_status_quo} | passed with an explicit sign-limited window. Single-configuration weights reproduce the canonical enumeration to `1.07e-14` (`U = 0.5`) and `8.05e-15` (`U = 2`); the identity-closure sector matches `(tr T)^2` exactly. Free kernel (`U = 0`, `beta = 0.25`): `n_0 = 1.3220 +- 0.0167` vs ED `1.3202` (`z = 0.11`), mean phase `0.2963` vs analytic `0.3152`. Interacting: phase `0.215`/`0.047`/`0.018` at `U/t = 0.5/1/2` (`beta = 2`), with error amplification `1570`/`6987`/`~2.6e6` and effective samples `2.5`/`1.1`/`0.0` of 4000 — the sampler is quantitative only while `|<s>| >~ 0.05` (`U <~ 1`, `beta <~ 0.5`); the `phase_efficiency` test pins that boundary and asserts the monotone fall with `U`. The canonical sampler and the grand-canonical DQMC are compared explicitly so the ensemble mismatch is not mistaken for a bug. `delta_t = 0.25` rows isolate `beta` and `U`. Limitations: no stabilisation, so strong coupling and low temperature are sign limited; no Carlo adapter; the FFT kernel itself is regression-checked against the dense determinant element at `<=1e-9` |
+| Coupled determinant-free FFT sampler (`fermion::fft::CoupledWorldlineSampler`) | `tests/fermion_fft_coupled.rs` (9 passed): {references_agree_up_to_the_trotter_bias,coupled_weight_enumeration_is_exactly_canonical,free_kernel_phase_matches_the_free_propagator,coupled_sampler_reproduces_the_exact_canonical_ensemble,coupled_configuration_stays_in_the_canonical_sector,phase_efficiency_marks_the_low_temperature_boundary,fft_kernel_matches_the_dense_determinant_element,dqmc_samples_the_grand_canonical_ensemble,shipped_coupled_sampler_status_quo} | passed with an explicit sign-limited window. Single-configuration weights reproduce the canonical enumeration to `1.07e-14` (`U = 0.5`) and `8.05e-15` (`U = 2`); the identity-closure sector matches `(tr T)^2` exactly. Free kernel (`U = 0`, `beta = 0.25`): `n_0 = 1.3220 +- 0.0167` vs ED `1.3202` (`z = 0.11`), mean phase `0.2963` vs analytic `0.3152`. Interacting: phase `0.215`/`0.047`/`0.018` at `U/t = 0.5/1/2` (`beta = 2`), with error amplification `1570`/`6987`/`~2.6e6` and effective samples `2.5`/`1.1`/`0.0` of 4000 — the sampler is quantitative only while `|<s>| >~ 0.05` (`U <~ 1`, `beta <~ 0.5`); the `phase_efficiency` test pins that boundary and asserts the monotone fall with `U`. The canonical sampler and the grand-canonical DQMC are compared explicitly so the ensemble mismatch is not mistaken for a bug. `delta_t = 0.25` rows isolate `beta` and `U`. Limitations: no stabilisation, so strong coupling and low temperature are sign limited. `RingRun` supports even Gibbs rings (`tests/fermion_fft_reporting.rs`). The FFT kernel itself is regression-checked against the dense determinant element at `<=1e-9` |
 | MPS trial wavefunction (`variational::wavefunction::tensor_network`) | `tests/mps_variational.rs` (15 passed): `{four_site_ring_is_exact_at_bond_dimension_four,four_site_ring_schmidt_spectrum_has_rank_four,analytic_gradient_matches_central_differences,sampled_histogram_matches_exact_probabilities,variational_energy_never_falls_below_ed,six_site_chain_is_exact_at_bond_dimension_four,vmc_energy_reproduces_ed_when_the_ansatz_is_exact,stochastic_reconfiguration_lowers_the_energy}` | passed: open-boundary MPS `psi(s) = A_1^{s_1}...A_N^{s_N}` with exact contraction `O(N D^2)`, environment gradient `d ln|psi|/dA = delta(sigma,s_i) L_i R_{i+1}/psi`, and exact i.i.d. `|psi|^2` sequential sampling from the Gram recursion. Four-site ring at `D = 4`: `E = -2.0000000000` vs ED `-2.0000000000` (`4.44e-16`, variance `<= 1e-20`, fidelity 1); six-site chain at `D = 8`: `-2.493577133888` vs ED identical (`< 1e-12`); at `D = 4` the gap is `1.079e-3`. The four-site ring needs `D = 4`: its `2\|2` Schmidt rank is 4 (measured spectrum `0.8660254, 0.2886751 x3`, matching the analytic `a+b, a-b, b, b`), so the `D = 2` gap `0.35` is the truncated-subspace gap, not an error. Analytic gradient vs central differences: worst relative error `1.407e-7`. VMC with 200k samples hits the ansatz energy at `z = 0.27`/`0.52` and the exact energies to `4.4e-16`/`2.2e-12`; sampled histograms match `\|psi\|^2` to `4.75e-4` (1e6 draws) and `1.15e-3` (200k draws). SR lowers the `D = 2` ring from `-0.169749` to `-1.674012`, always above ED. Limitations: open boundary only, no SU(2)/S^z symmetry, real amplitudes, `from_amplitudes` is successive-SVD truncation rather than a DMRG sweep |
 | Electron-phonon CT-INT (`diagrammatic::ep_ctint`) | `tests/diagrammatic/ep_ctint.rs::{free_fermion_limit_is_exact,single_site_matches_closed_form,single_site_matches_fock_ed,two_site_chain_matches_fock_ed,second_order_coefficient_matches_perturbation_theory,average_sign_is_reported,same_seed_is_bitwise_reproducible,invalid_parameters_are_rejected}` (8 passed) | passed: Holstein model with the phonons integrated out, `D(tau) = g^2 cosh[(tau - beta/2) omega0]/sinh(beta omega0/2)` (Gull 2011 Eq. 131; Assaad-Lang density-density vertex structure, Eqs. 143-148); the symmetric kernel replaces the asymmetric form, which breaks `D(beta - tau) = D(tau)` (its integral is `1.368 g^2/omega0` instead of 2 at `beta omega0 = 1`). `g = 0` is exact to machine precision (`1.131404255723`, `< 1e-12`, empty configuration rather than sampling error); three single-site parameter sets match the closed form with `\|z\| <= 0.73` over density, double occupancy, energy and phonon number; a 12-state phonon Fock ED reproduces that closed form to `8.6e-11` (6-state truncation `4e-5`); the two-site two-flavour run matches Fock ED at `\|z\| <= 1.26`; the second-order coefficients are `4.000008`, `2.500008`, `-1.500009` against the analytic `beta/omega0`, `0.625 beta/omega0` and `-<n^2>_0/omega0` (the `8e-6` is finite-difference truncation); `average_sign = 1.000000` at every measured point. Limitations: no fast update (`O(m^3)` rebuild and factorisation per proposal); weak-coupling `g^2 D` series; one or two flavours; pure Holstein coupling; single Einstein mode; no sign curing |
 | Steady-state Keldysh inchworm (`steady::inchworm_keldysh`) | `tests/steady_inchworm_keldysh.rs` (7 passed): {u_zero_is_structurally_exact,u_zero_matches_exact_diagonalisation_on_the_grid,exact_diagonalisation_calibration,ctint_cross_check,time_step_refinement,truncation_order_table,validation_and_quadrature} | passed: closed-Keldysh-contour hybridisation inchworm with restricted propagators and a layered `F_inch` fixed point. `U = 0` is structurally exact — `n = 0.631519554769579` (256-dim ED identical), `max abs dG^< = 1.63e-15` at `dt = 0.1`, zero sweeps. Cross-check against `steady::keldysh` CT-INT: density `z = 0.43 / 1.25 / 0.13` at `U = 0.20 / 0.35 / 0.50`, while `G^<` against ED is `9.16e-3 / 2.67e-2 / 5.43e-2` — the truncation ceiling, not statistics (the CT-INT-vs-`G^<` deviation is already `6.8 sigma` at `U = 0.2`). Grid refinement `dt 0.2667 -> 0.1333` changes `n` by `1.70%`. Truncation table: NCA `n = 0.536164` (phase `0.970`), ladder `0.534631` (`0.968`), ladder+OCA `0.536169` (`0.971`). Limitations: NCA/one-crossing OCA only (no 2CA+), single impurity level with a discrete bath, no Monte Carlo segment sampler, no Carlo adapter; trustworthy window `U <~ 0.2` |
@@ -1032,3 +1271,408 @@ to integer branching reduces the ancestor fraction and leaves the discrepancy.
 The shifted estimate still differs by about 5.1 standard errors under the
 reported error estimate. F3-W3 stays `partial`, with the shifted guide confined
 to the diagnostic.
+
+<a id="overnight-2026-12-26"></a>
+## 2026-12-26 audit on 218
+
+`0e9333a` 加工作区现有改动。原始证据在 `.qmc-overnight/`。按[第一阶段账本](../docs/plans/2026-10-30-qmc-textbook-coverage.md)，实现 40/40，限定范围生产 38/40。Phase C wave 3 的 15/40 为较早记录。[第二阶段](../docs/plans/2026-11-26-qmc-rs-research-expansion-plan.md#research-status-2026-12-26)实现 12/12，限定范围生产 6/12，分别为 [R0 六族入口](#r0-six-families)、[R1a 有限浴](#r1a-triqs-replicas)、[R1b 常规 SSE 与 R1c 整数投影](#r1bc-native)、[R4a 固定参数变分态](#r3a-r4a-r4c-scale)和 [R4b 有限 Fock 模型](#r2ab-r3b-r4b)。R2c 同时追踪第一阶段两项物理失败。两套账本分别统计。
+
+<a id="accept-1720"></a>
+### 218 单粒子轨道修复版回归，2026-12-26 17:20 起（UTC+8）
+
+**默认回归通过，生产验收未通过。** `.qmc-overnight/accept-1720/` 冻结 907 个文件，清单 SHA-256 为 `832e403a971c2a99055f6fe62def0cd489738535205c69b4c1a07bdfe1f0dc7d`，其中 QMC 434 个文件，子清单摘要 `c25ae40bc1f048d9589fe7b408b0fd44941d10e489ae611e66c12e64da7635f4`。相对 15:41 快照新增三站与六站完全图回归，双配置各新增一项通过。[单粒子本征分解与冷原子结果](#r2ab-r3b-r4b)单列。
+
+| 项目 | 通过 | 失败 | 忽略 | 墙钟秒 | 峰值 KiB | 退出码 |
+|---|---:|---:|---:|---:|---:|---:|
+| 官方 debug 全工作区，100 目标及两示例 | 2679 | 0 | 105 | 3436.07 | 1038660 | 0 |
+| 其中 QMC，82 目标 | 1232 | 0 | 70 | 同上 | 同上 | 0 |
+| 隔离 release 全工作区，100 目标 | 2806 | 0 | 111 | 1843.04 | 1080996 | 0 |
+| 其中 QMC，82 目标 | 1359 | 0 | 76 | 同上 | 同上 | 0 |
+| 普通忽略测试逐名执行 | 96 | 1 | 0 | 993.28 | 3288952 | 1 |
+| CMC 文档示例 | 1 | 0 | 0 | 5.38 | 207936 | 0 |
+| 上游对照 | 6 | 0 | 0 | 323.85 | 309872 | 0 |
+| HDF5 写入器旧档 | 1 | 0 | 0 | 1.19 | 65664 | 0 |
+| MPI 写入器旧档 | 1 | 0 | 0 | 1.18 | 65664 | 0 |
+| MPI 独立用例，10 次启动，27 进程 | 5 | 0 | 0 | 3.86 | 33984 | 0 |
+
+严格 Clippy 退出 0，37.44 s、777628 KiB。`verify.log` 包含格式、Clippy、测试与 `lattice_continuous`、`impurity_wormhole`。两配置的 100 个目标逐名匹配，103 个忽略项重合，debug 单独忽略的两个测试在 release 通过。release 的 111 个忽略项有 110 个通过，合并去重后为 112/113。旧档重放同名计一次，`mpi_child` 由 `distributed_errors` 触发。
+
+唯一物理长测失败为 `phase_projection::kinetic_trial_independent_projections`，单项退出 101。N=512、种子 12065–12096、16 窗，双占据 0.1130466732 ± 0.0000850211，有限窗参考 0.1133287860，偏差 −3.318 SE。基态误差绝对值 0.00022379。保留原 3 SE 与 0.008 两项判据，命令为 `cargo test --locked --release --all-features -p qmc-rs --test phase_projection -- --include-ignored --nocapture`。诊断见 [R2c](#r2c-phase-split)。
+
+首轮 `release.log` 的 95 个二进制目标已通过。并发诊断共用 `target` 并重建了 Carlo，随后 CMC、QMC、scamper 文档编译报 E0460 和 E0463，1653.20 s、459472 KiB、退出 101。`phase-split/accept-1720.log` 保留首次调度结果。SSH 会话断开后远端继续执行，按服务器计时日志核实各命令退出码。另在同一冻结源码下指定独立 `CARGO_TARGET_DIR`，完整重跑 `cargo test --locked --release --all-features --workspace --no-fail-fast -j 10`，结果见 `release-isolated.log`。两次二进制目标的计数一致。并发耗时分别列出。
+
+`source.zip` 的 SHA-256 为 `159572a5e843791fc26821c80f0a08e0f0dfc81fe17243399496902ee2547155`。压缩前后 907 个文件逐字节一致。移除临时源码与隔离构建目录后，用 `python3 -B .qmc-overnight/accept-1720/audit_results.py` 从归档复核，输出与归档前一致。复核时主树清单中 888 个代码、配置与数据文件无增删改，包内仅 `QMC.rs/VALIDATION.md` 更新。审计断言包括上述历史失败，退出 0 表示证据一致。
+
+从同一 ZIP 另建独立 release 库，按 `phase-split/r2a-evidence.md` 的命令重跑单站原子、完全图、三站枚举与扩展链、42 条辅助场链、SSH、半圆谱公开入口与分母重放。按种子分组并保留组内测量顺序，排除耗时后 8260 条记录逐项匹配，见 `accept-1720/replay-physics.log`。再用该库重跑 16 条 FFT 链，256 个构型的碰撞统计及 32 个原始块逐项一致。由存档复算 FFT、三站、冷原子、半圆谱及八组 AFQMC 统计，共 12 份输出逐字节匹配，包含原判断失败的输出。
+
+<a id="accept-1541"></a>
+### 218 冻结工作区回归，2026-12-26 15:41 起（UTC+8）
+
+核验对象是 `.qmc-overnight/accept-1541/` 的 `files.sha256`，含 907 个文件，清单 SHA-256 为 `d0ee20681bc5b0ff077054cb9201c171e894aa2286a0a5a85398563e8077e06e`。取相同顺序的 `QMC.rs/` 子集有 434 个文件，清单摘要为 `6316a72ce1dc6ddce780b7e7d1e15c32ecb3bdb39e5325041731c3f3d15412a3`。两者均覆盖源文件、测试数据与包内文档。工作区另含根清单、锁文件、工具链、格式、Clippy 和 nightly 脚本。`audit_results.py` 按 Cargo 顶层测试目标汇总，排除子进程的过滤结果，逐名核对忽略项，并比较主树文件的增加、删除和内容变化。
+
+| 目标 | 通过 | 失败 | 默认忽略 | 用时（秒） | 峰值 RSS（KiB） | 退出码 |
+|---|---:|---:|---:|---:|---:|---:|
+| debug 全工作区，100 目标，含官方脚本检查及示例用时 | 2678 | 0 | 105 | 3856.22 | 969224 | 0 |
+| 其中 QMC，82 目标 | 1231 | 0 | 70 | 同上 | 同上 | 0 |
+| release 全工作区，100 目标 | 2805 | 0 | 111 | 2091.50 | 466448 | 0 |
+| 其中 QMC，82 目标 | 1358 | 0 | 76 | 同上 | 同上 | 0 |
+| 逐名长测，独立二进制用例 | 96 | 1 | 0 | 1453.42 | 3284840 | 1 |
+| CMC 文档示例 | 1 | 0 | 0 | 4.62 | 206784 | 0 |
+| 上游对照 | 6 | 0 | 0 | 636.71 | 310452 | 0 |
+| HDF5 写入器旧档 | 1 | 0 | 0 | 1.07 | 65088 | 0 |
+| MPI 写入器旧档 | 1 | 0 | 0 | 1.20 | 64512 | 0 |
+| MPI 独立用例，10 次启动，27 个进程 | 5 | 0 | 0 | 21.98 | 33408 | 0 |
+
+`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 退出 0，用时 22.06 s，781480 KiB。`qmc-nightly.py list-workspace` 选出 98/111 项，含 97 个普通长测和一个文档示例。另 13 项为上游 6 项、旧档 1 项、MPI 5 项和由 `distributed_errors` 实际启动的 `mpi_child`。两个写入器分别重放同一个测试名。全部 111 项中 110 项通过。唯一失败 `phase_projection::kinetic_trial_independent_projections` 的 512 行走者留出组偏离有限窗精确双占据 −3.318 SE，基态绝对偏差 0.000224。该用例的原阈值、种子和失败退出码均保留，详见 [R2c](#r2c-phase-split)。
+
+`verify.log` 记录 `lattice_continuous` 和 `impurity_wormhole` 均执行成功。双配置的 100 个目标一致，103 个同名忽略项重合。仅 debug 忽略的 `finite_u_independent_chains`、`finite_u_grid_and_truncation` 均在 release 通过，仅 release 忽略的 8 项均已逐名复验。两种配置合计 113 个不同的忽略项，112 过、1 失败。总任务于 16:46:20 结束，墙钟 3859.85 s，因上述长测退出 1。默认回归通过，含长测的生产验收未通过。
+
+`source.zip` 的 SHA-256 为 `5a4db952c317a9c3792ad3edd940341e3543c2928aacc8266f2ea50388ec6aae`。压缩前后 907 个文件逐字节一致，移开源码副本后从 ZIP 重跑审计得到相同结果。归档时主树的 888 份代码、配置及数据文件（含 QMC 428 份）与快照一致，无增删。文档变动限于 `CMC.rs/PERCOLATION.md` 和两个包的 `VALIDATION.md`。审计退出 0 表示存证与日志一致，长测退出码见表。
+
+15:02 的上一快照位于 `accept-1502/`，907 个文件的清单摘要 `5d505737d68a0b7c2498f459d8a7c4dde85cb5b4233ea9bafe276e92ce94e25d`。官方 debug 为 2663/0/103，QMC 1230/0/70，用时 3782.91 s。release 为 2790/0/109，QMC 1357/0/76，用时 2021.10 s。两个配置各 100 个目标，忽略项复验 108/109，同一 AFQMC 失败。原副本严格 Clippy 因 `CMC.rs/src/percolation/correlated.rs` 的多余导入退出 101。单文件修正版格式、严格 Clippy 和 CMC 双配置库测试均退出 0。15:41 版纳入并行 CMC 的 24 个文件变更和 QMC 的 Kondo 实现、回归与验证文档，release 通过项分别增加 14 和 1。新增两项默认忽略测试 `transition::wham_bootstrap_correlated_ring_coverage_by_block_length` 与 `percolation_correlated::correlated_static_peaks_and_size_cut_stability` 均通过。
+
+从仓库根目录复查已存证据可运行 `python3 -B .qmc-overnight/accept-1541/audit_results.py`。同机重建当前树的独立快照可运行 `python3 -B .qmc-overnight/phase-split/final_run.py accept-new`，末参数须为未使用的目录名。脚本依赖现有 `.venv`、`~/qmc-reference`、MPI、HDF5 及 `phase-split/fixtures/`。它在新快照执行官方 `bash QMC.rs/scripts/verify.sh`、严格 Clippy、`cargo test --locked --release --all-features --workspace --no-fail-fast -j 10` 和逐名复验。汇总脚本对任一失败返回非零。各项并发执行，表中时间不可相加作为墙钟时间。
+
+<a id="r0-six-families"></a>
+### 218 上的 R0 默认入口验收，2026-12-26（UTC+8）
+
+**生产范围**　六族各一个默认入口通过 Carlo 运行、输出与模型态续跑验收。其他求解器仍按各自声明的 `CheckpointScope` 区分仅存上下文与同时保存模型。物理精度按各包单列。证据目录为 `.qmc-overnight/phase-split/`。
+
+`tests/r0.rs::default_columns_and_streams` 使用种子 20261226，热化 0、测量 12、箱宽 3。逐入口检查下一随机数、基准种子、热化与测量步数、列名、形状、箱数、均值及标准误的按位重现。`tests/r0/default_resume.rs` 将热化设为 3，五个入口共八种配置在 0、2、3、4、7、11、21 步恢复，含 DQMC 缓存和稳定化路径、CDet 第二通道。VMC 在 2、3、7、515 步恢复。另验改参、损坏载荷、写失败保护、旧格式回放与长链。下表为 `r0-release.log` 单次 HDF5 读回成本，含测量箱。
+
+| 入口及长链参数 | 默认非计时输出 | 模型态 | 中断步 / 文件字节 / 读回 ms |
+|---|---|---|---|
+| WormHeisenberg，开链 L=16，β=4，J=1 | 4 个标量 | direct-v2 | 515 / 74382 / 6.224 |
+| CtiSiam，β=8，U=1，浴 (±1,0.5) | 5 个标量及 CtiGreen[8] | direct-v2 | 515 / 65224 / 2.682 |
+| DqmcHubbard，开链 L=6，β=2，U=t=1，μ=0，32 片 | 5 个标量 | direct-v2 | 131 / 81421 / 3.001 |
+| GaussianTrap VMC，α=0.5，ω=1，64 个行走者，每个 8 粒子 | 4 个标量 | 原生行走者快照 | 515 / 422848 / 9.239 |
+| CdetPolaron，四站环 β=2，U=0.4，t_c=0.5，t_d=0.3 | 4 个标量 | 双通道状态与时钟 | 131 / 39736 / 2.168 |
+| SteadyTwoLevel，驱动 1，失谐 0，衰减 0.1，dt=0.01 | 4 个标量 | direct-v2 | 32771 / 560168 / 5.966 |
+
+* `examples/r0_external.rs` 的外部 Sx 模型与自定义 M² 按 16 态独立精确迹检查，能量和 M² 均在 4 SE 内。JSON 核对基底、外场和 schema。`external_spin` 的 Sz 独立链 20261227–20261230 各测 262144 步，能量 −0.756791 ± 0.004298，ED −0.762288。旋转基底和零场另测。
+* `tests/r0/phase.rs` 对 Kong 式 (21)–(22) 的复比值保留同箱分子、分母。四站周期链每自旋 1 粒子，t=1、U=2、β=1、4 片，两个随机流各热化 32、测量 256、箱宽 8，64 次显式删箱对照均值和 2×2 协方差，容差 10⁻¹²。模型独立参照另见 R1a 的 TRIQS 实跑和 R2a 的 ALF 有限温锚点。
+* `r0-release.log` 7 个顶层目标共 51/51，含全部忽略项，49.80 s，最大 RSS 265204 KiB。`adapter_errors` 的两个子进程单测不重复计数。两组历史写入器的 8 个旧档都通过逐步复验。`r0-carlo.log` 的检查点、余箱、jackknife、合并与 CLI 共 20/20。
+
+```bash
+python3 -B QMC.rs/tests/r0/replay_fixtures.py .qmc-overnight/r0-replay-check
+unset QMC_MAX_REPLAY_SWEEPS
+QMC_REPLAY_FIXTURES="$PWD/.qmc-overnight/r0-replay-check/hdf5/old" cargo test --locked --release --all-features -p qmc-rs --example r0_external --test r0 --test external_spin --test characterization --test architecture --test adapter_errors --test input_validation --no-fail-fast -- --include-ignored --show-output
+QMC_REPLAY_FIXTURES="$PWD/.qmc-overnight/r0-replay-check/mpi/old" python3 -B .github/scripts/qmc-nightly.py replay
+cargo test --locked --all-features -p carlo-rs --test r0_checkpoint --test bin_outputs --test jackknife_covariance --test merge_jackknife --test cli_binary
+```
+
+<a id="r1a-triqs-replicas"></a>
+### 218 上的 R1a 有限浴验收，2026-12-26（UTC+8）
+
+**生产范围**　通过两轨道 Kanamori 的有限浴矩阵 CT-HYB 验收。范围为下表的巨正则系综、实对角有限浴、局域自旋翻转和对跃迁、四个等宽虚时间箱。带场模型允许局域轨道间跃迁。单轨道端点与密度相互作用极限另测。未向连续浴、一般非对角浴或三轨道完整矩阵迹外推。连续时间采样无 Trotter 步长。下表能量以同一输入单位表示，β 取其倒数单位，n 按味、D 按轨道归一化。
+
+局域迹与权重对应 Gull 等 RMP 83, 349 (2011) §V 和 `.qmc-overnight/r1a.md` 式 1–4。入口见 `src/impurity/fermionic/{local_matrix_trace.rs,matrix_cthyb.rs,matrix_cthyb/mc.rs}`。两轨道 U=2、J=0.2，异轨道反平行和平行系数为 1.6 和 1.4，双电子子块翻转为 −J，对跃迁为 +J。上游模型按 `TRIQS-cthyb@a6af36188c` 的 `test/python/{measure_static.py,O_tau_ins.py}` 和 `test/c++/kanamori.cpp` 重建。实际运行 conda-forge `triqs 4.0.2`、`triqs_cthyb 4.0.1 py312hf206868_3`，后者报告提交 `4fcabfe5ca`。串行原始种子 567 复现四味密度（最大差 6×10⁻¹⁷）及四味各四个 G 箱（与六位小数档案差 <5×10⁻⁷），34788 复现 Oτ 端点（差 1.13×10⁻¹⁴）。旧 12 链中两味相对单档案偏差 −6.193、−8.500 个本地标准误的记录保留。
+
+| 上游配置 | 输入参数及测量 | 96 条上游链的预算，热化＋测量周期 × 周期长度 | 与本地差异的最大绝对值，合并 SE（原始 / 网格修正） |
+|---|---|---|---|
+| static | β=10，ε↑/↓=−0.95/−1.05，U=2，局域跃迁 0.1，浴 (±2.3,1)，四味密度 | (1000+10000)×50 | 0.281 / 0.281 |
+| endpoint | β=2.1，ε=−2，U=5，浴 (0,2) 和 (4,5)，双占据 | (10000+10000)×20 | 0.299 / 0.353 |
+| green | β=10，ε=−1，U=2，J=0.2，浴 (±2.3,1)，四味平均 G(τ) | (50+5000)×50 | 2.499 / 2.413 |
+| extended | 同 green，增加密度矩阵、范数权重，同时测 n、D、G(τ) | (1000+10000)×50 | 2.400 / 2.312 |
+
+* `triqs-samples.log` 记录连续种子反例。默认生成器 `triqs/mc_tools/MersenneRNG.hpp:201` 用 `seed | 1U`，51002 和 51003 的前 64 个数相同。四批各 96 次运行只有 49 个不同输出。最终 `triqs-stride123.log` 使用表中顺序的首种子 61001、81001、101001、121001，步幅 123。384 条链的 64 数前缀与最终向量各有 384 个不同值。先在链内平均四味，再由链间样本方差求均值标准误。12 进程，92.52 s，GNU time 最大 RSS 119864 KiB。
+* `kanamori-check.log` 来自 release 的 `MatrixCthyb` 和 Carlo `Run`，按 `tests/kanamori_cthyb.rs` 的 `outputs` 参数，static、green、endpoint 各 96 链，首种子 43132、21102、32913，逐一递增。前两组每链热化 10000 次提议、测量 45000 扫，末组 4000 次提议、20000 扫。每扫 4 次提议，箱宽 100，合计 44544000 次提议。12 线程 41.64 s，最大 RSS 14976 KiB。各链保留同一符号分母与分子，`paired_ratio` 在完整链上同步删一。16 个本地 ED 及对称性检查最大偏差 2.439 SE。四味密度为 0.346645、0.654182、0.345727、0.654602，上游为 0.345832、0.654293、0.347988、0.652183。
+* `mesh_reference.py` 按粒子数分块独立对角化，复现原连续箱至 10⁻¹²。按上游 `measures/{O_tau_ins.cpp,G_tau.cpp}` 对最近网格点的时间区间积分。61 点首尾半箱合并使 D 从 0.306253724461 变为 0.306388968908。2500 点 G 端点加倍、施加 G(0)+G(β)=−1 后每 625 点平均。四箱相对连续箱的改变量依次为 −0.000354948、−0.000020366、−0.000002949、−0.000132944。以本地值减上游值，加上 ED 的网格改变量，除以两侧标准误平方和的平方根。15 个比较量均在 5 SE 内。green 和 extended 共用本地结果。
+* `r1a-debug.log` 和 `r1a-release.log` 均通过 29/29，含架构 7、Carlo 5、物理量 5、局域迹 4、旧多轨道 ED 8。调试 419.85 s，release 29.06 s，最大 RSS 分别为 65664 和 66240 KiB。覆盖参数与 JSON 输出、热化和两个采样扇区的 HDF5 余箱续跑、损坏档原子拒收、非有限提议终止、无浴配分函数及段式极限。
+
+复现命令在工作区根目录执行。`triqs_reference.py` 使用上表 Python 包，另外两项脚本仅需 NumPy。`compare.py` 读取保存的逐链输出，重算删一误差并校验种子和重复行。
+
+```bash
+s=QMC.rs/tests/kanamori_cthyb
+d=.qmc-overnight/phase-split
+python -B "$s/mesh_reference.py"
+python -B "$s/compare.py" "$d/kanamori-check.log" "$d/triqs-stride123.log"
+for spec in 'static 61001' 'endpoint 81001' 'green 101001' 'extended 121001'; do
+  read -r model seed <<< "$spec"
+  for ((i=0;i<96;i++)); do python -B "$s/triqs_reference.py" "$model" "$((seed+123*i))"; done
+done
+cargo test --locked --all-features --release -p qmc-rs --test kanamori_cthyb --test kanamori_carlo --test kanamori_matrix_trace --test multiorbital_ed --test architecture --no-fail-fast -- --include-ignored --nocapture
+```
+
+<a id="r1bc-native"></a>
+### 218 上的 Julia 原生采样与误差复验，2026-12-26（UTC+8）
+
+证据目录为 `.qmc-overnight/phase-split/`。本轮在隔离环境使用 Julia 1.10.10、StochasticSeriesExpansion.jl 0.1.3（`3a3bcaedbc`）、Rimu.jl 0.18.3（`a4c1f1a7ba`）。`julia-env/` 保留环境清单。所有误差按完整独立链计算。`compare_julia.py` 在两项短窗超限时退出 1。`compare_longer.py` 核对相同种子的四倍测量窗，延长时保留热化步数、参数及原有阈值。
+
+**R1b 键矩阵 SSE**　生产范围为非负算符目录的常规固定长度采样，含 `tests/sse_bond_matrix.rs` 中双基底二聚体、时移、散射平衡、专用 SSE 对照及 Carlo 外部观测与严格续跑。周期 2×4 方格总键重 16，J=1.23，本地 h_z=0.2 对应上游 hz=−0.2，热迹按每站点归一化。对照上游 `testjob_magnet_square` 的 `MC`、`sweep!` 及 `measure!`，按 `src/sse.jl` 的有符号计数计算 E 和 Cv，符号均为 1。七温度 T=0.04+0.66i，i=0…6，各用种子 124535+100i+j，j=0…7，热化 5000、测量 40000。原始 E 绝对界 0.015，Cv 绝对界在首温为 0.6、其余为 0.06，另验 4 SE。两套实现对 ED 的 28 项均通过。14 项交叉比较通过 13 项。T=3.34 的 Cv 在 40000 步时相差 4.127 个合并 SE，生产范围排除此短窗。延至 160000 步后，本地 0.09321901 ± 0.00070486，上游 0.09170330 ± 0.00070256，ED 0.09198746，两者相差 1.523 个合并 SE。上游两次运行各报告 5 次热化后数组扩容。`case-QMC.rs-sse_bond_matrix-periodic_square_matches_upstream_ed.log` 本地 34.81 s、10368 KiB，`julia-sse.log` 上游 59.30 s、633692 KiB。
+
+耦合二聚体用两个四态基底，团簇内 J=1、团簇总自旋间 J′=0.4，β=2。能级与简并度为 (−1.5,1)、(−0.5,6)、(−0.3,1)、(0.1,3)、(0.9,5)。`r1b_clusters.rs` 用 61000–61015 各 1000+20000 扫，48 个槽位，单次上限 65536 次散射，E=−0.904183 ± 0.003491，精确值 −0.911814。默认 3072 步出现回滚。Wang–Landau 单列为研究结果。对每个截断 M=8、16、24，种子 62000+100M+j，j=0…15，训练预算 300000 扫，冻结 60000 扫。系数按 Tr[(1.5−H)ⁿ]/n! 对照。精确 Z=41.50003339，8、16 阶截断分别遗漏 8.29877% 和 0.008510%，实测 Z 分别为 37.81496 ± 0.12870 和 40.86735 ± 0.35812，与各自有限和相差 −1.87、−1.76 SE。24 阶在 65536 和 1048576 步均出现回滚，两个 `r1b-clusters-*.log` 均退出 101。
+
+**R1c 整数 FCIQMC**　生产范围为 `tests/fciqmc.rs` 的三个有限矩阵和已测群体的投影能量。Carlo Run 按箱宽 100 输出分子、参考占据、群体、移位，另验单步生成、湮灭、损坏恢复和 HDF5 箱内重启。上游使用 `MatrixHamiltonian`、`DVec`、`IsStochasticInteger`、`ProjectedEnergy`、`DoubleLogUpdate` 和 `solve(ProjectorMonteCarloProblem(...))`。两边从同一参考行列式开始，时间步 0.02，初始移位 −3、−3、−1，阻尼 0.08，恢复系数 0.0016。每档 12 个 `SEEDS` 各热化 1500、测量 6000 步。按各链分子与分母的总体均值取比，以线性化影响量计算标准误。分母须大于 6 SE，投影误差小于 4 SE 及下列绝对界，标准误小于绝对界的一半。移位另按绝对界，群体偏离目标小于 12%，上游与本地群体差小于目标的 1%。
+
+| 模型 | 绝对界 | 128、512、2048 下本地投影相对 ED 的偏差（SE） | 同档本地与上游之差（合并 SE） |
+|---|---:|---|---|
+| 四站点非均匀 Hubbard 环，2↑1↓ | 0.055 | +1.220、−0.208、−0.043 | +1.793、−0.491、+0.529 |
+| HANDE 环参数 | 0.025 | −0.943、−0.194、−4.042 | +0.042、+0.778、−2.424 |
+| H₂，含核能，Ha | 0.005 | +1.806、−0.405、−1.349 | +0.620、−0.841、−1.219 |
+
+HANDE 环 2048 的 6000 步短窗失败，生产验收限 24000 步实测窗。本地 −3.34083186 ± 0.00021216，Rimu −3.34090786 ± 0.00021424，ED −3.34084762，相差 0.252 个合并 SE。非均匀环 128 的移位相对 ED 偏高 0.038861 ± 0.005730，达 6.78 SE，2048 时降到 0.001586 ± 0.002055。移位保留为群体控制诊断量。`r1c-full.log`、`julia-rimu.log` 各 108 条链，分别为 18.74 s、14780 KiB 和 46.56 s、732212 KiB。长窗两项合计本地 3.53 s、9216 KiB，上游 68.96 s、943404 KiB。
+
+`r1b_square.jl`、`r1c_full.jl` 及 `longer.jl` 分别生成上游两项原始数据和追加窗，后两项以 `r1c-full.log` 为输入。该文件由 `r1c_full.rs` 读取 `tests/fciqmc.rs` 的独立矩阵并运行 Carlo 得到。`longer.rs` 输出 `longer.log`。`julia-compare.log`、`longer-compare.log` 记录逐项判定。
+
+<a id="r2ab-r3b-r4b"></a>
+### 218 上的辅助场、矩阵传播与电子结构复验，2026-12-26（UTC+8）
+
+**R2a**　`.qmc-overnight/phase-split/r2a-evidence.md` 给出三初态、投影电荷、独立物理基底和 SSH 高斯积分。三站 Kondo 在 β=1 的零初态偏差由 +4.614 SE 降至 +1.221 SE。二站 β=16 的全正初态未过符号分母 5 SE。四站 SSH 周期环的 CSR 方向与沿环方向给出 Q=0.885918 ± 0.000904 和 0.742197 ± 0.001420，配对差 −0.143721 ± 0.002163。当前接口采用 CSR 顺序。β=800 的 Z₂ 二聚体两种均匀初态各 256 个测量提议均无换场。
+
+**三站 Kondo 的单粒子本征向量**　t=1、J=2、μ=0.3、β=1、L=4。`dqmc_thermal::degenerate_complete_graph_preserves_uniform_orbital` 在修改前退出 101。完全图有一个均匀轨道和一个简并子空间，均匀轨道投影矩阵的每个元素是 1/N。原分解在三站自由配分函数正确时仍给出错误的轨道。`free_fermion::one_body_eigen` 校验 HQ−QΛ 与 QᵀQ−I 的逐元误差，超过 64Nε 乘矩阵最大元和 64Nε 时分别拒收，改用 16ε 的 QR 收敛参数重算，再失败返回 `FreeFermionError::Decomposition`。Hubbard 缓存、AFQMC 试探态、投影器及自由费米基底复用此校验。三站与六站半步矩阵最大元误差分别由 0.045844、0.059227 降至 5.56×10⁻¹⁶、1.25×10⁻¹⁵。
+
+`triangle-ed.log` 的 512 维自旋分组 ED 与 Rust 守恒扇区有限步 ED 一致。穷举 3¹² 条路径，配分函数由 8708.698451926073 变为 8722.703158483871，ED 为 8722.703158483753。双占据由 0.243420560468360 变为 0.241045636000536，偏差绝对值由 0.0023749245 降至 8.61×10⁻¹⁶。连续时间 ED 为 0.240762415153194，有限步差 0.000283221。种子 248040–248051，各热化 2000、测量 320×500。按 12 条独立链计算，双占据偏差从 +16.674 降至 +0.593 SE，修复后 0.24112522 ± 0.00013415。单链 248050 仍偏离 +3.037 SE，四箱合并后 +3.569 SE。`r2a-triangle-1720.log` 用时 4.69 s，峰值 2880 KiB。`r2a-run-1720.log` 的 42 链共 2976 箱，用时 41.30 s，15060 KiB。与上轮原子修复版逐箱比较，仅三站的三条链发生变化。另 39 链的 2736 箱及独立 SSH 复测 500 箱一致。命令、负对照与新旧日志对应关系在 `phase-split/r2a-evidence.md`。
+
+原子模型 J=2、μ=0、β=800、1600 片、种子 244002 的第 132 次提议有 1067 个非零场，总和 −89。`r2a-replay.log` 中原顺序报 `Numerical`，重排后 log|W|=85.679689，解析值 −2445.540402204532。`cold_kondo_atom_commuting_slices` 修复前退出 101。无站间跃迁时，每站对易的时间片按整数场和合并。记 u=JΔτ/4，r=exp(u)，cosh(a)=(r³+r²+r−1)/2，p=2/(r²+2r+3)，z=a|Σs|，q=exp(−z)。奇宇称投影后，站点电子迹的对数为 2z+4log(1+q)−log 2，双占据比为 2q(1+q²)/(1+q)⁴。每片另乘 exp(−u) 和场概率 p/2 或 1−p。`src/fermion/auxiliary/projected.rs` 仅在 μ=0 且零跃迁或无边时使用此式。
+
+`r2a-run-fixed.log` 对 `r2a-run.rs` 的 42 条原链逐种子复测，41.32 s、15192 KiB，数值错误 1→0。其余 39 条链的 2928 个原始箱完全一致。冷原子 244000–244002 各热化 64 步，测 16×16 步，场改变 28、33、85 次，平均场 +0.98868、−0.98649、+0.03397，均未跨越场和正负扇区。低温平衡仍未通过。`r2a-fixed-release.log` 的 `architecture`、`auxiliary_fields`、`auxiliary_projected`、`auxiliary_upstream` 含长测共 28/28，215.01 s、1179912 KiB，含构建。对应 `r2a-fixed-debug.log` 28/28，6640.96 s、918200 KiB。两项在单粒子轨道修复前启动。
+
+`r2a-atomic-direct.log` 对单站原子按五项指数混合分布独立抽样，六档温度累计 1032192 条路径，逐条与 `scaled_trace` 核对，最大对数概率差 9.10×10⁻¹³。β=800 每个种子 16384 次抽样，场和跨符号 8142、8035、8199 次，双占据均下溢。由 `atomic_moments.py` 对场和分布作对数卷积，ln D=−1199.306852819435。按单路径双占据均值的精确方差，达到 10% 相对标准误所需独立样本数 log₁₀N 约 349.113。β=8 的种子 244000 按样本 SE 偏离 −3.299，样本 SE 仅有理论值的 36.9%。独立抽样仅用于诊断，保留生产链混合失败。
+
+**R2b**　`phase-split/r2b-grid/evidence.md` 与 `run.sh` 给出 64、256 维有限浴 ED 及两轮 48 点扫描。β=1.6、0–3 阶、各六档时间网格，按 [4X(2L)−X(L)]/3 估算连续时间极限。双浴 A 在 16 步时二阶 logZ 的网格与截断误差估计分别为 +6.281×10⁻⁵、−9.445×10⁻⁵，三阶分别为 +6.506×10⁻⁵、+7.706×10⁻⁷。总偏差绝对值之比为 2.08，24 步时排序反转。两模型三阶外推后约化密度矩阵最大元误差分别为 9.662×10⁻⁸、2.846×10⁻⁸。两轮分别 60.90、58.51 s，峰值 3456 KiB。QInchworm 原档只覆盖单味端点，矩阵同参上游实跑、实际浴展开和整环对照仍缺。
+
+**R3b**　`phase-split/r3b-evidence.md` 使用 HANDE H₆ STO-3G、(3↑,3↓) 400 维 FCI，E=−3.114120827566847 Ha。每档 8 链，行走者 32、64、128，步长 0.04、0.02、0.01，热化虚时 3，投影至 27。末 12 个虚时单位的均值按 1/W 和 Δτ 线性联合外推后比 FCI 高 13.78 ± 5.98 mHa。改用 Δτ² 得 +13.21 ± 4.15 mHa。全部 72 链含种子 683069 的首窗异常，8467200 个行走者步，121.18 s。TurboRVB `9ac36e6410` 的 `t_lrdmc.f90` 双网格 24 条链接最大差 2.22×10⁻¹⁶ Ha。保留单网格排序反号、N₂ 毫哈精度及完整 LRDMC 投影待验。
+
+**R4b**　生产范围限下列有限模型。`phase-split/r4b-audit.log` 记录 `r4b-run.sh old 1 2 weak cc rare repeat loss` 的独立试验，共 24.06 s、峰值 2880 KiB。Carlo `Trials` 每扫完成整条或成对轨迹，用同箱分子分母做 `paired_ratio`，分母要求 5 SE，HDF5 在轨迹之间续跑，详见 `.qmc-overnight/r4b.md`。
+
+* 三站 Hubbard 环 (1↑,1↓)，U=4、t=1、阈值 3，每档 64 对。N=256、步长 0.02 和 0.01 时复制能量比精确值 1−√17 分别高 0.000146 ± 0.000548 和 0.000342 ± 0.000640，满足复制 0.01 和投影 0.06 绝对界。N=12 时偏高 0.5173 和 0.4932。原 24/64/256 投影偏差的严格单调检验仍失败。H₂ 原积分 N=128 的复制仅按 0.0005 Ha 判定。合成弱参考 v=10⁻⁴ 的分母仅 1.87 SE，v≤10⁻⁵ 出现删箱或全样本分母为零。
+* HANDE 八站 (4↑,4↓) DMQMC、U=1、Δβ=0.001、种子 7–16、每循环 10000 初始粒子，β=0…0.5 的六个能量与原档逐项通过。DMQMC 数据见 `accept-1502/case-QMC.rs-fock_extensions-hande_hubbard_real_1d.log`，23.62 s、13824 KiB。
+* H₂ CCSD、N₀=128、512 条轨迹，步长 0.01 和 0.005，后者步数加倍。晚窗 [600,1000) 相对早窗 [200,600) 的配对差分别为 −6.59、−4.60 SE，晚窗能量分别为 −1.137316713 ± 0.000015215、−1.137305275 ± 0.000015615 Ha，ED −1.137312593。保留主流 9434 短热化偏差 +3.54 SE。六站 CCMC 限短时对照，稳态未验收。
+
+<a id="r3a-r4a-r4c-scale"></a>
+### 218 上的连续空间、分子与谱反演复验，2026-12-26（UTC+8）
+
+证据位于 `.qmc-overnight/phase-split/`，其中 `r3a-evidence.md`、`r4a-results.md` 包含驱动、参数、参考公式与原始失败。分子修复结果以 `r4a-fix-*.log` 为准。
+
+**R3a**　分段核在二维周期盒 L=4、M=16、κ=2 用种子 344、345、404、405，各 5000+1000000 步，按每链 40 个连续块删块估计。N=12、16、24、32 的累计开闭转换数分别为 88341、78220、65306、55930，耗时共 668.39 链秒。N=32 的总能量为 331.559 ± 0.218，500、25000、50000 步箱的标准误分别为 0.141、0.218、0.224。500 步箱势能的相邻相关达到 0.720。N=24 的 344、404 两链绕数均为 0 ± 0，严格检验失败。N=32 后续 390 万步绕数均为零。保留全局核种子 345 的 Z=0、上游默认更新偏离和分段核缺 Carlo 续跑的边界。
+
+**R4a**　生产范围为固定参数、开边界、全电子分子态的 Carlo VMC 采样，另含已测小格点对称态、直接抽样与 SR 对照。`r4a-vmc.rs` 使用 `VmcKernel<MolecularNqs>`，动能由 log|ψ| 梯度和拉普拉斯计算，势能调用 R3b `Molecule::local`。种子 4100–4107，每模型合计 262144 个测量构型，能量按每分子 Ha。HeH（2↑1↓）−0.810288 ± 0.006495，独立重要性积分 −0.801167 ± 0.003502，并核对 FermiNet 与 DeepQMC 函数。He₄（4↑4↓）−8.473536 ± 0.020579，高斯解析值 −8.451051，R3b 原生等价高斯态种子 5100–5107 为 −8.412078 ± 0.041045。八电子 Carlo 用时 19.39 s、13824 KiB。两模型 HDF5 恢复后连续 61 步快照、最终均值和标准误逐位一致。范围限每自旋至多四电子，SR 保留 Jacobian，未覆盖训练或固定节点投影。
+
+`molecular_exact_coincidence_is_spin_selective` 和 `molecular_node_snapshot_is_rejected_atomically` 修复前均失败。LU 前按自旋检查精确重合，恢复时先检查重算 log|ψ| 是否有限。HeH、He₄ 误判非零由 33、37 降至 0，各扫描 256 个构型。两个重合组和解析节点平面的损坏快照误收数由 223、219、256 分别降至 0。保留异自旋重合和 10⁻¹³ 扰动下的非零振幅。`r4a-fix-seeds.log` 的 24 条正常采样链逐条与修复前一致。
+
+**R4c**　`r4c_grid.rs` 按弦交叉图的连通性独立枚举 1…7 阶，计数为 1、1、4、27、248、2830、38232。z=0.35+i、方差 0.04 的七阶自能与递推差 7.15×10⁻¹⁸。`tests/analysis_deac.rs` 的 β=8 双峰谱保持各峰积分权重和 16 个虚时值，频率点 5、9、17、33，种子 218–221，群体 48。最大谱值误差、回代误差及 χ² 分别要求小于 10⁻³、10⁻⁵、10⁻³。600 代分别通过 4、0、0、0 个种子，6000 代通过 4、2、0、0 个。17 点种子 218 在 6000 代回代误差为 5.14×10⁻⁶，谱值误差仍为 2.663。`r4c-grid-1.log`、`r4c-grid-10.log` 均退出 101，分别 0.50 s、3.74 s，峰值 36288 KiB。
+
+SmoQyDEAC.jl 的 100 个 Holstein 箱按原顺序合并，每组 1、2、4、5、10、20 箱。虚时中点原始相邻相关 0.255。A(0) 的标准误从 0.00025177 变化至 0.00035606。每组 20 箱时剩 5 组，300 代对解析误差偏离 2.84×10⁻⁷，超过原 10⁻⁷，3000 代六档均通过。有限浴 U=0.1、t=40 的 `long_contour` 用时 513.70 s、542544 KiB，Δt 从 0.5 减至 0.125 时占据偏差从 0.003947 降到 0.001042。
+
+**连续浴解析对照与有限浴相位**　`phase-split/contour_probe.sh` 从根目录运行，保存标准输出和计时为 `contour-probe.log`，随后用 `.venv/bin/python -B .qmc-overnight/phase-split/contour_stats.py` 核对。两项合计 39.12 s、3456 KiB，编译另计。
+
+1. 自由共振能级取 ε=0、温度 0.25、空初态，Γ(ω)=2/(1+ω²)。消去连续浴后记忆核为 exp(−t)，故存活振幅 A 满足 A″+A′+A=0、A(0)=1、A′(0)=0。对称性给出 n=(1−A²)/2，Gᴿ=−iA。区间 [0,40]，步长取 0.02、0.01、0.005。最细步长下，截断与能级数取 (12,512)、(24,1024)、(48,2048)，全窗最大格林函数误差依次为 2.036×10⁻⁴、2.593×10⁻⁵、3.336×10⁻⁶，末档占据误差 3.332×10⁻⁶。九组范数漂移均小于 10⁻¹⁰。
+2. 有限浴 ε=−0.3、能级 ±1、V=0.8、β=5。每点种子 100000–100015，各热化 2000、测量 20000、50 箱、最高 64 阶。探针起点 0.8，偏移 0、1、T−1。按同一随机流另跑原核 `sweep`，记录原始复相位和消去最晚实轴顶点后的配对分母，以独立链间复标准误判定。每条成功链的相位模与公开 `run` 核对至 10⁻¹²。实际最高阶 47。零分母链计入失败，禁止用其余链单独报告归一化结果。
+
+| U | 实轴 T | 原始相位（SE） | 配对分母（SE） | 分母为零的链数 | `G^<` 较 ED 的末点复模误差 |
+|---:|---:|---:|---:|---:|---:|
+| 0.2 | 4 | 130.55 | 173.51 | 0 | 0.000353 |
+| 0.2 | 8 | 53.25 | 95.41 | 0 | 0.001997 |
+| 0.2 | 16 | 7.35 | 30.16 | 0 | 0.021918 |
+| 0.8 | 4 | 1.24 | 2.48 | 2 | 拒报 |
+| 0.8 | 8 | 0.65 | 1.89 | 1 | 拒报 |
+| 0.8 | 16 | 1.08 | 全零 | 16 | 拒报 |
+
+末点为 G^<(T−1)。U=0.2、T=16 时偏差约 1.39 SE，仍超过绝对界 0.01。该组固定两个浴能级，连续谱另测如下。
+
+**半圆谱与相互作用杂质**　`r4c-continuum.rs` 通过公开 `KeldyshSampler::run` 抽样。取单位跃迁半无限开链的端点杂质，ε₀=−U/2，β=4，实轴长度 T=2，起点 0.125，偏移 0、0.25、0.5、1、1.75。相互作用只在杂质上。截取 N 个自由浴站点后取 kⱼ=πj/(N+1)，εⱼ=2cos kⱼ，Vⱼ=√[2/(N+1)] sin kⱼ。每档非零 U 的 16 个种子为 260000+100N+100U+i，i=0…15。热化 2000、测量 20000、50 箱、阶数上限 64。共 128 条相互作用链和四条自由对照，耗时 36.18 s，4608 KiB。`r4c-denominator.rs` 同种子重放相位和配对分母，20.44 s、31784 KiB。逐条核对公开平均相位模至 10⁻¹²，最高阶 21。
+
+`r4c_semicircle.py` 用 65534 个浴站的自由解析谱作连续极限参考，减半与原值差小于 2×10⁻¹⁴。N=4、16、64、256 自由 `G^<` 最大复模误差依次为 0.020539、2.025×10⁻⁶、4.98×10⁻¹⁵、2.27×10⁻¹⁴。N=4 时对五站实空间开链按两自旋粒子数分块 ED，直接计算 Lehmann 和。各组按独立链复标准误检验，原始相位与配对分母分别要求至少 3 SE。占据与 1/2 比较，非零时差按 `G^>(t)=conj(G^<(t))` 核对粒子空穴对称性。表中 ΔG 取五个时差上 `G^<` 最大复模差，N=4 对 ED，其他行对上一档，4→16 单列离散偏差。判定用绝对差 ≤0.01 及偏差 <3 SE，网格收敛检查从 16→64 开始。
+
+| U | N | 原始相位 / SE | 配对分母 / SE | Re n | ΔG | 最大标准化偏差（`G^<`） |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.2 | 4 | 271.18 | 298.76 | 0.499629 | 0.000738 | 1.615 |
+| 0.2 | 16 | 207.58 | 217.57 | 0.500357 | 0.021313 | 33.689 |
+| 0.2 | 64 | 221.58 | 254.63 | 0.499955 | 0.001103 | 1.450 |
+| 0.2 | 256 | 257.52 | 304.66 | 0.499916 | 0.000856 | 1.182 |
+| 0.8 | 4 | 5.18 | 12.49 | 0.460048 | 0.091943 | 1.409 |
+| 0.8 | 16 | 2.41 | 11.06 | 0.379862 | 0.126767 | 1.417 |
+| 0.8 | 64 | 2.14 | 10.43 | 0.354484 | 0.105152 | 0.814 |
+| 0.8 | 256 | 5.25 | 13.97 | 0.480648 | 0.126250 | 1.220 |
+
+U=0.2 短窗通过上述检查。U=0.8 四档占据均超出绝对界，N=16、64 原始相位不足 3 SE，两次细网格差均超限。表内失败行仅用于核对，保留 `r4c-semicircle.log` 的七项失败。命令见 `.qmc-overnight/r4c-time.md`。
+
+<a id="r2c-phase-split"></a>
+### 218 上的 R2c 复验，2026-12-26 12:29 起（UTC+8）
+
+**生产判定**　F3-W1 与 F3-W3 仍为 partial/no。原始输出在 `.qmc-overnight/phase-split/`。前一轮固定源码的结果单列在下节。
+
+**相位分母的采样成本**　对原始未分组、精确模长的单位复相位 X，记 μ=E[X]。独立同分布样本的复均值均方误差为 (1−|μ|²)/N。要使真实信号达到 3 倍均方根误差，需 N≥9(|μ|⁻²−1)。将 `phase_h_kong_probe.rs::log_fft_phase_bound` 的上界代入，8×8、U=1 和 20 分别要求 log₁₀N 至少约 4215.53、4057.87。该界限于原测度、直接算术均值和独立抽样。改变测度或先解析合并路径须另验。
+
+**FFT 两初态延长链**　`phase-split/fft_long.py --run` 在原 16 条严格模长链上保持 24 扫热化和每块 8 扫，将测量从 8 块延至 24 块。`fft-long.log` 与 `extended-fft-strict*.log` 记录 3456 扫、13356.5 链秒，单链峰值 8640 KiB。128 个前缀块的所有输出均重现。每四条独立链给出复均值与标准误模。U=1 的随机和棋盘初态相位显著性分别为 1.766、0.564 SE，U=20 分别为 0.881、0.718 SE。末 8 块两初态未加权 Δn 与 Szz 差分别为 −0.292、+0.118 和 −0.208、+0.378 个合并 SE。各组首末 8 块的链内配对差最大 1.278 SE，中间 8 块 U=1 的 Δn 初态差仍有 −2.838 SE。此处只诊断模长采样混合，四组相位仍未达 3 SE，保留早期热化反例。
+
+**交换配对**　`fft_pair_replay.py` 在前述 16 条链分别热化 24 扫、测量 2×8 扫，逐列复现 32 个前缀块。另用位集检查同片同自旋动量碰撞并逐扫核对 `exchange_paired_phase`。四组各 64 个构型、每自旋各 65536 片。按 U=1 随机、有序，U=20 随机、有序排列，无碰撞片数（上、下自旋）依次为 (2,2)、(3,7)、(7,9)、(4,4)。全部 256 个构型均发生碰撞，交换配对分母全部为零。原链测量后配对仍无法提取归一化观测。`fft-pair-two.log` 共 2241.02 链秒，单链峰值 9216 KiB，命令见 `.qmc-overnight/fft.md`。
+
+**归一化与两侧重采样对照**　`phase_growth.rs` 在 15:41 快照重放每步归一化因子 g=Σw/N，以 36 态有限窗积分为参考。512 行走者、原 96 条链的 6144 个窗，能量最大重放差 2.23×10⁻¹⁶，双占据、相位和重叠一致。对每个窗口按左右两侧累计 g 的乘积乘末端重叠加权，再逐条删除独立链作 jackknife。16 窗原留出组和 64 窗全体的双占据偏差分别从 −3.318、−3.712 降至 −2.748、−1.968 SE。256 行走者原八副本从 +3.187 增至 +3.677 SE，保留失败。此处改变了估计量，生产检查继续用逐窗等权。
+
+`phase_bilateral.sh` 在 17:20 快照的临时副本将左侧从每步重采样改为与右侧相同的 ESS≤N/2，未改动生产库。两次试验共用种子及右侧随机流，逐窗核对右侧累计和近期归一化因子，15360 个窗完全相同。三个群体用原种子 12001–12096，另在 N=512 用新种子 12097–12192。以原八条、随后 24 条、前 32 条、第二组 32 条、第三组 32 条及全体 96 条为六组。各组独立检查能量、双占据、相位与重叠。表中两个偏差列为等权估计对有限窗参考的最大绝对偏差，单位 SE。每行耗时不含构建。
+
+| N | 种子起点 | 窗数 | 能量 | 双占据 | 秒 | 峰值 KiB |
+|---:|---:|---|---:|---:|---:|---:|
+| 256 | 12001 | 16 | 2.472 | 1.671 | 10.19 | 29952 |
+| 512 | 12001 | 16、32、64 | 2.372 | 3.329 | 76.94 | 51200 |
+| 512 | 12097 | 16、32、64 | 2.320 | 2.214 | 73.78 | 50944 |
+| 4096 | 12001 | 16 | 2.138 | 1.265 | 175.74 | 381748 |
+
+512 行走者的原留出组 16 窗偏差降到 −2.480 SE，双侧减原版的配对差为 +0.00001521 ± 0.00011309。64 窗全体仍偏离 −3.329 SE，配对差 +0.00003276 ± 0.00003483。全表对基态绝对误差最大 0.000548。双侧配合增长因子加权的最大偏差为 2.640 SE，单独保留为诊断。复核已存数据用 `d=.qmc-overnight/phase-split`，然后分别运行 `OPENBLAS_NUM_THREADS=1 .venv/bin/python -B "$d/phase_growth.py" original bilateral` 和不带 `bilateral` 的版本，首参数另取 `holdout`、`small`、`large`。双侧 `original` 与原版增长因子 `small` 各返回 1，其他返回 0。原始链见 `phase-growth*.log`、`bilateral-*.log`。下文记录正式入口结果。
+
+**延长四站点投影窗**　`phase_windows.rs` 固定 512 个行走者、ESS 比例 0.5、原 96 个种子，保留前缀并延至 64 窗。`phase_windows.py` 在 36 态占据基底直接施加费米跃迁和对角势，以对称 Trotter 矩阵计算第 k 窗的左 96、右 240+96k 步期望。每个窗口分别归一化，每条独立链等权。`phase-windows.log` 含 6144 窗，用时 167.12 s、45432 KiB。96 条链前 16 窗的能量、双占据、相位及重叠均值与 `gate-release.log` 最大差为 0。重叠范围 0.30653–0.34227，相位最小 0.999999999999998。
+
+| 窗数 | 精确 D | 12065–12096 的 D 偏差（SE） | 96 条链 D ± SE | 全部链偏差（SE） |
+|---:|---:|---:|---:|---:|
+| 16 | 0.113328786 | −3.318 | 0.11323111 ± 0.00006823 | −1.432 |
+| 32 | 0.113326742 | −2.081 | 0.11324586 ± 0.00004367 | −1.852 |
+| 64 | 0.113325720 | −1.836 | 0.11319292 ± 0.00003578 | −3.712 |
+
+`phase-windows-compare.log` 还记录 64 窗种子 12009–12032、12001–12032 分别偏离 −3.177、−3.205 SE。64 窗全部链扣除各窗参考后的 D 相邻相关为 0.0146，按链估计的标准误为按独立窗口估计的 1.082 倍。双占据与重叠相关系数 0.97654。仅作诊断，逐窗按重叠加权得到 0.11322847，仍偏低 0.00009725。验收保持原始等权比值和 3 SE、0.008 双门槛。
+
+**有限群体扫描**　`phase_population.rs` 补跑 128、256、1024、2048 四档，共 384 链，391.36 s，99452 KiB。`phase_population.py` 合入原始 512、4096 两档，均为 12001–12096、16 窗。六档全部 96 链的 D 偏差按群体递增分别为 −1.249、−1.572、−1.432、−0.867、+1.292、−0.490 SE。保留分组时，256 的 12001–12008 偏差 +3.187 SE，512 的 12065–12096 偏差 −3.318 SE。按每个种子拟合 D−D精确=a+b/N，权重取 N，跨种子求误差，b=−0.03067 ± 0.01289。只取 N≥512 得 b=−0.05129 ± 0.03971。512 与 4096 的逐种子配对差 −0.00008702 ± 0.00007471。该拟合单列诊断，两个失效区间均保留。原始数据见 `phase-population.log`、`gate-release.log`、`phase-population-compare.log`。
+
+**FFT**　`enable_strict_modulus` 用八次单位根的整数计数判定禁戒转移，以对数权重计算固定端点的条件分布。限二值 Hirsch 场、各轴长度整除 8、最多 64 站。固定均匀场六粒子置换环中，U=0、1、20 各自的禁戒跃迁由 4 次降至 0 次。四站原子极限穷举 65536 种组合，配分函数与交错自旋结构因子相对实空间精确迹的绝对误差分别为 5.8×10⁻¹²、5.3×10⁻¹⁶。`RingRun` 保留原模式的八项参数编码，严格模式追加测度标识。切换模式清空相位统计并保留扫数，恢复后逐步比对 17 扫，双向拒收异模式档。修复前的同模式恢复错误见 `strict-resume-before.log`。
+
+8×8 周期半填充、β=32、Δτ=1/32。每个 U 的 8517–8520 用随机初态，8521–8524 用有序初态。每链热化 24 扫，再测 8 块，每块 8 扫，共 1408 扫。每组四个独立副本的复均值模长除以复标准误，U=1 两组为 1.480811、0.261842，U=20 为 1.010999、0.664991。四组均未达到 3 SE，拒绝归一化。128 块与 `accept-1125/` 同种子原模式逐块比较，最大复相位差为 7.34×10⁻¹²。每链 307.42–313.24 s，最大 RSS 9216 KiB。精确零点修复后，这一规模的分母仍无法分辨。
+
+**AFQMC**　`AfqmcWindows::independent_phase` 用独立的 Xoshiro 跳跃子流演化左侧，右侧沿用原种子。四站、两自旋各两粒子且轨道相同时，在六个二粒子占据数基矢上累加行列式子式，计算全部左右配对并作共轭平均。用 13×13 个显式配对及共轭项验证五个收缩量。其余扇区使用随机一对一配对，奇异重叠处用伴随矩阵保留跃迁矩阵元。Carlo 记录总能量、每站双占据、密度、相位和重叠，归档同时保存左侧随机流与右侧权重。8 种入口各在第 2、5、8 步恢复。逐步比对模型字节，最终比较均值和标准误。
+
+四站开边界半填充，t=1、U=2、Δτ=0.025，动能试探态，热化 240 步，16 个连续窗，窗深 96。每个副本先平均 16 窗，再在副本间计算标准误。36 态离散窗参考值为 E/site=−1.207093766162191、D=0.113328786001302，判据为两项均小于 3 SE。基态 ED 为 −1.207106781186548、0.113270459830493，绝对误差各小于 0.008。
+
+* `all-groups.log` 中随机配对的 512 组 12009–12032 的 E、D 各偏离 −3.001、−3.829 SE。`complete-pairs.log` 中全配对后该组通过，4096 组原八副本 D 偏离 −3.330 SE。`conjugate.log` 中加入共轭平均后仍为 −3.325 SE。
+* `sides.log` 保留原八副本的左右分解。4096 组双侧抽样 D 偏差 −0.000162854，左侧精确时为 −0.000122840，右侧精确时为 −0.000039079。两侧均精确时复现离散窗。独立的配对态长窗 BP（512、480/192）每站能量偏差 +0.008670，后代回放相对精确左积分贡献 +0.009207 ± 0.004833。祖先有效样本数从短窗的 41.04 降至 14.72，末端行走者的有效样本数为 258.50。
+* `adaptive.log` 固定左侧每步重采样，右侧有效样本数降至 N/2 时重采样，其余步保持归一化权重并消耗同一个随机偏移。对 512 和 4096 各测 96 条链。分别检查 12001–12008、12009–12032、12001–12032、12033–12064、12065–12096，前三组有重叠。原八副本的 4096 组 E/site=−1.207105630、D=0.113201177，偏离 −0.365、−1.763 SE。4096 的五组均通过。512 的最后 32 条链 D=0.113046673 ± 0.000085021，偏离 −3.318 SE，超限。所有组的基态绝对误差通过。该次含构建 158.50 s，峰值 1174788 KiB，物理测试退出 101。保留原 BP、原 Phase 和 4×4 文献对照的独立判据。
+* `PhaseProjection::resolved_replicas` 输入等预算独立副本，每个副本先对连续窗取均值。分别检查平均重叠和相位信号，任一为零或低于 3 SE 即返回 `None`。`gate-release.log` 重新核对全部 192 条四站链，分母均通过，512 留出组的 D 仍偏离 −3.318 SE，`kinetic_trial_independent_projections` 按原阈值返回失败。
+* `periodic-check.log` 与 `periodic-gate.log` 比较周期 4×4、半填充、t=1、U=2、Δτ=0.025、动能试探态、512 个行走者，种子 12001–12008，16 个窗。每步重采样与自适应两种策略的浅窗（240/24）平均重叠为 2.650、2.515 SE，深窗（960/96）为 0.190、0.802 SE。对应相位信号为 2.638、2.315、0.282、0.818 SE。32 条链的五个原始均值逐一复现，四组全部拒绝归一化。复跑 216.30 s，最大 RSS 57988 KiB。`scale_afqmc_literature` 的路径约束 BP 相对混合估计改善另行判断。
+* `paired-check.log` 以同一 release 库和相同 240/96、16 窗配置，在 N=512 下逐种子比较 `independent_phase` 末参数 `None` 和 `Some(0.5)`，核对每对末端 RNG。12065–12096 再现 −3.318 SE，原策略为 −0.406 SE。另用 12097–12352 的 256 对全新副本，原策略 E/site、D 偏离 −1.168、−2.078 SE，自适应策略为 +0.408、−2.616 SE。D 的配对差为 −0.000016085 ± 0.000038575。合计 576 次运行，12 线程 206.82 s，峰值 37912 KiB。两种策略在新副本上均低估双占据，差值为 −0.417 SE。新数据独立列示，未并入失败组。
+
+```bash
+cargo test --locked --release --all-features -p qmc-rs --test fermion_fft_reporting --test fermion_fft_strict --test afqmc_windows
+cargo test --locked --release --all-features -p qmc-rs --lib -- paired_bp_population_scan phase_projection_side_errors --ignored --nocapture
+cargo test --locked --release --all-features -p qmc-rs --test phase_projection -- --include-ignored --nocapture
+cargo build --locked --release -p qmc-rs --example phase_h_kong_probe
+for u in 1 20; do
+  for seed in {8517..8524}; do
+    mode=fft-strict
+    if ((seed > 8520)); then mode=fft-strict-ordered; fi
+    target/release/examples/phase_h_kong_probe "$mode" "$u" 32 24 8 8 "$seed"
+  done
+done
+```
+
+### 218 生产复验，2026-12-26 11:32–12:26（UTC+8）
+
+| 配置 | 工作区通过 / 失败 / 默认忽略 | QMC 通过 / 失败 / 默认忽略 | 墙钟时间 | 最大常驻内存 | 退出码 |
+|---|---|---|---:|---:|---:|
+| `verify.sh` 含两项默认特性示例 | 2572 / 0 / 99 | 1217 / 0 / 67 | 3278.78 s | 1000380 KiB | 0 |
+| release 全特性 | 2699 / 0 / 105 | 1344 / 0 / 73 | 1782.31 s | 1069396 KiB | 0 |
+
+每种配置 98 组结果，逐组匹配发现数，过滤数均为零。SSH 中断后由远端 `verify.log`、`release.log` 末行的 GNU time 记录核对退出码。`start.sha256`、`debug-end.sha256`、`release-end.sha256` 三份清单的 SHA-256 均为 `fc7bf885da9ebc00e7fde5e685b1a53ad438a7f8330925c81333b64bd8807531`。工程回归通过。物理验收维持旧包 38/40，新增研究包 0/12，依据见下方分包记录和扩展计划 §5。
+
+本轮记录在 `.qmc-overnight/accept-1125/`。`start.sha256` 覆盖 851 份 Rust 源码、Cargo 清单及锁文件。工作区使用 `CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=4 RUST_TEST_THREADS=8`。运行 `bash QMC.rs/scripts/verify.sh` 与 `cargo test --locked --release --all-features --workspace --no-fail-fast -j 10`。严格 Clippy 另用 `-- -D warnings`，已通过。
+
+* Carlo 的 `bin_outputs` 核验 5/5/2 分箱、HDF5 余箱往返、数组和复数输出。前两个完整箱决定样本协方差，全部 12 次测量决定均值和标准误。`jackknife_covariance` 在修复前复现错位删箱和缺失协方差。两行 [1,2,3]、[4,2,0] 的均值均为 2，估计均值之间的协方差为 −2/3。公开 `jackknife` 和合并路径共享伪值统计。
+* `r2b_g4` 用独立旧格式写入器生成 v1 十列和 v2 十一列 HDF5，在余箱内恢复并再次写档。v1 续写沿用十列，新检查点使用 v2 标识。8 条链核对连续运行、随机流、各箱与协方差。此处使用生成文件。R0 的两组历史归档另由 `replay_fixtures.py` 解包，HDF5 和 MPI 写入器各四份文件，均通过 `qmc-nightly.py replay`。
+* Keldysh 用每箱实际长度加权比值残差。通过 `KeldyshRetarded` 和 `KeldyshRetardedImag` 在每个外层副本中先作差，再统计推迟格林函数。外层统计量为独立任务比值的算术平均。`adapters_steady`、`r4c_ctint` 核对等时极限、16 条独立链及 64 条留出链。
+* `qmc-nightly.py upstream` 的六项数据和函数对照通过。MPICH 3.4.2 在 1、2、4 进程下按 nightly 配置执行 10 组，逐进程核对 27 份结果。独立执行 CMC 的忽略文档示例通过。
+* F3-W1 按下文 8×8 探针命令再次运行种子 8517–8524，16 个副本各 8 块，每块 8 扫。对四条独立链均值计算复标准误，U=1 随机和有序初态分别为 1.481、0.262 SE，U=20 为 1.011、0.665 SE。全部低于 3 SE，拒绝归一化，保留原生产缺口。
+
+* F3-W3 四站点 U=2、Δτ=0.025 的 32 副本（12001–12032），配对态长窗 BP 的 E/site=−1.203510392 ± 0.002746993，D=0.115571276 ± 0.000887014。4096 walkers 的 norm Phase 为 −1.210198825 ± 0.002471320、0.111805229 ± 0.001246689。两项均在 ED 绝对误差 0.008 内。Phase 原八副本能量偏差 −0.010516699，保留失败。4×4 周期 U=2、512 walkers、960 热化、96 步反向传播、每组 8 个相同种子。动能试探态及交错场 Δ=0.2、0.5 相对 ED 的 (E/site, D) 偏差依次为 (+0.017605146,+0.011438553)、(+0.003843146,+0.002108395)、(+0.001981014,+0.003069908)。该测试判据为配对差异与相对改善。详见 `long-QMC.rs-scale_afqmc_literature-*.log`。
+* `qmc-nightly.py list-workspace` 选出 92/105 项。对 Cargo `--no-run --message-format=json-render-diagnostics` 返回的测试程序按 `--ignored --exact` 分进程运行 91 项，加上 CMC `--doc -- --ignored` 1 项，逐名核对一致，均通过。另 13 项包括上述六项上游和一项重放、五项独立 MPI 及由 `distributed_errors` 启动的 `mpi_child`。`distributed_proposal` 的子进程输出只计一次。三个默认特性的 release 示例 `r0_external`、`research_observables`、`phase_h_kong_probe -- fft 1` 退出码均为 0，含构建分别耗时 31.86、2.03、8.86 秒。
+
+### Fixed-source rerun on 218, 2026-12-26 10:30–10:37 UTC+8
+
+* Release, all features, exit 0 in 460 s including build. Cargo listed 78 QMC integration targets. With library and doctests, QMC had 80 summaries (1342 passed, 0 failed, 73 ignored). The other four crates had 16 summaries (1350 passed, 0 failed, 32 ignored). Workspace total 2692/0/105. SHA-256 before and after was `cbb2bb2277c5c445f5c1faa7861971f65d1e494a34807f38ad268cf522c40a99` over sorted tracked and nonignored untracked Rust paths, Cargo manifests and Cargo.lock, each path followed by its bytes.
+* Reproduce with `CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=4 RUST_TEST_THREADS=6 cargo test --locked --release --all-features --workspace --no-fail-fast -j 10`. The measured run used `--no-run --message-format=json-render-diagnostics` for discovery and six concurrent Cargo groups covering each target once. The first timed run stopped before completion. The next inventory had three QMC failures in `adapters_steady` and `steady_inchworm_keldysh`.
+* Debug checks passed for Carlo (388/0/7), nine affected QMC targets (55/0/3), the AFQMC long projection, CMC and scamper docs, strict workspace Clippy, formatting and both default examples. A full workspace debug rerun remains open. Additional passes outside the release totals include both archived legacy replay groups, MPI error propagation, and the six comparisons in `.github/scripts/qmc-nightly.py upstream`.
+* R0/R2b. For 10 zeros and 2 ones in bins of 5, 5 and 2, the corrected scalar, array and complex means are 1/6 with standard error √(5/72). `merge_jackknife` covers native flat and explicit last-axis arrays, correlated deletions and JSON errors. G4 checks the recorded bin capacity and sample count. The v2 marker is retained for checkpoint compatibility. Eight matrix CT-HYB chains gave connected density −0.077390 ± 0.001000 against ED −0.077608.
+* R4c. CT-INT pairs both numerator and denominator at the latest real vertex. The raw mean phase remains a separate diagnostic. With seed 20261116, 2000 warmup and 20000 measurements in 50 bins at U=0.5, the density changed from 0.571244 ± 0.0191 to 0.525160 ± 0.0307 against inchworm 0.517580. The original 2 SE criterion gave 2.81 SE before and 0.25 SE after. At U=0.2, the 64-chain holdout passed. The two cancellation tests now use two bins for two samples. Invalid single-bin and excess-bin requests are rejected at configuration time.
+
+### Earlier workspace failures
+
+* `integration-1.md` records formatting, Clippy, missing modules and default-feature build failures. `integration-fixes.md` records subsequent dedicated fixes. Round 2 failed on missing `exterior.rs` before any workspace tests ran. Both default examples subsequently exited 0 (`integration-2.md`).
+* `integration-3.md` records an initial R0 E0308, then **exit 101**. Summing `integration-3/counts.tsv` gives 91 summaries, **2524 passed, 9 failed, 93 ignored**. QMC ordinary targets contributed 1188/1/63. In `test-2.log` line 1685, `phase_long_projection_preserves_particle_number` gave n=0.9985521067225382 at depth 960 with release of the constraint disabled. Eight CMC doctests hit E0460. The scamper doctest target hit E0463 before collection and has no summary.
+* The test interval added 3 source files and changed 30 (`starttest-2-endtest-2.diff`). The later Phase test ran in a library with 313 tests versus 310. Separate Phase and rebuilt doc checks exited 0, final fmt and the strict Clippy invocation passed at different times. Keep the workspace failure. Record a new result only with unchanged source and lockfile inventories, exit codes, counts and ignored cases.
+
+### Development plan and package evidence
+
+[Development plan](../docs/plans/2026-10-30-qmc-rs-development-plan.md) §9.1 P0–P3 have `characterization` (including 22 lattice columns), `architecture`, `lattice_observables` and `external_spin`. P4 has example metadata, with rotated-basis provenance still a separate check. P5 retains the workspace and example gates. The architecture scan improved from 5/7 to 7/7 after moving host/error handling into adapters. It checks R1–R6 and the family registry aspect of R9. Review R7 hot-path dispatch and R9 changes to family boundaries separately. R8 has subset, none, duplicate and custom-name tests. The Sz external model originally gave E=+0.07031 against −0.76229. After single-site pair updates it gave −0.804932 ± 0.020174 over 32768 steps (`external-spin.md`).
+
+Each name in the middle column is a Cargo `--test` target. Local notes use the lowercase package ID plus `.md`, with `mpi-errors.md`, `external-spin.md` and `examples.md` supplementing R0, `fft.md` and `afqmc.md` for R2c, `r4c-spectrum.md` and `r4c-time.md` for R4c. Preserve each test's input, budget and assertions when repeating a comparison.
+
+| Package | Targets | Evidence and limits |
+|---|---|---|
+| R0 | `r0`, `adapter_errors`, `external_spin` | Six-family runs, paired complex errors, metadata and failed-run rejection. Direct-v2 for worm, CT-INT, DQMC and SteadyTwoLevel checks phase boundaries, partial bins and RNG. DQMC L=6, 32 slices, 1024 steps took 0.221 ms to restore 40390 B. Other adapters retain their own checkpoint scope. |
+| R1a | `kanamori_matrix_trace`, `kanamori_cthyb`, `kanamori_carlo`, `multiorbital_ed` | [Two-orbital finite-bath production envelope](#r1a-triqs-replicas). Two static channels exceeded 5 local SE in the single-archive check. Four new 96-run TRIQS comparisons give a maximum raw difference of 2.50 combined SE. Separate β=8 three-orbital segment D error went from −5.98% to −5.44% with the move fix alone and +0.51% after the reverse-hole fix. |
+| R1b | `sse_bond_matrix` | Dimer cluster E=−0.462927 ± 0.005622 vs ED −0.461235, order coefficients 0–5 and seven temperatures on the periodic 2×4 square. |
+| R1c | `fciqmc` | Hubbard and H₂, signed spawning and shift. Rimu ring target 128 to 512 gave projected residuals −0.006942 to +0.001982 with 12 independent chains. Use the ratio of means with covariance. |
+| R2a | `auxiliary_fields`, `auxiliary_projected`, `auxiliary_upstream`, `dqmc_thermal` | Hubbard/SSH, Holstein, ALF and SmoQy checks. Kondo and Z₂ projected runs use 18 chains, 3000 warmup and 100×1000 measurements each. β=800 fixed fields test stability only. |
+| R2b | `r2b_two_particle`, `r2b_g4`, `r2b_matrix`, `r2b_cluster`, `r2b_dimer`, `r2b_inchworm`, `r2b_carlo` | Finite-bath diagonal external G, 18 real components within 1.60 SE. Cluster and order ≤3 checks use selected upstream data and functions. Grid and order errors can cancel. |
+| R2c | `fermion_fft_coupled`, `fermion_fft_reporting`, `afqmc_windows`, `scale_afqmc_literature` | Both legacy packages remain `yes/partial/no`. See controls below. |
+| R3a | `continuum_worm` | N=2 ideal exchange 0.354614 vs 0.354693 and interacting two-body ED. Global proposal seed 345 had zero closed samples. Require both sectors and check transitions before taking ratios. |
+| R3b | `electronic_structure` | Periodic Ewald, nonlocal projection and orbital integrals have component checks. Single-mesh population difference reversed sign, H₆ ordering did not repeat and N₂ cannot resolve 1 mHa. |
+| R4a | `variational_r4a` | Enumerated CDF, real characters, SR and molecular derivatives. Matrix-free SR still stores the sample Jacobian. Molecular tests use ≤4 electrons per spin. |
+| R4b | `fock_extensions` | Initiator, replicas, DMQMC and CCMC. Strict bias decrease at 24/64/256 failed. Short-warmup H₂ CCSD differed by 3.54 SE. Retain both controls when varying population and time step. |
+| R4c | `r4c_graph`, `r4c_carlo`, `analysis_deac`, `r4c_time`, `r4c_interacting`, `r4c_ctint` | Low orders, electron gas and DEAC with independent-bin jackknife. Finite bath U=0.2, β=5, T=4, seed 20261118, 2000+20000 steps. Latest-vertex pairing reduced the largest of three unequal/equal-time errors from 0.07742 to 0.004213 at unchanged 0.005. Retain the 16-chain 3.41 SE discrepancy and separate 64-chain holdout. Free tΓ=40 does not establish interacting long-time accuracy. |
+
+### R2c controls
+
+**F3-W1 FFT.** Periodic half-filled 8×8, t=1, μ=0, β=32, Δτ=1/32. The free trace gives Δn=2 and Szz(π,π)=0.224759615. Small-sector exact sums and fixed-endpoint replay validate components. The old full-period U=1 and 20 signals were 1.14 and 1.99 SE. For 32-link blocks, 24 warmup and 8×8 measurements per replica, four independent replicas per start, random/ordered signals were 1.481/0.262 SE and 1.011/0.665 SE respectively. **Reject all four ratios**. Require a finite denominator above ε and at least 3 independent SE, matched residuals and thermalization across starts. Resolve cancellation and mixing before comparing normalized peaks. The paper's 32×32 momentum geometry differs.
+
+**F3-W3 AFQMC.** Half-filled periodic four-site ring t=1, U=2, Δτ=0.025. Separate the 96-left, 240+96k-right (k=0…15) window replay from ground ED E/site=−1.207106781, D=0.113270460. Preserve absolute errors <0.008 for both ground observables. The archived Δ=0.2 paired control missed D by +0.008464316 (`paired-trial/phase-h-paired-control.log`). Norm-guided BP passed the three original paired cases. QR restored particle number in targeted tests. Overlap-guided BP and constrained/released overlap Phase remain negative controls. With eight replicas, paired 512 walkers at τ=4.8 missed ground E by +0.00866993 and norm-guided Phase 4096 missed by −0.01051670 despite passing the finite-window 3 SE check. Seeds 12001–12032 include the original eight. Expanded residuals +0.00359639 and −0.003092044 cannot erase the misses. Check overlap tails, genealogy and projection length independently. The four-site results in `afqmc.md` exclude a fresh 4×4 comparison. Keep the separate 4×4 literature run and its original geometry-specific criteria.
+
+### Reproduction from the repository root
+
+Run each command against the same source inventory, including untracked Rust files. Record the actual target counts and exit statuses. A zero-match filter provides no evidence. All features need HDF5 and MPI development libraries. MPI failure tests launch ranks themselves and require `mpiexec` and GNU `timeout`.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -j 3 -- -D warnings
+cargo test --locked --workspace --all-features --no-fail-fast -j 3
+cargo run -p qmc-rs --example lattice_continuous
+cargo run -p qmc-rs --example impurity_wormhole
+cargo test --locked -p qmc-rs --all-features --lib fermion::afqmc::phase_checks::phase_long_projection_preserves_particle_number -- --exact
+cargo test --locked --all-features -p cmc-rs -p scamper --doc --no-fail-fast
+cargo test -p carlo-rs --all-features --test r0_checkpoint --test cli_binary
+cargo test -p carlo-rs --all-features --test mpi_errors -- distributed_errors --ignored
+cargo test -p qmc-rs --all-features --test adapter_errors -- --include-ignored
+```
+
+`examples.md` records successful default-feature runs of the three release examples below and 25 related targeted checks. R0 and AFQMC exercise Carlo Run. The other demonstrations include direct kernels and deterministic references. The example tolerances are smoke checks. For each table target set `T` to its exact name and run both profiles. Use the local inputs below before including external ignored cases.
+
+```sh
+cargo run --release -p qmc-rs --example r0_external
+cargo run --release -p qmc-rs --example research_observables
+cargo run --release -p qmc-rs --example phase_h_kong_probe -- fft 1
+T=sse_bond_matrix
+cargo test --locked -p qmc-rs --features hdf5 --test "$T"
+cargo test --locked --release -p qmc-rs --features hdf5 --test "$T" -- --include-ignored --nocapture --test-threads=1
+cargo test --release -p qmc-rs --lib -- impurity::fermionic::multiorbital:: impurity::fermionic::cthyb:: --include-ignored --nocapture
+cargo test --release -p qmc-rs --test suite -- impurity_kanamori_low_temperature steady_keldysh_literature --nocapture
+cargo test --release -p qmc-rs --lib -- fermion::fft::tests fermion::afqmc --include-ignored --nocapture
+cargo test --release -p qmc-rs --features hdf5 --test fermion_fft_coupled --test fermion_fft_reporting --test afqmc_windows -- --include-ignored --nocapture --test-threads=1
+cargo test --release -p qmc-rs --test scale_afqmc_literature -- --include-ignored --nocapture --test-threads=1
+cargo build --release -p qmc-rs --example phase_h_kong_probe
+probe=target/release/examples/phase_h_kong_probe
+for u in 1 20; do
+  "$probe" fft-phase-bound "$u"
+  for s in 8517 8518 8519 8520; do "$probe" fft-block "$u" 32 24 8 8 "$s"; done
+  for s in 8521 8522 8523 8524; do "$probe" fft-block-ordered "$u" 32 24 8 8 "$s"; done
+done
+```
+
+### CI and local-only evidence
+
+`ci.yml` runs workspace debug tests with all features. The original `nightly.yml` ignored-only physics job misses four ordinary release-only `scale_afqmc_literature` cases. Verify those separately in release and keep the negative controls. Track the seven local cases below separately from portable CI (`ci.md`). The public tests `generated_replay_v1`, `optical_three_slice_action_and_hopping`, `generated_dimer_windows`, `nonorthogonal_cholesky_energy`, `upstream_population_curves` and `generated_holstein_bins` exercise generated inputs or stored values. They cannot establish original-file compatibility or a live upstream match. Check the nightly physics and workspace ignored-test jobs for unintended local dependencies. No hosted CI outcome is inferred here.
+
+Use trusted checkouts pinned by the research plan §3 and `manifest.tsv`. Julia is needed for Rimu and SmoQyDQMC functions, Python with NumPy for ipie, and Python with JAX x64 for the R4a script. HANDE/Rimu FCIDUMPs and SmoQyDEAC Holstein bins are file inputs. R4 scripts evaluate selected functions. Archived TRIQS or QInchworm numbers and extracted functions do not establish full upstream solver runs. See `upstream.md` for data provenance.
+
+```sh
+export QMC_REFERENCE_ROOT="$(cd ../qmc-reference && pwd)"
+export IPIE_ROOT="$QMC_REFERENCE_ROOT/ipie" PYTHON=python3
+cargo test --release -p qmc-rs --features hdf5 --test fciqmc --test auxiliary_upstream --test analysis_deac --test electronic_structure -- --ignored rimu_integer_columns_on_independent_hubbard_matrix smoqy_optical upstream_holstein_bins molecular_files repeat_molecules ipie_seed7 --nocapture
+OPENBLAS_NUM_THREADS=1 python3 QMC.rs/tests/r4a_reference.py
+julia QMC.rs/tests/r4c_reference.jl
+```
+
+The seventh case needs `QMC_REPLAY_FIXTURES` set to the **file prefix** of four original replay-v1 HDF5 files. `r0.md` records a separate pass with temporary originals (task 3, run 7, seed 20261226, step 7, cached DQMC). Round 3 skipped it. The generated single-segment fixture exercises a different writer. Keep the legacy replay budget enabled for the originals.
+
+```sh
+unset QMC_MAX_REPLAY_SWEEPS
+cargo test --release -p qmc-rs --all-features --test r0 legacy_samples -- --ignored --nocapture
+QMC_MAX_REPLAY_SWEEPS=0 cargo test --release -p qmc-rs --all-features --test r0 replay_scaling -- --ignored --nocapture --test-threads=1
+```

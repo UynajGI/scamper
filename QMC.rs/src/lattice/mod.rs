@@ -24,6 +24,7 @@ pub mod pimc;
 pub mod scaling;
 pub mod scattering;
 pub mod sse;
+pub mod sse_bond_matrix;
 pub mod sse_heisenberg;
 pub mod tfim_ct;
 pub mod updates;

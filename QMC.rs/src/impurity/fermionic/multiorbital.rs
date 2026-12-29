@@ -649,6 +649,8 @@ pub struct MultiOrbitalCthyb {
     sign_sum: f64,
     samples: u64,
     stats: MultiOrbitalUpdateStats,
+    #[cfg(test)]
+    legacy_updates: bool,
 }
 
 impl MultiOrbitalCthyb {
@@ -676,6 +678,8 @@ impl MultiOrbitalCthyb {
             sign_sum: 0.0,
             samples: 0,
             stats: MultiOrbitalUpdateStats::default(),
+            #[cfg(test)]
+            legacy_updates: false,
         })
     }
 
@@ -963,12 +967,19 @@ impl MultiOrbitalCthyb {
             start,
             end: start + length,
         };
+        // Gull Eq. (100) compares two full configurations of the same order.
+        let log_before = self.log_weight();
         self.segments[flavour].swap_remove(position);
         if self.overlaps(flavour, candidate.start, candidate.end) {
             self.segments[flavour].push(segment);
             return false;
         }
-        let log_before = self.log_weight();
+        #[cfg(test)]
+        let log_before = if self.legacy_updates {
+            self.log_weight()
+        } else {
+            log_before
+        };
         self.segments[flavour].push(candidate);
         let log_alpha = self.log_weight() - log_before;
         if accept(log_alpha, rng) {
@@ -1321,9 +1332,21 @@ impl MultiOrbitalCthyb {
         if self.full[flavour] {
             return Some(beta);
         }
-        for (start, end) in self.occupied_intervals(flavour) {
-            if time >= start - TIME_EPS && time < end - TIME_EPS {
-                return Some(end - time);
+        #[cfg(test)]
+        if self.legacy_updates {
+            return self
+                .occupied_intervals(flavour)
+                .into_iter()
+                .find_map(|(start, end)| {
+                    (time >= start - TIME_EPS && time < end - TIME_EPS).then_some(end - time)
+                });
+        }
+        // An antisegment can cross beta. Splitting here would allow filling
+        // a wrapping gap without ever proposing its reverse (Gull Eq. 99).
+        for segment in &self.segments[flavour] {
+            let offset = (time - segment.start).rem_euclid(beta);
+            if offset < segment.length() - TIME_EPS {
+                return Some(segment.length() - offset);
             }
         }
         None
@@ -1516,6 +1539,86 @@ fn split_interval(start: f64, end: f64, beta: f64) -> Vec<(f64, f64)> {
     } else {
         vec![(start, beta), (0.0, end - beta)]
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wrapping_antisegment_has_a_reverse_move() {
+    let model = MultiOrbitalSiam::new(
+        vec![-1.0],
+        vec![vec![3.0]],
+        vec![vec![BathLevel::new(0.3, 0.45).unwrap()]],
+        8.0,
+    )
+    .unwrap();
+    let mut solver = MultiOrbitalCthyb::new(model, 48).unwrap();
+    solver
+        .set_configuration(&[vec![(7.0, 9.0)], vec![]], &[false, false])
+        .unwrap();
+    let before = solver.occupied_intervals(0);
+    let log_weight = solver.log_weight();
+    assert_eq!(solver.occupation_from(0, 7.5), Some(1.5));
+    assert_eq!(solver.occupation_from(0, 0.25), Some(0.75));
+    solver.carve(0, 7.5, 8.5);
+    assert!(solver.gaps(0).contains(&(7.5, 1.0)));
+    solver.add_occupied(0, 7.5, 8.5);
+    assert_eq!(solver.occupied_intervals(0), before);
+    assert_eq!(solver.log_weight(), log_weight);
+    assert_eq!(solver.occupation_from(0, 7.5), Some(1.5));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "negative control for the historical shift and split antisegment proposals"]
+fn low_temperature_double_occupancy_bias() {
+    use rand::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    // Rounded ED anchors checked in low_temperature_double_occupancy_matches_ed.
+    let exact_density = 1.493971;
+    let exact_double = 0.024207;
+    let interaction = KanamoriInteraction::new(3.0, 2.0, 0.5, 0.5).unwrap();
+    let levels = [(0.30, 0.45), (-0.20, 0.40), (0.10, 0.35)];
+    let model = MultiOrbitalSiam::new(
+        vec![-1.40, -1.50, -1.60],
+        vec![vec![0.0; 3]; 3],
+        levels
+            .into_iter()
+            .map(|(e, v)| vec![BathLevel::new(e, v).unwrap()])
+            .collect(),
+        8.0,
+    )
+    .unwrap()
+    .with_density_density_interaction(interaction);
+    let mut solver = MultiOrbitalCthyb::new(model, 48).unwrap();
+    solver.legacy_updates = true;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x33_6002);
+    for _ in 0..4_000 {
+        solver.sweep(&mut rng);
+    }
+    solver.reset_measurements();
+    let mut density = 0.0;
+    let mut doubles = [0.0; 40];
+    for bin in &mut doubles {
+        let mut n = 0.0;
+        let mut sign = 0.0;
+        for _ in 0..600 {
+            solver.sweep(&mut rng);
+            let s = solver.sign();
+            sign += s;
+            n += s * solver.total_density();
+            *bin += s * solver.total_double_occupancy();
+        }
+        density += n / sign / 40.0;
+        *bin /= sign;
+    }
+    let double = doubles.iter().sum::<f64>() / 40.0;
+    let error = (doubles.iter().map(|d| (d - double).powi(2)).sum::<f64>() / (39.0 * 40.0)).sqrt();
+    let density_gap = (density - exact_density) / exact_density;
+    let double_gap = (double - exact_double) / exact_double;
+    println!("legacy density {density:.6}, double {double:.6} +/- {error:.6}, gap {double_gap:.6}");
+    assert!(density_gap.abs() < 0.03);
+    assert!(double_gap < -0.04);
 }
 
 fn accept(log_alpha: f64, rng: &mut impl Rng) -> bool {

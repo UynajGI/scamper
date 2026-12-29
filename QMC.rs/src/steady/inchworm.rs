@@ -148,7 +148,7 @@ type C = Complex<f64>;
 
 /// Fermi-Dirac distribution, clipped far from the Fermi level so that the
 /// exponential cannot overflow.
-fn fermi_dirac(omega: f64, temperature: f64) -> f64 {
+pub(super) fn fermi_dirac(omega: f64, temperature: f64) -> f64 {
     let x = omega / temperature;
     if x > 60.0 {
         0.0

@@ -109,6 +109,71 @@ pub struct CtiSampler {
     stats: CtiUpdateStats,
 }
 
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::fields;
+    use crate::capabilities::snapshot::State;
+    fields!(BorderScratch, column, row, corner);
+    fields!(
+        CtiUpdateStats,
+        insertions,
+        removals,
+        moves,
+        bordered_updates,
+        factorizations,
+        stabilization_rebuilds,
+        numeric_rejections,
+        reference_fallbacks
+    );
+    impl State for CtiSampler {
+        fn put(&self, out: &mut Vec<u8>) {
+            self.times.put(out);
+            self.proposed.put(out);
+            self.accepted.put(out);
+            self.path.is_cached().put(out);
+            self.stabilized.put(out);
+            self.border.put(out);
+            self.stats.put(out);
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            self.times.read_state(input)?;
+            self.proposed.read_state(input)?;
+            self.accepted.read_state(input)?;
+            let mut cached = false;
+            cached.read_state(input)?;
+            self.path = if cached {
+                DeterminantPath::Cached
+            } else {
+                DeterminantPath::Recompute
+            };
+            self.stabilized.read_state(input)?;
+            self.border.read_state(input)?;
+            self.stats.read_state(input)?;
+            let s = &self.stats;
+            (self.accepted <= self.proposed
+                && s.insertions.checked_sub(s.removals)? == self.times.len() as u64
+                && s.insertions.checked_add(s.removals)?.checked_add(s.moves)? == self.accepted
+                && self
+                    .times
+                    .iter()
+                    .all(|t| (0.0..self.model.beta()).contains(t))
+                && self.border.column.len() == self.border.row.len()
+                && cached == (s.reference_fallbacks == 0)
+                && (!cached || self.stabilized.size() == self.times.len()))
+            .then_some(())
+        }
+    }
+    impl CtiSampler {
+        pub(in crate::impurity::fermionic) fn valid_clock(&self, steps: u64) -> bool {
+            steps
+                .checked_mul(self.proposals_per_sweep as u64)
+                .is_some_and(|n| n <= self.proposed)
+                && (steps == 0) == (self.proposed == 0)
+        }
+    }
+}
+
 impl CtiSampler {
     /// Construct an empty sampler.
     pub fn new(model: SiamModel, proposals_per_sweep: usize) -> Result<Self, ImpurityError> {

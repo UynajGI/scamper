@@ -29,6 +29,9 @@
 //! shifted Hirsch convention of [`HubbardModel`], so the energy estimator is
 //! `Tr K - Tr(K G) + U sum_i (n_up n_down - (n_up + n_down)/2 + 1/4)`.
 
+#[path = "fermion_fft_coupled/grouped.rs"]
+mod grouped;
+
 use nalgebra::{DMatrix, SymmetricEigen};
 use qmc_rs::fermion::dqmc::DqmcSampler;
 use qmc_rs::fermion::fft::{
@@ -1061,6 +1064,8 @@ fn hirsch_spin_correlations_match_the_exact_canonical_trace() {
         let mut partition = C64::default();
         let mut real_space = vec![C64::default(); sites];
         let mut structure_factor = vec![C64::default(); sites];
+        let mut cancelled = [C64::default(); 3];
+        let mut removed = 0;
         for bits in 0..1 << model.field_count() {
             let fields: Vec<i8> = (0..model.field_count())
                 .map(|site| if bits & (1 << site) == 0 { -1 } else { 1 })
@@ -1082,6 +1087,14 @@ fn hirsch_spin_correlations_match_the_exact_canonical_trace() {
                                 sampler.spin_structure_factor_z(1).unwrap(),
                                 spin.structure_factor[1]
                             );
+                            let paired = sampler.exchange_paired_phase();
+                            let delta = signed - paired.scale(weight.log_modulus.exp());
+                            if delta.abs() > 0.0 {
+                                removed += 1;
+                                cancelled[0] += delta;
+                                cancelled[1] += delta.scale(spin.structure_factor[1]);
+                                cancelled[2] += delta.scale(sampler.momentum_histogram(0)[0]);
+                            }
                             partition += signed;
                             for index in 0..sites {
                                 real_space[index] += signed.scale(spin.real_space[index]);
@@ -1092,6 +1105,11 @@ fn hirsch_spin_correlations_match_the_exact_canonical_trace() {
                     }
                 }
             }
+        }
+        assert_eq!(removed > 0, particles == 2);
+        println!("exchange pairing removed={removed} cancelled={cancelled:?}");
+        for sum in cancelled {
+            assert!(sum.abs() < 1e-12 * partition.abs());
         }
         let expected = site_spin_correlation_trace(&model, particles as u32);
         let max_error = (0..sites)

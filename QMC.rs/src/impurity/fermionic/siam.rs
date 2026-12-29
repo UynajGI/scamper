@@ -46,6 +46,18 @@ pub struct SiamModel {
 }
 
 impl SiamModel {
+    #[cfg(feature = "hdf5")]
+    pub(super) fn checkpoint_identity(&self, out: &mut Vec<u8>) {
+        use crate::capabilities::snapshot::State;
+        [self.impurity_energy, self.interaction, self.beta].put(out);
+        self.bath.len().put(out);
+        for level in &self.bath {
+            [level.energy, level.coupling].put(out);
+        }
+        self.eigenvalues.put(out);
+        self.impurity_weights.put(out);
+    }
+
     /// Construct a model. `interaction` must be positive: CT-INT expands in
     /// `U`, and `U = 0` is the non-interacting limit.
     pub fn new(

@@ -6,9 +6,8 @@
 //! amplitudes `phi_k(i)`; every free observable then follows from the Fermi
 //! occupation of those levels.
 //!
-//! Two diagrammatic modules need exactly this construction: the CDet polaron
-//! bath (plus its impurity band) and the electron-phonon CT-INT lattice
-//! reference. By the rule of two it lives here instead of being written twice.
+//! Diagrammatic references and lattice propagators share the checked
+//! one-body eigendecomposition.
 //!
 //! # Conventions
 //!
@@ -37,6 +36,9 @@ pub const SYMMETRY_TOLERANCE: f64 = 1.0e-12;
 /// A matrix that cannot serve as a free-fermion one-body Hamiltonian.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum FreeFermionError {
+    /// The eigensolver did not return a consistent orthonormal basis.
+    #[error("one-body eigendecomposition failed residual or orthogonality checks")]
+    Decomposition,
     /// The matrix has no rows or no columns.
     #[error("the one-body matrix is empty")]
     Empty,
@@ -76,6 +78,34 @@ pub enum FreeFermionError {
     },
 }
 
+pub(crate) fn one_body_eigen(
+    h: &DMatrix<f64>,
+) -> Result<SymmetricEigen<f64, nalgebra::Dyn>, FreeFermionError> {
+    let n = h.nrows();
+    let tol = 64. * n as f64 * f64::EPSILON;
+    let scale = h.amax();
+    // Near a repeated level, QR can return the correct spectrum with incorrect
+    // orbitals. Retry with earlier deflation only when the original basis fails.
+    for eps in [f64::EPSILON, 16. * f64::EPSILON] {
+        let Some(eigen) = SymmetricEigen::try_new(h.clone(), eps, 100 * n) else {
+            continue;
+        };
+        let q = &eigen.eigenvectors;
+        let mut residual = h * q;
+        for (i, mut col) in residual.column_iter_mut().enumerate() {
+            col.axpy(-eigen.eigenvalues[i], &q.column(i), 1.);
+        }
+        if !residual.iter().all(|x| x.abs() <= tol * scale) {
+            continue;
+        }
+        let gram = q.tr_mul(q) - DMatrix::identity(n, n);
+        if gram.iter().all(|x| x.abs() <= tol) {
+            return Ok(eigen);
+        }
+    }
+    Err(FreeFermionError::Decomposition)
+}
+
 /// Ordered eigenbasis of a real symmetric one-body Hamiltonian.
 ///
 /// See the [module documentation](self) for the conventions and for what is
@@ -93,11 +123,12 @@ impl FreeFermionBasis {
     /// # Errors
     ///
     /// Returns [`FreeFermionError`] when the matrix is empty, not square, has a
-    /// non-finite entry, or is not symmetric within [`SYMMETRY_TOLERANCE`].
+    /// non-finite entry, violates [`SYMMETRY_TOLERANCE`], or fails to yield
+    /// an orthonormal eigenbasis within numerical tolerance.
     pub fn from_one_body(one_body: &DMatrix<f64>) -> Result<Self, FreeFermionError> {
         let dimension = validate(one_body)?;
         let symmetric = symmetrise(one_body);
-        let eigen = SymmetricEigen::new(symmetric.clone());
+        let eigen = one_body_eigen(&symmetric)?;
         let mut order: Vec<usize> = (0..dimension).collect();
         order.sort_by(|left, right| eigen.eigenvalues[*left].total_cmp(&eigen.eigenvalues[*right]));
         let mut energies = Vec::with_capacity(dimension);

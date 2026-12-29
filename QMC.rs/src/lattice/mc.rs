@@ -180,45 +180,7 @@ const LATTICE_KNOWN_KEYS: &[&str] = &[
 impl FromParams for LatticeQmc<SpinLatticeModel> {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
-        let graph = graph_from_params(params).map_err(to_carlo_error)?;
-        let space = spin_space_from_params(params, graph.site_count()).map_err(to_carlo_error)?;
-        let model_name = params
-            .get::<String>("model")
-            .unwrap_or_else(|| "heisenberg".into())
-            .to_ascii_lowercase();
-        let edge = edge_coupling_from_params(params, &model_name)?;
-        let site = SiteCoupling {
-            h_x: params.get::<f64>("h_x").unwrap_or(0.0),
-            h_z: params.get::<f64>("h_z").unwrap_or(0.0),
-            single_ion: params.get::<f64>("D").unwrap_or(0.0),
-            shift: params.get::<f64>("site_shift"),
-        };
-        let gauge_policy = match params
-            .get::<String>("gauge")
-            .unwrap_or_else(|| "auto".into())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "auto" | "marshall" => GaugePolicy::Auto,
-            "identity" | "none" => GaugePolicy::Identity,
-            other => {
-                return Err(CarloError::InvalidConfig {
-                    field: "gauge".into(),
-                    reason: format!("unsupported gauge policy `{other}`"),
-                })
-            }
-        };
-        let scattering_policy = scattering_policy_from_params(params)?;
-        let mut builder = SpinModelBuilder::new(graph, space)
-            .name(model_name)
-            .uniform_edge(edge)
-            .uniform_site(site)
-            .gauge_policy(gauge_policy)
-            .scattering_policy(scattering_policy);
-        if let Some(margin) = params.get::<f64>("shift_margin") {
-            builder = builder.shift_margin(margin);
-        }
-        let model = builder.build().map_err(to_carlo_error)?;
+        let model = spin_model_from_params(params)?;
         let schedule = schedule_from_params(params);
         let beta = required::<f64>(params, "beta")?;
         let observables = observable_plan_from_params(params)?;
@@ -256,6 +218,48 @@ impl FromParams for LatticeQmc<SpinLatticeModel> {
         observable_plan_from_params(params)?;
         Ok(())
     }
+}
+
+pub(crate) fn spin_model_from_params(params: &Params) -> Result<SpinLatticeModel, CarloError> {
+    let graph = graph_from_params(params).map_err(to_carlo_error)?;
+    let space = spin_space_from_params(params, graph.site_count()).map_err(to_carlo_error)?;
+    let model_name = params
+        .get::<String>("model")
+        .unwrap_or_else(|| "heisenberg".into())
+        .to_ascii_lowercase();
+    let edge = edge_coupling_from_params(params, &model_name)?;
+    let site = SiteCoupling {
+        h_x: params.get::<f64>("h_x").unwrap_or(0.0),
+        h_z: params.get::<f64>("h_z").unwrap_or(0.0),
+        single_ion: params.get::<f64>("D").unwrap_or(0.0),
+        shift: params.get::<f64>("site_shift"),
+    };
+    let gauge_policy = match params
+        .get::<String>("gauge")
+        .unwrap_or_else(|| "auto".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "auto" | "marshall" => GaugePolicy::Auto,
+        "identity" | "none" => GaugePolicy::Identity,
+        other => {
+            return Err(CarloError::InvalidConfig {
+                field: "gauge".into(),
+                reason: format!("unsupported gauge policy `{other}`"),
+            })
+        }
+    };
+    let scattering_policy = scattering_policy_from_params(params)?;
+    let mut builder = SpinModelBuilder::new(graph, space)
+        .name(model_name)
+        .uniform_edge(edge)
+        .uniform_site(site)
+        .gauge_policy(gauge_policy)
+        .scattering_policy(scattering_policy);
+    if let Some(margin) = params.get::<f64>("shift_margin") {
+        builder = builder.shift_margin(margin);
+    }
+    builder.build().map_err(to_carlo_error)
 }
 
 fn observable_plan_from_params(

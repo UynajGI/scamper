@@ -88,6 +88,8 @@ impl FromParams for WormTfim {
 /// estimator).
 pub struct WormHeisenberg {
     sampler: WormHeisenbergSampler,
+    #[cfg(feature = "hdf5")]
+    steps: u64,
     correlation: (usize, usize),
 }
 
@@ -95,6 +97,8 @@ impl WormHeisenberg {
     /// Construct from a bipartite graph, `J > 0` and `beta > 0`.
     pub fn new(graph: CsrGraph, coupling: f64, beta: f64) -> Result<Self, LatticeQmcError> {
         Ok(Self {
+            #[cfg(feature = "hdf5")]
+            steps: 0,
             sampler: WormHeisenbergSampler::new(graph, coupling, beta)?,
             correlation: (0, 1),
         })
@@ -111,11 +115,88 @@ impl WormHeisenberg {
     }
 }
 
+#[cfg(feature = "hdf5")]
+impl WormHeisenberg {
+    fn identity(&self) -> Vec<u8> {
+        use crate::capabilities::snapshot::{graph_identity, State};
+        let mut out = b"WormHeisenberg".to_vec();
+        graph_identity(self.sampler.graph(), &mut out);
+        self.sampler.couplings().put(&mut out);
+        self.sampler.beta().put(&mut out);
+        [self.correlation.0, self.correlation.1].put(&mut out);
+        out
+    }
+    fn legacy_bytes(
+        &self,
+        history: &crate::adapters::carlo::Replay,
+    ) -> Result<Vec<u8>, CarloError> {
+        history.save(format!("{:?} {:?}", self.sampler, self.correlation))
+    }
+}
 impl MonteCarlo for WormHeisenberg {
     type Rng = Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
         self.sampler.sweep(&mut ctx.rng);
+        #[cfg(feature = "hdf5")]
+        {
+            self.steps += 1;
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    crate::adapters::carlo::direct_checkpoint!("WormHeisenberg");
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        crate::adapters::carlo::Clock {
+            steps: self.steps,
+            ..Default::default()
+        }
+        .encode(&self.identity(), &self.sampler)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        use crate::adapters::carlo::{corrupt, verify_state, Replay};
+        if !bytes.starts_with(b"[") {
+            let mut candidate = Self::new(
+                self.sampler.graph().clone(),
+                self.sampler.coupling(),
+                self.sampler.beta(),
+            )
+            .map_err(corrupt)?;
+            candidate.correlation = self.correlation;
+
+            let clock = crate::adapters::carlo::Clock::decode(
+                bytes,
+                &self.identity(),
+                &mut candidate.sampler,
+            )?;
+            candidate.steps = clock.steps;
+            if !candidate.sampler.valid_clock(clock.steps, &self.sampler) {
+                return Err(corrupt("inconsistent WormHeisenberg state or clock"));
+            }
+            if clock.reported.is_some() {
+                return Err(corrupt("unexpected diagnostics"));
+            }
+            *self = candidate;
+            return Ok(());
+        }
+        let mut candidate = Self::new(
+            self.sampler.graph().clone(),
+            self.sampler.coupling(),
+            self.sampler.beta(),
+        )
+        .map_err(corrupt)?;
+        candidate.correlation = self.correlation;
+        let legacy = Replay::load(bytes, |_, rng| {
+            candidate.sampler.sweep(rng);
+        })?;
+        candidate.steps = legacy.steps;
+        verify_state(candidate.legacy_bytes(&legacy)?, bytes)?;
+        *self = candidate;
+        Ok(())
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {

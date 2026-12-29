@@ -37,6 +37,7 @@
 //! (correlated-sampling variance minimization on `argmin`'s Nelder–Mead).
 
 pub mod linear_method;
+pub mod matrix_free;
 pub mod newton;
 pub mod sr;
 pub mod variance;

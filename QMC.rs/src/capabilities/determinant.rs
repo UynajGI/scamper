@@ -451,6 +451,46 @@ pub struct InverseMatrix {
     row_scratch: Vec<f64>,
 }
 
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::State;
+
+    // Product matrices have fixed shapes supplied by the candidate model.
+    impl State for DenseMatrix {
+        fn put(&self, out: &mut Vec<u8>) {
+            self.data.as_slice().put(out);
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            self.data.as_mut_slice().read_state(input)
+        }
+    }
+    impl State for InverseMatrix {
+        fn put(&self, out: &mut Vec<u8>) {
+            self.size().put(out);
+            self.inverse.put(out);
+            self.log_abs_det.put(out);
+            self.sign.put(out);
+            self.column_scratch.put(out);
+            self.row_scratch.put(out);
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            let mut n = 0usize;
+            n.read_state(input)?;
+            if n.checked_mul(n)? > input.len() / 8 {
+                return None;
+            }
+            self.inverse = DenseMatrix::zeros(n, n);
+            self.inverse.read_state(input)?;
+            self.log_abs_det.read_state(input)?;
+            self.sign.read_state(input)?;
+            self.column_scratch.read_state(input)?;
+            self.row_scratch.read_state(input)?;
+            (self.sign.abs() == 1.0).then_some(())
+        }
+    }
+}
+
 impl Default for InverseMatrix {
     fn default() -> Self {
         Self::empty()

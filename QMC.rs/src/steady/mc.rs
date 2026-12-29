@@ -1,31 +1,20 @@
 //! Carlo.rs adapters for the steady-state solvers.
 //!
-//! Three solvers share this module, one per validated steady-state algorithm:
-//!
 //! | adapter | algorithm | physics module |
 //! | --- | --- | --- |
 //! | [`SteadyTwoLevel`] | quantum-jump trajectories, built-in two-level model | [`super::two_level`] |
 //! | [`KeldyshRealTime`] | real-time CT-INT on the closed Keldysh contour | [`super::keldysh`] |
+//! | [`ResummedRealTime`] | centered thermal sampling with resummed real branches | [`super::keldysh`] |
 //! | [`LindbladTrajectory`] | dense Lindblad quantum-jump trajectories | [`super::trajectory`] |
 //!
-//! # Solve-once semantics of [`KeldyshRealTime`]
+//! # Independent CT-INT runs
 //!
-//! One [`KeldyshSampler::run`] call *is* a whole Monte Carlo job: it thermalises
-//! the expansion order and then accumulates the reweighted Green-function ratios
-//! over `measurements` sweeps. Repeating that per [`MonteCarlo::sweep`] would
-//! multiply the cost by the number of scheduled sweeps without adding
-//! statistics, so [`KeldyshRealTime`] **solves once and publishes a cache**:
-//!
-//! * the first [`MonteCarlo::sweep`] runs the full job;
-//! * every later sweep is a no-op;
-//! * [`MonteCarlo::measure`] republishes the cached [`KeldyshResult`], so every
-//!   scheduled measurement is an identical sample of the *same* internal run.
-//!
-//! The variance therefore belongs to that single internal job, not to
-//! independent repeats: `stderr` collapses to zero and the outer
-//! [`carlo_rs::RunConfig`] thermalisation sweeps only delay the one solve. Drive
-//! the accuracy through the internal budget (`thermalization`, `measurements`,
-//! `bins`, `max_order`) and schedule the outer run with `measurement_sweeps = 1`.
+//! Each outer sweep runs a full thermalization and measurement budget on a
+//! fresh configuration, continuing the sampler's random stream. Only one
+//! measurement per sweep is allowed. Carlo estimates the spread across runs.
+//! Use zero outer warmup to avoid discarding complete jobs and at least two
+//! complete outer bins for an error estimate. For a single job inspect the
+//! internal bin errors through [`KeldyshRealTime::result`].
 //! The typed API ([`KeldyshRealTime::new`]) can also be given a pre-built
 //! [`KeldyshModel`] and [`KeldyshProbe`] instead of going through [`Params`].
 //!
@@ -70,10 +59,17 @@
 //! | `KeldyshLesserImag` | array, one per offset | `Im G^<(dt)` |
 //! | `KeldyshGreater` | array, one per offset | `Re G^>(dt)` |
 //! | `KeldyshGreaterImag` | array, one per offset | `Im G^>(dt)` |
+//! | `KeldyshRetarded` | array, one per offset | `Re (G^> - G^<)` |
+//! | `KeldyshRetardedImag` | array, one per offset | `Im (G^> - G^<)` |
+//!
+//! Each job contributes one ratio with equal weight. Outer errors use the
+//! scatter of these ratios. Publishing the difference per job preserves
+//! the covariance of the two channels across runs.
 //!
 //! [`carlo_rs`] accumulators are real, so each Green function is published as
 //! a `Re`/`Im` pair of arrays; the complex estimates with their error bars stay
-//! available through [`KeldyshRealTime::result`].
+//! available through [`KeldyshRealTime::result`]. Both channels use the
+//! sampler's phase-reweighted estimates, including the equal-time jump.
 //!
 //! # `LindbladTrajectory` parameters
 //!
@@ -128,18 +124,26 @@ use super::keldysh::{
 use super::trajectory::{von_neumann_entropy, LindbladModel, TrajectorySampler};
 use super::{QuantumJumpSampler, SteadyError, TwoLevelModel};
 
+#[path = "keldysh/mc.rs"]
+mod resummed;
+pub use resummed::ResummedRealTime;
+
 /// Complex scalar of the dense Lindblad algebra.
 type C = Complex<f64>;
 
 /// Runnable steady-state two-level solver.
 pub struct SteadyTwoLevel {
     sampler: QuantumJumpSampler,
+    #[cfg(feature = "hdf5")]
+    steps: u64,
 }
 
 impl SteadyTwoLevel {
     /// Construct from a validated model.
     pub fn new(model: TwoLevelModel) -> Result<Self, SteadyError> {
         Ok(Self {
+            #[cfg(feature = "hdf5")]
+            steps: 0,
             sampler: QuantumJumpSampler::new(model)?,
         })
     }
@@ -150,11 +154,82 @@ impl SteadyTwoLevel {
     }
 }
 
+#[cfg(feature = "hdf5")]
+impl SteadyTwoLevel {
+    fn identity(&self) -> Vec<u8> {
+        use crate::capabilities::snapshot::State;
+        let mut out = b"SteadyTwoLevel".to_vec();
+        let m = self.sampler.model();
+        [
+            m.drive(),
+            m.detuning(),
+            m.decay(),
+            m.dephasing(),
+            m.time_step(),
+        ]
+        .put(&mut out);
+        out
+    }
+    fn legacy_bytes(
+        &self,
+        history: &crate::adapters::carlo::Replay,
+    ) -> Result<Vec<u8>, CarloError> {
+        history.save(format!("{:?}", self.sampler))
+    }
+}
 impl MonteCarlo for SteadyTwoLevel {
     type Rng = Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
         self.sampler.step(&mut ctx.rng);
+        #[cfg(feature = "hdf5")]
+        {
+            self.steps += 1;
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    crate::adapters::carlo::direct_checkpoint!("SteadyTwoLevel");
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        crate::adapters::carlo::Clock {
+            steps: self.steps,
+            ..Default::default()
+        }
+        .encode(&self.identity(), &self.sampler)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        use crate::adapters::carlo::{corrupt, verify_state, Replay};
+        if !bytes.starts_with(b"[") {
+            let mut candidate = Self::new(*self.sampler.model()).map_err(corrupt)?;
+
+            let clock = crate::adapters::carlo::Clock::decode(
+                bytes,
+                &self.identity(),
+                &mut candidate.sampler,
+            )?;
+            candidate.steps = clock.steps;
+            if !candidate.sampler.valid_clock(clock.steps) {
+                return Err(corrupt("inconsistent SteadyTwoLevel state or clock"));
+            }
+            if clock.reported.is_some() {
+                return Err(corrupt("unexpected diagnostics"));
+            }
+            *self = candidate;
+            return Ok(());
+        }
+        let mut candidate = Self::new(*self.sampler.model()).map_err(corrupt)?;
+
+        let legacy = Replay::load(bytes, |_, rng| {
+            candidate.sampler.step(rng);
+        })?;
+        candidate.steps = legacy.steps;
+        verify_state(candidate.legacy_bytes(&legacy)?, bytes)?;
+        *self = candidate;
+        Ok(())
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
@@ -351,7 +426,7 @@ impl KeldyshSpec {
             bins: count_param(params, "bins", KELDYSH_BINS)?,
             max_order: count_param(params, "max_order", KELDYSH_MAX_ORDER)?,
         };
-        validate_budget(&config)?;
+        config.validate_budget()?;
         let contour = KeldyshContour::new(max_time, beta)?;
         let model = KeldyshModel::new(energy, interaction, contour, &bath)?;
         let probe = KeldyshProbe::new(origin, offsets)?;
@@ -421,41 +496,17 @@ fn validate_probe(probe: &KeldyshProbe, max_time: f64) -> Result<(), SteadyError
     Ok(())
 }
 
-/// Rejects an empty internal budget.
-fn validate_budget(config: &KeldyshConfig) -> Result<(), SteadyError> {
-    if config.measurements == 0 {
-        return Err(SteadyError::parameter(
-            "measurements",
-            "at least one measurement sweep is required",
-        ));
-    }
-    if config.bins == 0 {
-        return Err(SteadyError::parameter(
-            "bins",
-            "at least one bin is required",
-        ));
-    }
-    if config.max_order == 0 {
-        return Err(SteadyError::parameter(
-            "max_order",
-            "at least one expansion order is required",
-        ));
-    }
-    Ok(())
-}
-
 /// Runnable real-time CT-INT impurity solver.
 ///
-/// The solver is *solve-once*: the first [`MonteCarlo::sweep`] runs the whole
-/// CT-INT job described by [`KeldyshConfig`] and every later sweep is a no-op
-/// that leaves the cached [`KeldyshResult`] untouched. See the module
-/// documentation for what that implies for error bars.
+/// Each sweep produces one new estimate. Carlo checks terminal errors
+/// through `check_runtime` before committing a sweep.
 pub struct KeldyshRealTime {
     sampler: KeldyshSampler,
     probe: KeldyshProbe,
     config: KeldyshConfig,
     result: Option<KeldyshResult>,
-    attempted: bool,
+    pending: bool,
+    failure: Option<CarloError>,
 }
 
 impl KeldyshRealTime {
@@ -472,17 +523,18 @@ impl KeldyshRealTime {
         seed: u64,
     ) -> Result<Self, SteadyError> {
         validate_probe(&probe, model.contour().max_time())?;
-        validate_budget(&config)?;
+        config.validate_budget()?;
         Ok(Self {
             sampler: KeldyshSampler::new(&model, seed),
             probe,
             config,
             result: None,
-            attempted: false,
+            pending: false,
+            failure: None,
         })
     }
 
-    /// Sampler that produced the cached result.
+    /// Sampler used for successive runs.
     pub const fn sampler(&self) -> &KeldyshSampler {
         &self.sampler
     }
@@ -497,51 +549,142 @@ impl KeldyshRealTime {
         &self.config
     }
 
-    /// Cached result, `None` before the first sweep.
+    /// Last successful estimate, absent before sampling or after a failed run.
     pub fn result(&self) -> Option<&KeldyshResult> {
         self.result.as_ref()
     }
+
+    /// Reset the chain and sample one complete job without rewinding its RNG.
+    ///
+    /// # Errors
+    /// Returns the sampler error or rejects unusable reweighted estimates.
+    pub fn try_sweep(&mut self) -> Result<(), SteadyError> {
+        self.pending = false;
+        self.result = None;
+        let result = self.sampler.run(&self.config, &self.probe)?;
+        validate_keldysh_result(&result)?;
+        self.result = Some(result);
+        self.pending = true;
+        Ok(())
+    }
+
+    /// Publish the latest run once. Discard the context on array shape errors.
+    ///
+    /// # Errors
+    /// Returns an error for a missing fresh run or an incompatible array shape.
+    pub fn try_measure(&mut self, ctx: &mut Context<Xoshiro256PlusPlus>) -> Result<(), CarloError> {
+        publish_keldysh(
+            self.result.as_ref(),
+            &mut self.pending,
+            "KeldyshRealTime",
+            ctx,
+        )
+    }
+}
+
+fn validate_keldysh_result(result: &KeldyshResult) -> Result<(), SteadyError> {
+    if result.mean_phase() <= 0.0 || !result.mean_phase().is_finite() {
+        return Err(SteadyError::parameter(
+            "phase",
+            "zero or non-finite CT-INT phase",
+        ));
+    }
+    for estimate in std::iter::once(result.occupation())
+        .chain(result.lesser().iter().copied())
+        .chain(result.greater().iter().copied())
+    {
+        if estimate.bins() == 0 || !estimate.mean().is_finite() || !estimate.error().is_finite() {
+            return Err(SteadyError::parameter(
+                "measurements",
+                "invalid CT-INT estimate",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn publish_keldysh(
+    result: Option<&KeldyshResult>,
+    pending: &mut bool,
+    name: &'static str,
+    ctx: &mut Context<Xoshiro256PlusPlus>,
+) -> Result<(), CarloError> {
+    let result = result
+        .filter(|_| *pending)
+        .ok_or_else(|| CarloError::InvalidConfig {
+            field: name.into(),
+            reason: "measurement requires a fresh successful CT-INT sweep".into(),
+        })?;
+    *pending = false;
+    let (lesser, lesser_imag): (Vec<_>, Vec<_>) = result
+        .lesser()
+        .iter()
+        .map(|est| (est.mean().re, est.mean().im))
+        .unzip();
+    let greater: Vec<f64> = result.greater().iter().map(|est| est.mean().re).collect();
+    let greater_imag: Vec<f64> = result.greater().iter().map(|est| est.mean().im).collect();
+    ctx.measure_array("KeldyshLesser", &lesser)?;
+    ctx.measure_array("KeldyshLesserImag", &lesser_imag)?;
+    ctx.measure_array("KeldyshGreater", &greater)?;
+    ctx.measure_array("KeldyshGreaterImag", &greater_imag)?;
+    let (retarded, retarded_imag): (Vec<_>, Vec<_>) = result
+        .retarded()
+        .iter()
+        .map(|est| (est.mean().re, est.mean().im))
+        .unzip();
+    ctx.measure_array("KeldyshRetarded", &retarded)?;
+    ctx.measure_array("KeldyshRetardedImag", &retarded_imag)?;
+    ctx.measure("KeldyshDensity", result.occupation().mean().re);
+    ctx.measure("KeldyshAveragePhase", result.mean_phase());
+    ctx.measure("KeldyshOrder", result.mean_order());
+    ctx.measure("KeldyshAcceptance", result.acceptance());
+    Ok(())
 }
 
 impl MonteCarlo for KeldyshRealTime {
     type Rng = Xoshiro256PlusPlus;
 
-    /// Runs the whole CT-INT job on the first sweep; later sweeps are no-ops.
     fn sweep(&mut self, _ctx: &mut Context<Self::Rng>) {
-        if self.attempted {
-            return;
+        if self.failure.is_none() {
+            self.failure = self.try_sweep().err().map(to_carlo_error);
         }
-        self.attempted = true;
-        // `new` validates every precondition `KeldyshSampler::run` checks, so a
-        // failure here would mean the contour moved under us; keep the cache
-        // empty instead of panicking.
-        self.result = self.sampler.run(&self.config, &self.probe).ok();
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        ctx.measure("KeldyshDensity", result.occupation().mean().re);
-        ctx.measure("KeldyshAveragePhase", result.mean_phase());
-        ctx.measure("KeldyshOrder", result.mean_order());
-        ctx.measure("KeldyshAcceptance", result.acceptance());
-        let lesser: Vec<f64> = result.lesser().iter().map(|est| est.mean().re).collect();
-        let lesser_imag: Vec<f64> = result.lesser().iter().map(|est| est.mean().im).collect();
-        let greater: Vec<f64> = result.greater().iter().map(|est| est.mean().re).collect();
-        let greater_imag: Vec<f64> = result.greater().iter().map(|est| est.mean().im).collect();
-        // The probe fixes the offset grid, so the array shape never changes
-        // between sweeps and `measure_array` cannot fail here. Both parts of
-        // each Green function are published: `G^<(0)` is purely imaginary by
-        // construction, so a real-only channel would hide the signal at `dt=0`.
-        let _ = ctx.measure_array("KeldyshLesser", &lesser);
-        let _ = ctx.measure_array("KeldyshLesserImag", &lesser_imag);
-        let _ = ctx.measure_array("KeldyshGreater", &greater);
-        let _ = ctx.measure_array("KeldyshGreaterImag", &greater_imag);
+        if self.failure.is_none() {
+            self.failure = self.try_measure(ctx).err();
+        }
+    }
+
+    fn check_runtime(&self) -> Result<(), CarloError> {
+        check_keldysh_runtime(&self.failure, self.name())
     }
 
     fn name(&self) -> &'static str {
         "KeldyshRealTime"
+    }
+}
+
+fn check_keldysh_runtime(failure: &Option<CarloError>, name: &str) -> Result<(), CarloError> {
+    match failure {
+        None => Ok(()),
+        Some(CarloError::ShapeMismatch {
+            observable,
+            expected_len,
+            got_len,
+        }) => Err(CarloError::ShapeMismatch {
+            observable: observable.clone(),
+            expected_len: *expected_len,
+            got_len: *got_len,
+        }),
+        Some(CarloError::InvalidConfig { field, reason }) => Err(CarloError::InvalidConfig {
+            field: field.clone(),
+            reason: reason.clone(),
+        }),
+        Some(error) => Err(CarloError::InvalidConfig {
+            field: name.into(),
+            reason: error.to_string(),
+        }),
     }
 }
 

@@ -147,7 +147,92 @@ fn to_carlo_error(error: DiagrammaticError) -> CarloError {
     }
 }
 
-/// Read a required parameter, mapping absence and parse failures alike.
+/// IID skeleton benchmark. `order` selects 1..=6. Unit interactions and
+/// line momentum sums give x(x+y)y for the crossed second-order diagram.
+/// Each sweep emits one sample of the topology sum as `SkeletonIntegral`.
+#[derive(Debug, Clone)]
+pub struct SkeletonIntegral {
+    sampler: super::skeleton::SkeletonSampler,
+    order: usize,
+    sample: f64,
+}
+
+impl FromParams for SkeletonIntegral {
+    fn from_params(params: &Params, _rng: &mut Self::Rng) -> Result<Self, CarloError> {
+        Self::validate_params(params)?;
+        let order = required(params, "order")?;
+        let sampler = super::skeleton::SkeletonSampler::new(order).map_err(to_carlo_error)?;
+        Ok(Self {
+            sampler,
+            order,
+            sample: 0.,
+        })
+    }
+
+    fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, &["order"])?;
+        let order: usize = required(params, "order")?;
+        if !(1..=6).contains(&order) {
+            return Err(to_carlo_error(DiagrammaticError::parameter(
+                "order",
+                "expected 1..=6",
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl MonteCarlo for SkeletonIntegral {
+    type Rng = Xoshiro256PlusPlus;
+
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.sample = self
+            .sampler
+            .draw(&mut ctx.rng, |diagram, x| {
+                diagram.weight(
+                    |_| 1.0.into(),
+                    |_, active| active.iter().map(|&i| x[i]).sum::<f64>().into(),
+                )
+            })
+            .re;
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        ctx.measure("SkeletonIntegral", self.sample);
+        ctx.measure("SkeletonOrder", self.order as f64);
+    }
+
+    fn name(&self) -> &'static str {
+        "SkeletonIntegral"
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_schema() -> Option<&'static str> {
+        Some("diagrammatic/skeleton-integral/v1")
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        let mut bytes = vec![self.order as u8];
+        bytes.extend(self.sample.to_le_bytes());
+        Ok(bytes)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        let invalid = || CarloError::CheckpointCorrupted {
+            detail: "invalid skeleton integral state or order".into(),
+        };
+        let (&order, value) = bytes.split_first().ok_or_else(invalid)?;
+        let sample = f64::from_le_bytes(value.try_into().map_err(|_| invalid())?);
+        if usize::from(order) != self.order || !sample.is_finite() || sample < 0. {
+            return Err(invalid());
+        }
+        self.sample = sample;
+        Ok(())
+    }
+}
+
 /// Parse the `channel` parameter.
 fn channel_from_params(params: &Params) -> Result<CdetChannel, CarloError> {
     let name = params
@@ -311,8 +396,131 @@ impl CdetPolaron {
     }
 }
 
+// Each sweep starts from vacuum. Only the chunk clock and the last result
+// of each channel survive, including a secondary result reused across sweeps.
+#[cfg(feature = "hdf5")]
+type ChunkBits = [u64; 7];
+
+#[cfg(feature = "hdf5")]
+fn chunk_bits(run: &CdetRun) -> ChunkBits {
+    [
+        run.vacuum_fraction,
+        run.average_sign,
+        run.average_sign_error,
+        run.nonvacuum_sign,
+        run.average_order,
+        run.estimate,
+        run.estimate_error,
+    ]
+    .map(f64::to_bits)
+}
+
+#[cfg(feature = "hdf5")]
+impl CdetPolaron {
+    fn checkpoint_identity(&self) -> String {
+        format!(
+            "{:?}",
+            (
+                &self.model,
+                self.channel,
+                self.window,
+                self.max_order,
+                self.green_tau,
+                self.warmup,
+                self.sweeps,
+                self.secondary_stride,
+            )
+        )
+    }
+
+    fn restore_chunk(
+        &self,
+        done: u64,
+        channel: CdetChannel,
+        bits: Option<ChunkBits>,
+    ) -> Result<Option<CdetRun>, CarloError> {
+        use crate::adapters::carlo::corrupt;
+        let primary = channel == self.channel;
+        let window = if primary {
+            self.window
+        } else if channel == CdetChannel::Partition {
+            self.model.beta()
+        } else {
+            self.green_tau
+        };
+        let due = if primary {
+            done != 0
+        } else {
+            self.secondary_stride > 0 && done >= self.secondary_stride
+        };
+        let expected =
+            due && CdetSampler::new(&self.model, channel, window, self.max_order).is_ok();
+        if bits.is_some() != expected {
+            return Err(corrupt("inconsistent CDet channel clock"));
+        }
+        let Some(bits) = bits else { return Ok(None) };
+        let [vacuum_fraction, average_sign, average_sign_error, nonvacuum_sign, average_order, estimate, estimate_error] =
+            bits.map(f64::from_bits);
+        if !(0.0..=1.0).contains(&vacuum_fraction)
+            || !(-1.0..=1.0).contains(&average_sign)
+            || !(0.0..=self.max_order as f64).contains(&average_order)
+            || !estimate.is_finite()
+            || !average_sign_error.is_nan()
+            || !estimate_error.is_nan()
+            || !(nonvacuum_sign.is_nan() || (-1.0..=1.0).contains(&nonvacuum_sign))
+        {
+            return Err(corrupt("invalid CDet chunk"));
+        }
+        Ok(Some(CdetRun {
+            channel,
+            window,
+            sweeps: self.sweeps,
+            bins: 1,
+            vacuum_fraction,
+            average_sign,
+            average_sign_error,
+            nonvacuum_sign,
+            average_order,
+            estimate,
+            estimate_error,
+        }))
+    }
+}
+
 impl MonteCarlo for CdetPolaron {
     type Rng = Xoshiro256PlusPlus;
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_schema() -> Option<&'static str> {
+        Some("qmc/cdet-polaron/v1")
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        serde_json::to_vec(&(
+            self.checkpoint_identity(),
+            self.sweeps_done,
+            self.partition.as_ref().map(chunk_bits),
+            self.green.as_ref().map(chunk_bits),
+        ))
+        .map_err(crate::adapters::carlo::corrupt)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        use crate::adapters::carlo::corrupt;
+        let (id, done, partition, green): (String, u64, Option<ChunkBits>, Option<ChunkBits>) =
+            serde_json::from_slice(bytes).map_err(corrupt)?;
+        if id != self.checkpoint_identity() || done == u64::MAX {
+            return Err(corrupt("CDet model, schedule or clock mismatch"));
+        }
+        let partition = self.restore_chunk(done, CdetChannel::Partition, partition)?;
+        let green = self.restore_chunk(done, CdetChannel::LocalGreen, green)?;
+        self.sweeps_done = done;
+        self.partition = partition;
+        self.green = green;
+        Ok(())
+    }
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
         self.sweeps_done += 1;

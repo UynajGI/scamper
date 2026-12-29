@@ -35,6 +35,7 @@ pub mod inchworm;
 pub mod inchworm_keldysh;
 pub mod keldysh;
 pub mod mc;
+pub mod resonant;
 pub mod trajectory;
 pub mod two_level;
 

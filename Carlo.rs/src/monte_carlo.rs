@@ -33,6 +33,13 @@ pub trait MonteCarlo: Sized {
     /// Users may call `ctx.measure()` inside sweep.
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>);
 
+    /// Report a terminal sweep or measurement error until a valid restore.
+    /// The host checks this before committing progress or publishing results.
+    /// Existing infallible models need no override.
+    fn check_runtime(&self) -> Result<(), CarloError> {
+        Ok(())
+    }
+
     /// RNG type used by this model.
     type Rng: Rng + SeedableRng + Send;
 
@@ -70,6 +77,62 @@ pub trait MonteCarlo: Sized {
     #[cfg(feature = "hdf5")]
     fn load(&mut self, _in: &hdf5::Group) {}
 
+    /// Stable solver and format identifier, for example "ising/v1".
+    /// Opting in requires both state hooks. Include physical configuration in
+    /// the payload and reject incompatible inputs before installing state.
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_schema() -> Option<&'static str>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Validate a schema and its payload discriminator before dispatching a
+    /// versioned reader. By default only the current schema is accepted.
+    #[cfg(feature = "hdf5")]
+    fn accepts_checkpoint(schema: &[u8], _payload: &[u8]) -> bool
+    where
+        Self: Sized,
+    {
+        Self::checkpoint_schema().is_some_and(|s| s.as_bytes() == schema)
+    }
+
+    /// Optional integrity tag binding the current model format to a Run's
+    /// context. Older schemas accepted for migration need no such tag.
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_context_tag(
+        &self,
+        _context: &Context<Self::Rng>,
+    ) -> Result<Option<u64>, CarloError> {
+        Ok(None)
+    }
+
+    /// Opt in only when rebuilding from parameters loses no evolving state.
+    #[cfg(feature = "hdf5")]
+    fn context_only_resume_safe() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Serialize all mutable algorithm state, excluding the Carlo context.
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        Err(CarloError::CheckpointCorrupted {
+            detail: "missing model checkpoint writer".into(),
+        })
+    }
+
+    /// Restore a validated snapshot without replaying phase hooks.
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, _bytes: &[u8]) -> Result<(), CarloError> {
+        Err(CarloError::CheckpointCorrupted {
+            detail: "missing model checkpoint reader".into(),
+        })
+    }
+
     /// Optional: algorithm name (default: "UnnamedMC").
     fn name(&self) -> &'static str {
         "UnnamedMC"
@@ -106,13 +169,8 @@ impl<MC: MonteCarlo> MonteCarloExt for MC {}
 
 /// How much of a simulation a checkpoint actually carries.
 ///
-/// The blanket [`MonteCarloCheckpoint`] implementation saves nothing, so a
-/// checkpoint file silently contains only the run [`Context`] (RNG stream,
-/// sweep counters, measurements). That is enough for algorithms whose whole
-/// state is a function of `params` and the RNG stream, and it is *not* enough
-/// for adaptive kernels, cluster/determinant stores or anything else that
-/// carries state across sweeps. Declaring the scope makes the difference
-/// observable instead of a silent no-op.
+/// Models default to context-only snapshots. Stateful solvers opt in via
+/// their versioned MonteCarlo hooks.
 #[cfg(feature = "hdf5")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CheckpointScope {
@@ -125,9 +183,7 @@ pub enum CheckpointScope {
 
     /// The model also writes and restores its own state.
     ///
-    /// Implementors override [`MonteCarloCheckpoint::write_checkpoint`] and
-    /// [`MonteCarloCheckpoint::read_checkpoint`]; resuming restores the
-    /// accumulated state as well as the context.
+    /// Includes a model-specific schema and a nonempty payload.
     ModelState,
 }
 
@@ -135,10 +191,7 @@ pub enum CheckpointScope {
 impl CheckpointScope {
     /// Scope actually present in a written `simulation` group.
     ///
-    /// Measured, not declared: the blanket `MonteCarloCheckpoint` impl saves
-    /// nothing, so an empty group is [`Self::ContextOnly`] no matter what the
-    /// model type claims. Any dataset in the group means model state landed,
-    /// which is [`Self::ModelState`].
+    /// This classification alone does not validate the payload.
     pub fn of_group(group: &hdf5::Group) -> Self {
         match group.member_names() {
             Ok(names) if names.is_empty() => Self::ContextOnly,
@@ -181,14 +234,50 @@ impl std::str::FromStr for CheckpointScope {
 #[cfg(feature = "hdf5")]
 pub trait MonteCarloCheckpoint: MonteCarlo {
     /// Write simulation state to HDF5 group.
-    fn write_checkpoint(&self, _group: &mut hdf5::Group) -> Result<(), CarloError> {
-        // Default: no state to save
+    fn write_checkpoint(&self, group: &mut hdf5::Group) -> Result<(), CarloError>
+    where
+        Self: Sized,
+    {
+        if let Some(schema) = Self::checkpoint_schema() {
+            let bytes = self.checkpoint_bytes()?;
+            if schema.is_empty() || bytes.is_empty() {
+                return Err(CarloError::CheckpointCorrupted {
+                    detail: "empty model schema or state".into(),
+                });
+            }
+            group
+                .new_dataset_builder()
+                .with_data(schema.as_bytes())
+                .create("schema")?;
+            group
+                .new_dataset_builder()
+                .with_data(&bytes)
+                .create("state")?;
+        }
         Ok(())
     }
 
     /// Read simulation state from HDF5 group.
-    fn read_checkpoint(&mut self, _group: &hdf5::Group) -> Result<(), CarloError> {
-        // Default: no state to load
+    fn read_checkpoint(&mut self, group: &hdf5::Group) -> Result<(), CarloError>
+    where
+        Self: Sized,
+    {
+        if let Some(schema) = Self::checkpoint_schema() {
+            let saved = group.dataset("schema")?.read_1d::<u8>()?;
+            let bytes = group.dataset("state")?.read_1d::<u8>()?;
+            if schema.is_empty()
+                || bytes.is_empty()
+                || !Self::accepts_checkpoint(
+                    saved.as_slice().unwrap_or_default(),
+                    bytes.as_slice().unwrap_or_default(),
+                )
+            {
+                return Err(CarloError::CheckpointCorrupted {
+                    detail: format!("expected nonempty model state for {schema}"),
+                });
+            }
+            self.restore_checkpoint_bytes(&bytes.to_vec())?;
+        }
         Ok(())
     }
 }

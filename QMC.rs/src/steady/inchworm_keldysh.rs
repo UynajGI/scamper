@@ -4,52 +4,30 @@
 //! Keldysh contour with continuous-time quantum Monte Carlo and is exact in the
 //! `U = 0` limit, but its statistical error grows with `U` and with the time
 //! difference. This module is the deterministic counterpart on the same model
-//! and the same contour: the hybridisation expansion is truncated at a
-//! controlled vertex order, the self-energy is a functional of the *dressed*
-//! restricted propagator, and the contour-ordered Dyson equation is solved on a
-//! quadrature grid.
+//! and the same contour. It uses a layer-based initial pass followed by a
+//! self-consistent weak-coupling Dyson solve. The expansion is in U, with
+//! hybridisation already included in the free contour propagator.
 //!
 //! # Equations
 //!
-//! The specification is `docs/ref/notes/inchworm-algorithm.md`; the notation
-//! below follows it.
+//! `docs/ref/notes/inchworm-algorithm.md` and Erpenbeck *et al.*, PRL
+//! **130**, 186301 (2023), motivate the initial advance by contour
+//! separation. This implementation propagates a single-particle kernel
+//! with `G(i,i) = n`. It does not enumerate the restricted many-body
+//! propagator diagrams of the hybridisation expansion. At `U = 0` the
+//! free kernel is returned directly. The historical NCA and OCA labels
+//! here refer to the bubble and optional crossing channel below.
 //!
-//! * The restricted propagator is `Phi^beta_alpha(t, t')` (note §1), i.e. the
-//!   bath trace with the impurity held in a definite state in between. Its
-//!   degenerate value on one branch is the initial-state expectation value, and
-//!   on the contour grid it is the contour-ordered matrix `G(i, j)` with
-//!   `G(i, i) = n` under the "ties resolve to the later point" convention of
-//!   [`super::keldysh`].
-//! * The inchworm self-consistency is the fixed point `Phi = F_inch[Phi]` of
-//!   the Feynman map (Erpenbeck *et al.*, PRL **130**, 186301 (2023), Eq. 1
-//!   and the steady-state form in Eq. 2; note §3). One application of the map
-//!   grows both time arguments by one slice, which is [`Self::layer_advance`]:
-//!   layers are contour separations `|i - j| = 1, 2, ...` and every layer only
-//!   reads strictly smaller separations.
-//! * The extended propagator `Gbar` of Chen, Cohen and Reichman,
-//!   JCP **146**, 054105 (2017), Eq. (39) (note §4) restricts the *determined*
-//!   region: below the split the dressed `G` is used, above it the bare `G0`,
-//!   and a line that crosses the split factorises into `G0` times `G`. The
-//!   `U = 0` anchor is structural here: with no interaction the self-energy
-//!   vanishes identically and the restricted propagator *is* the closed-form
-//!   kernel, so the grid matrix is exact by construction (no linear solve, no
-//!   truncation, no quadrature in the operator algebra).
-//! * The skeleton self-energy keeps only *inchworm-proper* pairings (Boag,
-//!   Gull and Cohen, PRB **98**, 115152 (2018), note §5). With the truncation
-//!   order `n` counted in hybridisation lines (note §6, Antipov *et al.*,
-//!   PRB **95**, 085144 (2017), §II.B): `n = 1` is the NCA single-bubble
-//!   self-energy and `n = 2` adds the one-crossing (OCA) cousin.
-//!
-//! On the contour the second-order (NCA) skeleton is
+//! The self-consistent second-order Born skeleton is
 //!
 //! ```text
-//! Sigma_2(s, s') = -U^2 G(s, s') G(s, s') G(s', s)
+//! Sigma_2(s, s') = U^2 G(s, s') G(s, s') G(s', s)
 //! ```
 //!
-//! which is the contour form of `Sigma(tau) = -U^2 G(tau) G(tau) G(-tau)`, the
-//! sign convention fixed by exact diagonalisation in
-//! [`super::super::impurity::fermionic::inchworm`] (its module documentation
-//! records the calibration). Higher orders are the ladder chains
+//! The stored kernel is the physical contour propagator divided by `i`.
+//! The two tail weights each carry `-i`, so their product supplies the
+//! minus sign in the imaginary-time Dyson correction. At half filling the
+//! isolated atom has `G^R(t) = -i cos(U t/2)`. Higher orders are ladder chains
 //!
 //! ```text
 //! Sigma = Sigma_2 + sum_{r >= 1} U^r (Pi_h W)^r Sigma_2
@@ -80,21 +58,15 @@
 //! cancellation of the truncated diagram series at the probe times. It is the
 //! right diagnostic for the same question (how much do the retained orders
 //! cancel) and it is reported next to the vertex-order histogram so that the
-//! truncation is visible. The module is a truncation of the exact theory, not
-//! an exact method: it converges to the exact answer as the order and `1/dt`
-//! grow, and both knobs are measured by the tests.
+//! truncation is visible. Increasing the rung count does not guarantee
+//! accuracy or conservation. Check both against independent references.
 //!
 //! # Known limitations
 //!
 //! * The self-consistency closes on `G(t, t)` evaluated at `probe.origin()`
-//!   ([`InchwormKeldysh::solve`]). On a grid whose forward spacing divides
-//!   neither `T_max` nor `beta` the converged fixed point can depend on that
-//!   choice: at `U = 0.2`, `T_max = 4`, `steps = 98` the density is
-//!   `0.4097 / 0.5829 / 0.3522` for origin `0.5 / 0.8 / 1.0` (spread `2.3e-1`),
-//!   although the exact contour has `G(t, t) = <n>` at every `t`. On
-//!   commensurate grids (`dt = 0.1` with `beta = 5`, `T_max = 2, 3, 4`) the
-//!   spread is `2e-4`. Reproducer:
-//!   `tests/steady/keldysh_literature.rs::density_is_independent_of_the_probe_origin`.
+//!   ([`InchwormKeldysh::solve`]). Equal-time interpolation stays on the
+//!   diagonal. Finite quadrature still permits density drift, and off-grid
+//!   unequal-time probes within one spacing can sample the fermionic jump.
 //! * The skeleton is truncated, not enumerated: there is no explicit
 //!   inchworm-proper predicate, no Wang-Landau normalisation and no stochastic
 //!   error bar, so "every diagram counted exactly once" (note §5) is only
@@ -321,14 +293,18 @@ impl ContourGrid {
         (lower, fraction)
     }
 
-    /// Bilinear interpolation of a row-major grid matrix at arbitrary contour
-    /// parameters.
+    /// Interpolate along the diagonal at equal times to avoid crossing the
+    /// fermionic jump. Elsewhere use bilinear interpolation.
     #[must_use]
     pub fn evaluate(&self, values: &[C], row: f64, column: f64) -> C {
         let points = self.points();
         let (row0, row_fraction) = self.bracket(row);
-        let (column0, column_fraction) = self.bracket(column);
         let row1 = (row0 + 1).min(points - 1);
+        if row == column {
+            return values[row0 * points + row0] * (1.0 - row_fraction)
+                + values[row1 * points + row1] * row_fraction;
+        }
+        let (column0, column_fraction) = self.bracket(column);
         let column1 = (column0 + 1).min(points - 1);
         let first = values[row0 * points + column0] * (1.0 - column_fraction)
             + values[row0 * points + column1] * column_fraction;
@@ -451,6 +427,8 @@ struct Skeleton {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InchwormKeldyshSolution {
     occupation: f64,
+    max_density_drift: f64,
+    max_collision_residual: f64,
     one_pass_occupation: f64,
     lesser: Vec<C>,
     greater: Vec<C>,
@@ -472,6 +450,21 @@ impl InchwormKeldyshSolution {
     #[must_use]
     pub fn occupation(&self) -> f64 {
         self.occupation
+    }
+
+    /// Largest absolute deviation of the forward-branch equal-time density
+    /// from its probe-origin value. In equilibrium it should vanish.
+    #[must_use]
+    pub fn max_density_drift(&self) -> f64 {
+        self.max_density_drift
+    }
+
+    /// Maximum forward-branch diagonal norm of `Sigma W G - G W Sigma`.
+    /// The local interaction commutes with the density. Its contribution
+    /// to the continuity equation must vanish at a conserving fixed point.
+    #[must_use]
+    pub fn max_collision_residual(&self) -> f64 {
+        self.max_collision_residual
     }
 
     /// Occupation after a single application of the inchworm map to the bare
@@ -705,8 +698,30 @@ impl InchwormKeldysh {
             (1.0, 0.0, true)
         };
 
+        let max_density_drift = (0..=self.grid.forward_cells())
+            .map(|i| (green[i * points + i].re - occupation).abs())
+            .fold(0.0, f64::max);
+        // Use the self-energy actually used by the last Dyson solve. This
+        // also exposes any mismatch due to incomplete fixed-point iteration.
+        let max_collision_residual = (0..=self.grid.forward_cells())
+            .map(|i| {
+                self.grid
+                    .weights()
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &w)| {
+                        let ij = i * points + j;
+                        let ji = j * points + i;
+                        w * (skeleton.values[ij] * green[ji] - green[ij] * skeleton.values[ji])
+                    })
+                    .sum::<C>()
+                    .norm()
+            })
+            .fold(0.0, f64::max);
         Ok(InchwormKeldyshSolution {
             occupation,
+            max_density_drift,
+            max_collision_residual,
             one_pass_occupation: one_pass,
             lesser,
             greater,
@@ -756,7 +771,7 @@ impl InchwormKeldysh {
             for column in 0..points {
                 let forward = green[row * points + column];
                 let backward = green[column * points + row];
-                seed[row * points + column] = -square * forward * forward * backward;
+                seed[row * points + column] = square * forward * forward * backward;
             }
         }
         let mut total = seed.clone();
@@ -830,9 +845,18 @@ impl InchwormKeldysh {
     fn layer_advance(&self, bare: &[C], sigma: &[C], points: usize) -> Vec<C> {
         let weights = &self.grid.weights;
         let mut green = bare.to_vec();
-        for layer in 1..points {
-            for row in layer..points {
-                let column = row - layer;
+        // Each column depends only on shorter separations in that column.
+        // Cache the inner sum for every middle index, including future rows,
+        // so advancing a layer adds just one term per index (O(N^3) total).
+        for column in 0..points {
+            let mut inner = vec![C::new(0.0, 0.0); points];
+            for row in column + 1..points {
+                let lower = row - 1;
+                for middle in column..points {
+                    inner[middle] += sigma[middle * points + lower]
+                        * weights[lower]
+                        * green[lower * points + column];
+                }
                 let mut value = bare[row * points + column];
                 let mut feedback = C::new(0.0, 0.0);
                 for middle in column..=row {
@@ -840,13 +864,7 @@ impl InchwormKeldysh {
                     if incoming.norm() == 0.0 {
                         continue;
                     }
-                    let mut inner = C::new(0.0, 0.0);
-                    for lower in column..row {
-                        inner += sigma[middle * points + lower]
-                            * weights[lower]
-                            * green[lower * points + column];
-                    }
-                    value += incoming * weights[middle] * inner;
+                    value += incoming * weights[middle] * inner[middle];
                     feedback +=
                         incoming * weights[middle] * sigma[middle * points + row] * weights[row];
                 }

@@ -87,13 +87,18 @@ pub struct ContinuousLatticeEngine<M = SpinLatticeModel> {
     validate_each_sweep: bool,
     strict_loop_limits: bool,
     diagonal_scratch: Vec<usize>,
+    has_site_flips: bool,
 }
 
 impl<M: PositiveOperatorModel> ContinuousLatticeEngine<M> {
     /// Construct an engine.
     pub fn new(model: M, schedule: UpdateSchedule) -> Self {
+        let has_site_flips = model.terms().iter().any(|term| {
+            term.sites().len() == 1 && term.kinds().iter().any(|kind| !kind.is_diagonal())
+        });
         Self {
             model,
+            has_site_flips,
             schedule,
             stats: LatticeUpdateStats::default(),
             validate_each_sweep: false,
@@ -244,10 +249,61 @@ impl<M: PositiveOperatorModel> ContinuousLatticeEngine<M> {
         if index.leg_count() == 0 {
             return Ok(());
         }
+        if self.schedule.directed_loops > 0 && self.has_site_flips {
+            self.update_site_links(configuration, &index, rng);
+        }
         for _ in 0..self.schedule.directed_loops {
             self.directed_loop(configuration, &index, rng)?;
         }
         Ok(())
+    }
+
+    // A two-leg scatter preserves the parity of the sum of a vertex's labels.
+    // Change just one leg at each end of a worldline link to connect diagonal
+    // and transverse vertices (cf. Sandvik 2003, Eq. 13). At fixed times and
+    // terms the proposal is symmetric, but the two weights need not be equal.
+    fn update_site_links<R: Rng + ?Sized>(
+        &self,
+        configuration: &mut LatticeConfiguration,
+        index: &WorldlineIndex,
+        rng: &mut R,
+    ) {
+        for site in 0..self.model.graph().site_count() {
+            let events = index.events(site);
+            if events.len() < 2 {
+                continue;
+            }
+            for (i, event) in events.iter().enumerate() {
+                let a = event.vertex;
+                let b = events[(i + 1) % events.len()].vertex;
+                let vertices = configuration.vertices_mut();
+                let left = self.model.term(vertices[a].term);
+                let right = self.model.term(vertices[b].term);
+                if left.sites().len() != 1 || right.sites().len() != 1 {
+                    continue;
+                }
+                let before = left.kind(vertices[a].kind);
+                let after = right.kind(vertices[b].kind);
+                let state = rng.random_range(0..self.model.space().dimension(site)) as BasisState;
+                if state == before.state(1) {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (
+                    left.kind_for_legs(&[before.state(0), state]),
+                    right.kind_for_legs(&[state, after.state(1)]),
+                ) else {
+                    continue;
+                };
+                let log_ratio = left.kind(x).weight().ln() + right.kind(y).weight().ln()
+                    - before.weight().ln()
+                    - after.weight().ln();
+                if accept_log_probability(log_ratio, rng) {
+                    vertices[a].kind = x;
+                    vertices[b].kind = y;
+                }
+            }
+        }
+        index.canonicalize_initial_states(configuration, &self.model);
     }
 
     fn update_eventless_worldlines<R: Rng + ?Sized>(

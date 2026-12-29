@@ -16,6 +16,33 @@ fn max_difference(left: &DenseMatrix, right: &DenseMatrix) -> f64 {
 }
 
 #[test]
+fn degenerate_complete_graph_preserves_uniform_orbital() {
+    use qmc_rs::capabilities::FreeFermionBasis;
+    use qmc_rs::graph::EdgeSpec;
+
+    for n in [3, 6] {
+        let edges = (0..n).flat_map(|i| (0..i).map(move |j| EdgeSpec::new(i, j)));
+        let graph = CsrGraph::from_edges(n, edges).unwrap();
+        let model = HubbardModel::new(graph, 1., 0., 0.3, 1., 4).unwrap();
+        let h = nalgebra::DMatrix::from_fn(n, n, |i, j| if i == j { -0.3 } else { -1. });
+        let basis = FreeFermionBasis::from_one_body(&h).unwrap();
+        let uniform = 0.7 - n as f64;
+        let kernel =
+            |i, j, f: fn(f64) -> f64| (f(uniform) - f(0.7)) / n as f64 + f64::from(i == j) * f(0.7);
+        for j in 0..n {
+            for (i, x) in model.half_hop_column(j).into_iter().enumerate() {
+                let half = kernel(i, j, |e| (-e / 8.).exp());
+                let green = kernel(i, j, |e| 1. / (1. + e.exp()));
+                assert!((x - half).abs() < 1e-12, "n={n} ({i},{j}) {x} vs {half}");
+                assert!((model.lattice_green_function(i, j, 0.) - green).abs() < 1e-12);
+                let projector = basis.amplitude(0, i) * basis.amplitude(0, j);
+                assert!((projector - 1. / n as f64).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
 fn moving_origin_sweeps_match_dense_symmetric_proposals() {
     // Three checkpoint blocks, including a one-slice final block. The HS
     // matrices do not commute, so a reversed suffix or wrong cyclic cut fails.

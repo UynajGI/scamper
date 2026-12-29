@@ -52,16 +52,7 @@
 //! G_C(z, z') = -<T_C d(z) d^dag(z')>_0 .
 //! ```
 //!
-//! On the forward branch, for `dt > 0`,
-//!
-//! ```text
-//! G^<(dt) = i conj(G_C(s_0, s_0 + dt)),   G^<(0) = i G_C(s_0, s_0),
-//! ```
-//!
-//! because for `s_0 < s_0 + dt` the contour kernel equals
-//! `<d^dag(s_0 + dt) d(s_0)>`, whose conjugate is `<d^dag(s_0) d(s_0 + dt)>`.
-//!
-//! which is the direct analytic continuation of the conventional Matsubara
+//! This kernel directly continues the conventional Matsubara function
 //! `G(tau) = -<T_tau d(tau) d^dag(0)>_0` (its restriction to the Matsubara tail
 //! reproduces `G^0(tau_i - tau_j)`). This choice is forced: the `-i` prefactor
 //! is *not* uniform across the branches, so it must live in the estimators, not
@@ -148,25 +139,22 @@
 //! gives the extended-determinant ratio
 //!
 //! ```text
-//! G_C(z, z') = (-1)^(m + m') [ G_C(z,z') - sum_ij G_C(z,z_i) M_ij G_C(z_j,z') ]
+//! F(z,z') = G_C(z,z') - sum_ij G_C(z,z_i) M_ij G_C(z_j,z')
 //! ```
 //!
-//! with `M = D^{-1}` and `m`, `m'` the number of vertices *earlier on the
-//! contour* than `z` and `z'` respectively; the parity is the cost of moving the
-//! inserted row/column from the end of the determinant (where the algebra is
-//! clean) to their true contour positions. It counts exactly the vertices lying
-//! between `z` and `z'`, which is the familiar `(-1)^n` of the imaginary-time
-//! CT-INT estimator. At `k = 0` the bracket collapses to the kernel itself, so
-//! the estimator is exact and unbiased order by order.
+//! Here M is the inverse vertex matrix. Both external operators are appended
+//! in the same determinant slot (Gull et al., Eq. 60). Contour ordering is
+//! already encoded by each contraction. Crossing a density moves an operator
+//! past two fermions and produces no additional sign.
 //!
-//! With `z` at contour parameter `s_0` on the forward branch and `z'` at
-//! `s_0 + dt` (also forward, `dt > 0`),
+//! With a forward origin s_0 and its return point s_b = 2 T_max - s_0,
+//! the phase-weighted observables use the following per-configuration values.
 //!
 //! ```text
-//! G^<(dt) = i conj(G_C(s_0, s_0 + dt)),   G^<(0) = i G_C(s_0, s_0) = i n,
-//! G^>(dt) = i G_C(s_0 + dt, s_0)     (dt > 0),
+//! G^<(dt) = i F(s_0 + dt, s_b)     (dt > 0),   G^<(0) = i n,
+//! G^>(dt) = i F(s_0 + dt, s_0)     (dt > 0),
 //! G^>(0)  = i (n - 1) = -i (1 - n)   (the 0^- side of the jump),
-//! n       = G_C(s_0, s_0) .
+//! n       = F(s_0, s_0) .
 //! ```
 //!
 //! `G^<` and `G^>` are *not* conjugates of one another: `G^>` inserts `d^dag`
@@ -191,11 +179,18 @@
 //!
 //! # 6. Error estimation
 //!
-//! Measurements are grouped into bins; the per-bin ratio
-//! `sum sign(w) O / sum sign(w)` is formed inside each bin, and the reported
-//! error is the standard error of those bin means, `sigma / sqrt(B)`. Binning
-//! (rather than raw-sample variance) captures the autocorrelation of the
-//! Metropolis chain.
+//! When a real-time vertex is present, flipping the latest one preserves
+//! the vertex matrix and reverses the phase. For configurations C and C'
+//! related by this flip, the numerator is `phase(C) * (F(C) - F(C')) / 2`
+//! and the paired denominator is zero. Pure Matsubara configurations use
+//! `phase(C) * F(C)` and `phase(C)`. The raw phase remains a diagnostic.
+//!
+//! Divide the total numerator by the total paired denominator to obtain R.
+//! For each component of `d_b = (N_b - R P_b) / sum(P_b)`, the linearised
+//! variance is `N/(B-1) * sum(d_b^2 / n_b)` for B bins of lengths n_b
+//! totalling N measurements. This assumes a common variance per sample. Bins
+//! should exceed the autocorrelation time. At least two nonempty bins
+//! are required to estimate the error.
 //!
 //! # 7. Known limitations
 //!
@@ -223,20 +218,8 @@
 //!   statistical error, mean phase `0.76`, mean order `0.188`) and
 //!   `n = 0.58599` against `0.58203` at `U = 0.20` (`|d| = 4.0e-3`, mean phase
 //!   `0.31`, mean order `0.902`), so the equal-time kernel and the occupation
-//!   are reproduced non-perturbatively. The Green-function estimator itself
-//!   is biased, however, and the bias is already present at small `U`: at
-//!   `U = 0.05` the real part of `G^<(0.6)` is `-0.3194` against the exact
-//!   `-0.2998` (`|d| = 1.96e-2`, about fourteen times the `1.4e-3` statistical
-//!   error). At `U = 0.2`, `T_max = 4` and `20000` measurements the norm
-//!   deviation at `dt = 0, 0.5, 1.0` is `4.8e-2, 6.2e-2, 7.7e-2`: the
-//!   equal-time value carries a spurious real part `5.5e-3` and an imaginary
-//!   part `0.6302` against the exact `0.5820`, while the density is still off
-//!   by only `5.4e-3`. The cause is the extended-determinant estimator on the
-//!   closed contour (equal-time and parity handling), not the weights. It is
-//!   not repaired here; the reproducer is
-//!   `tests/steady/keldysh_literature.rs::ctint_lesser_green_matches_exact_diagonalisation`
-//!   (`#[ignore]`), and the acceptance tests therefore judge `G^<` against
-//!   exact diagonalisation rather than against this sampler.
+//!   are reproduced within sampling uncertainty. The historical unequal-time
+//!   bias and the independent-chain checks are recorded in r4c-time.md.
 //! * **Phase window.** On that bath the mean phase is `0.75` at `U = 0.05` and
 //!   `0.31` at `U = 0.2`; at `U >= 0.5` it falls below `0.02` and the estimate
 //!   is noise. Only `U <= 0.2` sits comfortably inside the window. The phase
@@ -256,9 +239,6 @@
 //! * **No self-energy, no `G^r` by continuation.** Only `G^<`, `G^>` and `n`
 //!   are measured. `G^r` follows algebraically from `G^<` and `G^>`, but the
 //!   analytic continuation needed for `A(eps)` is not attempted.
-//! * The `(-1)^(m+m')` estimator parity is fixed by matching the exact
-//!   diagonalisation at `U > 0` (the `k = 0` term cannot distinguish it); that
-//!   calibration is documented in the integration tests rather than hidden.
 
 //!
 //! # 8. Custom models
@@ -291,6 +271,8 @@
 //! * interactions inside the bath (it is free by construction), and
 //!   particle-non-conserving or superconducting terms.
 
+mod resummed;
+
 use nalgebra::{Complex, DMatrix};
 use rand::RngExt;
 use rand::SeedableRng;
@@ -322,10 +304,6 @@ fn cdiv(numerator: C, denominator: C) -> C {
 }
 
 /// Squared modulus.
-fn cconj(value: C) -> C {
-    c(value.re, -value.im)
-}
-
 fn csq(value: C) -> f64 {
     value.re * value.re + value.im * value.im
 }
@@ -1009,29 +987,36 @@ struct RatioAccumulator {
     denominator: C,
     pending: usize,
     per_bin: usize,
+    extra: usize,
     bins: Vec<BinTotal>,
 }
 
 impl RatioAccumulator {
-    fn new(count: usize, per_bin: usize) -> Self {
+    fn new(count: usize, config: &KeldyshConfig) -> Self {
         Self {
             numerator: vec![c(0.0, 0.0); count],
             denominator: c(0.0, 0.0),
             pending: 0,
-            per_bin: per_bin.max(1),
+            per_bin: config.measurements / config.bins,
+            extra: config.measurements % config.bins,
             bins: Vec::new(),
         }
     }
 
-    fn record(&mut self, values: &[C], phase: C) {
+    fn record(&mut self, values: &[C], phase: C, paired_phase: C) {
         for (slot, &value) in self.numerator.iter_mut().zip(values) {
             *slot += phase * value;
         }
-        self.denominator += phase;
+        self.denominator += paired_phase;
         self.pending += 1;
-        if self.pending >= self.per_bin {
+        // Distribute the remainder across the first bins, keeping all samples.
+        if self.pending == self.bin_length(self.bins.len()) {
             self.flush();
         }
+    }
+
+    fn bin_length(&self, index: usize) -> usize {
+        self.per_bin + usize::from(index < self.extra)
     }
 
     fn flush(&mut self) {
@@ -1048,52 +1033,66 @@ impl RatioAccumulator {
         self.pending = 0;
     }
 
-    fn estimates(&mut self) -> Vec<KeldyshEstimate> {
-        self.flush();
+    fn estimates(&self) -> Result<Vec<KeldyshEstimate>, SteadyError> {
+        debug_assert_eq!(self.pending, 0);
         let count = self.numerator.len();
-        let mut sums = vec![c(0.0, 0.0); count];
-        let mut squares = vec![0.0; count];
-        let mut used = 0;
-        for bin in &self.bins {
-            let denominator = bin.denominator;
-            if csq(denominator) == 0.0 {
-                continue;
-            }
-            used += 1;
-            for index in 0..count {
-                let ratio = cdiv(bin.numerator[index], denominator);
-                sums[index] += ratio;
-                squares[index] += csq(ratio);
-            }
+        let bins = self.bins.len();
+        let denominator: C = self.bins.iter().map(|bin| bin.denominator).sum();
+        if !denominator.is_finite() || csq(denominator) == 0.0 {
+            return Err(SteadyError::parameter(
+                "phase",
+                "zero or non-finite CT-INT phase sum",
+            ));
         }
         let mut result = Vec::with_capacity(count);
         for index in 0..count {
-            if used == 0 {
-                result.push(KeldyshEstimate {
-                    mean: c(0.0, 0.0),
-                    error: c(0.0, 0.0),
-                    bins: 0,
-                });
-                continue;
+            let numerator = self.bins.iter().map(|bin| bin.numerator[index]).sum();
+            let mean = cdiv(numerator, denominator);
+            // Linearised ratio residuals include bins with zero phase sum.
+            let mut variance = c(0.0, 0.0);
+            for (b, bin) in self.bins.iter().enumerate() {
+                let delta = cdiv(bin.numerator[index] - mean * bin.denominator, denominator);
+                // Under independent blocking the variance of a residual sum
+                // scales with block length. Standardise before pooling.
+                let length = self.bin_length(b) as f64;
+                variance += c(delta.re.powi(2), delta.im.powi(2)) / length;
             }
-            let count_f = used as f64;
-            let mean = sums[index] * (1.0 / count_f);
-            let variance = if used > 1 {
-                let mean_square = squares[index] / count_f;
-                let squared_mean = csq(mean);
-                ((mean_square - squared_mean) * count_f / (count_f - 1.0)).max(0.0)
-            } else {
-                0.0
-            };
-            let error = variance.sqrt() / count_f.sqrt();
-            result.push(KeldyshEstimate {
-                mean,
-                error: c(error, error),
-                bins: used,
-            });
+            let samples = self.per_bin * bins + self.extra;
+            let scale = samples as f64 / (bins - 1) as f64;
+            let error = c((variance.re * scale).sqrt(), (variance.im * scale).sqrt());
+            if !mean.is_finite() || !error.is_finite() {
+                return Err(SteadyError::parameter(
+                    "measurements",
+                    "non-finite CT-INT estimate",
+                ));
+            }
+            result.push(KeldyshEstimate { mean, error, bins });
         }
-        result
+        Ok(result)
     }
+}
+
+#[test]
+fn keldysh_unequal_bins_keep_zero_phase_residuals() {
+    let mut sums = RatioAccumulator::new(
+        1,
+        &KeldyshConfig {
+            measurements: 3,
+            bins: 2,
+            ..Default::default()
+        },
+    );
+    let one = c(1., 0.);
+    let i = c(0., 1.);
+    sums.record(&[c(3., 4.)], one, one);
+    sums.record(&[one], -one, -one);
+    sums.record(&[-i], i, i);
+    let estimate = sums.estimates().unwrap()[0];
+    assert_eq!(estimate.mean(), c(4., -3.));
+    // Residuals divided by total phase are ±(4 - 2i). The two block
+    // means have sample weights 2/3 and 1/3 respectively.
+    let expected = c(4., 2.) * (1.5_f64 + 3.).sqrt();
+    assert!((estimate.error() - expected).norm() < 1e-12, "{estimate:?}");
 }
 
 /// Where the Green-function probes sit on the forward branch.
@@ -1160,11 +1159,35 @@ pub struct KeldyshConfig {
     pub thermalization: usize,
     /// Sweeps retained for measurement.
     pub measurements: usize,
-    /// Number of bins for the error estimate.
+    /// Number of nonempty bins, from 2 through `measurements` inclusive.
     pub bins: usize,
     /// Largest admissible expansion order; a proposal that would exceed it is
     /// rejected outright.
     pub max_order: usize,
+}
+
+impl KeldyshConfig {
+    pub(super) fn validate_budget(&self) -> Result<(), SteadyError> {
+        if self.measurements == 0 {
+            return Err(SteadyError::parameter(
+                "measurements",
+                "at least one measurement sweep is required",
+            ));
+        }
+        if !(2..=self.measurements).contains(&self.bins) {
+            return Err(SteadyError::parameter(
+                "bins",
+                "CT-INT requires at least two bins and one measurement per bin",
+            ));
+        }
+        if self.max_order == 0 {
+            return Err(SteadyError::parameter(
+                "max_order",
+                "at least one expansion order is required",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for KeldyshConfig {
@@ -1184,8 +1207,12 @@ pub struct KeldyshResult {
     offsets: Vec<f64>,
     lesser: Vec<KeldyshEstimate>,
     greater: Vec<KeldyshEstimate>,
+    retarded: Vec<KeldyshEstimate>,
     occupation: KeldyshEstimate,
     mean_phase: f64,
+    raw_phase: C,
+    paired_phase: C,
+    peak_order: usize,
     mean_order: f64,
     acceptance: f64,
 }
@@ -1222,6 +1249,24 @@ impl KeldyshResult {
         self.mean_phase
     }
 
+    /// Complex phase average before latest-vertex pairing.
+    #[must_use]
+    pub fn raw_phase(&self) -> C {
+        self.raw_phase
+    }
+
+    /// Complex ratio denominator per measurement, including zero contributions.
+    #[must_use]
+    pub fn paired_phase(&self) -> C {
+        self.paired_phase
+    }
+
+    /// Largest order at a production measurement.
+    #[must_use]
+    pub fn peak_order(&self) -> usize {
+        self.peak_order
+    }
+
     /// Mean expansion order.
     #[must_use]
     pub fn mean_order(&self) -> f64 {
@@ -1237,18 +1282,7 @@ impl KeldyshResult {
     /// Retarded Green function `G^r(dt) = theta(dt) (G^> - G^<)`.
     #[must_use]
     pub fn retarded(&self) -> Vec<KeldyshEstimate> {
-        self.greater
-            .iter()
-            .zip(&self.lesser)
-            .map(|(greater, lesser)| KeldyshEstimate {
-                mean: greater.mean - lesser.mean,
-                error: c(
-                    (csq(greater.error) + csq(lesser.error)).sqrt(),
-                    (csq(greater.error) + csq(lesser.error)).sqrt(),
-                ),
-                bins: lesser.bins.min(greater.bins),
-            })
-            .collect()
+        self.retarded.clone()
     }
 }
 
@@ -1261,6 +1295,7 @@ impl KeldyshResult {
 pub struct KeldyshSampler {
     propagator: ContourPropagator,
     interaction: f64,
+    centered: bool,
     parameters: Vec<f64>,
     weight: C,
     rng: Xoshiro256PlusPlus,
@@ -1275,12 +1310,52 @@ impl KeldyshSampler {
         Self {
             propagator: ContourPropagator::new(model),
             interaction: model.interaction,
+            centered: false,
             parameters: Vec::new(),
             weight: c(1.0, 0.0),
             rng: Xoshiro256PlusPlus::seed_from_u64(seed),
             accepted: 0,
             attempted: 0,
         }
+    }
+
+    /// Samples the same equilibrium model with centered density vertices.
+    ///
+    /// `U n_up n_dn = U (n_up - 1/2)(n_dn - 1/2) + U (n_up + n_dn)/2 - U/4`.
+    /// Absorb the linear term into the free impurity energy. The constant
+    /// cancels in normalized observables. Wick expansion subtracts 1/2 only
+    /// on internal diagonals, so external legs and latest-vertex pairing keep
+    /// their usual form. Near half filling the one-vertex modulus changes
+    /// from `|U| n_free^2` to `|U| (n_shifted - 1/2)^2`.
+    ///
+    /// In the untruncated finite bath the vertex operator has norm 1/4.
+    /// Trace Hölder bounds its k-point function by `4^-k`: real evolution
+    /// is unitary and imaginary segments of length `tau` have Schatten
+    /// `beta/tau` norm `Z_free^(tau/beta)`. Thus `Z_abs <= exp(|U| L/4)`
+    /// for contour length L. The thermal partition ratio is at least
+    /// `exp(-beta |U|/4)` by the energy shift bound. Hence the population
+    /// paired phase is at least `exp(-|U| (L + beta)/4)`. This does not
+    /// bound a single chain's denominator or the variance of its numerator.
+    ///
+    /// This changes the finite-order truncation and the random trajectory.
+    /// Check order convergence and both complex phase means across chains.
+    /// There is no guarantee of variance reduction far from half filling or
+    /// of resolving the phase at large `|U| * max_time`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shifted free model cannot be constructed.
+    pub fn new_centered(model: &KeldyshModel, seed: u64) -> Result<Self, SteadyError> {
+        let shifted = KeldyshModel::from_matrices(
+            model.bath_one_body.clone(),
+            model.couplings.clone(),
+            model.epsilon_0 + 0.5 * model.interaction,
+            model.interaction,
+            model.contour,
+        )?;
+        let mut sampler = Self::new(&shifted, seed);
+        sampler.centered = true;
+        Ok(sampler)
     }
 
     /// Contour used by this sampler.
@@ -1304,6 +1379,9 @@ impl KeldyshSampler {
                 matrix[row * order + column] = self
                     .propagator
                     .kernel(self.parameters[row], self.parameters[column]);
+            }
+            if self.centered {
+                matrix[row * order + row].re -= 0.5;
             }
         }
         matrix
@@ -1399,8 +1477,50 @@ impl KeldyshSampler {
         }
     }
 
-    /// One Metropolis sweep: four moves, each drawn uniformly from the
-    /// insertion, removal, and shift updates.
+    // At particle-hole symmetry centered odd orders vanish. A single
+    // insertion then cannot leave the vacuum. Draw two positions iid or
+    // remove two distinct vertices uniformly without replacement. The two
+    // possible orderings cancel in the forward/reverse proposal ratio.
+    fn update_pair(&mut self, insert: bool, max_order: usize) {
+        let k = self.order();
+        let length = self.contour().length();
+        if insert {
+            if max_order.saturating_sub(k) < 2 {
+                return;
+            }
+            for _ in 0..2 {
+                let position = self.uniform() * length;
+                self.parameters.push(position);
+            }
+            let weight = self.configuration_weight();
+            let ratio =
+                self.modulus_ratio(weight) * (length / (k + 1) as f64) * (length / (k + 2) as f64);
+            if self.accept(ratio) {
+                self.weight = weight;
+            } else {
+                self.parameters.truncate(k);
+            }
+        } else if k >= 2 {
+            let first = self.uniform_index(k);
+            let a = self.parameters.swap_remove(first);
+            let second = self.uniform_index(k - 1);
+            let b = self.parameters.swap_remove(second);
+            let weight = self.configuration_weight();
+            let ratio =
+                self.modulus_ratio(weight) * (k as f64 / length) * ((k - 1) as f64 / length);
+            if self.accept(ratio) {
+                self.weight = weight;
+            } else {
+                self.parameters.push(b);
+                self.parameters.swap(second, k - 2);
+                self.parameters.push(a);
+                self.parameters.swap(first, k - 1);
+            }
+        }
+    }
+
+    /// One Metropolis sweep draws four moves uniformly from insertion,
+    /// removal and shift, plus pair insertion and removal for centered runs.
     ///
     /// The move type is randomised rather than cycled on purpose. A fixed
     /// `insert, insert, remove, shift` pattern makes every sweep end on a
@@ -1409,45 +1529,28 @@ impl KeldyshSampler {
     /// under-sampled. Randomising the type makes the composed kernel a
     /// mixture of reversible kernels with a self-loop and removes that bias.
     pub fn sweep(&mut self, max_order: usize) {
+        let moves = if self.centered { 5 } else { 3 };
         for _ in 0..4 {
-            match self.uniform_index(3) {
+            match self.uniform_index(moves) {
                 0 => self.insert_vertex(max_order),
                 1 => self.remove_vertex(),
-                _ => self.shift_vertex(),
+                2 => self.shift_vertex(),
+                3 => self.update_pair(true, max_order),
+                _ => self.update_pair(false, max_order),
             }
-        }
-    }
-
-    /// Parity `(-1)^(m + m')` for the inserted pair at `first`, `second`.
-    fn ordering_parity(&self, first: f64, second: f64) -> f64 {
-        let mut earlier = 0_usize;
-        for &position in &self.parameters {
-            if position < first {
-                earlier += 1;
-            }
-            if position < second {
-                earlier += 1;
-            }
-        }
-        if earlier.is_multiple_of(2) {
-            1.0
-        } else {
-            -1.0
         }
     }
 
     /// Extended-determinant estimator for `G_C(first, second)`.
-    fn dressed(&self, first: f64, second: f64, matrix_inverse: &[C]) -> C {
-        let order = self.parameters.len();
+    fn dressed(&self, first: f64, second: f64, vertices: &[f64], matrix_inverse: &[C]) -> C {
+        let order = vertices.len();
         let mut value = self.propagator.kernel(first, second);
         if order > 0 {
-            let left: Vec<C> = self
-                .parameters
+            let left: Vec<C> = vertices
                 .iter()
                 .map(|&position| self.propagator.kernel(first, position))
                 .collect();
-            let right: Vec<C> = self
-                .parameters
+            let right: Vec<C> = vertices
                 .iter()
                 .map(|&position| self.propagator.kernel(position, second))
                 .collect();
@@ -1467,45 +1570,110 @@ impl KeldyshSampler {
             }
             value -= correction;
         }
-        value * self.ordering_parity(first, second)
+        value
     }
 
-    /// Fills `buffer` with `[n, G^<(dt_0..), G^>(dt_0..)]`.
-    fn measure(&self, probe: &KeldyshProbe, buffer: &mut [C]) {
+    /// Fills `buffer` with `[n, G^<(dt_0..), G^>(dt_0..), G^r(dt_0..)]`.
+    fn measure(&self, probe: &KeldyshProbe, buffer: &mut [C]) -> Result<bool, SteadyError> {
         let order = self.parameters.len();
         let matrix = self.matrix();
-        let Some(matrix_inverse) = inverse(&matrix, order) else {
-            return;
-        };
+        let matrix_inverse = inverse(&matrix, order).ok_or_else(|| {
+            SteadyError::parameter("matrix", "singular CT-INT measurement matrix")
+        })?;
         let origin = probe.origin();
-        let occupation = self.dressed(origin, origin, &matrix_inverse);
+        // The latest real vertex can switch branches without changing D.
+        // The phases are opposite. Average the numerator and partition weight
+        // over the same branch pair before forming the ratio.
+        let contour = self.contour();
+        let latest = self
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| s <= 2.0 * contour.max_time())
+            .map(|(index, &s)| (index, contour.point(s).re))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let partner = latest.map(|(index, time)| {
+            let mut vertices = self.parameters.clone();
+            vertices[index] = 2.0 * contour.max_time() - vertices[index];
+            (time, vertices)
+        });
+        let causal = |first, second| {
+            let evaluate =
+                |vertices: &[f64]| self.dressed(first, second, vertices, &matrix_inverse);
+            let Some((time, vertices)) = &partner else {
+                return evaluate(&self.parameters);
+            };
+            if *time > first {
+                c(0., 0.)
+            } else {
+                (evaluate(&self.parameters) - evaluate(vertices)) * 0.5
+            }
+        };
+        let occupation = causal(origin, origin);
         buffer[0] = occupation;
         let count = probe.offsets().len();
         for (index, &offset) in probe.offsets().iter().enumerate() {
-            // For first <= second the contour kernel equals <d^dag(second) d(first)>,
-            // whose conjugate is <d^dag(first) d(second)> = -i G^<(offset).
-            let forward = self.dressed(origin, origin + offset, &matrix_inverse);
-            let backward = self.dressed(origin + offset, origin, &matrix_inverse);
-            buffer[1 + index] = c(0.0, 1.0) * cconj(forward);
+            // The creator on the return branch follows all forward vertices.
+            let returning = 2.0 * self.contour().max_time() - origin;
+            let lesser = if offset == 0.0 {
+                occupation
+            } else {
+                causal(origin + offset, returning)
+            };
+            let backward = causal(origin + offset, origin);
+            buffer[1 + index] = c(0.0, 1.0) * lesser;
             buffer[1 + count + index] = if offset == 0.0 {
                 // 0^- side of the discontinuity: G^>(0) = -i (1 - n).
-                c(0.0, 1.0) * occupation - c(0.0, 1.0)
+                c(0.0, 1.0) * occupation - c(0.0, f64::from(partner.is_none()))
             } else {
                 c(0.0, 1.0) * backward
             };
+            // Pair before phase reweighting to retain the covariance of both components.
+            buffer[1 + 2 * count + index] = buffer[1 + count + index] - buffer[1 + index];
         }
+        Ok(partner.is_some())
     }
 
-    /// Runs a full sampling job.
+    /// Runs a full contour chain. For centered runs with up to two bath levels,
+    /// sum real branches in the numerator by equilibrium time evolution. Only
+    /// purely thermal paths contribute, exactly as for the paired denominator.
+    /// `max_order` still limits the sampled contour, not the matrix exponential.
+    /// Use [`Self::run_vertex_estimator`] to reproduce the original numerator.
     ///
     /// # Errors
     ///
     /// Returns [`SteadyError::InvalidParameter`] when a probe falls off the
-    /// forward branch or the sampling budget is empty.
+    /// forward branch, the bin count is invalid, a measurement matrix
+    /// is singular, the total phase vanishes or a result is non-finite.
     pub fn run(
         &mut self,
         config: &KeldyshConfig,
         probe: &KeldyshProbe,
+    ) -> Result<KeldyshResult, SteadyError> {
+        self.run_contour(
+            config,
+            probe,
+            self.centered && self.propagator.energies.len() <= 3,
+        )
+    }
+
+    /// Sample the same chain with the latest-vertex pairing estimator.
+    ///
+    /// # Errors
+    /// As in [`Self::run`], also rejecting a singular measurement matrix.
+    pub fn run_vertex_estimator(
+        &mut self,
+        config: &KeldyshConfig,
+        probe: &KeldyshProbe,
+    ) -> Result<KeldyshResult, SteadyError> {
+        self.run_contour(config, probe, false)
+    }
+
+    fn run_contour(
+        &mut self,
+        config: &KeldyshConfig,
+        probe: &KeldyshProbe,
+        sum_branches: bool,
     ) -> Result<KeldyshResult, SteadyError> {
         let contour = self.propagator.contour();
         let longest = probe
@@ -1519,19 +1687,16 @@ impl KeldyshSampler {
                 "origin plus the longest time difference must not exceed max_time",
             ));
         }
-        if config.measurements == 0 {
-            return Err(SteadyError::parameter(
-                "measurements",
-                "at least one measurement sweep is required",
-            ));
-        }
+        config.validate_budget()?;
+        let mut trace = sum_branches
+            .then(|| resummed::ContourEstimator::new(self, probe.offsets(), config.max_order))
+            .transpose()?;
         self.parameters.clear();
         self.weight = c(1.0, 0.0);
         self.accepted = 0;
         self.attempted = 0;
-        let count = 2 * probe.offsets().len() + 1;
-        let per_bin = (config.measurements / config.bins.max(1)).max(1);
-        let mut accumulator = RatioAccumulator::new(count, per_bin);
+        let count = 3 * probe.offsets().len() + 1;
+        let mut accumulator = RatioAccumulator::new(count, config);
         let mut buffer = vec![c(0.0, 0.0); count];
         for _ in 0..config.thermalization {
             self.sweep(config.max_order);
@@ -1540,27 +1705,32 @@ impl KeldyshSampler {
         self.attempted = 0;
         let mut phase_sum = c(0.0, 0.0);
         let mut order_sum = 0.0;
+        let mut peak_order = 0;
         let mut samples = 0_usize;
         for _ in 0..config.measurements {
             self.sweep(config.max_order);
-            self.measure(probe, &mut buffer);
+            let paired = match &mut trace {
+                Some(t) => t.on_contour(self, config.max_order, &mut buffer),
+                None => self.measure(probe, &mut buffer)?,
+            };
             let magnitude = csq(self.weight).sqrt();
-            if magnitude == 0.0 {
-                continue;
+            if magnitude == 0.0 || !magnitude.is_finite() {
+                return Err(SteadyError::parameter("weight", "invalid CT-INT weight"));
             }
             let phase = self.weight * (1.0 / magnitude);
-            accumulator.record(&buffer, phase);
+            let paired_phase = if paired { c(0., 0.) } else { phase };
+            accumulator.record(&buffer, phase, paired_phase);
             phase_sum += phase;
+            peak_order = peak_order.max(self.order());
             order_sum += self.parameters.len() as f64;
             samples += 1;
         }
-        let mut estimates = accumulator.estimates();
+        let mut estimates = accumulator.estimates()?;
         let offsets = probe.offsets().to_vec();
         let occupation = estimates[0];
-        let lesser = estimates.drain(1..1 + count / 2).collect::<Vec<_>>();
-        // `drain` leaves the occupation in front; drop it to keep the two
-        // measurement vectors aligned with the offsets.
-        let greater = estimates.split_off(1);
+        let retarded = estimates.split_off(1 + 2 * offsets.len());
+        let greater = estimates.split_off(1 + offsets.len());
+        let lesser = estimates.split_off(1);
         let mean_phase = if samples > 0 {
             csq(phase_sum).sqrt() / samples as f64
         } else {
@@ -1575,8 +1745,13 @@ impl KeldyshSampler {
             offsets,
             lesser,
             greater,
+            retarded,
             occupation,
             mean_phase,
+            raw_phase: phase_sum / samples as f64,
+            paired_phase: accumulator.bins.iter().map(|b| b.denominator).sum::<C>()
+                / samples as f64,
+            peak_order,
             mean_order: if samples > 0 {
                 order_sum / samples as f64
             } else {

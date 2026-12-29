@@ -20,6 +20,7 @@
 //! [`WaveFunction`] trait without touching this layer.
 
 pub mod adapters;
+pub mod electronic_structure;
 pub mod error;
 pub mod estimators;
 pub mod hamiltonian;

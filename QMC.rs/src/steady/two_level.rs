@@ -164,6 +164,38 @@ pub struct QuantumJumpSampler {
     jumps: u64,
 }
 
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::State;
+    impl State for QuantumJumpSampler {
+        fn put(&self, out: &mut Vec<u8>) {
+            for z in self.state {
+                z.re.put(out);
+                z.im.put(out);
+            }
+            self.steps.put(out);
+            self.jumps.put(out);
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            for z in &mut self.state {
+                z.re.read_state(input)?;
+                z.im.read_state(input)?;
+            }
+            self.steps.read_state(input)?;
+            self.jumps.read_state(input)?;
+            // Validate normalization without renormalizing either amplitude.
+            (self.jumps <= self.steps && (self.norm() - 1.0).abs() <= 8.0 * f64::EPSILON)
+                .then_some(())
+        }
+    }
+    impl QuantumJumpSampler {
+        pub(in crate::steady) fn valid_clock(&self, steps: u64) -> bool {
+            self.steps == steps
+        }
+    }
+}
+
 impl QuantumJumpSampler {
     /// Start from the ground state.
     pub fn new(model: TwoLevelModel) -> Result<Self, SteadyError> {

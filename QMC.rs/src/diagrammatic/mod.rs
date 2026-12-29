@@ -30,10 +30,12 @@
 
 pub mod cdet;
 pub mod diagmc;
+pub mod electron_gas;
 pub mod ep_ctint;
 pub mod holstein;
 pub mod mc;
 pub mod quasi_mc;
+pub mod skeleton;
 
 pub use ep_ctint::{EpCtintRun, EpCtintSampler, HolsteinLattice, PhononLine};
 pub use holstein::{fourth_order_self_energy, second_order_self_energy, HolsteinModel};

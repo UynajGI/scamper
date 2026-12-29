@@ -56,10 +56,11 @@
 //!
 //! which is the Gaussian characteristic function with `t = sqrt(dt U) (n_j-1)`.
 //! The `-1` contributes the c-number `exp(-i gamma sum_j phi_j)`: a modulus-one
-//! factor on the whole configuration weight. It is dropped, because the phase
-//! constraint is defined on the antisymmetric (determinant-ratio) part and a
-//! scalar re-phasing of the configuration measure would otherwise reduce
-//! `cos(dtheta)` by an amount with no physical content.
+//! factor on the whole configuration weight. The default constraint takes
+//! the cosine of the determinant ratio alone. This is a gauge-dependent
+//! approximation. For [`AfqmcSampler::with_released_phase`] the site average
+//! of the field integrates out at fixed particle number. Its scalar factor
+//! cancels in normalized estimates and all relative phases are retained.
 //!
 //! Both spin sectors then see the same diagonal phase between the half-hops
 //! `H = exp(-dt K/2)`, so one slice is
@@ -74,16 +75,15 @@
 //! complex ratio by a positive one,
 //!
 //! ```text
-//! R = exp(-|phi|^2/2) O(phi)/O(0),
+//! R = prior(phi)/proposal(phi) * O_new/O_old,
 //! w <- w max(0, Re R),      dtheta = arg R,
 //! ```
 //!
-//! The proposal is the exact Hirsch-Hubbard-Stratonovich prior `N(0, 1)`;
-//! `exp(-|phi|^2/2)` is the Gaussian factor of the charge channel and
-//! `O(phi)/O(0)` is the importance weight. Importance sampling here means that
-//! the walker is pushed by the *overlap ratio*, not that a force moves the
-//! field: with `A = T^dag H`, `Psi = H Phi`, `M = A Psi` and `X = Psi M^-1 A`
-//! both derivatives are nevertheless available in closed form at `phi = 0`,
+//! The field proposal is a Gaussian approximation to the prior times the
+//! overlap modulus. The actual step multiplies the new/old determinant ratio
+//! by the normalized prior density divided by the proposal density. With
+//! `A = T^dag H`, `Psi = H Phi`, `M = A Psi` and `X = Psi M^-1 A`, the
+//! derivatives for each spin at `phi = 0` are
 //!
 //! ```text
 //! d ln O / d phi_j      = i gamma X_jj,
@@ -91,11 +91,9 @@
 //! ```
 //!
 //! and are exposed as `log_overlap_gradient` / `log_overlap_curvature`, with a
-//! finite-difference test. They are diagnostics, not a Laplace proposal. The
-//! exact Hessian can drive `1 - Re Hess` through zero, and a Gaussian proposal
-//! whose precision vanishes draws exponentially large fields and kills the
-//! walker; the prior has no such failure mode. Two structural facts are worth
-//! recording. At the `phi = 0` fixed point of a real trial determinant with the
+//! finite-difference test. The proposal floors the eigenvalues of
+//! `P = I - Re Hess` at 1/4 and uses covariance `P^-1` and mean
+//! `P^-1 Re grad`. At the `phi = 0` fixed point of a real trial determinant with the
 //! scalar gauge of the phase fixing, `X` is *real*, so the gradient vanishes
 //! there; away from it a slice multiplies each site by its own phase, the
 //! walker is no longer a real matrix times a scalar, and the gradient is
@@ -119,7 +117,9 @@
 //! projection length of order `ln(f64::MAX) / (N |E|)`. Past that point the
 //! overlap ratio is `inf / inf`, i.e. the move looks like a sign flip and gets
 //! rejected: a silent, mode-dependent cap on `tau` that has nothing to do with
-//! physics. Walkers are therefore renormalized by a power of two (so the
+//! physics. Multi-orbital Phase walkers use thin QR after weighting and on
+//! the replayed bra to prevent loss of rank. Scalar rescaling alone cannot
+//! preserve subdominant directions. Legacy Path walkers use a power of two (so the
 //! division is exact) whenever the largest entry leaves `1e-30..1e30`. Every
 //! mixed estimator and the weight ratio `O_new / O_old` are scale invariant,
 //! and the rescaling happens *after* the ratio is formed, so this changes
@@ -131,11 +131,10 @@
 //!
 //! [`AfqmcSampler::mean_cos_phase`] is `<cos dtheta>` per importance-sampled
 //! step and [`AfqmcSampler::mean_effective_samples`] is `(sum w)^2 / sum w^2`
-//! measured just before resampling. The constraint is trustworthy only while
-//! `cos dtheta` stays near one *and* the effective population stays a sizable
-//! fraction of the nominal one; the test suite tabulates both against `U` and
-//! against the projection length, and reports where the phase constraint stops
-//! being usable instead of hiding it behind a loose tolerance.
+//! measured just before resampling. Both can be high in the presence of a
+//! large constraint bias. In released mode the step cosine omits the uniform
+//! field. Check [`AfqmcSampler::released_phase_signal`] across replicas for
+//! cancellation of the cumulative phase in the measurement denominator.
 //!
 //! # Relation to `fermion/projector.rs`
 //!
@@ -151,6 +150,17 @@ use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use rand::{Rng, RngExt};
 
 use crate::fermion::hubbard::HubbardModel;
+
+mod growth;
+mod mc;
+mod paired;
+#[cfg(test)]
+mod phase_checks;
+mod phase_projection;
+pub use growth::GrowthEstimate;
+pub use mc::AfqmcWindows;
+pub use paired::PairedEstimate;
+pub use phase_projection::{PhaseProjection, PhaseProjectionError};
 
 /// Complex scalar of the phase-mode walkers.
 type C = Complex<f64>;
@@ -226,6 +236,7 @@ pub struct AfqmcBackPropagated {
 struct BackPath<T, F> {
     right: Arc<(DMatrix<T>, DMatrix<T>)>,
     fields: Vec<Arc<[F]>>,
+    log_norm: f64,
 }
 
 impl<T: nalgebra::Scalar, F> BackPath<T, F> {
@@ -233,6 +244,7 @@ impl<T: nalgebra::Scalar, F> BackPath<T, F> {
         Self {
             right: Arc::new((up.clone(), down.clone())),
             fields: Vec::new(),
+            log_norm: 0.0,
         }
     }
 }
@@ -250,6 +262,7 @@ struct PhaseWalker {
     up: DMatrix<C>,
     down: DMatrix<C>,
     weight: f64,
+    phase: C,
     back_path: Option<BackPath<C, f64>>,
 }
 
@@ -257,6 +270,7 @@ struct PhaseWalker {
 #[derive(Debug, Clone)]
 pub struct AfqmcSampler {
     model: HubbardModel,
+    staggered_field: Option<f64>,
     trial_up: DMatrix<f64>,
     trial_down: DMatrix<f64>,
     kinetic: DMatrix<f64>,
@@ -268,8 +282,10 @@ pub struct AfqmcSampler {
     /// accepted and the sign it carries stays in the walker weight.
     free_projection: bool,
     absorbing_path: bool,
+    norm_guided: bool,
     walkers: Vec<Walker>,
     phase_walkers: Vec<PhaseWalker>,
+    released_phase: bool,
     /// `exp(-dt K/2)` in complex arithmetic, for the charge-channel slice.
     half_hop: DMatrix<C>,
     /// `T^dag exp(-dt K/2)` per spin, `occupied x sites`, constant in time.
@@ -384,12 +400,9 @@ impl AfqmcSampler {
         let (trial_up, trial_down) = if let Some(field) = staggered_field {
             paired_staggered_orbitals(&model, &kinetic, field)?
         } else {
-            let eigen = SymmetricEigen::new(kinetic.clone());
-            let mut order: Vec<usize> = (0..sites).collect();
-            order.sort_by(|&left, &right| {
-                eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right])
-            });
-            let orbital = |site: usize, column: usize| eigen.eigenvectors[(site, order[column])];
+            let basis = crate::capabilities::FreeFermionBasis::from_one_body(&kinetic)
+                .map_err(|error| error.to_string())?;
+            let orbital = |site: usize, column: usize| basis.amplitude(column, site);
             (
                 DMatrix::from_fn(sites, occupied_up, orbital),
                 DMatrix::from_fn(sites, occupied_down, orbital),
@@ -412,6 +425,7 @@ impl AfqmcSampler {
             back_path: None,
         };
         let phase_template = PhaseWalker {
+            phase: C::new(1.0, 0.0),
             up: as_complex(&trial_up),
             down: as_complex(&trial_down),
             weight: 1.0,
@@ -425,6 +439,7 @@ impl AfqmcSampler {
         Ok(Self {
             gamma: (model.delta_tau() * model.interaction()).sqrt(),
             model,
+            staggered_field,
             trial_up,
             trial_down,
             kinetic,
@@ -433,8 +448,10 @@ impl AfqmcSampler {
             population_target,
             free_projection: false,
             absorbing_path: false,
+            norm_guided: false,
             walkers,
             phase_walkers,
+            released_phase: false,
             half_hop,
             adjoint_up,
             adjoint_down,
@@ -459,6 +476,64 @@ impl AfqmcSampler {
         self.constraint
     }
 
+    /// Start a charge-channel projection without the cosine constraint.
+    /// Resample by modulus and carry each ancestor's cumulative phase. For a
+    /// real Hamiltonian and trial, pairing conjugate paths gives the ratio
+    /// of real sums. Use only while the phase signal is resolved.
+    ///
+    /// # Errors
+    /// Returns the same initialization errors as [Self::with_filling].
+    pub fn with_released_phase(
+        model: HubbardModel,
+        walkers: usize,
+        up: usize,
+        down: usize,
+    ) -> Result<Self, String> {
+        let mut s = Self::with_filling(model, walkers, Constraint::Phase, up, down)?;
+        s.released_phase = true;
+        Ok(s)
+    }
+
+    /// Released charge projection with QR norms for population control.
+    /// Draw bare Gaussian fields and defer the kinetic trial overlap to
+    /// measurement. This avoids selecting ancestors by a near-zero overlap,
+    /// but does not cure phase cancellation or small terminal overlaps.
+    ///
+    /// # Errors
+    /// Returns the same initialization errors as [Self::with_released_phase].
+    pub fn with_phase_norm_guide(
+        model: HubbardModel,
+        walkers: usize,
+        up: usize,
+        down: usize,
+    ) -> Result<Self, String> {
+        let mut s = Self::with_released_phase(model, walkers, up, down)?;
+        s.norm_guided = true;
+        Ok(s)
+    }
+
+    fn phase_measure_weight(&self, w: &PhaseWalker) -> f64 {
+        if self.norm_guided {
+            w.weight * self.phase_overlap(&w.up, &w.down).norm()
+        } else {
+            w.weight
+        }
+    }
+
+    /// Mean real phase weighted by the terminal overlap for norm guidance.
+    pub fn released_phase_signal(&self) -> Option<f64> {
+        (self.released_phase && !self.phase_walkers.is_empty()).then(|| {
+            let mut total = 0.0;
+            let mut signal = 0.0;
+            for w in &self.phase_walkers {
+                let weight = self.phase_measure_weight(w);
+                total += weight;
+                signal += weight * w.phase.re;
+            }
+            signal / total
+        })
+    }
+
     /// Switch the sign constraint off: accept every finite move and keep the
     /// sign of the overlap ratio in the walker weight.
     ///
@@ -475,6 +550,9 @@ impl AfqmcSampler {
     pub fn with_free_projection(mut self) -> Result<Self, String> {
         if self.constraint != Constraint::Path {
             return Err("free projection is only defined for the path constraint".into());
+        }
+        if self.norm_guided {
+            return Err("norm guidance requires a paired positive path".into());
         }
         self.free_projection = true;
         Ok(self)
@@ -757,6 +835,9 @@ impl AfqmcSampler {
         &self,
         pairs: &[(usize, usize)],
     ) -> Result<AfqmcObservables, String> {
+        if self.norm_guided && self.constraint == Constraint::Path {
+            return self.paired_observables(pairs, true);
+        }
         let sites = self.model.site_count();
         let mut total = AfqmcObservables {
             energy: 0.0,
@@ -768,24 +849,15 @@ impl AfqmcSampler {
         };
         let mut norm = 0.0;
         let mut dropped = 0usize;
-        let mut largest = 0.0_f64;
-        for walker in &self.walkers {
-            largest = largest.max(walker.weight.abs());
-        }
-        for walker in &self.phase_walkers {
-            largest = largest.max(walker.weight.abs());
-        }
-        // A walker below this share of the population cannot move the estimate,
-        // while its back-propagated contraction can underflow to a singular
-        // matrix even though its forward overlap is merely small.
-        let negligible = largest * 1e-12;
+        // Near a paired node the local double occupancy can scale as 1/weight.
+        // Only a zero path weight can be skipped on weight alone.
         for walker in &self.walkers {
             let weight = if self.free_projection {
                 walker.weight
             } else {
                 walker.weight.max(0.0)
             };
-            if weight.abs() <= negligible {
+            if weight == 0.0 {
                 continue;
             }
             let path = walker
@@ -823,8 +895,8 @@ impl AfqmcSampler {
             }
         }
         for walker in &self.phase_walkers {
-            let weight = walker.weight.max(0.0);
-            if weight.abs() <= negligible {
+            let weight = self.phase_measure_weight(walker);
+            if weight == 0.0 {
                 continue;
             }
             let path = walker
@@ -847,12 +919,13 @@ impl AfqmcSampler {
                 dropped += 1;
                 continue;
             };
-            norm += weight;
-            total.energy += weight * self.mixed_energy_phase(&up, &down);
-            total.density += weight * total_density_phase(&up, &down, sites).re;
-            total.double_occupancy += weight * double_occupancy_phase(&up, &down, sites).re;
+            let project = |v: C| weight * (walker.phase * v).re;
+            norm += weight * walker.phase.re;
+            total.energy += project(self.mixed_energy_phase(&up, &down));
+            total.density += project(total_density_phase(&up, &down, sites));
+            total.double_occupancy += project(double_occupancy_phase(&up, &down, sites));
             for (slot, &(left, right)) in total.correlations.iter_mut().zip(pairs) {
-                *slot += weight * correlation(&up, &down, left, right).re;
+                *slot += project(correlation(&up, &down, left, right));
             }
         }
         // A walker whose back-propagated contraction is exactly singular carries
@@ -865,7 +938,7 @@ impl AfqmcSampler {
                 self.walkers.len() + self.phase_walkers.len()
             ));
         }
-        let normalizable = if self.free_projection {
+        let normalizable = if self.free_projection || self.released_phase {
             norm != 0.0 && norm.is_finite()
         } else {
             norm > 0.0
@@ -918,6 +991,15 @@ impl AfqmcSampler {
             effective_samples: self.effective_samples(),
         };
         let mut norm = 0.0;
+        if self.norm_guided && self.constraint == Constraint::Path {
+            return self.paired_observables(pairs, false).unwrap_or_else(|_| {
+                total.energy = f64::NAN;
+                total.density = f64::NAN;
+                total.double_occupancy = f64::NAN;
+                total.correlations.fill(f64::NAN);
+                total
+            });
+        }
         match self.constraint {
             Constraint::Path => {
                 for walker in &self.walkers {
@@ -946,7 +1028,7 @@ impl AfqmcSampler {
             }
             Constraint::Phase => {
                 for walker in &self.phase_walkers {
-                    let weight = walker.weight.max(0.0);
+                    let weight = self.phase_measure_weight(walker);
                     if weight == 0.0 {
                         continue;
                     }
@@ -956,17 +1038,18 @@ impl AfqmcSampler {
                     let Some(down) = mixed_green_phase(&self.adjoint_down, &walker.down) else {
                         continue;
                     };
-                    norm += weight;
-                    total.energy += weight * self.mixed_energy_phase(&up, &down);
-                    total.density += weight * total_density_phase(&up, &down, sites).re;
-                    total.double_occupancy += weight * double_occupancy_phase(&up, &down, sites).re;
+                    let project = |v: C| weight * (walker.phase * v).re;
+                    norm += weight * walker.phase.re;
+                    total.energy += project(self.mixed_energy_phase(&up, &down));
+                    total.density += project(total_density_phase(&up, &down, sites));
+                    total.double_occupancy += project(double_occupancy_phase(&up, &down, sites));
                     for (slot, &(left, right)) in total.correlations.iter_mut().zip(pairs) {
-                        *slot += weight * correlation(&up, &down, left, right).re;
+                        *slot += project(correlation(&up, &down, left, right));
                     }
                 }
             }
         }
-        let normalizable = if self.free_projection {
+        let normalizable = if self.free_projection || self.released_phase {
             norm != 0.0 && norm.is_finite()
         } else {
             norm > 0.0
@@ -1016,6 +1099,12 @@ impl AfqmcSampler {
     }
 
     fn sweep_path(&mut self, rng: &mut impl Rng) {
+        if self.norm_guided {
+            if self.advance_by_norm(1, rng).is_err() {
+                self.walkers.clear();
+            }
+            return;
+        }
         let sites = self.model.site_count();
         for walker in &mut self.walkers {
             let fields: Vec<i8> = (0..sites)
@@ -1066,15 +1155,58 @@ impl AfqmcSampler {
     }
 
     fn sweep_phase(&mut self, rng: &mut impl Rng) {
+        self.propagate_phase(rng);
+        self.control_population_phase(rng);
+    }
+
+    fn propagate_phase(&mut self, rng: &mut impl Rng) -> f64 {
         let sites = self.model.site_count();
         for index in 0..self.phase_walkers.len() {
             if self.phase_walkers[index].weight <= 0.0 {
                 continue;
             }
-            self.phase_step(index, sites, rng);
+            if self.norm_guided {
+                self.phase_norm_step(index, sites, rng);
+            } else {
+                self.phase_step(index, sites, rng);
+            }
         }
-        self.record_effective(self.effective_samples());
-        self.control_population_phase(rng);
+        let ess = self.effective_samples();
+        self.record_effective(ess);
+        ess
+    }
+
+    fn phase_norm_step(&mut self, index: usize, sites: usize, rng: &mut impl Rng) {
+        // Integrate the spatially uniform field as in with_released_phase.
+        // For B Q = Q' R the positive det R is the Slater norm increment.
+        // Q' retains the entire relative phase, even through a trial node.
+        let mut fields: Vec<_> = (0..sites).map(|_| gaussian(rng)).collect();
+        let mean = fields.iter().sum::<f64>() / sites as f64;
+        for value in &mut fields {
+            *value -= mean;
+        }
+        let slice = self.phase_slice(&fields);
+        let propagate = |q: &DMatrix<C>| {
+            let (next, r) = (&slice * q).qr().unpack();
+            (next, r.diagonal().iter().map(|x| x.re).product::<f64>())
+        };
+        let w = &self.phase_walkers[index];
+        let (up, a) = propagate(&w.up);
+        let (down, b) = propagate(&w.down);
+        let overlap = self.phase_overlap(&up, &down);
+        let w = &mut self.phase_walkers[index];
+        if overlap.norm() > 0.0 {
+            let phase = overlap / overlap.norm();
+            self.cos_phase_sum += (phase * w.phase.conj()).re.clamp(-1.0, 1.0);
+            self.cos_phase_steps += 1;
+            w.phase = phase;
+        }
+        w.up = up;
+        w.down = down;
+        w.weight *= a * b;
+        if let Some(path) = &mut w.back_path {
+            path.fields.push(fields.into());
+        }
     }
 
     fn phase_step(&mut self, index: usize, sites: usize, rng: &mut impl Rng) {
@@ -1181,7 +1313,9 @@ impl AfqmcSampler {
             let projection = (0..sites)
                 .map(|site| moments.basis[(site, level)] * shift[site])
                 .sum::<f64>();
-            quadratic += projection * projection * width;
+            // `width` is a covariance eigenvalue. The exponent of the
+            // proposal density uses its reciprocal (precision).
+            quadratic += projection * projection / width;
         }
         let norm: f64 = fields.iter().map(|field| field * field).sum();
         let log_gaussian = -0.5 * norm + 0.5 * quadratic - 0.5 * moments.log_det;
@@ -1214,11 +1348,24 @@ impl AfqmcSampler {
             self.phase_walkers[index].weight = 0.0;
             return;
         }
-        let cosine = (ratio.re / norm).clamp(-1.0, 1.0);
+        // In a fixed-N sector the uniform field m contributes only
+        // exp(i gamma (N-L) m), independent of the L-1 relative fields.
+        // Its Gaussian integral is a common positive scalar. Remove the
+        // determinant's uniform phase before accumulating the relative one.
+        let rotation = if self.released_phase {
+            let mean = sample.fields.iter().sum::<f64>() / sample.fields.len() as f64;
+            C::from_polar(
+                1.0,
+                ratio.arg() - self.gamma * (self.occupied_up + self.occupied_down) as f64 * mean,
+            )
+        } else {
+            ratio / norm
+        };
+        let cosine = rotation.re.clamp(-1.0, 1.0);
         self.cos_phase_sum += cosine;
         self.cos_phase_steps += 1;
         let scaled = norm * sample.log_gaussian.exp();
-        if cosine <= 0.0 || !scaled.is_finite() {
+        if (!self.released_phase && cosine <= 0.0) || !scaled.is_finite() {
             self.phase_walkers[index].weight = 0.0;
             return;
         }
@@ -1231,7 +1378,12 @@ impl AfqmcSampler {
         let walker = &mut self.phase_walkers[index];
         walker.up = new_up * gauge;
         walker.down = new_down * gauge;
-        walker.weight *= scaled * cosine;
+        if self.released_phase {
+            walker.phase *= rotation;
+            walker.weight *= scaled;
+        } else {
+            walker.weight *= scaled * cosine;
+        }
         if let Some(path) = &mut walker.back_path {
             path.fields.push(sample.fields.into());
         }
@@ -1297,7 +1449,7 @@ impl AfqmcSampler {
         energy
     }
 
-    fn mixed_energy_phase(&self, up: &DMatrix<C>, down: &DMatrix<C>) -> f64 {
+    fn mixed_energy_phase(&self, up: &DMatrix<C>, down: &DMatrix<C>) -> C {
         let sites = self.model.site_count();
         let mut energy = C::new(0.0, 0.0);
         for row in 0..sites {
@@ -1314,7 +1466,7 @@ impl AfqmcSampler {
                 - C::new(0.5 * interaction, 0.0) * (density_up + density_down)
                 + C::new(0.25 * interaction, 0.0);
         }
-        energy.re
+        energy
     }
 
     fn record_effective(&mut self, effective: f64) {
@@ -1413,8 +1565,7 @@ impl AfqmcSampler {
         self.walkers = next;
     }
 
-    /// Comb population control for the phase branch; same rule, with the
-    /// phase template as the fallback when every weight collapses.
+    /// Keep extinction visible to the caller, including during thermalization.
     fn comb_phase(&mut self, rng: &mut impl Rng) {
         let target = self.population_target;
         let weights: Vec<f64> = self
@@ -1424,13 +1575,7 @@ impl AfqmcSampler {
             .collect();
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
-            let template = PhaseWalker {
-                up: self.adjoint_up.adjoint(),
-                down: self.adjoint_down.adjoint(),
-                weight: 1.0,
-                back_path: None,
-            };
-            self.phase_walkers = vec![template; target];
+            self.phase_walkers.clear();
             return;
         }
         let mut next = Vec::with_capacity(target);
@@ -1540,13 +1685,7 @@ impl AfqmcSampler {
             .collect();
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
-            let template = PhaseWalker {
-                up: self.adjoint_up.adjoint(),
-                down: self.adjoint_down.adjoint(),
-                weight: 1.0,
-                back_path: None,
-            };
-            self.phase_walkers = vec![template; count];
+            self.phase_walkers.clear();
             return;
         }
         let cumulative = cumulative_weights(&weights, total);
@@ -1594,8 +1733,13 @@ fn rescale_bra(bra: &mut DMatrix<f64>) {
     }
 }
 
-/// Complex counterpart of [`rescale_bra`].
+/// Replacing a full-rank bra by an invertible row transformation leaves
+/// the normalized Green function unchanged. QR acts on columns.
 fn rescale_bra_complex(bra: &mut DMatrix<C>) {
+    if bra.nrows() > 1 {
+        *bra = bra.adjoint().qr().q().adjoint();
+        return;
+    }
     let scale = bra.iter().fold(0.0_f64, |acc, value| acc.max(value.norm()));
     if scale > 0.0 && scale.is_finite() {
         bra.apply(|value| *value /= scale);
@@ -1620,6 +1764,13 @@ fn renormalise(up: &mut DMatrix<f64>, down: &mut DMatrix<f64>) {
 }
 
 fn renormalise_complex(up: &mut DMatrix<C>, down: &mut DMatrix<C>) {
+    if up.ncols() > 1 || down.ncols() > 1 {
+        // The overlap ratio already contains det R. nalgebra makes the
+        // diagonal of R real and positive, preserving the overlap gauge.
+        *up = up.clone().qr().q();
+        *down = down.clone().qr().q();
+        return;
+    }
     let scale = largest_entry_complex(up, down);
     let Some(scale) = scale else { return };
     let exponent = scale.log2().floor();
@@ -1723,7 +1874,8 @@ fn paired_staggered_orbitals(
     for (site, sign) in sublattice.iter().enumerate() {
         spin_up[(site, site)] += field * sign;
     }
-    let eigen = SymmetricEigen::new(spin_up);
+    let eigen = crate::capabilities::free_fermion::one_body_eigen(&spin_up)
+        .map_err(|error| error.to_string())?;
     let mut order: Vec<usize> = (0..sites).collect();
     order.sort_by(|&left, &right| eigen.eigenvalues[left].total_cmp(&eigen.eigenvalues[right]));
     let gap = eigen.eigenvalues[order[occupied]] - eigen.eigenvalues[order[occupied - 1]];
@@ -1845,6 +1997,64 @@ mod tests {
     use rand_xoshiro::Xoshiro256PlusPlus;
 
     #[test]
+    fn phase_extinction_cannot_restart_projection() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(19);
+        for control in [PopulationControl::Comb, PopulationControl::Resample] {
+            let model = HubbardModel::new(
+                CsrGraph::square(2, 2, false).unwrap(),
+                1.0,
+                2.0,
+                0.2,
+                0.1,
+                4,
+            )
+            .unwrap();
+            let mut s = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1)
+                .unwrap()
+                .with_population_control(control);
+            s.phase_walkers[0].weight = 0.0;
+            s.sweep(&mut rng);
+            assert_eq!(s.population(), 0);
+            assert!(s.sample_back_propagated(&mut rng, 1, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn phase_importance_ratio_uses_proposal_precision() {
+        let model = HubbardModel::new(
+            CsrGraph::square(2, 2, false).unwrap(),
+            1.0,
+            2.0,
+            0.2,
+            0.1,
+            4,
+        )
+        .unwrap();
+        let mut sampler = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1).unwrap();
+        let moments = PhaseMoments {
+            mean: vec![0.3, -0.4, 0.2, 0.1],
+            basis: DMatrix::identity(4, 4),
+            widths: vec![0.25, 2.0, 1.0, 1.0],
+            log_det: 2.0_f64.ln(),
+        };
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(722);
+        let sample = sampler.phase_sample(&moments, &mut rng, 4);
+        let normal = |x: f64, variance: f64| (-0.5 * x * x / variance).exp() / variance.sqrt();
+        let expected = (0..4)
+            .map(|i| {
+                normal(sample.fields[i], 1.0)
+                    / normal(sample.fields[i] - moments.mean[i], moments.widths[i])
+            })
+            .product::<f64>();
+        assert!(
+            (sample.log_gaussian - expected.ln()).abs() < 1e-12,
+            "{} vs {}",
+            sample.log_gaussian,
+            expected.ln()
+        );
+    }
+
+    #[test]
     fn staggered_trial_pairs_the_low_bands_and_hirsch_overlaps() {
         let side = 4;
         let sites = side * side;
@@ -1914,6 +2124,27 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_small_weights_with_finite_numerator() {
+        let graph = CsrGraph::square(2, 1, false).unwrap();
+        let model = HubbardModel::new(graph, 1.0, 2.0, 0.0, 0.1, 4).unwrap();
+        let mut sampler = AfqmcSampler::new(model, 2).unwrap();
+        let trial = DMatrix::from_column_slice(2, 1, &[1.0, 1.0]).normalize();
+        sampler.trial_up = trial.clone();
+        sampler.trial_down = trial.clone();
+        sampler.walkers[0].back_path = Some(BackPath::start(&trial, &trial));
+        let up = DMatrix::from_column_slice(2, 1, &[1.0, -1.0 + 2e-7]).normalize();
+        let down = DMatrix::from_column_slice(2, 1, &[up[1], up[0]]);
+        sampler.walkers[1].back_path = Some(BackPath::start(&up, &down));
+        sampler.walkers[1].weight = overlap(&trial, &up) * overlap(&trial, &down);
+        // The two unnormalized contributions approach +1/4 and -1/4.
+        let d = sampler
+            .back_propagated_observables(&[])
+            .unwrap()
+            .double_occupancy;
+        assert!(d.abs() < 1e-12, "D={d}");
+    }
+
+    #[test]
     fn paired_double_occupancy_amplifies_small_overlaps() {
         // A two-site paired Slater ket approaching the trial overlap node.
         let trial_up = DMatrix::from_column_slice(2, 1, &[1.0, 1.0]).normalize();
@@ -1975,6 +2206,8 @@ mod tests {
         overlaps_below_one_percent: usize,
         double_below_minus_one: usize,
         minimum_double: f64,
+        join_tail: f64,
+        ancestor_tail: f64,
     }
 
     fn probe_paired_trial(seed: u64, control: PopulationControl, floor: f64) -> ReplayProbe {
@@ -2006,6 +2239,8 @@ mod tests {
             overlaps_below_one_percent: 0,
             double_below_minus_one: 0,
             minimum_double: f64::INFINITY,
+            join_tail: 0.0,
+            ancestor_tail: 0.0,
         };
         for _ in 0..BLOCKS {
             let initial_count = sampler.walkers.len();
@@ -2015,6 +2250,7 @@ mod tests {
             advance(&mut sampler, DEPTH);
             let mut ancestors = HashSet::new();
             let (mut norm, mut energy_sum, mut double_sum) = (0.0, 0.0, 0.0);
+            let (mut join_tail, mut ancestor_tail) = (0.0, 0.0);
             for walker in &sampler.walkers {
                 let path = walker.back_path.as_ref().unwrap();
                 assert_eq!(path.fields.len(), DEPTH);
@@ -2029,6 +2265,8 @@ mod tests {
                         .qr()
                         .q();
                 }
+                let join = paired_trial_overlap(&up, &path.right.0);
+                let ancestor = paired_trial_overlap(&sampler.trial_up, &path.right.0);
                 let up = mixed_green(&up, &path.right.0).expect("finite replay overlap");
                 let down = mixed_green(&down, &path.right.1).expect("finite replay overlap");
                 let double = double_occupancy(&up, &down, 4);
@@ -2036,6 +2274,12 @@ mod tests {
                 let weight = walker.weight * endpoint / (endpoint + floor);
                 norm += weight;
                 double_sum += weight * double;
+                if join < 0.01 {
+                    join_tail += weight * double;
+                }
+                if ancestor < 0.01 {
+                    ancestor_tail += weight * double;
+                }
                 energy_sum += weight * sampler.mixed_energy(&up, &down) / 4.0;
                 result.overlaps_below_one_percent += usize::from(endpoint < 0.01);
                 result.double_below_minus_one += usize::from(double < -1.0);
@@ -2047,6 +2291,8 @@ mod tests {
                 assert!((double - production.double_occupancy).abs() < 1e-12);
                 assert!((energy - production.energy / 4.0).abs() < 1e-12);
             }
+            result.join_tail += join_tail / norm / BLOCKS as f64;
+            result.ancestor_tail += ancestor_tail / norm / BLOCKS as f64;
             result.double += double / BLOCKS as f64;
             result.energy += energy / BLOCKS as f64;
             result.ancestors += ancestors.len() as f64 / initial_count as f64 / BLOCKS as f64;
@@ -2080,6 +2326,11 @@ mod tests {
                 (mean, (variance / (n * (n - 1.0))).sqrt())
             };
             let (double, error) = summary(|r| r.double);
+            println!(
+                "D contributions at O<.01: join={:?}, trial vs ancestor={:?}",
+                summary(|r| r.join_tail),
+                summary(|r| r.ancestor_tail)
+            );
             let ancestors = summary(|r| r.ancestors);
             let energy = summary(|r| r.energy);
             let small = replicas
@@ -2106,6 +2357,7 @@ mod tests {
         compare(PopulationControl::Resample, 0.0);
         compare(PopulationControl::Comb, 0.0);
         compare(PopulationControl::Resample, 0.01);
+        compare(PopulationControl::Resample, 1.0);
     }
 
     #[test]

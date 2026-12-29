@@ -44,12 +44,20 @@ use super::siam::{BathLevel, SiamModel};
 /// Runnable CT-INT impurity solver.
 pub struct CtiSiam {
     sampler: CtiSampler,
+    #[cfg(feature = "hdf5")]
+    steps: u64,
+    #[cfg(feature = "hdf5")]
+    proposals_per_sweep: usize,
 }
 
 impl CtiSiam {
     /// Construct from a validated model.
     pub fn new(model: SiamModel, proposals_per_sweep: usize) -> Result<Self, ImpurityError> {
         Ok(Self {
+            #[cfg(feature = "hdf5")]
+            steps: 0,
+            #[cfg(feature = "hdf5")]
+            proposals_per_sweep,
             sampler: CtiSampler::new(model, proposals_per_sweep)?,
         })
     }
@@ -60,11 +68,78 @@ impl CtiSiam {
     }
 }
 
+#[cfg(feature = "hdf5")]
+impl CtiSiam {
+    fn identity(&self) -> Vec<u8> {
+        use crate::capabilities::snapshot::State;
+        let mut out = b"CtiSiam".to_vec();
+        self.sampler.model().checkpoint_identity(&mut out);
+        self.proposals_per_sweep.put(&mut out);
+        self.sampler.stabilization_interval().put(&mut out);
+        out
+    }
+    fn legacy_bytes(
+        &self,
+        history: &crate::adapters::carlo::Replay,
+    ) -> Result<Vec<u8>, CarloError> {
+        history.save(format!("{:?}", self.sampler))
+    }
+}
 impl MonteCarlo for CtiSiam {
     type Rng = Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
         self.sampler.sweep(&mut ctx.rng);
+        #[cfg(feature = "hdf5")]
+        {
+            self.steps += 1;
+        }
+    }
+
+    #[cfg(feature = "hdf5")]
+    crate::adapters::carlo::direct_checkpoint!("CtiSiam");
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, CarloError> {
+        crate::adapters::carlo::Clock {
+            steps: self.steps,
+            ..Default::default()
+        }
+        .encode(&self.identity(), &self.sampler)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
+        use crate::adapters::carlo::{corrupt, verify_state, Replay};
+        if !bytes.starts_with(b"[") {
+            let mut candidate = Self::new(self.sampler.model().clone(), self.proposals_per_sweep)
+                .map_err(corrupt)?;
+
+            let clock = crate::adapters::carlo::Clock::decode(
+                bytes,
+                &self.identity(),
+                &mut candidate.sampler,
+            )?;
+            candidate.steps = clock.steps;
+            if !candidate.sampler.valid_clock(clock.steps) {
+                return Err(corrupt("inconsistent CtiSiam state or clock"));
+            }
+            if clock.reported.is_some() {
+                return Err(corrupt("unexpected diagnostics"));
+            }
+            *self = candidate;
+            return Ok(());
+        }
+        let mut candidate =
+            Self::new(self.sampler.model().clone(), self.proposals_per_sweep).map_err(corrupt)?;
+
+        let legacy = Replay::load(bytes, |_, rng| {
+            candidate.sampler.sweep(rng);
+        })?;
+        candidate.steps = legacy.steps;
+        verify_state(candidate.legacy_bytes(&legacy)?, bytes)?;
+        *self = candidate;
+        Ok(())
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {

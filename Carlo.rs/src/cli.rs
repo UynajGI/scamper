@@ -34,8 +34,8 @@
 //! # Job Directory Structure
 //!
 //! ```text
+//! my_job.json           # Optional configuration beside the job directory
 //! my_job/
-//! ├── my_job.json       # Job configuration
 //! └── .data/
 //!     ├── task1/
 //!     │   ├── run1.meas.h5
@@ -47,7 +47,7 @@
 
 use crate::{job::JobInfo, progress::print_status_table, CarloError};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "hdf5")]
 use crate::merge::{merge_results, MergeOptions};
@@ -56,8 +56,10 @@ use crate::merge::{merge_results, MergeOptions};
 #[command(name = "carlo-rs")]
 #[command(about = "Monte Carlo simulation framework", version)]
 pub struct Cli {
-    /// Job directory (contains .data folder)
-    #[arg(short, long, default_value = ".")]
+    /// Directory containing the job's .data folder
+    ///
+    /// For --job-dir jobs/ising, the optional configuration is jobs/ising.json.
+    #[arg(short, long, global = true, default_value = ".")]
     pub job_dir: PathBuf,
 
     #[command(subcommand)]
@@ -66,11 +68,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Create job infrastructure for an application-owned simulation
+    /// Prepare job directories without running a simulation
     ///
-    /// This does **not** execute the simulation: the model and its sweep loop
-    /// live in the caller's crate, which drives [`crate::Scheduler`] itself.
-    /// The subcommand name says exactly that.
+    /// Run your application to perform the simulation sweeps.
     Plan {
         /// Prepare for a single-threaded application simulation
         #[arg(short, long)]
@@ -97,7 +97,6 @@ pub fn run() -> Result<(), CarloError> {
 ///
 /// Public so tests can drive the real command surface instead of a copy of it.
 pub fn dispatch(cli: Cli) -> Result<(), CarloError> {
-    // Build JobInfo from directory
     let job = build_job_info(&cli.job_dir)?;
 
     match cli.command {
@@ -108,34 +107,51 @@ pub fn dispatch(cli: Cli) -> Result<(), CarloError> {
     }
 }
 
-fn build_job_info(job_dir: &std::path::Path) -> Result<JobInfo, CarloError> {
-    let name = job_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "carlo".to_string());
-
-    // Try to load job config from JSON
+/// Return the sibling JSON file, if present. `with_extension` leaves `.` and
+/// `..` unchanged, so checking that the candidate is a file matters here.
+pub fn config_file_for(job_dir: &Path) -> Option<PathBuf> {
     let config_file = job_dir.with_extension("json");
-    if config_file.exists() {
-        let content = std::fs::read_to_string(&config_file).map_err(|e| CarloError::IoError {
-            path: config_file.clone(),
-            source: e,
-        })?;
-        // Parse and build JobInfo from config
-        // For now, create a default job
-        JobInfo::from_config(&content)
+    config_file.is_file().then_some(config_file)
+}
+
+// The job name forms a results filename and each task name forms a directory.
+// Check both before a command such as `plan --restart` can delete any files.
+fn check_name(field: &str, name: &str) -> Result<(), CarloError> {
+    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+        return Err(CarloError::InvalidConfig {
+            field: field.into(),
+            reason: format!("expected a single file name, got {name:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn build_job_info(job_dir: &Path) -> Result<JobInfo, CarloError> {
+    let job = if let Some(config_file) = config_file_for(job_dir) {
+        let content =
+            std::fs::read_to_string(&config_file).map_err(|source| CarloError::IoError {
+                path: config_file,
+                source,
+            })?;
+        let job = JobInfo::from_cli_config(&content)?;
+        check_name("name", job.name())?;
+        for task in &job.tasks {
+            check_name("tasks.name", task.name())?;
+        }
+        job
     } else {
-        // Create minimal job info from existing directory
-        Ok(JobInfo::new(
-            &name,
+        JobInfo::new(
+            &job_dir.to_string_lossy(),
             "unknown",
             "Xoshiro256PlusPlus",
             vec![],
             std::time::Duration::from_secs(3600),
             std::time::Duration::from_secs(86400),
             1,
-        ))
-    }
+        )
+    };
+    // Keep the original OS path for all I/O, even if the display name is lossy.
+    Ok(job.with_job_dir(job_dir))
 }
 
 fn cli_plan(job: &JobInfo, single: bool, restart: bool) -> Result<(), CarloError> {
@@ -215,7 +231,12 @@ fn cli_merge(job: &JobInfo) -> Result<(), CarloError> {
                         })
                         .collect();
 
-                    // Build Carlo.jl-compatible task result wrapper
+                    // Build Carlo.jl-compatible task result wrapper.
+                    //
+                    // `results` is a `HashMap`, but `serde_json::Map` is
+                    // `BTreeMap`-backed here (this workspace does not enable
+                    // `preserve_order`), so the observables come out sorted and
+                    // two identical merges write identical bytes.
                     let task_result = serde_json::json!({
                         "task": task.name(),
                         "parameters": params_json,

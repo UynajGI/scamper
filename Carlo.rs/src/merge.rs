@@ -408,16 +408,24 @@ pub fn merge_results_from_files(
         return Ok(HashMap::new());
     }
 
+    if options.rebin_length == Some(0) {
+        return Err(crate::CarloError::InvalidConfig {
+            field: "rebin_length".into(),
+            reason: "expected a positive rebin length".into(),
+        });
+    }
+
     // First pass: collect observable types and counts
     let obs_types: HashMap<String, ObservableType<f64>> = iterate_measfile_observables(
         filenames,
         |name, group, state: Option<ObservableType<f64>>| {
-            let bin_length: u64 = group.dataset("bin_length")?.read_1d::<u64>().map_err(|e| {
-                crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot read bin_length for {}: {}", name, e),
-                }
-            })?[0];
+            let lengths = group.dataset("bin_length")?.read_raw::<u64>()?;
+            let &[bin_length] = lengths.as_slice() else {
+                return Err(crate::CarloError::InvalidConfig {
+                    field: name.into(),
+                    reason: "expected a single bin length".into(),
+                });
+            };
 
             let samples =
                 group
@@ -427,8 +435,32 @@ pub fn merge_results_from_files(
                         reason: format!("Cannot read samples for {}: {}", name, e),
                     })?;
 
-            let shape = samples.shape()[..samples.shape().len() - 1].to_vec();
-            let sample_count = samples.shape()[samples.shape().len() - 1] as u64;
+            let dimensions = samples.shape();
+            let invalid = || crate::CarloError::InvalidConfig {
+                field: name.into(),
+                reason: "inconsistent measurement shape or bin length".into(),
+            };
+            let (&length, axes) = dimensions.split_last().ok_or_else(invalid)?;
+            let (shape, sample_count) = if axes.is_empty() && group.link_exists("shape") {
+                let shape = group.dataset("shape")?.read_raw::<usize>()?;
+                let size = shape
+                    .iter()
+                    .try_fold(1usize, |a, &b| a.checked_mul(b))
+                    .ok_or_else(invalid)?;
+                if size == 0 || !length.is_multiple_of(size) {
+                    return Err(invalid());
+                }
+                (shape, (length / size) as u64)
+            } else {
+                (axes.to_vec(), length as u64)
+            };
+            if bin_length == 0
+                || state.as_ref().is_some_and(|prev| {
+                    prev.shape != shape || prev.internal_bin_length != bin_length
+                })
+            {
+                return Err(invalid());
+            }
 
             Ok(match state {
                 Some(mut t) => {
@@ -445,31 +477,14 @@ pub fn merge_results_from_files(
     )?;
 
     // Second pass: read actual samples and compute statistics
-    let results: HashMap<String, ResultObservable<f64>> = obs_types
+    obs_types
         .into_iter()
         .map(|(name, obs_type)| {
             let rebin_len = calc_rebin_length(obs_type.total_sample_count, options.rebin_length);
-            let result =
-                match accumulate_and_compute(&name, &obs_type, filenames, options, rebin_len) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        tracing::warn!("Failed to compute statistics for {}: {}", name, e);
-                        ResultObservable {
-                            internal_bin_length: obs_type.internal_bin_length,
-                            rebin_length: rebin_len,
-                            mean: ndarray::ArrayD::zeros(obs_type.shape.clone()),
-                            error: ndarray::ArrayD::zeros(obs_type.shape.clone()),
-                            covariance: None,
-                            autocorrelation_time: ndarray::ArrayD::zeros(vec![1]),
-                            rebin_means: ndarray::ArrayD::zeros(obs_type.shape),
-                        }
-                    }
-                };
-            (name, result)
+            let result = accumulate_and_compute(&name, &obs_type, filenames, options, rebin_len)?;
+            Ok((name, result))
         })
-        .collect();
-
-    Ok(results)
+        .collect()
 }
 
 /// Accumulate samples from files and compute statistics for a single observable.
@@ -520,19 +535,35 @@ fn accumulate_and_compute(
                     field: "hdf5".into(),
                     reason: format!("Cannot read samples for {}: {}", name, e),
                 })?;
-        let samples: ArrayD<f64> = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), data)
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot reconstruct samples array for {}: {}", name, e),
+        // Carlo's flat encoding stores whole bins contiguously. Native tensor
+        // datasets already have a trailing bin axis.
+        let flat = shape.len() == 1 && !obs_type.shape.is_empty();
+        let layout = if flat {
+            let count = data.len() / obs_type.shape.iter().product::<usize>();
+            let mut layout = vec![count];
+            layout.extend_from_slice(&obs_type.shape);
+            layout
+        } else {
+            shape
+        };
+        let mut samples =
+            ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&layout), data).map_err(|e| {
+                crate::CarloError::InvalidConfig {
+                    field: "hdf5".into(),
+                    reason: format!("Cannot reconstruct samples array for {}: {}", name, e),
+                }
             })?;
 
-        // Accumulate rebin bins from samples
+        if flat {
+            let mut axes: Vec<_> = (0..samples.ndim()).collect();
+            axes.rotate_left(1);
+            samples = samples.permuted_axes(axes);
+        }
         let n_samples = samples.shape().last().copied().unwrap_or(0);
         let offset = options.sample_skip as usize;
-        let mut pos = offset;
-        while pos + rebin_length as usize <= n_samples {
-            state.add_rebin_bin(&samples, pos);
-            pos += rebin_length as usize;
+        let width = rebin_length as usize;
+        for k in 0..n_samples.saturating_sub(offset) / width {
+            state.add_rebin_bin(&samples, offset + k * width);
         }
     }
 
@@ -544,7 +575,7 @@ fn accumulate_and_compute(
             error: ndarray::ArrayD::zeros(obs_type.shape.clone()),
             covariance: None,
             autocorrelation_time: ndarray::ArrayD::zeros(vec![1]),
-            rebin_means: ndarray::ArrayD::zeros(obs_type.shape.clone()),
+            rebin_means: state.rebin_means(),
         });
     }
 
@@ -686,9 +717,7 @@ impl AddSamplesState<f64> {
                 let bin_mean = samples.clone();
                 self.sum += &bin_mean;
                 self.sum_sq += &bin_mean.mapv(|v| v * v);
-                if self.estimate_covariance {
-                    self.bin_means.push(bin_mean);
-                }
+                self.bin_means.push(bin_mean);
                 self.n_bins += 1;
             }
             return;
@@ -715,9 +744,7 @@ impl AddSamplesState<f64> {
             self.sum += &bin_mean;
             self.sum_sq += &bin_mean.mapv(|v| v * v);
 
-            if self.estimate_covariance {
-                self.bin_means.push(bin_mean);
-            }
+            self.bin_means.push(bin_mean);
             self.n_bins += 1;
         }
     }
@@ -767,53 +794,21 @@ impl AddSamplesState<f64> {
 
     /// Get rebin means array (shape: [*shape, bin_count]).
     pub fn rebin_means(&self) -> ArrayD<f64> {
-        if self.bin_means.is_empty() {
-            let mut result = ndarray::ArrayD::zeros(ndarray::IxDyn(&self.shape));
-            // Store the mean if we have data
-            if self.n_bins > 0 {
-                result = self.mean();
-            }
-            return result;
+        let mut shape = self.shape.clone();
+        shape.push(self.bin_means.len());
+        let mut out = ArrayD::zeros(shape);
+        for (mut column, bin) in out
+            .axis_iter_mut(ndarray::Axis(self.shape.len()))
+            .zip(&self.bin_means)
+        {
+            column.assign(bin);
         }
-
-        // Stack all bin means into a single array with shape [*shape, n_bins]
-        let n_bins = self.bin_means.len();
-        let obs_dim: usize = self.shape.iter().product();
-        let mut data = vec![0.0f64; obs_dim * n_bins];
-
-        for (k, bin) in self.bin_means.iter().enumerate() {
-            let slice = &mut data[k * obs_dim..(k + 1) * obs_dim];
-            for (i, v) in bin.iter().enumerate() {
-                slice[i] = *v;
-            }
-        }
-
-        let mut new_shape = self.shape.clone();
-        new_shape.push(n_bins);
-        ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&new_shape), data).unwrap()
+        out
     }
 
     /// Get rebin bins as ArrayD for covariance computation.
-    /// Returns None if covariance tracking is not enabled.
     pub fn rebin_bins_array(&self) -> Option<ArrayD<f64>> {
-        if self.bin_means.is_empty() {
-            return None;
-        }
-
-        let n_bins = self.bin_means.len();
-        let obs_dim: usize = self.shape.iter().product();
-        let mut data = vec![0.0f64; obs_dim * n_bins];
-
-        for (k, bin) in self.bin_means.iter().enumerate() {
-            let slice = &mut data[k * obs_dim..(k + 1) * obs_dim];
-            for (i, v) in bin.iter().enumerate() {
-                slice[i] = *v;
-            }
-        }
-
-        let mut new_shape = self.shape.clone();
-        new_shape.push(n_bins);
-        Some(ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&new_shape), data).unwrap())
+        (self.estimate_covariance && !self.bin_means.is_empty()).then(|| self.rebin_means())
     }
 }
 
@@ -836,8 +831,7 @@ pub fn merge_results(
 /// [`Evaluator::evaluate()`](crate::evaluable::Evaluator::evaluate) to
 /// register derived quantities (ratios, variances, etc.).
 ///
-/// Evaluable means are appended to the result map. For full error bars
-/// on evaluables, prefer using the `Evaluator` directly.
+/// Derived observables retain their paired jackknife pseudovalues and errors.
 #[cfg(feature = "hdf5")]
 pub fn merge_task_results<F>(
     taskdir: &PathBuf,
@@ -849,25 +843,7 @@ where
 {
     let results = merge_results(taskdir, options)?;
 
-    let estimate_covariance = options.estimate_covariance;
-    let mut evaluator = crate::evaluable::Evaluator::new(results.clone(), estimate_covariance);
-
+    let mut evaluator = crate::evaluable::Evaluator::new(results, options.estimate_covariance);
     register_fn(&mut evaluator);
-
-    // Merge evaluable means into result map
-    let mut results = results;
-    for (name, mean_array) in evaluator.evaluables() {
-        let obs = ResultObservable {
-            internal_bin_length: 0, // evaluables don't have internal bins
-            rebin_length: 0,
-            mean: mean_array.clone(),
-            error: ArrayD::zeros(mean_array.shape()),
-            covariance: None,
-            autocorrelation_time: ArrayD::zeros(mean_array.shape()),
-            rebin_means: mean_array.clone(),
-        };
-        results.insert(name.clone(), obs);
-    }
-
-    Ok(results)
+    Ok(evaluator.into_results())
 }

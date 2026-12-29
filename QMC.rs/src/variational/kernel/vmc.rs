@@ -517,6 +517,11 @@ impl<W: WaveFunctionParams<Config = Positions>> VmcKernel<W> {
             // full recompute (pure deterministic function of positions and
             // parameters) to tight relative tolerance.
             let recomputed = self.wave_function.log_psi(&cfg);
+            if !recomputed.is_finite() {
+                return Err(VariationalError::checkpoint(format!(
+                    "walker {index}: recomputed log_psi is non-finite"
+                )));
+            }
             let scale = stored_log_psi.abs().max(recomputed.abs()).max(1.0);
             if (stored_log_psi - recomputed).abs() > 1e-12 * scale {
                 return Err(VariationalError::checkpoint(format!(

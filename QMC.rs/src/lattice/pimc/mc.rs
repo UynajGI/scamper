@@ -73,6 +73,15 @@ impl MonteCarlo for PimcTfim {
         ctx.measure("PimcMagnetizationZ", observables.magnetization_z);
         ctx.measure("PimcAbsMagnetizationZ", observables.abs_magnetization_z);
         ctx.measure("PimcM2Z", observables.magnetization_z_squared);
+        ctx.measure("PimcM4Z", observables.magnetization_z_fourth);
+        ctx.measure(
+            "PimcEqualTimeM2",
+            observables.equal_time_magnetization_squared,
+        );
+        ctx.measure(
+            "PimcEqualTimeM4",
+            observables.equal_time_magnetization_fourth,
+        );
         ctx.measure("PimcNearestNeighborZ", observables.nearest_neighbor_z);
         ctx.measure("PimcExchangeEnergy", observables.exchange_energy);
         ctx.measure("PimcClusterFraction", observables.cluster_fraction);

@@ -12,6 +12,7 @@
 use std::fmt;
 
 pub mod continuation;
+pub mod deac;
 pub mod resummation;
 
 pub use continuation::{maximum_entropy, maximum_entropy_svd, MaxEntInput, MaxEntSolution};

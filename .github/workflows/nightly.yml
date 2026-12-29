@@ -47,7 +47,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
-      - run: cargo test --release -p qmc-rs --all-features -- --ignored --nocapture
+      - name: Self-contained replay, DEAC, phonon, molecular and FCIQMC controls
+        run: python3 .github/scripts/qmc-nightly.py controls
+      - name: Release scale_afqmc_literature (all non-ignored ground-state gates)
+        run: python3 .github/scripts/qmc-nightly.py ground
+      # Trusted source comparisons and historical writer samples have explicit
+      # local commands (qmc-nightly.py upstream / replay). No downloads here.
+      - name: QMC ignored tests with verified discovery
+        run: python3 .github/scripts/qmc-nightly.py qmc
 
   # ── StatMC.rs long-running statistical tests ─────────────────────────────
   mcmc-physics:
@@ -165,9 +172,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
-      # Belt-and-suspenders rerun of every long (--ignored) physics test
-      # across all crates. `--skip mpi` excludes the five Carlo.rs MPI
-      # suites: they need one mpirun invocation each (see the carlo-framework
-      # job) and abort when cargo runs them in-process. Verified that the
-      # only `--ignored` tests matching "mpi" are those five suites.
-      - run: cargo test --release --workspace --all-features -- --ignored --nocapture --skip mpi
+      # The MPI error tests launch their own workers, including a coordinator.
+      - name: Workspace ignored tests with verified discovery
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: python3 .github/scripts/qmc-nightly.py workspace

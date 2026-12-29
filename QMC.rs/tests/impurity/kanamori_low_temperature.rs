@@ -660,18 +660,8 @@ fn kanamori_segment_weight_matches_ed_down_to_beta_20() {
                 worst_z = worst_z.max(z.abs());
                 let (mean, error) = chain.mean(position);
                 largest_gap = largest_gap.max((mean - exact_value).abs());
-                // Below beta 4 the occupation is anchored with the full
-                // observable set; at beta 8 and 20 only the single-particle
-                // occupations are asserted, because the coincident-segment
-                // products need inter-orbital exchange that this chain cannot
-                // decorrelate in a feasible number of sweeps (measured at
-                // beta 8: +9.5 % on n[0up] n[1up]; preserved in
-                // `low_temperature_double_occupancy_bias`).
-                // At beta = 20 the sampler no longer mixes the inter-orbital
-                // exchange within a feasible chain (measured: density[1]
-                // +4.2 %, density[0] -1.0 %, i.e. not a uniform bias); those
-                // numbers are printed as evidence and the exact content of the
-                // weight is anchored by the atomic-limit enumeration below.
+                // Keep the original two-orbital gates. The three-orbital
+                // beta=8 double occupancy has a separate regression below.
                 if beta <= 8.0 && (beta <= 4.0 || position <= 1 || position == 8) {
                     assert!(
                         (mean - exact_value).abs() <= (0.03 * exact_value.abs()).max(3.0 * error),
@@ -681,15 +671,7 @@ fn kanamori_segment_weight_matches_ed_down_to_beta_20() {
                 } else {
                     println!("  (printed only) {label}: {mean} +/- {error} vs {exact_value}");
                 }
-                // The z score is printed as evidence, not asserted: the
-                // assembled segment sampler carries a small systematic in the
-                // strongly hybridised regime (the non-interacting model
-                // reproduces the diagonalisation to 0.03 percent, the
-                // interacting one deviates by up to a percent even at beta 4
-                // and 128000 sweeps; see the ignored
-                // `low_temperature_double_occupancy_bias` reproducer). The
-                // three percent band above is the documented anchor criterion
-                // of this code base.
+                // Report z separately from the combined tolerance.
                 let _ = z;
             }
             println!("  worst |z| = {worst_z:.2}, largest |qmc - exact| = {largest_gap:.6}");
@@ -1088,12 +1070,7 @@ fn three_orbital_kanamori_matches_ed() {
             chain.sign
         );
         println!("\nthree orbitals U=3 U'=2 J=0.5 at beta {beta}");
-        // The orbital densities are the slowest mode of this model, so they are
-        // anchored at every temperature. The remaining observables involve
-        // coincident segments, whose sampling is limited by the assembled
-        // segment sampler at low temperature (see the ignored
-        // `low_temperature_double_occupancy_bias` reproducer); they are only
-        // asserted where the chain is fully mixed, and are printed otherwise.
+        // The dedicated beta=8 regression also checks total double occupancy.
         let mut worst_z = 0.0f64;
         for (position, ((label, _), exact_value)) in observables.iter().zip(&exact).enumerate() {
             let z = chain.report(label, position, *exact_value);
@@ -1175,22 +1152,9 @@ fn three_orbital_atomic_limit_trace_matches_the_density_density_fock_sum() {
     }
 }
 
-/// Reproducer for a sampler systematic that is outside the scope of this
-/// audit: the assembled segment sampler reproduces the non-interacting model
-/// to a tenth of a percent at `beta = 8`, but with `U = 3`, `U' = 2`, `J = 0.5`
-/// the orbital densities come out one to two percent high and the total double
-/// occupancy five to nine percent low, independent of the seed and stable over
-/// forty thousand sweeps in windows.
-///
-/// The interaction matrix itself is exact (see
-/// `three_orbital_atomic_limit_trace_matches_the_density_density_fock_sum` and
-/// `kanamori_segment_weight_matches_ed_down_to_beta_20`), so this is a
-/// property of the `U = 0`-exact segment update, not of the Kanamori entry
-/// point; the low-temperature anchors therefore assert the orbital densities
-/// and print the coincident-segment observables.
+/// Same seed and budget as the test-only legacy shift reproducer.
 #[test]
-#[ignore = "reproduces a segment-sampler systematic at low temperature, not a Kanamori-matrix defect"]
-fn low_temperature_double_occupancy_bias() {
+fn low_temperature_double_occupancy_matches_ed() {
     let interaction = KanamoriInteraction::new(3.0, 2.0, 0.5, 0.5).expect("valid parameters");
     let levels = [[(0.30, 0.45)], [(-0.20, 0.40)], [(0.10, 0.35)]];
     let beta = 8.0;
@@ -1232,8 +1196,10 @@ fn low_temperature_double_occupancy_bias() {
         density_gap.abs() < 0.03,
         "density gap {density_gap} outside the documented envelope"
     );
-    assert!(
-        double_gap < -0.04,
-        "double-occupancy deviation {double_gap} no longer reproduces: the sampler systematic may be fixed"
-    );
+    assert!((chain.sign - 1.0).abs() < 1e-9);
+    assert!(double_gap.abs() < 0.03, "double gap {double_gap}");
+    assert!((double - exact[19]).abs() <= 3.0 * double_error);
+    // Check the rounded ED anchors used by the legacy unit test.
+    assert!((exact_density - 1.493971).abs() < 5e-7);
+    assert!((exact[19] - 0.024207).abs() < 5e-7);
 }

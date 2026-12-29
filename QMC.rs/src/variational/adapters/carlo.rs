@@ -47,6 +47,28 @@ impl<W: WaveFunctionParams<Config = Positions>> MonteCarlo for VmcKernel<W> {
         });
     }
 
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_schema() -> Option<&'static str> {
+        Some("qmc/vmc/typed-v1")
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, carlo_rs::CarloError> {
+        serde_json::to_vec(&(std::any::type_name::<W>(), self.save_snapshot()))
+            .map_err(crate::adapters::carlo::corrupt)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), carlo_rs::CarloError> {
+        use crate::adapters::carlo::corrupt;
+        let (kind, state): (String, serde_json::Value) =
+            serde_json::from_slice(bytes).map_err(corrupt)?;
+        if kind != std::any::type_name::<W>() {
+            return Err(corrupt("VMC wave function type mismatch"));
+        }
+        self.load_snapshot(&state).map_err(corrupt)
+    }
+
     fn name(&self) -> &'static str {
         VARIATIONAL_METROPOLIS_NAME
     }

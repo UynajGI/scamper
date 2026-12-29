@@ -58,9 +58,11 @@ fn test_dataframe_reads_multiple_observables() {
     let rows = dataframe(&path).unwrap();
     assert_eq!(rows.len(), 2);
 
-    let obs_names: Vec<&str> = rows.iter().map(|r| r.observable.as_str()).collect();
-    assert!(obs_names.contains(&"Energy"));
-    assert!(obs_names.contains(&"Mag"));
+    for (name, mean, error) in [("Energy", -1.0, 0.1), ("Mag", 0.5, 0.05)] {
+        let row = rows.iter().find(|row| row.observable == name).unwrap();
+        assert_eq!(row.mean, json!(mean), "{name}");
+        assert_eq!(row.error, json!(error), "{name}");
+    }
 }
 
 #[test]

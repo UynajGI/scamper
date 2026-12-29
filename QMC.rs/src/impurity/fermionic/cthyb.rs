@@ -440,12 +440,13 @@ impl CthybSampler {
         if self.infinite_u && self.cross_spin_overlap(spin, candidate.start, candidate.end) {
             return false;
         }
+        // Gull Eq. (100) compares two full configurations of the same order.
+        let log_before = self.log_weight();
         self.segments[spin].swap_remove(position);
         if self.overlaps(spin, candidate.start, candidate.end) {
             self.segments[spin].push(segment);
             return false;
         }
-        let log_before = self.log_weight();
         self.segments[spin].push(candidate);
         let log_alpha = self.log_weight() - log_before;
         if accept(log_alpha, rng) {

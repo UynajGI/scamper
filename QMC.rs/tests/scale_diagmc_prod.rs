@@ -18,10 +18,10 @@
 //!    (`expressible_self_energy`) at three Matsubara frequencies and four
 //!    couplings: the difference is finite, equals the irreducible word sum
 //!    exactly, and grows monotonically with `g`;
-//! 3. the cost curve: wall-clock time per sweep for `max_order` 2, 4, 6, 8.
-//!    The measured minimum over three repeats is asserted non-decreasing; the
-//!    mean, the repeat spread and the mean order are printed so the assertion
-//!    is auditable against timing noise.
+//! 3. the cost curve for `max_order` 2, 4, 6, 8. Fixed-seed runs check the
+//!    order histogram and growth in the mean number of sampled vertices.
+//!    Timings are always reported. Set `QMC_DIAGMC_STRICT_TIMING=1` to require
+//!    non-decreasing minimum wall-clock time per sweep over three repeats.
 //!
 //! Scope, stated up front because it bounds every number below: the word space
 //! samples the whole `2 n`-vertex matching space but *not* the self-energy
@@ -322,6 +322,7 @@ fn per_sweep_cost_is_non_decreasing_in_the_order_cutoff() {
     let thermalization = 1_000;
     let mut best = Vec::new();
     let mut spread = Vec::new();
+    let mut previous_mean_order = 0.0;
     println!("max_order  min ms/sweep  mean ms/sweep  spread  mean order  vacuum");
     for &order in &orders {
         let model = holstein(coupling);
@@ -342,20 +343,44 @@ fn per_sweep_cost_is_non_decreasing_in_the_order_cutoff() {
             let per_sweep = 1e3 * seconds / (thermalization + sweeps) as f64;
             fastest = fastest.min(per_sweep);
             all.push(per_sweep);
-            mean_order += run.chains[0].mean_order / repeats as f64;
-            vacuum += run.chains[0].vacuum_fraction / repeats as f64;
+            let chain = &run.chains[0];
+            let fractions = &chain.order_fractions;
+            assert_eq!(fractions.len(), order + 1);
+            assert!((fractions.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+            assert!((fractions[0] - chain.vacuum_fraction).abs() < 1e-12);
+            let moment: f64 = fractions
+                .iter()
+                .enumerate()
+                .map(|(n, p)| n as f64 * p)
+                .sum();
+            assert!(
+                (moment - chain.mean_order).abs() < 1e-12,
+                "max_order {order}, repeat {repeat}: histogram mean {moment} vs {}",
+                chain.mean_order
+            );
+            mean_order += chain.mean_order / repeats as f64;
+            vacuum += chain.vacuum_fraction / repeats as f64;
         }
         let mean = all.iter().sum::<f64>() / repeats as f64;
         let relative_spread = (mean - fastest) / fastest;
+        let spread_percent = 100.0 * relative_spread;
         println!(
-            "{order:9}  {fastest:12.4}  {mean:13.4}  {relative_spread:6.2}%  {mean_order:10.4}  {vacuum:.4}"
+            "{order:9}  {fastest:12.4}  {mean:13.4}  {spread_percent:6.2}%  {mean_order:10.4}  {vacuum:.4}"
         );
+        // Each sampled order n carries 2n vertices. These fixed seeds should
+        // exercise larger diagrams as the cutoff opens up more orders.
+        assert!(
+            mean_order > previous_mean_order,
+            "max_order {order}: mean order did not grow ({previous_mean_order} -> {mean_order})"
+        );
+        previous_mean_order = mean_order;
         best.push(fastest);
         spread.push(relative_spread);
     }
-    // The minimum over three repeats is the timing-noise-free estimate of the
-    // cost. Higher order cutoffs cost at least as much per sweep; the measured
-    // repeat spread printed above is what the comparison is resistant to.
+    // Nightly also runs ignored tests, so opt into wall-clock assertions explicitly.
+    if std::env::var("QMC_DIAGMC_STRICT_TIMING").as_deref() != Ok("1") {
+        return;
+    }
     for (index, pair) in best.windows(2).enumerate() {
         assert!(
             pair[1] >= pair[0],

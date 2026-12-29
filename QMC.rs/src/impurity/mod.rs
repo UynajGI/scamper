@@ -9,9 +9,12 @@
 use thiserror::Error;
 
 mod adapters;
+pub mod cluster;
 pub mod core;
 pub mod fermionic;
+pub mod inchworm;
 pub mod spin_boson;
+pub mod two_particle;
 
 pub use fermionic::{
     BathLevel, CauxSampler, CauxSiam, CauxSweepReport, CauxVertex, ClosureBath, CthybSampler,

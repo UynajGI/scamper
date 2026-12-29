@@ -8,6 +8,8 @@
 
 pub mod determinant;
 pub mod free_fermion;
+#[cfg(feature = "hdf5")]
+pub(crate) mod snapshot;
 
 pub use determinant::{DenseMatrix, InverseMatrix, MatrixError};
 pub use free_fermion::{FreeFermionBasis, FreeFermionError, SYMMETRY_TOLERANCE};

@@ -115,15 +115,14 @@ impl<B: Backend> Scheduler<B> {
     ///
     /// # Panics
     ///
-    /// Panics when the model rejects `params` (an invalid configuration, or a
-    /// model whose `from_params` fails). [`Self::try_run_one`] is the same run
-    /// with the configuration error returned as [`CarloError`].
+    /// Panics on construction or runtime failure. [`Self::try_run_one`] is the same run
+    /// with the error returned as [`CarloError`].
     pub fn run_one<MC: FromParams>(&self, params: &Params) -> Results {
         self.try_run_one::<MC>(params)
             .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
     }
 
-    /// Run a single simulation task, returning configuration errors.
+    /// Run a single simulation task, returning configuration or runtime errors.
     ///
     /// This is the fallible form of [`Self::run_one`]: every configuration
     /// rejection raised by `MC::validate_params` or `MC::from_params` comes
@@ -133,7 +132,7 @@ impl<B: Backend> Scheduler<B> {
     ///
     /// # Errors
     ///
-    /// [`CarloError::InvalidConfig`] when the model rejects `params`.
+    /// [`CarloError::InvalidConfig`] when the model rejects `params` or reports a runtime failure.
     pub fn try_run_one<MC: FromParams>(&self, params: &Params) -> Result<Results, CarloError> {
         let start = Instant::now();
 
@@ -153,6 +152,7 @@ impl<B: Backend> Scheduler<B> {
             mc.on_phase_start(RunPhase::Thermalization, &mut ctx);
             for _ in 0..self.config.thermalization_sweeps {
                 mc.sweep(&mut ctx);
+                mc.check_runtime()?;
                 ctx.advance_sweep();
             }
             mc.on_phase_end(RunPhase::Thermalization, &mut ctx);
@@ -164,7 +164,9 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_start(RunPhase::Measurement, &mut ctx);
         for sweep in 0..self.config.measurement_sweeps {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             mc.measure(&mut ctx);
+            mc.check_runtime()?;
             ctx.advance_sweep();
 
             // Progress reporting (placeholder)
@@ -175,6 +177,7 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(RunPhase::Measurement, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
         // Finalize measurements
         let (estimates, arrays) = ctx.finalize_measurements_split();
@@ -260,10 +263,12 @@ impl<B: Backend> Scheduler<B> {
 
         loop {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             match ctx.phase() {
                 RunPhase::Thermalization => thermalization_sweeps += 1,
                 RunPhase::Measurement => {
                     mc.measure(&mut ctx);
+                    mc.check_runtime()?;
                     measurement_sweeps += 1;
                 }
                 RunPhase::Initialization | RunPhase::Finished => {
@@ -300,6 +305,7 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(previous, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
         let (estimates, arrays) = ctx.finalize_measurements_split();
         let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
@@ -356,10 +362,12 @@ impl<B: Backend> Scheduler<B> {
 
         loop {
             mc.sweep(&mut ctx);
+            mc.check_runtime()?;
             match ctx.phase() {
                 RunPhase::Thermalization => thermalization_sweeps += 1,
                 RunPhase::Measurement => {
                     mc.measure(&mut ctx);
+                    mc.check_runtime()?;
                     measurement_sweeps += 1;
                 }
                 RunPhase::Initialization | RunPhase::Finished => {
@@ -396,6 +404,7 @@ impl<B: Backend> Scheduler<B> {
         mc.on_phase_end(previous, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
         mc.on_phase_start(RunPhase::Finished, &mut ctx);
+        mc.check_runtime()?;
 
         let (estimates, arrays) = ctx.finalize_measurements_split();
         let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
@@ -416,22 +425,21 @@ impl<B: Backend> Scheduler<B> {
     ///
     /// # Panics
     ///
-    /// Panics when the model rejects `params`. Use [`Self::try_run_parallel`]
+    /// Panics when the model rejects `params` or reports a runtime failure. Use [`Self::try_run_parallel`]
     /// for the fallible form.
     pub fn run_parallel<MC: FromParams>(&self, n_tasks: usize, params: &Params) -> Vec<Results> {
         self.try_run_parallel::<MC>(n_tasks, params)
             .unwrap_or_else(|error| panic!("Failed to create model from params: {error}"))
     }
 
-    /// Run multiple parallel simulation tasks, returning configuration errors.
+    /// Run multiple parallel simulation tasks, returning configuration or runtime errors.
     ///
-    /// Every task builds its own model from the same `params`, so a rejection
-    /// is deterministic: the first failure is returned and no partial result
+    /// Each task checks its own model. The first failure is returned and no partial result
     /// vector is produced.
     ///
     /// # Errors
     ///
-    /// [`CarloError::InvalidConfig`] when the model rejects `params`.
+    /// [`CarloError::InvalidConfig`] when the model rejects `params` or reports a runtime failure.
     pub fn try_run_parallel<MC: FromParams>(
         &self,
         n_tasks: usize,
@@ -441,6 +449,12 @@ impl<B: Backend> Scheduler<B> {
 
         let results: Mutex<Vec<Results>> = Mutex::new(Vec::with_capacity(n_tasks));
         let failure: Mutex<Option<CarloError>> = Mutex::new(None);
+        let record_failure = |error| {
+            failure
+                .lock()
+                .expect("failure mutex poisoned")
+                .get_or_insert(error);
+        };
         let config = self.config.clone();
 
         self.backend
@@ -458,10 +472,7 @@ impl<B: Backend> Scheduler<B> {
                 let mut mc = match MC::from_params(params, &mut ctx.rng) {
                     Ok(mc) => mc,
                     Err(error) => {
-                        failure
-                            .lock()
-                            .expect("failure mutex poisoned")
-                            .get_or_insert(error);
+                        record_failure(error);
                         return;
                     }
                 };
@@ -472,6 +483,10 @@ impl<B: Backend> Scheduler<B> {
                     mc.on_phase_start(RunPhase::Thermalization, &mut ctx);
                     for _ in 0..config.thermalization_sweeps {
                         mc.sweep(&mut ctx);
+                        if let Err(error) = mc.check_runtime() {
+                            record_failure(error);
+                            return;
+                        }
                         ctx.advance_sweep();
                     }
                     mc.on_phase_end(RunPhase::Thermalization, &mut ctx);
@@ -482,12 +497,24 @@ impl<B: Backend> Scheduler<B> {
                 mc.on_phase_start(RunPhase::Measurement, &mut ctx);
                 for _ in 0..config.measurement_sweeps {
                     mc.sweep(&mut ctx);
+                    if let Err(error) = mc.check_runtime() {
+                        record_failure(error);
+                        return;
+                    }
                     mc.measure(&mut ctx);
+                    if let Err(error) = mc.check_runtime() {
+                        record_failure(error);
+                        return;
+                    }
                     ctx.advance_sweep();
                 }
                 mc.on_phase_end(RunPhase::Measurement, &mut ctx);
                 ctx.enter_phase(RunPhase::Finished);
                 mc.on_phase_start(RunPhase::Finished, &mut ctx);
+                if let Err(error) = mc.check_runtime() {
+                    record_failure(error);
+                    return;
+                }
 
                 let (estimates, arrays) = ctx.finalize_measurements_split();
                 let mut result = Results::from_measurements_with_arrays(&estimates, &arrays);

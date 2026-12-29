@@ -12,6 +12,7 @@
 //! documented in that module.
 
 pub mod afqmc;
+pub mod auxiliary;
 pub mod ctaux;
 pub mod ctint;
 pub mod dqmc;
@@ -23,7 +24,9 @@ pub mod projector;
 pub mod stabilization;
 
 pub use afqmc::AfqmcSampler;
-pub use ctaux::{LatticeAuxSampler, LatticeAuxSweepReport, LatticeAuxVertex};
+pub use ctaux::{
+    LatticeAuxObservables, LatticeAuxSampler, LatticeAuxSweepReport, LatticeAuxVertex,
+};
 pub use ctint::{
     CtintLatticeObservables, CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex,
 };

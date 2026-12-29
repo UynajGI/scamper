@@ -209,6 +209,10 @@ fn context_only_checkpoint_does_not_restore_model_state() {
     first.run(split);
     first.write_checkpoint(&path).unwrap();
 
+    assert!(
+        Run::<StatefulMC, Xoshiro256PlusPlus>::resume(&path, &params, &config(total), 2026,)
+            .is_err()
+    );
     let resumed = Run::<StatefulMC, Xoshiro256PlusPlus>::read_checkpoint(
         &path,
         &params,
@@ -307,6 +311,22 @@ fn checkpoint_without_scope_dataset_is_treated_as_context_only() {
             .expect("legacy checkpoint must still load")
             .expect("checkpoint exists");
     assert_eq!(resumed.sweeps_done(), 2);
+}
+
+#[test]
+fn unknown_scope_is_not_a_legacy_checkpoint() {
+    let path = temp_path("unknown_scope.h5");
+    let params = Params::new();
+    type Chain = Run<StreamMC, Xoshiro256PlusPlus>;
+    let mut run = Chain::new(&params, TaskId(0), RunId(0), &config(4), 5).unwrap();
+    run.write_checkpoint(&path).unwrap();
+    hdf5::File::open_rw(&path)
+        .unwrap()
+        .dataset("metadata/checkpoint_scope")
+        .unwrap()
+        .write_raw(b"context_lost")
+        .unwrap();
+    assert!(Chain::read_checkpoint(&path, &params, &config(4), 5).is_err());
 }
 
 #[test]

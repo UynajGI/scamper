@@ -21,8 +21,8 @@ pub struct Results {
 
     /// Array observable estimates, element-preserving.
     ///
-    /// Serialized as `array_observables` and omitted entirely when empty, so
-    /// JSON written before this field existed round-trips unchanged.
+    /// `to_json` omits `array_observables` when empty. Legacy files without
+    /// this field load with an empty map.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     array_estimates: BTreeMap<String, ArrayEstimate>,
 
@@ -306,13 +306,12 @@ impl Results {
         }
     }
 
-    /// Export to JSON string.
-    /// Complex observables are serialized in {re, im} format matching Carlo.jl.
+    /// Export to JSON with observable names in lexicographic order within each map.
+    /// Look up an observable by name. Key positions do not encode measurement order.
+    /// Byte comparisons require identical metadata, including the timestamp.
     ///
-    /// Array observables appear under `array_observables` with their shape
-    /// and one element estimate per element; the key is omitted when there
-    /// are none, so scalar-only output is byte-identical to the legacy
-    /// format.
+    /// Complex observables use `{re, im}` as in Carlo.jl. Array observables retain
+    /// their shape and element order. Empty array and complex maps are omitted.
     pub fn to_json(&self) -> Result<String, CarloError> {
         #[derive(Serialize)]
         struct JsonResults<'a> {

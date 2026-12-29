@@ -18,6 +18,48 @@ use qmc_rs::lattice::{PimcTfim, PimcTfimModel};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+#[test]
+fn layer_moments_and_space_time_moments_are_distinct() {
+    let graph = CsrGraph::chain(4, false).expect("chain");
+    let model = PimcTfimModel::new(graph, 1.0, 1.0, 2.0, 2).expect("model");
+    let mut state = PimcState::all_up(&model);
+    // Layer densities +1 and -1/2 give a space-time density of 1/4.
+    state.flip_cluster(&[4, 5, 6]);
+    let obs = measure_observables(&model, &state, 3);
+    assert_eq!(obs.magnetization_z, 0.25);
+    assert_eq!(obs.magnetization_z_squared, 1.0 / 16.0);
+    assert_eq!(obs.magnetization_z_fourth, 1.0 / 256.0);
+    assert_eq!(obs.equal_time_magnetization_squared, 5.0 / 8.0);
+    assert_eq!(obs.equal_time_magnetization_fourth, 17.0 / 32.0);
+
+    state.flip_cluster(&[7]);
+    let obs = measure_observables(&model, &state, 1);
+    assert_eq!(obs.magnetization_z_squared, 0.0);
+    assert_eq!(obs.magnetization_z_fourth, 0.0);
+    assert_eq!(obs.equal_time_magnetization_squared, 1.0);
+    assert_eq!(obs.equal_time_magnetization_fourth, 1.0);
+}
+
+#[test]
+fn carlo_records_both_moment_conventions() {
+    use carlo_rs::{Context, MonteCarlo};
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+    let mut sim = PimcTfim::from_params(&params(8), &mut rng).expect("simulation");
+    let obs = measure_observables(sim.model(), sim.state(), 0);
+    let mut ctx = Context::new_with_binsize(rng, 0, 1);
+    sim.measure(&mut ctx);
+    let data = ctx.measurements().observables();
+    for (name, value) in [
+        ("PimcM2Z", obs.magnetization_z_squared),
+        ("PimcM4Z", obs.magnetization_z_fourth),
+        ("PimcEqualTimeM2", obs.equal_time_magnetization_squared),
+        ("PimcEqualTimeM4", obs.equal_time_magnetization_fourth),
+    ] {
+        assert_eq!(data[name].bins()[0][0], value, "{name}");
+    }
+}
+
 fn params(slices: usize) -> Params {
     let mut params = Params::new();
     params.set("beta", 2.0);

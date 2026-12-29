@@ -829,30 +829,56 @@ fn unit_weights_reproduce_the_scalar_constructor_bitwise() {
     assert_eq!(left.acceptance().to_bits(), right.acceptance().to_bits());
 }
 
-/// Koziol et al. keep the sign of the exchange in Eq. (1); on a bipartite
-/// graph `J < 0` is a gauge transform of `J > 0`. [`PimcTfimModel`] rejects it
-/// because the bond expansion `v = tanh(Delta_tau J)` changes sign, which
-/// would break the positive measure the sampler relies on.
+/// Koziol et al. Eq. (1) counts ordered pairs with +J/2, so their nearest-
+/// neighbor AFM has J = -1 in our -J ZZ convention. The worm needs nonnegative
+/// tanh(Delta_tau J). Conjugating by X on odd sites preserves X and changes
+/// the sign of every ZZ bond on the open chain and the paper's even ring.
 #[test]
-#[ignore = "Koziol 2021 Eq. (1) 保留交换作用符号；此处 J<0 被 validate_parameters 拒绝，实测错误串 `invalid parameter J: must be finite and non-negative, got -1`。铁磁参照（开链 N=4, J=h=1）：E0=-4.758770483, <sz0 sz1>=0.494818, <sx>=0.810095"]
+#[ignore = "nightly AFM worm correlations against signed quantum ED and finite-slice transfer matrix"]
 fn antiferromagnetic_coupling_is_supported() {
-    let graph = CsrGraph::chain(4, false).expect("graph");
-    let ferromagnetic = QuantumEd::new(&graph, 1.0, 1.0, 1_000.0);
-    println!(
-        "FM reference: E0 = {:.9}, <sz0 sz1> = {:.6}, <sx> = {:.6}",
-        ferromagnetic.ground_energy, ferromagnetic.sz0_sz[1], ferromagnetic.ground_sx
-    );
-    let antiferromagnetic = PimcTfimModel::new(graph, -1.0, 1.0, 2.0, 16);
-    println!(
-        "AFM model: {:?}",
-        antiferromagnetic
-            .as_ref()
-            .err()
-            .map(|error| error.to_string())
-    );
-    assert!(
-        antiferromagnetic.is_ok(),
-        "AFM model rejected: {:?}",
-        antiferromagnetic.err()
-    );
+    let beta = 2.0;
+    for periodic in [false, true] {
+        let graph = CsrGraph::chain(4, periodic).expect("graph");
+        assert_eq!(graph.edges().len(), if periodic { 4 } else { 3 });
+        for edge in graph.edges() {
+            assert_ne!(edge.source % 2, edge.target % 2);
+        }
+        let afm = QuantumEd::new(&graph, -1.0, 1.0, beta);
+        let fm = QuantumEd::new(&graph, 1.0, 1.0, beta);
+        assert!((afm.ground_energy - fm.ground_energy).abs() < 1e-12);
+        assert!((afm.ground_sx - fm.ground_sx).abs() < 1e-12);
+        assert!((afm.sx - fm.sx).abs() < 1e-12);
+
+        let model = PimcTfimModel::new(graph, 1.0, 1.0, beta, 16).expect("rotated AFM");
+        let transfer = TransferMatrix::new(&model).row_correlation(&model);
+        let measured = worm_row(&model, 200, 24_000, &[11, 23, 37]);
+        for (site, value) in measured.iter().enumerate() {
+            let sign = if site % 2 == 0 { 1.0 } else { -1.0 };
+            let physical = sign * value;
+            let exact = afm.sz0_sz[site];
+            println!("periodic={periodic} G(0,{site}) AFM worm={physical} ED={exact}");
+            assert!((exact - sign * fm.sz0_sz[site]).abs() < 1e-12);
+            assert!((physical - sign * transfer[site]).abs() < 0.015);
+            assert!((physical - exact).abs() < 0.015);
+        }
+        assert!(-measured[1] < -0.2);
+    }
+}
+
+#[test]
+fn worm_rejects_direct_negative_exchange() {
+    for (sites, periodic) in [(4, false), (4, true), (3, true)] {
+        let graph = CsrGraph::chain(sites, periodic).expect("graph");
+        if sites == 3 {
+            // The closing bond frustrates the staggered rotation on an odd ring.
+            let afm = QuantumEd::new(&graph, -1.0, 1.0, 2.0);
+            let fm = QuantumEd::new(&graph, 1.0, 1.0, 2.0);
+            assert!(afm.ground_energy > fm.ground_energy + 0.1);
+        }
+        let error = PimcTfimModel::new(graph, -1.0, 1.0, 2.0, 16).expect_err("negative J");
+        assert!(matches!(
+            error,
+            qmc_rs::lattice::LatticeQmcError::InvalidParameter { field, .. } if field == "J"
+        ));
+    }
 }

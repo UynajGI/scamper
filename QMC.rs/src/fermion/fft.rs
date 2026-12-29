@@ -627,6 +627,7 @@ pub struct FourierKernel {
     weight: Vec<f64>,
     what: Vec<C64>,
     modulus_spectrum: Vec<f64>,
+    support: Option<strict::HirschSupport>,
     scratch: Vec<C64>,
     line: Vec<C64>,
     gamma: Vec<C64>,
@@ -696,6 +697,7 @@ impl FourierKernel {
             half_kinetic,
             weight: vec![1.0; SPINS * slices * sites],
             what: vec![C64::default(); SPINS * slices * sites],
+            support: None,
             modulus_spectrum: vec![0.0; SPINS * slices * sites],
             scratch: vec![C64::default(); width],
             line: vec![C64::default(); width],
@@ -871,7 +873,7 @@ impl FourierKernel {
     ///
     /// with `q_p = k_{l+1} - k_l` over every link leaving slice `l`. Common
     /// kinetic factors cancel between the two candidates. The implementation
-    /// floors coefficient moduli at `WEIGHT_FLOOR` before taking logarithms.
+    /// defaults to a coefficient floor. Strict sampling preserves exact zeros.
     /// Conditioning on the explicit sites at the potential factor instead
     /// gives a field likelihood proportional to `exp(lambda s m)` and the
     /// odds `exp(2 lambda m)` in Eq. (18). A momentum transfer labels a
@@ -892,6 +894,12 @@ impl FourierKernel {
         for &(spin, k_next, k) in links {
             let sigma = if spin == SPIN_UP { 1.0 } else { -1.0 };
             let transfer = self.grid.difference(k_next, k);
+            if let Some(support) = &self.support {
+                let (plus, minus) = support.candidates(slice, site, spin, transfer);
+                log_plus += plus.ln();
+                log_minus += minus.ln();
+                continue;
+            }
             let plane = self.grid.plane_phase(transfer, site);
             // Remove the present contribution of `(slice, site)` from the
             // transform, then add the two candidate values back in turn.
@@ -925,6 +933,9 @@ impl FourierKernel {
                 self.weight[start + site] = (sigma * self.lambda * field).exp();
             }
         }
+        if let Some(support) = &mut self.support {
+            support.refresh(slice, &fields[slice * sites..(slice + 1) * sites]);
+        }
         for spin in 0..SPINS {
             self.refresh_transform(slice, spin);
         }
@@ -935,22 +946,29 @@ impl FourierKernel {
     fn refresh_transform(&mut self, slice: usize, spin: usize) {
         let sites = self.grid.site_count();
         let start = self.slot(slice, spin);
-        for site in 0..sites {
-            self.gamma[site] = C64::real(self.weight[start + site]);
-        }
-        let (grid, gamma, scratch, line) = (
-            &self.grid,
-            &mut self.gamma,
-            &mut self.scratch,
-            &mut self.line,
-        );
-        grid.transform_into(gamma, false, scratch, line);
-        self.counters.transforms += self.grid.dims().len() as u64;
-        self.counters.transform_length = sites as u64;
-        // `What = conj(forward transform of the real weight)`.
-        for site in 0..sites {
-            self.what[start + site] = self.gamma[site].conj();
-            self.gamma[site] = C64::real(self.gamma[site].abs());
+        if let Some(support) = &self.support {
+            for q in 0..sites {
+                self.what[start + q] = support.current(slice, spin, q);
+                self.gamma[q] = C64::real(self.what[start + q].abs());
+            }
+        } else {
+            for site in 0..sites {
+                self.gamma[site] = C64::real(self.weight[start + site]);
+            }
+            let (grid, gamma, scratch, line) = (
+                &self.grid,
+                &mut self.gamma,
+                &mut self.scratch,
+                &mut self.line,
+            );
+            grid.transform_into(gamma, false, scratch, line);
+            self.counters.transforms += self.grid.dims().len() as u64;
+            self.counters.transform_length = sites as u64;
+            // `What = conj(forward transform of the real weight)`.
+            for site in 0..sites {
+                self.what[start + site] = self.gamma[site].conj();
+                self.gamma[site] = C64::real(self.gamma[site].abs());
+            }
         }
         // Cache the FFT multiplier for convolution by |What|. Since W is
         // real, |What| is even and its transform is real.
@@ -991,6 +1009,11 @@ impl FourierKernel {
             });
         }
         let start = self.slot(slice, spin);
+        if self.support.is_some() {
+            return Err(FftError::InvalidState {
+                reason: "strict sampling requires Hirsch fields".into(),
+            });
+        }
         self.weight[start..start + sites].copy_from_slice(weights);
         self.refresh_transform(slice, spin);
         Ok(())
@@ -2085,8 +2108,8 @@ pub struct SpinCorrelations {
 pub struct CoupledWeight {
     /// `sum_l ln |T_l(k_{l+1}, k_l)|` over both spins.
     pub log_modulus: f64,
-    /// `prod_l T_l / |T_l|`: the phase the plane-wave kernel puts on a closed
-    /// worldline. It is one exactly when the potential transform is real.
+    /// Product of transfer elements divided by the sampled link magnitudes.
+    /// A forbidden path contributes zero even when sampled via the floor.
     pub phase: C64,
     /// `(-1)^(N - c(sigma))` for the sampled closure permutation.
     pub parity: f64,
@@ -2181,7 +2204,10 @@ fn draw_weighted(weights: &[f64], total: f64, rng: &mut impl Rng) -> usize {
             return index;
         }
     }
-    weights.len() - 1
+    weights
+        .iter()
+        .rposition(|&w| w > 0.0)
+        .unwrap_or(weights.len() - 1)
 }
 
 /// Determinant-free worldline sampler for the *canonical* sector, with the
@@ -2243,14 +2269,22 @@ pub struct CoupledWorldlineSampler {
     field_update: FieldUpdate,
     /// Chain nodes `(particle, slice)` of the cycle being resampled.
     nodes: Vec<(usize, usize)>,
+    block_links: Option<usize>,
+    // Reuse momentum differences across slices in the dense conditional.
+    differences: Vec<usize>,
     sweeps: u64,
     phase_sum: C64,
     phase_count: u64,
 }
 
+mod mc;
+mod strict;
+pub use mc::{resolved_ratio, try_resolved_ratio, RatioError, RingRun};
+
 impl CoupledWorldlineSampler {
     /// Build a sampler with random fields, random momenta and the identity
-    /// closure permutation.
+    /// closure permutation. A kernel cloned from a strict sampler starts
+    /// with one random constant momentum per line to stay on support.
     pub fn new(
         kernel: FourierKernel,
         particles: usize,
@@ -2268,7 +2302,13 @@ impl CoupledWorldlineSampler {
             .map(|_| if rng.random::<bool>() { 1 } else { -1 })
             .collect();
         let momenta: Vec<Vec<usize>> = (0..SPINS * particles)
-            .map(|_| (0..slices).map(|_| rng.random_range(0..sites)).collect())
+            .map(|_| {
+                if kernel.support.is_some() {
+                    vec![rng.random_range(0..sites); slices]
+                } else {
+                    (0..slices).map(|_| rng.random_range(0..sites)).collect()
+                }
+            })
             .collect();
         let image: Vec<usize> = (0..SPINS)
             .flat_map(|_| (0..particles).collect::<Vec<_>>())
@@ -2283,6 +2323,8 @@ impl CoupledWorldlineSampler {
             particles,
             field_update,
             nodes: Vec::new(),
+            block_links: None,
+            differences: Vec::new(),
             sweeps: 0,
             phase_sum: C64::default(),
             phase_count: 0,
@@ -2515,7 +2557,11 @@ impl CoupledWorldlineSampler {
         let destination = self.link_destination(spin, particle, slice);
         self.kernel
             .modulus_element(slice, spin, destination, source)
-            .max(WEIGHT_FLOOR)
+            .max(if self.kernel.support.is_some() {
+                0.0
+            } else {
+                WEIGHT_FLOOR
+            })
     }
 
     /// Complex transfer element leaving `(particle, slice)`.
@@ -2577,8 +2623,13 @@ impl CoupledWorldlineSampler {
             for particle in 0..self.particles {
                 for slice in 0..self.kernel.slices() {
                     let element = self.link_element(spin, particle, slice);
-                    log_modulus += element.abs().max(WEIGHT_FLOOR).ln();
-                    phase = phase * element.unit_phase();
+                    let sampled = if self.kernel.support.is_some() {
+                        element.abs()
+                    } else {
+                        element.abs().max(WEIGHT_FLOOR)
+                    };
+                    log_modulus += sampled.ln();
+                    phase = phase * element.scale(sampled.recip());
                 }
             }
         }
@@ -2587,6 +2638,33 @@ impl CoupledWorldlineSampler {
             phase,
             parity: self.parity(),
         }
+    }
+
+    /// Reweighting factor after exact cancellation at same-spin coincidences.
+    ///
+    /// At the earliest slice with equal momenta, choose the first colliding
+    /// pair in label order. Exchange the two tails after that slice, including
+    /// their closure images. This involution preserves the first collision and
+    /// the multiset of links on every slice, but reverses permutation parity.
+    /// Thus the pair contributes zero to both sums for link-symmetric
+    /// observables such as momentum histograms and the Hirsch spin estimator.
+    ///
+    /// Use this factor in **both** sums, never for tagged-line observables or
+    /// fixed permutations. A run with no surviving samples is unresolved.
+    pub fn exchange_paired_phase(&self) -> C64 {
+        let mut seen = vec![false; self.kernel.site_count()];
+        for slice in 0..self.kernel.slices() {
+            for spin in 0..SPINS {
+                seen.fill(false);
+                for path in self.momenta(spin) {
+                    if seen[path[slice]] {
+                        return C64::default();
+                    }
+                    seen[path[slice]] = true;
+                }
+            }
+        }
+        self.configuration_weight().signed_phase()
     }
 
     /// Replace the sampled state wholesale: auxiliary fields, worldlines of both
@@ -2656,6 +2734,9 @@ impl CoupledWorldlineSampler {
                 seen[target] = true;
             }
         }
+        if let Some(support) = &self.kernel.support {
+            support.check(self.kernel.grid(), fields, momenta, image)?;
+        }
         if self.fields != fields {
             self.kernel.set_fields(fields)?;
             self.fields.clear();
@@ -2663,6 +2744,19 @@ impl CoupledWorldlineSampler {
         }
         self.momenta = momenta.to_vec();
         self.image = image.to_vec();
+        Ok(())
+    }
+
+    /// Split permutation loops into fixed-endpoint bridges of this many links.
+    /// Boundaries rotate with the sweep anchor. `None` restores whole cycles.
+    /// Require equal blocks per line so no short remainder stays pinned.
+    pub fn set_block_links(&mut self, links: Option<usize>) -> Result<(), FftError> {
+        if links.is_some_and(|n| n < 2 || !self.kernel.slices().is_multiple_of(n)) {
+            return Err(FftError::InvalidParameter {
+                reason: "FFBS block length must be at least two and divide the slice count".into(),
+            });
+        }
+        self.block_links = links;
         Ok(())
     }
 
@@ -2729,24 +2823,63 @@ impl CoupledWorldlineSampler {
             self.nodes.push((cycle[0], offset));
         }
         debug_assert_eq!(self.nodes.len(), length);
-        let anchor_value = self.momentum_at(spin, cycle[0], anchor);
-        // Forward messages of the modulus kernel from the fixed node.
-        let mut forward = vec![0.0; length * sites];
-        forward[anchor_value] = 1.0;
+        if length == 1 {
+            return;
+        }
+        // Cap the lookup at the largest paper lattice (8 MiB on 64-bit).
+        if sites <= 1024 && self.differences.is_empty() {
+            self.differences = (0..sites * sites)
+                .map(|i| self.kernel.grid().difference(i / sites, i % sites))
+                .collect();
+        }
+        self.nodes.push(self.nodes[0]);
+        let links = self.block_links.unwrap_or(length);
+        let mut forward = vec![0.0; links * sites];
+        let mut weights = vec![0.0; sites];
+        for start in (0..length).step_by(links) {
+            if self.kernel.support.is_some() {
+                self.strict_bridge(spin, start, &mut forward, &mut weights, rng);
+            } else {
+                self.resample_bridge(spin, start, &mut forward, &mut weights, rng);
+            }
+        }
+    }
+
+    fn resample_bridge(
+        &mut self,
+        spin: usize,
+        start: usize,
+        forward: &mut [f64],
+        weights: &mut [f64],
+        rng: &mut impl Rng,
+    ) {
+        let sites = weights.len();
+        let length = forward.len() / sites;
+        let (particle, slice) = self.nodes[start];
+        forward[..sites].fill(0.0);
+        forward[self.momentum_at(spin, particle, slice)] = 1.0;
         for step in 1..length {
-            let slice = self.nodes[step - 1].1;
+            let slice = self.nodes[start + step - 1].1;
             let (past, remaining) = forward.split_at_mut(step * sites);
             let previous = &past[(step - 1) * sites..];
             let next = &mut remaining[..sites];
+            let transform = self.kernel.potential_transform(slice, spin);
+            for (magnitude, element) in weights.iter_mut().zip(transform) {
+                *magnitude = element.abs();
+            }
+            let half = &self.kernel.half_kinetic;
             for (destination, weight) in next.iter_mut().enumerate() {
                 *weight = previous
                     .iter()
                     .enumerate()
                     .map(|(momentum, message)| {
-                        self.kernel
-                            .modulus_element(slice, spin, destination, momentum)
-                            .max(WEIGHT_FLOOR)
-                            * message
+                        let q = if self.differences.is_empty() {
+                            self.kernel.grid().difference(destination, momentum)
+                        } else {
+                            self.differences[destination * sites + momentum]
+                        };
+                        let link = weights[q] * half[destination] * half[momentum] / sites as f64;
+                        link.max(WEIGHT_FLOOR) * message
                     })
                     .sum();
             }
@@ -2758,22 +2891,11 @@ impl CoupledWorldlineSampler {
                 *weight /= scale;
             }
         }
-        // Sample backwards, starting from the link that lands on the anchor.
-        let (last_particle, last_slice) = self.nodes[length - 1];
-        let mut weights = vec![0.0; sites];
-        let mut total = 0.0;
-        for (momentum, weight) in weights.iter_mut().enumerate() {
-            *weight = forward[(length - 1) * sites + momentum]
-                * self
-                    .kernel
-                    .modulus_element(last_slice, spin, anchor_value, momentum)
-                    .max(WEIGHT_FLOOR);
-            total += *weight;
-        }
-        let mut next_value = draw_weighted(&weights, total, rng);
-        self.set_momentum(spin, last_particle, last_slice, next_value);
-        for step in (1..length - 1).rev() {
-            let (particle, slice) = self.nodes[step];
+        // The right endpoint may be on a different particle after closure.
+        let (right, end) = self.nodes[start + length];
+        let mut next_value = self.momentum_at(spin, right, end);
+        for step in (1..length).rev() {
+            let (particle, slice) = self.nodes[start + step];
             let mut total = 0.0;
             for (momentum, weight) in weights.iter_mut().enumerate() {
                 *weight = forward[step * sites + momentum]
@@ -2783,7 +2905,7 @@ impl CoupledWorldlineSampler {
                         .max(WEIGHT_FLOOR);
                 total += *weight;
             }
-            next_value = draw_weighted(&weights, total, rng);
+            next_value = draw_weighted(weights, total, rng);
             self.set_momentum(spin, particle, slice, next_value);
         }
     }
@@ -3008,6 +3130,61 @@ mod tests {
         (0..grid.site_count())
             .map(|_| C64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5))
             .collect()
+    }
+
+    #[test]
+    fn blocked_long_cycle_crosses_both_permutation_seams() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(219);
+        let kernel =
+            FourierKernel::new(MomentumGrid::chain(4).unwrap(), 0.0, 0.0, 20.0, 32.0, 1024)
+                .unwrap();
+        let mut sampler =
+            CoupledWorldlineSampler::new(kernel, 2, FieldUpdate::Fixed, &mut rng).unwrap();
+        let mut fields = vec![1; 4096];
+        for slice in [0, 1023] {
+            fields[4 * slice + 1] = -1;
+            fields[4 * slice + 3] = -1;
+        }
+        let paths = vec![vec![0; 1024], vec![2; 1024], vec![0; 1024], vec![2; 1024]];
+        sampler
+            .set_configuration(&fields, &paths, &[1, 0, 1, 0])
+            .unwrap();
+        for invalid in [0, 1, 33] {
+            assert!(sampler.set_block_links(Some(invalid)).is_err());
+        }
+        // Every bridge crossing the seam has different endpoints. Exactly one
+        // of its two nonuniform links must switch, both with weight cosh*sinh.
+        for links in [32, 64] {
+            sampler.set_block_links(Some(links)).unwrap();
+            for spin in 0..2 {
+                let mut visits = [0; 2];
+                for _ in 0..512 {
+                    sampler.resample_cycle(spin, &[0, 1], 13, &mut rng);
+                    for (i, path) in sampler.momenta(spin).iter().enumerate() {
+                        assert_eq!(path[1..], paths[i][1..]);
+                        assert!(matches!(path[0], 0 | 2));
+                        visits[i] += usize::from(path[0] == 2);
+                    }
+                }
+                println!("links={links} spin={spin} visits={visits:?}/512");
+                for count in visits {
+                    assert!((count as f64 - 256.0).abs() < 3.0 * 128.0_f64.sqrt());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floored_forbidden_links_have_no_signed_contribution() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(218);
+        let kernel =
+            FourierKernel::new(MomentumGrid::chain(4).unwrap(), 1.0, 0.0, 0.0, 1.0, 2).unwrap();
+        let mut sampler =
+            CoupledWorldlineSampler::new(kernel, 1, FieldUpdate::Fixed, &mut rng).unwrap();
+        sampler
+            .set_configuration(&[1; 8], &[vec![0, 2], vec![0, 0]], &[0, 0])
+            .unwrap();
+        assert_eq!(sampler.configuration_weight().signed_phase().abs(), 0.0);
     }
 
     #[test]

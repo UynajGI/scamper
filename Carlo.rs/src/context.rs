@@ -113,6 +113,11 @@ impl<R: Rng + SeedableRng> Context<R> {
         }
     }
 
+    /// Recorded accumulators keyed by fully qualified observable name.
+    pub fn measurements(&self) -> &Measurements {
+        &self.measurements
+    }
+
     /// Finalize measurements and return estimates.
     ///
     /// Array observables collapse to element-averaged scalars; prefer
@@ -238,6 +243,16 @@ impl<R: Rng + SeedableRng> Context<R> {
         }
     }
 
+    pub(crate) fn discard_failed_measurements(&mut self, binsize: usize) {
+        self.measurements = Measurements::new(binsize);
+    }
+
+    // Run exposes the current one-based sweep to legacy measurement hooks.
+    // Measurement phase is already thermalized before this provisional advance.
+    pub(crate) fn cancel_measurement_sweep(&mut self) {
+        self.sweep_count -= 1;
+    }
+
     /// Add attempted elementary transitions to the explicit attempt clock.
     #[inline]
     pub fn record_attempts(&mut self, count: u64) {
@@ -287,6 +302,11 @@ impl<R: Rng + SeedableRng> Context<R> {
             SimulationClock::AcceptedMoves(self.accepted_moves),
             SimulationClock::EventTime(self.event_time),
         ]
+    }
+
+    #[cfg(feature = "hdf5")]
+    pub(crate) fn measurement_tag(&self, tag: u64) -> u64 {
+        self.measurements.checkpoint_tag(tag)
     }
 
     /// Snapshot the current context state for serialization.
@@ -472,39 +492,8 @@ impl<R: Rng + SeedableRng + RngCheckpointHdf5> Context<R> {
         group: &Group,
         _binsize: usize,
     ) -> Result<(Self, CheckpointLoadReport), crate::CarloError> {
-        let sweep_bytes: Vec<u8> = group
-            .dataset("sweep_count")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read sweep_count: {}", e),
-            })?
-            .read_1d::<u8>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse sweep_count: {}", e),
-            })?
-            .to_vec();
-        let mut arr = [0u8; 8];
-        let len = sweep_bytes.len().min(8);
-        arr[..len].copy_from_slice(&sweep_bytes[..len]);
-        let sweep_count = u64::from_ne_bytes(arr);
-
-        let therm_bytes: Vec<u8> = group
-            .dataset("thermalization_sweeps")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read thermalization_sweeps: {}", e),
-            })?
-            .read_1d::<u8>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse thermalization_sweeps: {}", e),
-            })?
-            .to_vec();
-        let mut arr = [0u8; 8];
-        let len = therm_bytes.len().min(8);
-        arr[..len].copy_from_slice(&therm_bytes[..len]);
-        let thermalization_sweeps = u64::from_ne_bytes(arr);
+        let sweep_count = read_u64_dataset(group, "sweep_count")?;
+        let thermalization_sweeps = read_u64_dataset(group, "thermalization_sweeps")?;
 
         // Read RNG
         let rng_group = group
@@ -529,18 +518,24 @@ impl<R: Rng + SeedableRng + RngCheckpointHdf5> Context<R> {
         // them: default to zero but record each fallback in the report so
         // callers are not left unaware.
         let mut legacy_defaults = Vec::new();
-        let attempted_updates = read_u64_dataset(group, "attempted_updates").unwrap_or_else(|_| {
+        let attempted_updates = if group.link_exists("attempted_updates") {
+            read_u64_dataset(group, "attempted_updates")?
+        } else {
             legacy_defaults.push("attempted_updates".to_string());
             0
-        });
-        let accepted_moves = read_u64_dataset(group, "accepted_moves").unwrap_or_else(|_| {
+        };
+        let accepted_moves = if group.link_exists("accepted_moves") {
+            read_u64_dataset(group, "accepted_moves")?
+        } else {
             legacy_defaults.push("accepted_moves".to_string());
             0
-        });
-        let event_time = read_f64_dataset(group, "event_time").unwrap_or_else(|_| {
+        };
+        let event_time = if group.link_exists("event_time") {
+            read_f64_dataset(group, "event_time")?
+        } else {
             legacy_defaults.push("event_time".to_string());
             0.0
-        });
+        };
 
         Ok((
             Self {
@@ -579,29 +574,16 @@ fn read_u64_dataset(group: &Group, name: &str) -> Result<u64, crate::CarloError>
             reason: format!("Cannot parse {name}: {e}"),
         })?
         .to_vec();
-    let mut arr = [0u8; 8];
-    let len = bytes.len().min(8);
-    arr[..len].copy_from_slice(&bytes[..len]);
+    let arr = bytes
+        .try_into()
+        .map_err(|_| crate::CarloError::CheckpointCorrupted {
+            detail: format!("expected eight bytes for {name}"),
+        })?;
     Ok(u64::from_ne_bytes(arr))
 }
 
 /// Read an f64 stored as NE bytes from an HDF5 dataset.
 #[cfg(feature = "hdf5")]
 fn read_f64_dataset(group: &Group, name: &str) -> Result<f64, crate::CarloError> {
-    let bytes: Vec<u8> = group
-        .dataset(name)
-        .map_err(|e| crate::CarloError::InvalidConfig {
-            field: "checkpoint".into(),
-            reason: format!("Cannot read {name}: {e}"),
-        })?
-        .read_1d::<u8>()
-        .map_err(|e| crate::CarloError::InvalidConfig {
-            field: "checkpoint".into(),
-            reason: format!("Cannot parse {name}: {e}"),
-        })?
-        .to_vec();
-    let mut arr = [0u8; 8];
-    let len = bytes.len().min(8);
-    arr[..len].copy_from_slice(&bytes[..len]);
-    Ok(f64::from_ne_bytes(arr))
+    Ok(f64::from_bits(read_u64_dataset(group, name)?))
 }

@@ -680,6 +680,94 @@ pub struct DqmcSampler {
     counters: DqmcUpdateCounters,
 }
 
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::{fields, State};
+    fields!(
+        DqmcUpdateCounters,
+        local_updates,
+        rebuilds,
+        anchor_rebuilds,
+        slice_products,
+        cache_hits,
+        last_green_drift,
+        max_green_drift
+    );
+    fields!(FlipScratch, u, v, prefix_column, green_column);
+    fields!(FullProducts, prefix, suffix);
+    // Dimensions, anchor positions and half-hop columns are fixed by the model.
+    fields!(
+        CachedProducts,
+        slice_matrices,
+        anchors,
+        prefix,
+        suffix_local,
+        scratch_a,
+        scratch_b,
+        row_buffer
+    );
+    impl State for ProductStore {
+        fn put(&self, out: &mut Vec<u8>) {
+            match self {
+                Self::Full { up, down } => {
+                    up.put(out);
+                    down.put(out);
+                }
+                Self::Cached { up, down } => {
+                    up.put(out);
+                    down.put(out);
+                }
+            }
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            match self {
+                Self::Full { up, down } => {
+                    up.read_state(input)?;
+                    down.read_state(input)
+                }
+                Self::Cached { up, down } => {
+                    up.read_state(input)?;
+                    down.read_state(input)?;
+                    (up.row_buffer.len() == up.size && down.row_buffer.len() == down.size)
+                        .then_some(())
+                }
+            }
+        }
+    }
+    fields!(
+        DqmcSampler,
+        fields,
+        greens,
+        products,
+        scratch,
+        accepted,
+        proposed,
+        updates_since_rebuild,
+        rebuild_interval,
+        counters
+    );
+    impl DqmcSampler {
+        pub(in crate::fermion) fn valid_clock(&self, steps: u64) -> bool {
+            let n = self.model.site_count();
+            let scratch = &self.scratch;
+            self.fields.len() == self.model.field_count()
+                && self.fields.iter().all(|&f| matches!(f, -1 | 1))
+                && self.greens.iter().all(|g| g.size() == n)
+                && scratch.u.iter().chain(&scratch.v).all(|v| v.len() == n)
+                && scratch.prefix_column.len() == n
+                && scratch.green_column.len() == n
+                && self.accepted <= self.proposed
+                && steps.checked_mul(self.fields.len() as u64) == Some(self.proposed)
+                && self.rebuild_interval.is_power_of_two()
+                && self.rebuild_interval <= REBUILD_INTERVAL
+                && self.updates_since_rebuild < self.rebuild_interval
+                && self.counters.last_green_drift >= 0.0
+                && self.counters.max_green_drift >= self.counters.last_green_drift
+        }
+    }
+}
+
 impl DqmcSampler {
     /// Construct a random HS configuration with the reference product path.
     pub fn new(model: HubbardModel, rng: &mut impl Rng) -> Result<Self, MatrixError> {

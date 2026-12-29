@@ -1,6 +1,8 @@
 //! Markov kernels driving walker populations.
 
 mod dmc;
+pub mod fciqmc;
+pub mod fock_extensions;
 mod gfmc;
 mod pigs;
 pub mod reptation;

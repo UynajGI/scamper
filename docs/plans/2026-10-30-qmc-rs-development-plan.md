@@ -1,9 +1,16 @@
 # QMC.rs 开发计划：Family 地图、联邦式分层与演进路线
 
 > 日期：2026-10-30
+
+[2026-12-28 05:28 验收](../../QMC.rs/VALIDATION.md#accept-0528)补充 4×4 公开方格配对、开壳层和原世界线平均相位上界。四站后代合并估计新留出 36/42 组通过，8×8 正则热浴 U=20 的 Szz 双初态差为 24.449 SE。第一阶段限定生产 38/40，第二阶段 11/12。
+
+2026-12-28 的[全量回归](../../QMC.rs/VALIDATION.md#accept-2359)已通过。第一阶段实现 40/40，限定生产 38/40。第二阶段实现 12/12，限定生产 11/12，新增通过 R2a、R2b、R3a、R3b、R4c 的已验范围。两阶段分别计数，R2c 复核 F3-W1 与 F3-W3。具体参数及失败记录见[验收报告](../../.qmc-overnight/accept-2359.md)。[02:35 循环配对复验](../../QMC.rs/VALIDATION.md#accept-0235)补充开边界 U=8 的 12 组有限窗通过记录。另行验证的补偿重采样全配对使 384 个八链分母通过，48 步留出能量仍超限。无行列式 FFT 的相位分母仍未通过。
 > 范围：`QMC.rs`（package `qmc-rs`），约 19k 行
 > 状态：计划稿。本轮只定义架构与路线，不改代码。
 > 关联：`research/vmc/DESIGN.md`（variational family 的权威分层设计）
+> 后续：[QMC.rs 第二阶段研究底座扩展计划](2026-11-26-qmc-rs-research-expansion-plan.md)。新计划覆盖现有六族及新增求解器的 Carlo.rs 接入、上游源码索引与扩展工作包。
+>
+> **2026-12-27 验收**　[第一阶段](2026-10-30-qmc-textbook-coverage.md)实现 40/40，限定生产 38/40。[第二阶段](2026-11-26-qmc-rs-research-expansion-plan.md#research-status-2026-12-26)实现 12/12，限定生产 6/12。[11:17 冻结回归](../../QMC.rs/VALIDATION.md#accept-1117)和[专项证据](../../.qmc-overnight/accept-1227.md)记录适用条件、原始失败和独立复验。
 >
 > **实施状态（2026-10-30，分支 `feat/qmc-federated-families`）**
 > P0 特征化、P1 API 重置、P2 lattice 观测计划、P3 泛型 adapter 已落地；

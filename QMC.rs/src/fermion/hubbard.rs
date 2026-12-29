@@ -11,7 +11,7 @@
 //! turns the interacting problem into two free-fermion determinants coupled
 //! to an Ising field on the `slices x sites` space-time lattice.
 
-use nalgebra::{DMatrix, SymmetricEigen};
+use nalgebra::DMatrix;
 
 use crate::capabilities::determinant::{DenseMatrix, InverseMatrix, MatrixError};
 use crate::graph::CsrGraph;
@@ -35,6 +35,27 @@ pub struct HubbardModel {
 }
 
 impl HubbardModel {
+    // Require exact agreement of the reconstructed one-body caches as well
+    // as the Hamiltonian. A different eigensolver may change their low bits.
+    #[cfg(feature = "hdf5")]
+    pub(super) fn checkpoint_identity(&self, out: &mut Vec<u8>) {
+        use crate::capabilities::snapshot::{graph_identity, State};
+        graph_identity(&self.graph, out);
+        [
+            self.hopping,
+            self.interaction,
+            self.chemical_potential,
+            self.beta,
+            self.delta_tau,
+            self.lambda,
+        ]
+        .put(out);
+        self.slices.put(out);
+        self.half_hop.put(out);
+        self.eigenvalues.put(out);
+        self.eigenvectors.put(out);
+    }
+
     /// Construct a model on an arbitrary CSR graph.
     pub fn new(
         graph: CsrGraph,
@@ -79,7 +100,8 @@ impl HubbardModel {
             hopping_matrix[(site, site)] = -chemical_potential;
         }
         let nalgebra_h = DMatrix::from_row_slice(sites, sites, hopping_matrix.data());
-        let eigen = SymmetricEigen::new(nalgebra_h);
+        let eigen = crate::capabilities::free_fermion::one_body_eigen(&nalgebra_h)
+            .map_err(|error| error.to_string())?;
         let mut half_hop = DMatrix::<f64>::zeros(sites, sites);
         for row in 0..sites {
             for column in 0..sites {

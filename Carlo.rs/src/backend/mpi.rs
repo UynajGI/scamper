@@ -224,14 +224,18 @@ fn recv_json<T: DeserializeOwned>(
 }
 
 #[cfg(feature = "mpi")]
-fn recv_json_any<T: DeserializeOwned>(
-    comm: &SimpleCommunicator,
-    tag: i32,
-) -> Result<(T, i32), MpiError> {
-    let (bytes, status) = comm.any_process().receive_vec_with_tag::<u8>(tag);
-    let value =
-        serde_json::from_slice(&bytes).map_err(|e| MpiError::Communication(e.to_string()))?;
-    Ok((value, status.source_rank()))
+fn recv_report(comm: &SimpleCommunicator) -> (WorkerReport, i32) {
+    let (bytes, status) = comm
+        .any_process()
+        .receive_vec_with_tag::<u8>(tags::WORKER_REPORT);
+    // JSON can encode non-finite floats as null. A decoding error must still
+    // receive a Stop reply, otherwise the sender waits forever.
+    let report = serde_json::from_slice(&bytes).unwrap_or_else(|error| WorkerReport::Failed {
+        task_id: None,
+        run_id: None,
+        message: format!("invalid worker report: {error}"),
+    });
+    (report, status.source_rank())
 }
 
 #[cfg(feature = "mpi")]
@@ -1068,7 +1072,7 @@ where
 {
     let universe = mpi::initialize().ok_or(MpiError::InitFailed)?;
     let world = universe.world();
-    validate_config(&config, world.size())?;
+    crate::run::agree_result(&world, validate_config(&config, world.size()))?;
     let job_started = Instant::now();
 
     let world_rank = world.rank();
@@ -1108,9 +1112,9 @@ where
         }
     };
 
-    // Every rank reaches this barrier after its local role has terminated.
-    world.barrier();
-    result
+    // Stop releases workers on both success and failure. Share the outcome
+    // only after the controller has drained all outstanding reports.
+    crate::run::agree_result(&world, result)
 }
 
 #[cfg(feature = "mpi")]
@@ -1142,10 +1146,10 @@ fn run_controller(
 
     let mut live_groups = group_count;
     let mut stopping = stream.all_done();
-    let mut first_error: Option<String> = None;
+    let mut first_error: Option<CarloError> = None;
 
     while live_groups > 0 {
-        let (report, source) = recv_json_any::<WorkerReport>(leader_comm, tags::WORKER_REPORT)?;
+        let (report, source) = recv_report(leader_comm);
 
         let report_result: Result<(), CarloError> = match report {
             WorkerReport::Ready => Ok(()),
@@ -1184,7 +1188,7 @@ fn run_controller(
 
         if let Err(error) = report_result {
             if first_error.is_none() {
-                first_error = Some(error.to_string());
+                first_error = Some(error);
             }
             stopping = true;
         }
@@ -1200,7 +1204,7 @@ fn run_controller(
                 Ok(()) => ControllerCommand::Assign(assignment),
                 Err(error) => {
                     if first_error.is_none() {
-                        first_error = Some(error.to_string());
+                        first_error = Some(error);
                     }
                     stopping = true;
                     ControllerCommand::Stop
@@ -1216,8 +1220,8 @@ fn run_controller(
         send_json(leader_comm, source, tags::CONTROLLER_COMMAND, &command)?;
     }
 
-    if let Some(message) = first_error {
-        return Err(MpiError::Worker(message).into());
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(aggregator.finalize_ordered(&config.tasks))
 }
@@ -1225,7 +1229,7 @@ fn run_controller(
 #[cfg(feature = "mpi")]
 fn stop_ready_groups(leader_comm: &SimpleCommunicator, group_count: i32) -> Result<(), CarloError> {
     for _ in 0..group_count {
-        let (_report, source) = recv_json_any::<WorkerReport>(leader_comm, tags::WORKER_REPORT)?;
+        let (_report, source) = recv_report(leader_comm);
         send_json(
             leader_comm,
             source,
@@ -1398,10 +1402,15 @@ where
             )
         })(),
         CheckpointDecision::Resume(commit) => {
-            match Run::<MC, R>::read_checkpoint(&checkpoint, &assignment.params, &run_config, seed)
-            {
+            match Run::<MC, R>::resume(&checkpoint, &assignment.params, &run_config, seed) {
                 Ok(Some(run)) => {
-                    if run.sweep_count() != commit.sweep_count
+                    if run.task_id().as_usize() != assignment.task_id
+                        || run.run_id().as_u64() != assignment.run_id
+                    {
+                        Err(CarloError::CheckpointCorrupted {
+                            detail: "checkpoint task or run identity mismatch".into(),
+                        })
+                    } else if run.sweep_count() != commit.sweep_count
                         || run.sweeps_done() != commit.measurement_sweeps_done
                     {
                         Err(CarloError::CheckpointCorrupted {
@@ -1459,19 +1468,7 @@ where
 
     // Construction/checkpoint errors must be turned into a group-wide decision
     // before any rank enters model collectives.
-    let local_init_ok = if run_result.is_ok() { 1i32 } else { 0i32 };
-    let mut init_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_init_ok, init_ok.as_mut_slice());
-    if init_ok.contains(&0) {
-        return match run_result {
-            Err(error) => Err(error),
-            Ok(_) => Err(MpiError::Worker(
-                "another rank failed while constructing or restoring the distributed run".into(),
-            )
-            .into()),
-        };
-    }
-    let mut run = run_result?;
+    let mut run = crate::run::agree_result(run_comm, run_result)?;
 
     #[allow(unused_mut)]
     let mut limits = TimeLimits::from_start(config.checkpoint_time, config.run_time, job_started);
@@ -1485,9 +1482,9 @@ where
                 break;
             }
             if run_comm.size() == 1 {
-                run.step();
+                run.try_step()?;
             } else {
-                run.step_with_comm(run_comm);
+                run.try_step_with_comm(run_comm)?;
             }
         }
 
@@ -1533,7 +1530,8 @@ where
         match control[0] {
             0 => continue,
             1 => {
-                let results = run.finalize(assignment.base_seed);
+                let results =
+                    crate::run::agree_result(run_comm, run.try_finalize(assignment.base_seed))?;
                 return if rank_in_run == 0 {
                     Ok(GroupOutcome::Completed(results))
                 } else {
@@ -1626,105 +1624,111 @@ where
     MC: MonteCarlo<Rng = R> + FromParams<Rng = R>,
     R: MpiRng,
 {
-    let rank_in_run = run_comm.rank();
-
-    // Invalidate the previous generation before any final file is replaced.
-    // A crash from this point until the new marker is written causes a clean
-    // restart from the assignment, never a mixed-rank resume.
-    let mut marker_removed = 1i32;
-    let mut marker_error = None;
-    if rank_in_run == 0 {
-        if let Err(error) = remove_if_exists(commit_path) {
-            marker_removed = 0;
-            marker_error = Some(error);
+    let leader = run_comm.rank() == 0;
+    let io = |path: &Path, source| CarloError::IoError {
+        path: path.to_owned(),
+        source,
+    };
+    let rename = |from: &Path, to: &Path| fs::rename(from, to).map_err(|e| io(to, e));
+    // Keep the previous marker visible until every rank has both a complete
+    // replacement and a rollback copy. All paths share the run filesystem.
+    let mut prepare = || -> Result<_, CarloError> {
+        let parent = checkpoint.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+        let dir = tempfile::tempdir_in(parent).map_err(|e| io(parent, e))?;
+        let old = dir.path().join("previous.h5");
+        let had_old = checkpoint.try_exists().map_err(|e| io(checkpoint, e))?;
+        if had_old {
+            fs::hard_link(checkpoint, &old)
+                .or_else(|_| fs::copy(checkpoint, &old).map(|_| ()))
+                .map_err(|e| io(checkpoint, e))?;
         }
-    }
-    run_comm
-        .process_at_rank(0)
-        .broadcast_into(&mut marker_removed);
-    if marker_removed == 0 {
-        return match marker_error {
-            Some(error) => Err(error),
-            None => Err(CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: "run-group leader could not invalidate the previous checkpoint".into(),
-            }),
-        };
-    }
-
-    let local_write: Result<(), CarloError> = (|| {
-        if let Some(parent) = staging.parent() {
-            fs::create_dir_all(parent).map_err(|source| CarloError::IoError {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+        let marker = dir.path().join("previous.json");
+        let had_marker = leader && commit_path.try_exists().map_err(|e| io(commit_path, e))?;
+        let next = dir.path().join("next.json");
+        if leader {
+            let commit = CheckpointCommit {
+                task_id: assignment.task_id,
+                run_id: assignment.run_id,
+                ranks_per_run,
+                sweep_count: run.sweep_count(),
+                measurement_sweeps_done: run.sweeps_done(),
+            };
+            write_json_atomic(&next, &commit)?;
         }
-        remove_if_exists(staging)?;
-        run.write_checkpoint(staging)
-    })();
-    let local_write_ok = if local_write.is_ok() { 1i32 } else { 0i32 };
-    let mut write_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_write_ok, write_ok.as_mut_slice());
-    if write_ok.contains(&0) {
+        run.write_checkpoint(staging)?;
+        Ok((dir, old, had_old, marker, had_marker, next))
+    };
+    let prepared = prepare();
+    let staged = prepared.is_ok();
+    let result = checkpoint_agreement(run_comm, prepared, "stage");
+    if result.is_err() && staged {
         let _ = remove_if_exists(staging);
-        return match local_write {
-            Err(error) => Err(error),
-            Ok(()) => Err(CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: "another MPI rank failed to stage its checkpoint".into(),
-            }),
-        };
     }
-
-    let local_publish: Result<(), CarloError> = (|| {
-        remove_if_exists(checkpoint)?;
-        fs::rename(staging, checkpoint).map_err(|source| CarloError::IoError {
-            path: checkpoint.to_path_buf(),
-            source,
-        })
-    })();
-    let local_publish_ok = if local_publish.is_ok() { 1i32 } else { 0i32 };
-    let mut publish_ok = vec![0i32; run_comm.size() as usize];
-    run_comm.all_gather_into(&local_publish_ok, publish_ok.as_mut_slice());
-    if publish_ok.contains(&0) {
-        return match local_publish {
-            Err(error) => Err(error),
-            Ok(()) => Err(CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: "another MPI rank failed to publish its checkpoint".into(),
-            }),
-        };
+    let (dir, old, had_old, marker, had_marker, next) = result?;
+    // A crash in the publication window must never permit mixed-rank resume.
+    let hide = if had_marker {
+        rename(commit_path, &marker)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = checkpoint_agreement(run_comm, hide, "hide marker") {
+        let _ = remove_if_exists(staging);
+        return Err(error);
     }
-
-    let mut commit_written = 1i32;
-    let mut commit_error = None;
-    if rank_in_run == 0 {
-        let commit = CheckpointCommit {
-            task_id: assignment.task_id,
-            run_id: assignment.run_id,
-            ranks_per_run,
-            sweep_count: run.sweep_count(),
-            measurement_sweeps_done: run.sweeps_done(),
+    let publish = rename(staging, checkpoint);
+    let replaced = publish.is_ok();
+    let result = checkpoint_agreement(run_comm, publish, "publish").and_then(|()| {
+        let commit = if leader {
+            rename(&next, commit_path)
+        } else {
+            Ok(())
         };
-        if let Err(error) = write_json_atomic(commit_path, &commit) {
-            commit_written = 0;
-            commit_error = Some(error);
+        checkpoint_agreement(run_comm, commit, "commit")
+    });
+    if result.is_err() {
+        let rollback = if !replaced {
+            remove_if_exists(staging)
+        } else if had_old {
+            rename(&old, checkpoint)
+        } else {
+            remove_if_exists(checkpoint)
+        };
+        let recovery = checkpoint_agreement(run_comm, rollback, "roll back").and_then(|()| {
+            let restore = if had_marker {
+                rename(&marker, commit_path)
+            } else {
+                Ok(())
+            };
+            checkpoint_agreement(run_comm, restore, "restore marker")
+        });
+        if let Err(error) = recovery {
+            // Never discard the only backup if the filesystem also refused rollback.
+            let backup = dir.keep();
+            return Err(CarloError::CheckpointCorrupted {
+                detail: format!("{error}, recovery files retained at {}", backup.display()),
+            });
         }
     }
-    run_comm
-        .process_at_rank(0)
-        .broadcast_into(&mut commit_written);
-    if commit_written == 0 {
-        return match commit_error {
-            Some(error) => Err(error),
-            None => Err(CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: "run-group leader could not commit the checkpoint generation".into(),
-            }),
-        };
-    }
+    result
+}
 
-    Ok(())
+#[cfg(feature = "hdf5")]
+fn checkpoint_agreement<T>(
+    comm: &SimpleCommunicator,
+    local: Result<T, CarloError>,
+    phase: &str,
+) -> Result<T, CarloError> {
+    let mut statuses = vec![0i32; comm.size() as usize];
+    comm.all_gather_into(&i32::from(local.is_ok()), statuses.as_mut_slice());
+    let value = local?;
+    if statuses.contains(&0) {
+        return Err(CarloError::InvalidConfig {
+            field: "checkpoint".into(),
+            reason: format!("another MPI rank failed to {phase} its checkpoint"),
+        });
+    }
+    Ok(value)
 }
 
 // ============================================================================

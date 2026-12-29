@@ -10,8 +10,14 @@ pub struct PimcObservables {
     pub magnetization_z: f64,
     /// Absolute uniform magnetization.
     pub abs_magnetization_z: f64,
-    /// Squared uniform magnetization.
+    /// Squared space-time magnetization density.
     pub magnetization_z_squared: f64,
+    /// Fourth power of the space-time magnetization density.
+    pub magnetization_z_fourth: f64,
+    /// Mean of the squared magnetization densities of individual slices.
+    pub equal_time_magnetization_squared: f64,
+    /// Mean of the fourth powers of the individual slice densities.
+    pub equal_time_magnetization_fourth: f64,
     /// Equal-time nearest-neighbor `sz_i sz_j`, averaged over bonds and slices
     /// (unweighted, so it is a bond correlation and not an energy).
     pub nearest_neighbor_z: f64,
@@ -30,30 +36,30 @@ pub fn measure_observables(
     state: &PimcState,
     cluster_size: usize,
 ) -> PimcObservables {
-    let magnetization_z = state.magnetization();
+    let mut spin_sum = 0.0;
+    let mut layer_m2 = 0.0;
+    let mut layer_m4 = 0.0;
+    let mut bond_sum = 0.0;
+    let mut weighted_sum = 0.0;
+    for spins in state.spins().chunks_exact(model.site_count()) {
+        let sum = spins.iter().map(|&spin| f64::from(spin)).sum::<f64>();
+        spin_sum += sum;
+        let m2 = (sum / model.site_count() as f64).powi(2);
+        layer_m2 += m2;
+        layer_m4 += m2 * m2;
+        for (bond, edge) in model.graph().edges().iter().enumerate() {
+            let product = f64::from(spins[edge.source] * spins[edge.target]);
+            bond_sum += product;
+            weighted_sum += model.coupling_for(bond) * product;
+        }
+    }
+    let magnetization_z = spin_sum / state.len() as f64;
     let nearest_neighbor_z = if model.graph().edge_count() == 0 {
         0.0
     } else {
-        let mut sum = 0.0;
-        for slice in 0..model.slices() {
-            for edge in model.graph().edges() {
-                sum += f64::from(state.spin(slice, edge.source) * state.spin(slice, edge.target));
-            }
-        }
-        sum / (model.slices() * model.graph().edge_count()) as f64
+        bond_sum / (model.slices() * model.graph().edge_count()) as f64
     };
-    let exchange_energy = if model.site_count() == 0 || model.graph().edge_count() == 0 {
-        0.0
-    } else {
-        let mut sum = 0.0;
-        for slice in 0..model.slices() {
-            for (bond, edge) in model.graph().edges().iter().enumerate() {
-                sum += model.coupling_for(bond)
-                    * f64::from(state.spin(slice, edge.source) * state.spin(slice, edge.target));
-            }
-        }
-        -sum / (model.slices() * model.site_count()) as f64
-    };
+    let exchange_energy = -weighted_sum / state.len() as f64;
     let cluster_fraction = if state.is_empty() {
         0.0
     } else {
@@ -63,6 +69,9 @@ pub fn measure_observables(
         magnetization_z,
         abs_magnetization_z: magnetization_z.abs(),
         magnetization_z_squared: magnetization_z * magnetization_z,
+        magnetization_z_fourth: magnetization_z.powi(4),
+        equal_time_magnetization_squared: layer_m2 / model.slices() as f64,
+        equal_time_magnetization_fourth: layer_m4 / model.slices() as f64,
         nearest_neighbor_z,
         exchange_energy,
         cluster_fraction,

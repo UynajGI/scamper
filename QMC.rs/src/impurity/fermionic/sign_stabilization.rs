@@ -382,6 +382,50 @@ pub struct StabilizedInverse {
     last_drift: f64,
 }
 
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::fields;
+    use crate::capabilities::snapshot::State;
+    fields!(
+        StabCounters,
+        refreshes,
+        drift_violations,
+        singular_refreshes,
+        rescales
+    );
+    // CT-INT's default fixed policy is reconstructed by its constructor.
+    impl State for StabilizedInverse {
+        fn put(&self, out: &mut Vec<u8>) {
+            self.inverse.put(out);
+            self.counters.put(out);
+            self.updates.put(out);
+            self.since_refresh.put(out);
+            self.exponent.put(out);
+            self.mantissa.put(out);
+            self.worst_drift.put(out);
+            self.last_drift.to_bits().put(out);
+        }
+        fn read_state(&mut self, input: &mut &[u8]) -> Option<()> {
+            self.inverse.read_state(input)?;
+            self.counters.read_state(input)?;
+            self.updates.read_state(input)?;
+            self.since_refresh.read_state(input)?;
+            self.exponent.read_state(input)?;
+            self.mantissa.read_state(input)?;
+            self.worst_drift.read_state(input)?;
+            let mut bits = 0u64;
+            bits.read_state(input)?;
+            self.last_drift = f64::from_bits(bits);
+            (self.since_refresh <= self.updates
+                && self.worst_drift >= 0.0
+                && (bits == f64::NAN.to_bits()
+                    || (0.0..=self.worst_drift).contains(&self.last_drift)))
+            .then_some(())
+        }
+    }
+}
+
 impl Default for StabilizedInverse {
     fn default() -> Self {
         Self::empty()

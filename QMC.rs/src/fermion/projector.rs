@@ -192,7 +192,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use nalgebra::{DMatrix, SymmetricEigen};
+use nalgebra::DMatrix;
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use thiserror::Error;
@@ -706,6 +706,7 @@ pub struct ProjectorQmc {
     lambda: f64,
     interaction: f64,
     kinetic: Mat,
+    basis: crate::capabilities::FreeFermionBasis,
     half_hop: Mat,
     h_columns: Vec<Mat>,
     n_up: usize,
@@ -784,8 +785,13 @@ impl ProjectorQmc {
             h_columns.push(half_hop.column(site));
         }
         let kinetic = Self::site_space_kinetic(&model);
+        let basis = crate::capabilities::FreeFermionBasis::from_one_body(&kinetic.to_dense())
+            .map_err(|error| ProjectorError::InvalidConfig {
+                reason: error.to_string(),
+            })?;
         let fields = vec![1i8; slices * sites];
         let mut sampler = Self {
+            basis,
             sites,
             slices,
             lambda: model.lambda(),
@@ -942,23 +948,12 @@ impl ProjectorQmc {
 
     /// Columns spanning the requested one-particle `levels` of `K = -tA - mu I`.
     ///
-    /// `levels` are **ranks in ascending energy**, not raw indices into the
-    /// eigensolver output: `nalgebra` does not sort
-    /// [`SymmetricEigen::eigenvalues`], so on a four-site ring `K` comes back as
-    /// `[+2, -2, 0, 0]` and "level 0" would be the *highest* orbital. Taking the
-    /// raw indices silently built a trial determinant made of `{+2, -2}`, which
-    /// is neither the Fermi sea nor particle-hole self-mapping, and it turned the
-    /// sign-free half-filled ring into a signed one.
+    /// Ranks must be in ascending energy to preserve the half-filled Fermi sea.
     fn orbitals_at(&self, levels: &[usize], count: usize) -> Mat {
-        let eigen = SymmetricEigen::new(self.kinetic.to_dense());
-        let sites = self.sites;
-        let mut order: Vec<usize> = (0..sites).collect();
-        order.sort_by(|a, b| eigen.eigenvalues[*a].total_cmp(&eigen.eigenvalues[*b]));
-        let mut out = Mat::zeros(sites, count);
-        for (column, level) in levels.iter().enumerate().take(count) {
-            let raw = order[*level];
-            for row in 0..sites {
-                out.put(row, column, eigen.eigenvectors[(row, raw)]);
+        let mut out = Mat::zeros(self.sites, count);
+        for (column, &level) in levels.iter().enumerate().take(count) {
+            for row in 0..self.sites {
+                out.put(row, column, self.basis.amplitude(level, row));
             }
         }
         out

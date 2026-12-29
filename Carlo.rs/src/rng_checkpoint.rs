@@ -101,10 +101,11 @@ impl RngCheckpointHdf5 for rand_xoshiro::Xoshiro256PlusPlus {
                 reason: format!("Cannot parse rng_version: {}", e),
             })?
             .to_vec();
-        let mut arr = [0u8; 8];
-        let len = ver_bytes.len().min(8);
-        arr[..len].copy_from_slice(&ver_bytes[..len]);
-        let rng_version = u64::from_ne_bytes(arr);
+        let rng_version = u64::from_ne_bytes(ver_bytes.try_into().map_err(|_| {
+            crate::CarloError::CheckpointCorrupted {
+                detail: "expected eight bytes for rng_version".into(),
+            }
+        })?);
 
         if rng_version != RNG_VERSION {
             return Err(crate::CarloError::InvalidConfig {

@@ -40,9 +40,7 @@ fn geometric(terms: usize) -> Vec<f64> {
     vec![1.0; terms]
 }
 
-/// `1 / (1 - z)^2`: coefficient `n + 1`. Unlike the geometric series this has
-/// distinct coefficients, so its diagonal Pade system stays regular; the value
-/// at `z = 0.5` is 4.
+/// `1 / (1 - z)^2`: coefficient `n + 1`.
 fn geometric_squared(terms: usize) -> Vec<f64> {
     (0..terms).map(|n| (n + 1) as f64).collect()
 }
@@ -87,6 +85,15 @@ fn milliseconds(started: Instant) -> f64 {
 fn diagonal_order(terms: usize) -> (usize, usize) {
     let order = (terms / 2).saturating_sub(1).max(1);
     (order, order)
+}
+
+#[test]
+fn pade_reconstructs_minimal_rational_orders() {
+    for (coefficients, order, exact) in [(geometric(3), 1, 2.), (geometric_squared(5), 2, 4.)] {
+        let series = Series::new(coefficients).unwrap();
+        let fit = series.pade((order, order)).unwrap();
+        assert!((fit.evaluate(0.5).unwrap() - exact).abs() < 1e-12);
+    }
 }
 
 #[test]

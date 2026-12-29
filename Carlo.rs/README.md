@@ -155,6 +155,28 @@ cargo build --release --features mpi
 cargo build --release --features "hdf5 mpi"
 ```
 
+## Migrating from 0.1.0-dev2
+
+- Replace `carlo-rs --job-dir my_job run` with `carlo-rs --job-dir my_job plan`.
+  The old spelling exits with code 2. `plan` prepares directories. Your application
+  runs the simulation, including any MPI work. The Rust entry point `cli_run()`
+  keeps its name.
+- `plan` reads an optional sibling `my_job.json` and creates `my_job/.data/`.
+  Use single file names for the job and its tasks. The CLI rejects paths in these names
+  and stops if a task lacks `sweeps`, `thermalization`, or `binsize` in `params`.
+  Check where older runs wrote their output before using `delete` or `plan --restart`.
+  Older versions could resolve a nested job relative to the working directory, or use
+  `./.data` when a configuration was present. Existing files are not moved.
+- `Results::estimates()` and `Results::complex_estimates()` now return references to
+  `BTreeMap` instead of `HashMap`. Update explicit types or use `get(name)` and
+  `get_complex(name)`. The new `array_estimates()` also returns a `BTreeMap`
+  reference and `get_array(name)` looks up one array.
+- `Results::to_json()` sorts names within each observable map lexicographically
+  (`Energy10` precedes `Energy2`). Read by key, for example
+  `data["observables"]["Energy"]["mean"]`. For a table, select columns by a
+  list of names in the desired order. Array elements keep their original order.
+  Identical bytes require identical metadata, including the timestamp.
+
 ## CLI Usage
 
 ```bash

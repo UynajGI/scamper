@@ -1,4 +1,4 @@
-//! Adapter-level coverage for the two steady-state Carlo.rs adapters.
+//! Adapter-level coverage for the steady-state Carlo.rs adapters.
 //!
 //! `QMC.rs/tests/steady/` covers the solvers themselves. This file covers the
 //! [`FromParams`] surface and the observables published by
@@ -80,6 +80,198 @@ fn expect_invalid_config(error: CarloError, expected_field: &str) {
 
 // ── Keldysh adapter ──────────────────────────────────────────────────────
 
+mod resummed {
+    use super::*;
+    use qmc_rs::steady::keldysh::{KeldyshConfig, KeldyshProbe, KeldyshSampler};
+    use qmc_rs::steady::mc::ResummedRealTime;
+    use rand::RngExt;
+
+    fn probe() -> KeldyshProbe {
+        KeldyshProbe::new(0.8, vec![0., 0.5]).unwrap()
+    }
+
+    fn budget() -> KeldyshConfig {
+        KeldyshConfig {
+            thermalization: 2,
+            measurements: 64,
+            bins: 4,
+            max_order: 8,
+        }
+    }
+
+    fn adapter() -> ResummedRealTime {
+        ResummedRealTime::new(keldysh_model(0.2), probe(), budget()).unwrap()
+    }
+
+    #[test]
+    fn rejects_invalid_jobs_before_sampling() {
+        let bath = vec![BathLevel::new(0.2, 0.1); 3];
+        let large = KeldyshModel::new(-0.3, 0.2, keldysh_model(0.2).contour(), &bath).unwrap();
+        assert!(ResummedRealTime::new(large, probe(), budget()).is_err());
+        assert!(ResummedRealTime::new(keldysh_model(8.), probe(), budget()).is_err());
+        let late = KeldyshProbe::new(4., vec![0.1]).unwrap();
+        assert!(ResummedRealTime::new(keldysh_model(0.2), late, budget()).is_err());
+        for bad in [
+            KeldyshConfig {
+                bins: 1,
+                ..budget()
+            },
+            KeldyshConfig {
+                thermalization: usize::MAX,
+                ..budget()
+            },
+        ] {
+            assert!(ResummedRealTime::new(keldysh_model(0.2), probe(), bad).is_err());
+        }
+    }
+
+    #[test]
+    fn one_context_seed_and_one_publication_per_job() {
+        let mut mc = adapter();
+        let mut ctx = Context::new_with_binsize(adapter_rng(), 0, 1);
+        let mut rng = adapter_rng();
+        for _ in 0..2 {
+            let expected = KeldyshSampler::new_centered(&keldysh_model(0.2), rng.random())
+                .unwrap()
+                .run_resummed(&budget(), &probe())
+                .unwrap();
+            mc.sweep(&mut ctx);
+            mc.check_runtime().unwrap();
+            assert_eq!(mc.result(), Some(&expected));
+            assert_eq!(ctx.rng, rng);
+            #[cfg(feature = "hdf5")]
+            assert!(mc.checkpoint_bytes().is_err());
+            mc.measure(&mut ctx);
+            mc.check_runtime().unwrap();
+        }
+        mc.measure(&mut ctx);
+        assert!(mc.check_runtime().is_err());
+        #[cfg(feature = "hdf5")]
+        assert!(mc.checkpoint_bytes().is_err());
+    }
+
+    #[test]
+    fn publication_failure_stops_the_run() {
+        let mut mc = adapter();
+        let mut ctx = Context::new_with_binsize(adapter_rng(), 0, 1);
+        ctx.register_observable_with_shape("KeldyshLesser", 1, &[3]);
+        mc.sweep(&mut ctx);
+        mc.measure(&mut ctx);
+        let stopped = ctx.rng.clone();
+        mc.sweep(&mut ctx);
+        assert_eq!(ctx.rng, stopped);
+        assert!(matches!(
+            mc.check_runtime(),
+            Err(CarloError::ShapeMismatch { .. })
+        ));
+    }
+
+    #[cfg(feature = "hdf5")]
+    #[test]
+    fn resume_inside_outer_bin() {
+        use carlo_rs::{Run, RunId, TaskId};
+        type Chain = Run<ResummedRealTime, Xoshiro256PlusPlus>;
+        let cfg = RunConfig {
+            binsize: 2,
+            measurement_sweeps: 6,
+            ..run_config()
+        };
+        let start = || {
+            Chain::from_parts(
+                Context::new_with_binsize(adapter_rng(), cfg.thermalization_sweeps, cfg.binsize),
+                adapter(),
+                TaskId(0),
+                RunId(0),
+                cfg.clone(),
+            )
+        };
+        let mut full = start();
+        let mut split = start();
+        split.try_run(4).unwrap();
+        let path = std::env::temp_dir().join(format!("resummed-{}.h5", std::process::id()));
+        split.write_checkpoint(&path).unwrap();
+        let mut resumed = Chain::resume_from_parts(&path, adapter(), &cfg)
+            .unwrap()
+            .unwrap();
+        let other = ResummedRealTime::new(keldysh_model(0.3), probe(), budget()).unwrap();
+        let mismatch = Chain::resume_from_parts(&path, other, &cfg);
+        std::fs::remove_file(path).unwrap();
+        assert!(mismatch.is_err());
+        assert_eq!(split.context().rng, resumed.context().rng);
+        assert_eq!(split.mc().result(), resumed.mc().result());
+        let bytes = split.mc().checkpoint_bytes().unwrap();
+        for (p, b) in [
+            (KeldyshProbe::new(0.9, vec![0., 0.5]).unwrap(), budget()),
+            (KeldyshProbe::new(0.8, vec![0., 0.6]).unwrap(), budget()),
+            (
+                probe(),
+                KeldyshConfig {
+                    thermalization: 3,
+                    ..budget()
+                },
+            ),
+            (
+                probe(),
+                KeldyshConfig {
+                    measurements: 128,
+                    ..budget()
+                },
+            ),
+            (
+                probe(),
+                KeldyshConfig {
+                    bins: 8,
+                    ..budget()
+                },
+            ),
+            (
+                probe(),
+                KeldyshConfig {
+                    max_order: 9,
+                    ..budget()
+                },
+            ),
+        ] {
+            let mut other = ResummedRealTime::new(keldysh_model(0.2), p, b).unwrap();
+            assert!(other.restore_checkpoint_bytes(&bytes).is_err());
+        }
+        assert!(resumed
+            .mc_mut()
+            .restore_checkpoint_bytes(&bytes[..bytes.len() - 1])
+            .is_err());
+        assert_eq!(resumed.mc().checkpoint_bytes().unwrap(), bytes);
+        full.try_run(7).unwrap();
+        resumed.try_run(3).unwrap();
+        assert_eq!(full.context().rng, resumed.context().rng);
+        let (a, b) = (
+            full.finalize(cfg.base_seed),
+            resumed.finalize(cfg.base_seed),
+        );
+        let stats = |e: &carlo_rs::Estimate| (e.mean, e.stderr, e.n_bins);
+        for key in [
+            "KeldyshDensity",
+            "KeldyshAveragePhase",
+            "KeldyshOrder",
+            "KeldyshAcceptance",
+        ] {
+            assert_eq!(stats(a.get(key).unwrap()), stats(b.get(key).unwrap()));
+        }
+        for key in [
+            "KeldyshLesser",
+            "KeldyshLesserImag",
+            "KeldyshGreater",
+            "KeldyshGreaterImag",
+            "KeldyshRetarded",
+            "KeldyshRetardedImag",
+        ] {
+            let left = a.get_array(key).unwrap().elements();
+            let right = b.get_array(key).unwrap().elements();
+            assert_eq!(left.len(), 2);
+            assert!(left.iter().map(stats).eq(right.iter().map(stats)));
+        }
+    }
+}
+
 #[test]
 fn keldysh_params_build_from_flat_keys() {
     let params = keldysh_params();
@@ -156,11 +348,10 @@ fn keldysh_u0_density_matches_exact_reference() {
         phase.mean
     );
     assert!(order.mean < 1e-12, "U=0 must not generate vertices");
-    // Solve-once: the five measurement sweeps republish one cached sample, so
-    // the bin variance is exactly zero.
+    // At U=0 every independent run stays in the empty configuration.
     assert!(
         density.stderr < 1e-12,
-        "solve-once stderr should vanish, got {:.3e}",
+        "U=0 density is deterministic, got {:.3e}",
         density.stderr
     );
     assert_eq!(lesser.n_elements(), KELDYSH_OFFSETS);
@@ -176,44 +367,223 @@ fn keldysh_u0_density_matches_exact_reference() {
 }
 
 #[test]
-fn keldysh_adapter_solves_once() {
-    let params = keldysh_params();
-    let mut rng = adapter_rng();
-    let mut adapter = KeldyshRealTime::from_params(&params, &mut rng).expect("adapter");
-    let mut context = Context::new_with_binsize(Xoshiro256PlusPlus::seed_from_u64(7), 0, 1);
+fn keldysh_replicas_match_direct_runs() {
+    use qmc_rs::steady::keldysh::KeldyshSampler;
+    use rand::RngExt;
 
-    adapter.sweep(&mut context);
-    let solved = adapter.result().expect("solved on the first sweep");
-    let density = solved.occupation().mean().re;
-    let order = solved.mean_order();
-    let offsets = solved.lesser().len();
-    println!("solve-once: density = {density:.12}, order = {order:.6}");
+    let mut params = keldysh_params();
+    params.set("U", 0.1);
+    let mut errors = Vec::new();
+    for repeats in [8, 64] {
+        let mut adapter =
+            KeldyshRealTime::from_params(&params, &mut adapter_rng()).expect("adapter");
+        let mut direct = KeldyshSampler::new(&keldysh_model(0.1), adapter_rng().random());
+        let mut context = Context::new_with_binsize(Xoshiro256PlusPlus::seed_from_u64(7), 0, 1);
+        let mut densities = Vec::new();
+        let mut lesser = Vec::new();
+        let mut ret_re = Vec::new();
+        let mut ret_im = Vec::new();
+        for _ in 0..repeats {
+            let sample = direct
+                .run(adapter.config(), adapter.probe())
+                .expect("direct run");
+            densities.push(sample.occupation().mean().re);
+            lesser.push(sample.lesser()[2].mean().im);
+            let ret = sample.greater()[2].mean() - sample.lesser()[2].mean();
+            ret_re.push(ret.re);
+            ret_im.push(ret.im);
+            adapter.sweep(&mut context);
+            adapter.measure(&mut context);
+        }
+        let (estimates, arrays) = context.finalize_measurements_split();
+        let density = estimates.get("KeldyshDensity").expect("density");
+        let green = &arrays.get("KeldyshLesserImag").expect("lesser").elements()[2];
+        let real = arrays["KeldyshRetarded"].elements();
+        let imag = arrays["KeldyshRetardedImag"].elements();
+        assert!(real[0].mean.abs() < 1e-12 && (imag[0].mean + 1.).abs() < 1e-12);
+        assert!(real[0].stderr < 1e-12 && imag[0].stderr < 1e-12);
+        for (values, published) in [
+            (&densities, density),
+            (&lesser, green),
+            (&ret_re, &real[2]),
+            (&ret_im, &imag[2]),
+        ] {
+            let n = f64::from(repeats);
+            let mean = values.iter().sum::<f64>() / n;
+            let stderr =
+                (values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n * (n - 1.0))).sqrt();
+            println!(
+                "runs={repeats} direct={mean:.10} ± {stderr:.10} Carlo={:.10} ± {:.10}",
+                published.mean, published.stderr
+            );
+            assert!(stderr > 0.0 && (published.stderr - stderr).abs() < 1e-12);
+            assert!((published.mean - mean).abs() < 1e-12);
+        }
+        errors.push(density.stderr);
+    }
+    assert!(errors[1] < errors[0]);
+}
 
-    adapter.sweep(&mut context);
-    let cached = adapter.result().expect("cached result");
-    assert_eq!(
-        density.to_bits(),
-        cached.occupation().mean().re.to_bits(),
-        "a second sweep must not resample"
-    );
-    assert_eq!(order.to_bits(), cached.mean_order().to_bits());
-    assert_eq!(offsets, cached.lesser().len());
+#[test]
+fn keldysh_scheduler_matches_independently_seeded_jobs() {
+    use qmc_rs::steady::keldysh::KeldyshSampler;
 
-    adapter.measure(&mut context);
-    adapter.sweep(&mut context);
-    adapter.measure(&mut context);
-    let estimates = context.finalize_measurements();
-    let published = estimates.get("KeldyshDensity").expect("KeldyshDensity");
-    println!(
-        "solve-once: published = {:.12}, stderr = {:.3e}",
-        published.mean, published.stderr
-    );
-    assert!((published.mean - density).abs() < 1e-12);
-    assert!(
-        published.stderr < 1e-12,
-        "identical cached samples must not produce spread, got {:.3e}",
-        published.stderr
-    );
+    let mut params = keldysh_params();
+    params.set("U", 0.1);
+    let model = keldysh_model(0.1);
+    let adapter = KeldyshRealTime::from_params(&params, &mut adapter_rng()).expect("adapter");
+    let exact = exact_reference(&model, adapter.probe().offsets()).expect("ED");
+    let config = RunConfig {
+        thermalization_sweeps: 0,
+        measurement_sweeps: 64,
+        ..run_config()
+    };
+    let mut direct = Context::new_with_binsize(adapter_rng(), 0, 1);
+    for seed in 0..config.measurement_sweeps {
+        let sample = KeldyshSampler::new(&model, seed)
+            .run(adapter.config(), adapter.probe())
+            .expect("direct");
+        direct.measure("density", sample.occupation().mean().re);
+        direct.measure("lesser", sample.lesser()[4].mean().re);
+    }
+    let reference = direct.finalize_measurements();
+    let results = Scheduler::new(RayonBackend::new(1), config).run_one::<KeldyshRealTime>(&params);
+    let density = results.get("KeldyshDensity").expect("density");
+    let real = results.get_array("KeldyshLesser").expect("lesser");
+    let imag = results.get_array("KeldyshLesserImag").expect("lesser imag");
+    let greater = results.get_array("KeldyshGreater").expect("greater");
+    let greater_imag = results
+        .get_array("KeldyshGreaterImag")
+        .expect("greater imag");
+    assert!((imag.elements()[0].mean - density.mean).abs() < 1e-12);
+    assert!((imag.elements()[0].stderr - density.stderr).abs() < 1e-12);
+    assert!((real.elements()[0].mean - greater.elements()[0].mean).abs() < 1e-12);
+    assert!((imag.elements()[0].mean - greater_imag.elements()[0].mean - 1.0).abs() < 1e-12);
+    for (index, target) in exact.lesser().iter().enumerate() {
+        let re = &real.elements()[index];
+        let im = &imag.elements()[index];
+        let delta = Complex::new(re.mean, im.mean) - target;
+        assert!(delta.re.abs() < 4.0 * re.stderr && delta.im.abs() < 4.0 * im.stderr);
+        println!(
+            "lesser[{index}] delta={delta:.7} stderr=({:.7},{:.7})",
+            re.stderr, im.stderr
+        );
+    }
+    let lesser = &real.elements()[4];
+    for (name, estimate, ed) in [
+        ("density", density, exact.occupation()),
+        ("lesser", lesser, exact.lesser()[4].re),
+    ] {
+        let other = &reference[name];
+        println!(
+            "{name} direct={:.8} ± {:.8} scheduler={:.8} ± {:.8} ED={ed:.8}",
+            other.mean, other.stderr, estimate.mean, estimate.stderr
+        );
+        assert!(estimate.stderr > 0.0 && other.stderr > 0.0);
+        assert!((estimate.mean - other.mean).abs() < 4.0 * estimate.stderr.hypot(other.stderr));
+        assert!((0.5..2.0).contains(&(estimate.stderr / other.stderr)));
+    }
+    assert!((density.mean - exact.occupation()).abs() < 4.0 * density.stderr);
+}
+
+#[test]
+fn keldysh_rejects_stale_and_cancelled_runs() {
+    use qmc_rs::steady::keldysh::{KeldyshConfig, KeldyshProbe};
+
+    // One vertex on opposite real branches gives opposite phases. Two
+    // samples can therefore cancel exactly, even at finite positive U.
+    let config = KeldyshConfig {
+        thermalization: 0,
+        measurements: 2,
+        bins: 2,
+        max_order: 1,
+    };
+    let probe = KeldyshProbe::new(0.8, vec![0.0]).expect("probe");
+    let mut adapter = KeldyshRealTime::new(keldysh_model(0.3), probe, config, 7).expect("adapter");
+    let mut context = Context::new_with_binsize(adapter_rng(), 0, 1);
+    assert!(adapter.try_measure(&mut context).is_err());
+    adapter.try_sweep().expect("first run");
+    adapter.try_measure(&mut context).expect("first sample");
+    assert!(adapter.try_measure(&mut context).is_err());
+    for run in 2..=256 {
+        if let Err(error) = adapter.try_sweep() {
+            println!("run {run}: {error}");
+            assert!(error.to_string().contains("phase"));
+            assert!(adapter.result().is_none());
+            assert!(adapter.try_measure(&mut context).is_err());
+            return;
+        }
+    }
+    panic!("expected a zero-phase run");
+}
+
+#[test]
+fn keldysh_checked_run_propagates_sampling_and_publication_errors() {
+    use carlo_rs::{Run, RunId, TaskId};
+    let mut config = run_config();
+    config.thermalization_sweeps = 0;
+    config.measurement_sweeps = 256;
+    let build = |params: &Params| {
+        Run::<KeldyshRealTime, Xoshiro256PlusPlus>::new(
+            params,
+            TaskId::new(0),
+            RunId::new(0),
+            &config,
+            7,
+        )
+        .expect("run")
+    };
+    let mut params = keldysh_params();
+    let mut shape = build(&params);
+    shape
+        .context_mut()
+        .register_observable_with_shape("KeldyshLesser", 1, &[2]);
+    assert!(matches!(
+        shape.try_step(),
+        Err(CarloError::ShapeMismatch { .. })
+    ));
+    assert_eq!(shape.context().sweep_count(), 0);
+    assert!(matches!(
+        shape.try_run(1),
+        Err(CarloError::ShapeMismatch { .. })
+    ));
+
+    params.set("U", 0.3);
+    params.set("thermalization", 0_i64);
+    params.set("measurements", 2_i64);
+    for bins in [1_i64, 3] {
+        params.set("bins", bins);
+        expect_invalid_config(
+            KeldyshRealTime::validate_params(&params).expect_err("invalid bin count"),
+            "bins",
+        );
+    }
+    params.set("bins", 2_i64);
+    params.set("max_order", 1_i64);
+    let mut run = build(&params);
+    expect_invalid_config(run.try_run(256).expect_err("cancelled phases"), "phase");
+    let completed = run.context().sweep_count();
+    println!("CT-INT cancelled after {completed} successful steps");
+    assert!(completed < 256 && run.mc().result().is_none());
+    expect_invalid_config(run.try_step().expect_err("terminal error"), "phase");
+    assert_eq!(run.context().sweep_count(), completed);
+}
+
+#[test]
+fn keldysh_reports_incompatible_array_shape() {
+    let mut adapter =
+        KeldyshRealTime::from_params(&keldysh_params(), &mut adapter_rng()).expect("adapter");
+    let mut context = Context::new_with_binsize(adapter_rng(), 0, 1);
+    context.register_observable_with_shape("KeldyshLesser", 1, &[2]);
+    adapter.try_sweep().expect("sample");
+    assert!(matches!(
+        adapter.try_measure(&mut context),
+        Err(CarloError::ShapeMismatch { .. })
+    ));
+    assert!(!context
+        .finalize_measurements()
+        .contains_key("KeldyshDensity"));
+    assert!(adapter.try_measure(&mut context).is_err());
 }
 
 #[test]

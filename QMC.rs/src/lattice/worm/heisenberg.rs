@@ -278,10 +278,102 @@ use crate::graph::CsrGraph;
 use crate::lattice::error::LatticeQmcError;
 
 /// One bond operator: the bond index and the diagonal/exchange flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Term {
     bond: u32,
     exchange: bool,
+}
+
+#[cfg(feature = "hdf5")]
+mod checkpoint {
+    use super::*;
+    use crate::capabilities::snapshot::fields;
+    fields!(Term, bond, exchange);
+    // The adapter checkpoints between sweeps, where the worm has closed.
+    fields!(
+        WormHeisenbergSampler,
+        terms,
+        sigma,
+        config_diagonal,
+        scratch,
+        loop_parent,
+        loop_decided,
+        loop_flipped,
+        tail,
+        open_hits,
+        open_tries,
+        visits,
+        diagonal,
+        diagonal_samples,
+        order_sum,
+        order_samples,
+        closes,
+        closed_samples,
+        insert_tried,
+        insert_ok,
+        delete_tried,
+        delete_ok,
+        toggle_tried,
+        toggle_ok,
+        flip_tried,
+        flip_ok,
+        pair_tried,
+        pair_ok,
+        pair_delete_tried,
+        pair_delete_ok
+    );
+    impl WormHeisenbergSampler {
+        pub(in crate::lattice::worm) fn valid_clock(&self, steps: u64, original: &Self) -> bool {
+            let n = self.graph.site_count();
+            let nodes = self.loop_parent.len();
+            self.head.is_none()
+                && self.tail < n
+                && self.sigma.len() == n
+                && self.scratch.len() == n
+                && self.sigma.iter().all(|&s| matches!(s, -1 | 1))
+                && self
+                    .terms
+                    .iter()
+                    .all(|t| (t.bond as usize) < self.couplings.len())
+                && nodes.is_multiple_of(n)
+                && self.visits.len() == original.visits.len()
+                && self.loop_decided.len() == nodes
+                && self.loop_flipped.len() == nodes
+                && self.loop_parent.iter().all(|&p| p < nodes)
+                && [
+                    self.diagonal.len(),
+                    self.config_diagonal.len(),
+                    self.open_hits.len(),
+                    self.open_tries.len(),
+                ]
+                .iter()
+                .all(|&len| len == n * n)
+                && self
+                    .open_hits
+                    .iter()
+                    .zip(&self.open_tries)
+                    .all(|(hits, tries)| hits <= tries && *tries <= steps)
+                && self.diagonal_samples == steps
+                && self.closed_samples == steps
+                && self.order_samples == steps
+                && self.closes <= steps
+                && self.order_sum >= 0.0
+                && self.insert_ok <= self.insert_tried
+                && self.delete_ok <= self.delete_tried
+                && self.toggle_ok <= self.toggle_tried
+                && self.flip_ok <= self.flip_tried
+                && self.pair_ok <= self.pair_tried
+                && self.pair_delete_ok <= self.pair_delete_tried
+                && propagates(
+                    &self.graph,
+                    self.tail,
+                    &self.terms,
+                    None,
+                    &self.sigma,
+                    &mut vec![0; n],
+                )
+        }
+    }
 }
 
 /// Fixed-tail worm sampler for the spin-1/2 Heisenberg model.

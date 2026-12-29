@@ -24,9 +24,8 @@
 //! * §V sign problem does not worsen with time: [`sign_problem_does_not_degrade`].
 //! * note §8.6 / §II.C `Delta t -> 0` extrapolation: [`time_step_extrapolation`].
 //!
-//! Two measured deviations are reproduced by `#[ignore]` tests because they are
-//! structural and were not repaired here:
-//! * the CT-INT extended-determinant `G^<` estimator is biased at finite `U`
+//! Additional regression cases include
+//! * the finite-U CT-INT lesser estimator against independent diagonalisation
 //!   ([`ctint_lesser_green_matches_exact_diagonalisation`]);
 //! * the deterministic fixed point closes at `probe.origin()`, so on
 //!   non-commensurate grids the density depends on that choice
@@ -305,10 +304,8 @@ fn truncation_hierarchy() {
     assert!(total_shift.abs() < 1.0e-4, "third-order shift is too large");
 }
 
-/// Reproducer for the measured deviation: the CT-INT extended-determinant
-/// estimator of `G^<` is biased even where the density is accurate.
+/// Regression for the former CT-INT lesser bias at the original budget and seed.
 #[test]
-#[ignore = "known bias: CT-INT G^< is off by up to 5e-2 at U=0.2 (density is off by 4e-3); documented in src/steady/keldysh.rs, not repaired by this audit"]
 fn ctint_lesser_green_matches_exact_diagonalisation() {
     let offsets = [0.0, 0.5, 1.0];
     let reference = model(0.2, 4.0);

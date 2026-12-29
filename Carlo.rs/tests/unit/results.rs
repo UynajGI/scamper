@@ -710,13 +710,30 @@ const REVERSED: [(&str, f64); 4] = [
 ];
 
 #[test]
-fn results_json_is_byte_reproducible() {
-    let results = seeded_results(&FORWARD);
-    assert_eq!(
-        results.to_json().unwrap(),
-        results.to_json().unwrap(),
-        "identical statistics must serialize to identical bytes"
-    );
+fn results_json_round_trip_keeps_values_attached_to_names() {
+    let mut results = seeded_results(&REVERSED);
+    for (name, value) in REVERSED {
+        let scalar = results.get(name).unwrap().clone();
+        let negative = Estimate {
+            mean: -value,
+            ..scalar.clone()
+        };
+        results.add_complex(name, ComplexEstimate::new(scalar.clone(), negative.clone()));
+        results.add_array(
+            name,
+            carlo_rs::ArrayEstimate::new(vec![2], vec![scalar, negative]).unwrap(),
+        );
+    }
+    let json = results.to_json().unwrap();
+    let restored = Results::from_json(&json).unwrap();
+    for (name, value) in FORWARD {
+        assert_eq!(restored.get(name).unwrap().mean, value);
+        let complex = restored.get_complex(name).unwrap();
+        assert_eq!((complex.re.mean, complex.im.mean), (value, -value));
+        let elements = &restored.get_array(name).unwrap().elements;
+        assert_eq!((elements[0].mean, elements[1].mean), (value, -value));
+    }
+    assert_eq!(json, restored.to_json().unwrap());
 }
 
 #[test]

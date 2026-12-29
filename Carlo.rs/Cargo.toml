@@ -31,6 +31,7 @@ indicatif = { workspace = true }
 termcolor = { workspace = true }
 
 # Optional dependencies
+tempfile = { version = "3", optional = true }
 hdf5 = { workspace = true, optional = true }
 mpi = { workspace = true, optional = true }
 
@@ -48,7 +49,7 @@ harness = false
 
 [features]
 default = []
-hdf5 = ["dep:hdf5"]
+hdf5 = ["dep:hdf5", "dep:tempfile"]
 mpi = ["dep:mpi", "mpi?/derive"]
 
 [lints]

@@ -41,8 +41,10 @@ pub mod backflow;
 pub mod determinant;
 pub mod gaussian;
 pub mod jastrow;
+pub mod molecular;
 pub mod nqs;
 pub mod odd;
+pub mod symmetry;
 pub mod tensor_network;
 pub mod valence_bond;
 
