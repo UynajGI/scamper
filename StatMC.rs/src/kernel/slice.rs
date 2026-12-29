@@ -51,6 +51,78 @@ impl SliceSampler {
             Ok(f64::NEG_INFINITY)
         }
     }
+
+    fn sample_coordinate<T, R>(
+        &mut self,
+        target: &mut T,
+        index: usize,
+        current_log_density: f64,
+        rng: &mut R,
+        report: &mut TransitionReport,
+    ) -> Result<f64, McmcError>
+    where
+        T: LogDensity<[f64]> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let original = self.working_position[index];
+        let slice_level = current_log_density + rng.random::<f64>().max(f64::MIN_POSITIVE).ln();
+        let width = self.widths[index];
+        let offset = rng.random::<f64>() * width;
+        let mut left = original - offset;
+        let mut right = left + width;
+
+        let mut steps_left = rng.random_range(0..=self.max_steps_out);
+        let mut steps_right = self.max_steps_out - steps_left;
+        while steps_left > 0 {
+            self.working_position[index] = left;
+            let value = self.evaluate(target, report)?;
+            if value <= slice_level {
+                break;
+            }
+            left -= width;
+            steps_left -= 1;
+        }
+        while steps_right > 0 {
+            self.working_position[index] = right;
+            let value = self.evaluate(target, report)?;
+            if value <= slice_level {
+                break;
+            }
+            right += width;
+            steps_right -= 1;
+        }
+
+        let mut accepted_log_density = None;
+        for _ in 0..self.max_shrink_steps {
+            let interval = right - left;
+            if !interval.is_finite() || interval <= 0.0 {
+                return Err(McmcError::InvalidConfig(
+                    "slice bracket became non-finite or empty".to_string(),
+                ));
+            }
+            let proposal = left + rng.random::<f64>() * interval;
+            self.working_position[index] = proposal;
+            let proposed_log_density = self.evaluate(target, report)?;
+            if proposed_log_density >= slice_level {
+                accepted_log_density = Some(proposed_log_density);
+                break;
+            }
+            if proposal < original {
+                left = proposal;
+            } else {
+                right = proposal;
+            }
+        }
+
+        let Some(proposed_log_density) = accepted_log_density else {
+            return Err(McmcError::InvalidConfig(
+                "slice shrinkage exceeded configured iteration limit".to_string(),
+            ));
+        };
+        report.proposals = report.proposals.saturating_add(1);
+        report.acceptances = report.acceptances.saturating_add(1);
+        Ok(proposed_log_density)
+    }
 }
 
 impl<T> TransitionKernel<T> for SliceSampler
@@ -93,64 +165,8 @@ where
         let mut report = TransitionReport::default();
 
         for index in 0..self.widths.len() {
-            let original = self.working_position[index];
-            let slice_level = current_log_density + rng.random::<f64>().max(f64::MIN_POSITIVE).ln();
-            let width = self.widths[index];
-            let offset = rng.random::<f64>() * width;
-            let mut left = original - offset;
-            let mut right = left + width;
-
-            let mut steps_left = rng.random_range(0..=self.max_steps_out);
-            let mut steps_right = self.max_steps_out - steps_left;
-            while steps_left > 0 {
-                self.working_position[index] = left;
-                let value = self.evaluate(target, &mut report)?;
-                if value <= slice_level {
-                    break;
-                }
-                left -= width;
-                steps_left -= 1;
-            }
-            while steps_right > 0 {
-                self.working_position[index] = right;
-                let value = self.evaluate(target, &mut report)?;
-                if value <= slice_level {
-                    break;
-                }
-                right += width;
-                steps_right -= 1;
-            }
-
-            let mut accepted_log_density = None;
-            for _ in 0..self.max_shrink_steps {
-                let interval = right - left;
-                if !interval.is_finite() || interval <= 0.0 {
-                    return Err(McmcError::InvalidConfig(
-                        "slice bracket became non-finite or empty".to_string(),
-                    ));
-                }
-                let proposal = left + rng.random::<f64>() * interval;
-                self.working_position[index] = proposal;
-                let proposed_log_density = self.evaluate(target, &mut report)?;
-                if proposed_log_density >= slice_level {
-                    accepted_log_density = Some(proposed_log_density);
-                    break;
-                }
-                if proposal < original {
-                    left = proposal;
-                } else {
-                    right = proposal;
-                }
-            }
-
-            let Some(proposed_log_density) = accepted_log_density else {
-                return Err(McmcError::InvalidConfig(
-                    "slice shrinkage exceeded configured iteration limit".to_string(),
-                ));
-            };
-            current_log_density = proposed_log_density;
-            report.proposals = report.proposals.saturating_add(1);
-            report.acceptances = report.acceptances.saturating_add(1);
+            current_log_density =
+                self.sample_coordinate(target, index, current_log_density, rng, &mut report)?;
         }
 
         state.swap_position(&mut self.working_position, current_log_density);

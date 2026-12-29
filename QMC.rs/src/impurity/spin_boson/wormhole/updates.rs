@@ -245,55 +245,28 @@ impl WormholeEngine {
         limit: usize,
     ) -> Result<bool, ImpurityError> {
         let beta = configuration.beta();
-        let (start, tail_tau, mut direction, tail_operator, mut head_operator, measure_path) =
-            match self.loop_start_policy {
-                LoopStartPolicy::RandomTime => {
-                    let tau = rng.random::<f64>() * beta;
-                    let forward = rng.random::<bool>();
-                    let direction = if forward {
-                        PropagationDirection::Forward
-                    } else {
-                        PropagationDirection::Backward
-                    };
-                    let start = configuration.start_leg_at_time(tau, forward)?;
-                    let spin = configuration.spin_at(&self.model, tau)?;
-                    let tail = if forward {
-                        SpinFlipOperator::from_transition(spin, -spin)
-                    } else {
-                        SpinFlipOperator::from_transition(-spin, spin)
-                    }
-                    .expect("spin-1/2 discontinuity");
-                    (start, tau, direction, tail, tail.opposite(), true)
-                }
-                LoopStartPolicy::RandomLeg => {
-                    let start = configuration.random_leg(rng)?;
-                    let direction = direction_for_leg(start);
-                    (
-                        start,
-                        configuration.endpoint_time(start.endpoint)?,
-                        direction,
-                        SpinFlipOperator::Raise,
-                        SpinFlipOperator::Lower,
-                        false,
-                    )
-                }
-            };
+        let LoopStart {
+            start,
+            tail_tau,
+            mut direction,
+            tail_operator,
+            mut head_operator,
+            measure_path,
+        } = self.start_loop(configuration, rng, beta)?;
 
         let original_empty_spin = configuration.empty_spin();
+        let mut measurements = LoopMeasurements::new(measure_path, beta, tail_tau, tail_operator);
+        measurements.push(
+            tail_tau,
+            configuration.endpoint_time(start.endpoint)?,
+            direction,
+            head_operator,
+        );
+
         let mut current = start;
         let mut first = true;
         let mut steps = 0_usize;
         let mut kind_journal: Vec<(VertexId, usize)> = Vec::new();
-        let mut measurement_journal: Vec<LoopSegment> = Vec::new();
-        if measure_path {
-            measurement_journal.push(LoopSegment {
-                tail_tau,
-                from_tau: tail_tau,
-                to_tau: configuration.endpoint_time(start.endpoint)?,
-                direction,
-                normal: tail_operator != head_operator,
-            });
-        }
 
         loop {
             if steps >= limit {
@@ -302,65 +275,25 @@ impl WormholeEngine {
                 return Ok(false);
             }
 
-            let vertex_id = current.endpoint.vertex;
-            let entrance = current.local_leg();
-            let vertex = configuration.vertex(vertex_id)?;
-            let interaction_id = vertex.interaction;
-            let old_kind = vertex.kind;
-            let choice = self
-                .model
-                .interaction(interaction_id)
-                .scattering()
-                .sample(old_kind, entrance, rng);
-            let bounce = choice.exit_leg == entrance;
-            let old_exit_spin = self
-                .model
-                .interaction(interaction_id)
-                .kind(old_kind)
-                .spin(choice.exit_leg);
-
-            if !bounce {
-                kind_journal.push((vertex_id, old_kind));
-                configuration.set_kind(vertex_id, choice.new_kind, &self.model)?;
-                let new_exit_spin = self
-                    .model
-                    .interaction(interaction_id)
-                    .kind(choice.new_kind)
-                    .spin(choice.exit_leg);
-                let exit_side = LegId::from_local(vertex_id, choice.exit_leg).side;
-                head_operator = head_after_exit(exit_side, old_exit_spin, new_exit_spin)?;
-            }
-
-            self.stats.loop_steps += 1;
+            let step = self.propose_exit(
+                configuration,
+                current,
+                rng,
+                &mut kind_journal,
+                head_operator,
+            )?;
+            head_operator = step.head_operator;
+            direction = step.direction;
             steps += 1;
-            if bounce {
-                self.stats.bounces += 1;
-            } else if choice.exit_leg / 2 != entrance / 2 {
-                self.stats.wormholes += 1;
-            } else {
-                self.stats.same_endpoint_exits += 1;
-            }
 
-            let exit = LegId::from_local(vertex_id, choice.exit_leg);
-            direction = direction_for_leg(exit);
-            let exit_tau = configuration.endpoint_time(exit.endpoint)?;
-
-            if first && bounce {
-                if measure_path {
-                    measurement_journal.push(LoopSegment {
-                        tail_tau,
-                        from_tau: exit_tau,
-                        to_tau: tail_tau,
-                        direction,
-                        normal: tail_operator != head_operator,
-                    });
-                    self.transverse.commit_loop(beta, &measurement_journal);
-                }
+            if first && step.bounce {
+                measurements.push(step.exit_tau, tail_tau, direction, head_operator);
+                measurements.commit(&mut self.transverse);
                 self.stats.loops += 1;
                 return Ok(true);
             }
 
-            let next = match configuration.linked_leg(exit) {
+            let next = match configuration.linked_leg(step.exit) {
                 Ok(next) => next,
                 Err(error) => {
                     rollback_kinds(configuration, &self.model, kind_journal)?;
@@ -368,44 +301,206 @@ impl WormholeEngine {
                 }
             };
             if next == start {
-                if measure_path {
-                    measurement_journal.push(LoopSegment {
-                        tail_tau,
-                        from_tau: exit_tau,
-                        to_tau: tail_tau,
-                        direction,
-                        normal: tail_operator != head_operator,
-                    });
-                }
-                if let Err(error) = configuration.sync_empty_spin_from_worldline(&self.model) {
-                    rollback_kinds(configuration, &self.model, kind_journal)?;
-                    configuration.set_empty_spin(original_empty_spin);
-                    return Err(error);
-                }
-                #[cfg(debug_assertions)]
-                if configuration.validate(&self.model).is_err() {
-                    rollback_kinds(configuration, &self.model, kind_journal)?;
-                    configuration.set_empty_spin(original_empty_spin);
-                    self.stats.loop_aborts += 1;
-                    return Ok(false);
-                }
-                if measure_path {
-                    self.transverse.commit_loop(beta, &measurement_journal);
-                }
-                self.stats.loops += 1;
-                return Ok(true);
+                measurements.push(step.exit_tau, tail_tau, direction, head_operator);
+                measurements.commit(&mut self.transverse);
+                return self.close_loop(configuration, kind_journal, original_empty_spin);
             }
-            if measure_path {
-                measurement_journal.push(LoopSegment {
-                    tail_tau,
-                    from_tau: exit_tau,
-                    to_tau: configuration.endpoint_time(next.endpoint)?,
-                    direction,
-                    normal: tail_operator != head_operator,
-                });
-            }
+            measurements.push(
+                step.exit_tau,
+                configuration.endpoint_time(next.endpoint)?,
+                direction,
+                head_operator,
+            );
             current = next;
             first = false;
+        }
+    }
+
+    fn close_loop(
+        &mut self,
+        configuration: &mut WormholeConfiguration,
+        kind_journal: Vec<(VertexId, usize)>,
+        original_empty_spin: i8,
+    ) -> Result<bool, ImpurityError> {
+        if let Err(error) = configuration.sync_empty_spin_from_worldline(&self.model) {
+            rollback_kinds(configuration, &self.model, kind_journal)?;
+            configuration.set_empty_spin(original_empty_spin);
+            return Err(error);
+        }
+        #[cfg(debug_assertions)]
+        if configuration.validate(&self.model).is_err() {
+            rollback_kinds(configuration, &self.model, kind_journal)?;
+            configuration.set_empty_spin(original_empty_spin);
+            self.stats.loop_aborts += 1;
+            return Ok(false);
+        }
+        self.stats.loops += 1;
+        Ok(true)
+    }
+
+    fn start_loop<R: Rng + ?Sized>(
+        &self,
+        configuration: &WormholeConfiguration,
+        rng: &mut R,
+        beta: f64,
+    ) -> Result<LoopStart, ImpurityError> {
+        match self.loop_start_policy {
+            LoopStartPolicy::RandomTime => {
+                let tau = rng.random::<f64>() * beta;
+                let forward = rng.random::<bool>();
+                let direction = if forward {
+                    PropagationDirection::Forward
+                } else {
+                    PropagationDirection::Backward
+                };
+                let start = configuration.start_leg_at_time(tau, forward)?;
+                let spin = configuration.spin_at(&self.model, tau)?;
+                let tail = if forward {
+                    SpinFlipOperator::from_transition(spin, -spin)
+                } else {
+                    SpinFlipOperator::from_transition(-spin, spin)
+                }
+                .expect("spin-1/2 discontinuity");
+                Ok(LoopStart {
+                    start,
+                    tail_tau: tau,
+                    direction,
+                    tail_operator: tail,
+                    head_operator: tail.opposite(),
+                    measure_path: true,
+                })
+            }
+            LoopStartPolicy::RandomLeg => {
+                let start = configuration.random_leg(rng)?;
+                Ok(LoopStart {
+                    start,
+                    tail_tau: configuration.endpoint_time(start.endpoint)?,
+                    direction: direction_for_leg(start),
+                    tail_operator: SpinFlipOperator::Raise,
+                    head_operator: SpinFlipOperator::Lower,
+                    measure_path: false,
+                })
+            }
+        }
+    }
+
+    fn propose_exit<R: Rng + ?Sized>(
+        &mut self,
+        configuration: &mut WormholeConfiguration,
+        current: LegId,
+        rng: &mut R,
+        kind_journal: &mut Vec<(VertexId, usize)>,
+        head_operator: SpinFlipOperator,
+    ) -> Result<ExitStep, ImpurityError> {
+        let vertex_id = current.endpoint.vertex;
+        let entrance = current.local_leg();
+        let vertex = configuration.vertex(vertex_id)?;
+        let interaction_id = vertex.interaction;
+        let old_kind = vertex.kind;
+        let choice = self
+            .model
+            .interaction(interaction_id)
+            .scattering()
+            .sample(old_kind, entrance, rng);
+        let bounce = choice.exit_leg == entrance;
+        let old_exit_spin = self
+            .model
+            .interaction(interaction_id)
+            .kind(old_kind)
+            .spin(choice.exit_leg);
+
+        let mut head_operator = head_operator;
+        if !bounce {
+            kind_journal.push((vertex_id, old_kind));
+            configuration.set_kind(vertex_id, choice.new_kind, &self.model)?;
+            let new_exit_spin = self
+                .model
+                .interaction(interaction_id)
+                .kind(choice.new_kind)
+                .spin(choice.exit_leg);
+            let exit_side = LegId::from_local(vertex_id, choice.exit_leg).side;
+            head_operator = head_after_exit(exit_side, old_exit_spin, new_exit_spin)?;
+        }
+
+        self.stats.loop_steps += 1;
+        if bounce {
+            self.stats.bounces += 1;
+        } else if choice.exit_leg / 2 != entrance / 2 {
+            self.stats.wormholes += 1;
+        } else {
+            self.stats.same_endpoint_exits += 1;
+        }
+
+        let exit = LegId::from_local(vertex_id, choice.exit_leg);
+        let exit_tau = configuration.endpoint_time(exit.endpoint)?;
+        Ok(ExitStep {
+            exit,
+            exit_tau,
+            direction: direction_for_leg(exit),
+            bounce,
+            head_operator,
+        })
+    }
+}
+
+struct LoopStart {
+    start: LegId,
+    tail_tau: f64,
+    direction: PropagationDirection,
+    tail_operator: SpinFlipOperator,
+    head_operator: SpinFlipOperator,
+    measure_path: bool,
+}
+
+struct ExitStep {
+    exit: LegId,
+    exit_tau: f64,
+    direction: PropagationDirection,
+    bounce: bool,
+    head_operator: SpinFlipOperator,
+}
+
+struct LoopMeasurements {
+    enabled: bool,
+    beta: f64,
+    tail_tau: f64,
+    tail_operator: SpinFlipOperator,
+    segments: Vec<LoopSegment>,
+}
+
+impl LoopMeasurements {
+    fn new(enabled: bool, beta: f64, tail_tau: f64, tail_operator: SpinFlipOperator) -> Self {
+        Self {
+            enabled,
+            beta,
+            tail_tau,
+            tail_operator,
+            segments: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        from_tau: f64,
+        to_tau: f64,
+        direction: PropagationDirection,
+        head_operator: SpinFlipOperator,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.segments.push(LoopSegment {
+            tail_tau: self.tail_tau,
+            from_tau,
+            to_tau,
+            direction,
+            normal: self.tail_operator != head_operator,
+        });
+    }
+
+    fn commit(&mut self, transverse: &mut TransverseLoopAccumulator) {
+        if self.enabled {
+            transverse.commit_loop(self.beta, &self.segments);
         }
     }
 }

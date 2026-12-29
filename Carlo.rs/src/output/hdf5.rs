@@ -14,8 +14,13 @@ pub fn save_hdf5(results: &Results, path: &Path) -> Result<(), CarloError> {
     use hdf5::File;
 
     let file = File::create(path)?;
+    write_observables(&file, results)?;
+    write_metadata(&file, results)?;
+    Ok(())
+}
 
-    // Write observables
+#[cfg(feature = "hdf5")]
+fn write_observables(file: &hdf5::File, results: &Results) -> Result<(), CarloError> {
     let obs_group = file.create_group("observables")?;
     for (name, est) in results.estimates() {
         let obs = obs_group.create_group(name)?;
@@ -51,8 +56,11 @@ pub fn save_hdf5(results: &Results, path: &Path) -> Result<(), CarloError> {
             write_estimate(&obs.create_group("im")?, &z.im)?;
         }
     }
+    Ok(())
+}
 
-    // Write metadata
+#[cfg(feature = "hdf5")]
+fn write_metadata(file: &hdf5::File, results: &Results) -> Result<(), CarloError> {
     let meta = results.metadata();
     let meta_group = file.create_group("metadata")?;
 
@@ -80,7 +88,6 @@ pub fn save_hdf5(results: &Results, path: &Path) -> Result<(), CarloError> {
         .new_dataset::<i64>()
         .create("measurement_sweeps")?;
     ds.write_scalar(&(meta.measurement_sweeps as i64))?;
-
     Ok(())
 }
 

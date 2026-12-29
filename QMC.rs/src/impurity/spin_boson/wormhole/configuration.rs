@@ -596,42 +596,58 @@ impl WormholeConfiguration {
 
     /// Validate vertex bounds and full periodic worldline continuity.
     pub fn validate(&self, model: &ImpurityModel) -> Result<(), ImpurityError> {
-        // 1. Basic vertex bounds.
-        for (slot_idx, slot) in self.vertices.iter().enumerate() {
-            if let Some(linked) = slot {
-                let v = &linked.vertex;
-                if !(0.0..self.beta).contains(&v.tau_a) || !(0.0..self.beta).contains(&v.tau_b) {
-                    return Err(ImpurityError::InvalidConfiguration(
-                        "vertex time outside [0,beta)".into(),
-                    ));
-                }
-                let interaction = model.interactions().get(v.interaction).ok_or_else(|| {
-                    ImpurityError::InvalidConfiguration("invalid interaction index".into())
-                })?;
-                if v.kind >= interaction.kinds().len() {
-                    return Err(ImpurityError::InvalidConfiguration(
-                        "invalid local vertex kind".into(),
-                    ));
-                }
-                if !v.omega.is_finite() || v.omega <= 0.0 {
-                    return Err(ImpurityError::InvalidConfiguration(
-                        "sampled frequency must be finite and positive".into(),
-                    ));
-                }
-                let _ = slot_idx; // suppress unused warning
-            }
-        }
-
+        self.validate_vertices(model)?;
         let n = self.expansion_order();
         if n == 0 {
-            if !matches!(self.empty_spin, -1 | 1) {
+            return self.validate_empty_spin();
+        }
+        self.validate_time_index(n)?;
+        self.validate_link_consistency()?;
+        let first = self.validate_cycle(n)?;
+        self.validate_worldline(n, first, model)?;
+        self.validate_diagonal_index(model)?;
+        self.validate_active_index()
+    }
+
+    fn validate_vertices(&self, model: &ImpurityModel) -> Result<(), ImpurityError> {
+        // 1. Basic vertex bounds.
+        for slot in &self.vertices {
+            let Some(linked) = slot else {
+                continue;
+            };
+            let v = &linked.vertex;
+            if !(0.0..self.beta).contains(&v.tau_a) || !(0.0..self.beta).contains(&v.tau_b) {
                 return Err(ImpurityError::InvalidConfiguration(
-                    "invalid empty-sector spin".into(),
+                    "vertex time outside [0,beta)".into(),
                 ));
             }
-            return Ok(());
+            let interaction = model.interactions().get(v.interaction).ok_or_else(|| {
+                ImpurityError::InvalidConfiguration("invalid interaction index".into())
+            })?;
+            if v.kind >= interaction.kinds().len() {
+                return Err(ImpurityError::InvalidConfiguration(
+                    "invalid local vertex kind".into(),
+                ));
+            }
+            if !v.omega.is_finite() || v.omega <= 0.0 {
+                return Err(ImpurityError::InvalidConfiguration(
+                    "sampled frequency must be finite and positive".into(),
+                ));
+            }
         }
+        Ok(())
+    }
 
+    fn validate_empty_spin(&self) -> Result<(), ImpurityError> {
+        if !matches!(self.empty_spin, -1 | 1) {
+            return Err(ImpurityError::InvalidConfiguration(
+                "invalid empty-sector spin".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_time_index(&self, n: usize) -> Result<(), ImpurityError> {
         // 2. Time index size.
         if self.time_order.len() != 2 * n {
             return Err(ImpurityError::InvalidConfiguration(format!(
@@ -640,7 +656,10 @@ impl WormholeConfiguration {
                 2 * n
             )));
         }
+        Ok(())
+    }
 
+    fn validate_link_consistency(&self) -> Result<(), ImpurityError> {
         // 3. Doubly-linked consistency.
         for (&_key, &endpoint) in &self.time_order {
             let links = self.endpoint_links(endpoint)?;
@@ -657,7 +676,10 @@ impl WormholeConfiguration {
                 ));
             }
         }
+        Ok(())
+    }
 
+    fn validate_cycle(&self, n: usize) -> Result<EndpointId, ImpurityError> {
         // 4. Periodic traversal count.
         let first = self.first_endpoint.ok_or_else(|| {
             ImpurityError::InvalidConfiguration("first_endpoint is None with vertices".into())
@@ -698,7 +720,15 @@ impl WormholeConfiguration {
             }
             prev_key = cur_key;
         }
+        Ok(first)
+    }
 
+    fn validate_worldline(
+        &self,
+        n: usize,
+        first: EndpointId,
+        model: &ImpurityModel,
+    ) -> Result<(), ImpurityError> {
         // 6. Worldline spin continuity and the stored tau=0 trace sector.
         let first_incoming = self.endpoint_incoming_spin(first, model)?;
         if first_incoming != self.empty_spin {
@@ -739,7 +769,10 @@ impl WormholeConfiguration {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn validate_diagonal_index(&self, model: &ImpurityModel) -> Result<(), ImpurityError> {
         // 8. Diagonal index consistency.
         let mut diag_seen = vec![false; self.vertices.len()];
         for &diag_id in &self.diagonal_vertices {
@@ -770,7 +803,10 @@ impl WormholeConfiguration {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn validate_active_index(&self) -> Result<(), ImpurityError> {
         // 9. Active index consistency.
         let mut active_seen = vec![false; self.vertices.len()];
         for &active_id in &self.active_vertices {
@@ -793,7 +829,6 @@ impl WormholeConfiguration {
                 ));
             }
         }
-
         Ok(())
     }
 

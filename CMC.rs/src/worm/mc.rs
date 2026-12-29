@@ -270,10 +270,13 @@ impl IsingGraphWormMC {
 
     /// Validate the global model/config sections against the current ensemble.
     fn validate_snapshot_model_and_config(&self, snapshot: &Json) -> Result<(), CarloError> {
+        self.validate_snapshot_model(snapshot)?;
+        self.validate_snapshot_config(&snapshot["config"])
+    }
+
+    fn validate_snapshot_model(&self, snapshot: &Json) -> Result<(), CarloError> {
         let model = &snapshot["model"];
-        let config = &snapshot["config"];
         let lattice = self.ensemble.lattice();
-        let worm_config = self.ensemble.config();
         require_same_f64(model, "beta", self.ensemble.beta())?;
         require_same_f64(model, "coupling", self.ensemble.coupling())?;
         if required_usize(model, "n_sites")? != lattice.n_sites
@@ -298,7 +301,11 @@ impl IsingGraphWormMC {
                 return Err(checkpoint_error("Ising worm snapshot edge mismatch"));
             }
         }
+        Ok(())
+    }
 
+    fn validate_snapshot_config(&self, config: &Json) -> Result<(), CarloError> {
+        let worm_config = self.ensemble.config();
         if required_usize(config, "local_updates_per_sweep")? != worm_config.local_updates_per_sweep
             || config["close_probability"].as_f64().map(f64::to_bits)
                 != Some(worm_config.close_probability.to_bits())

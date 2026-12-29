@@ -302,6 +302,27 @@ impl<const D: usize> HardSphereEventChain<D> {
     }
 
     pub fn load_snapshot(&mut self, snapshot: &Json) -> Result<(), DynamicsError> {
+        let lengths = self.validate_snapshot_header(snapshot)?;
+        let positions = parse_positions(snapshot)?;
+        let species = parse_species(snapshot)?;
+        if positions.len() != self.configuration.len() || species != self.configuration.species() {
+            return Err(DynamicsError::new(
+                "event-chain snapshot particle identity mismatch",
+            ));
+        }
+        let cell = OrthorhombicCell::new(lengths)
+            .map_err(|error| DynamicsError::new(error.to_string()))?;
+        self.configuration = ParticleConfiguration::new(positions, species, cell)
+            .map_err(|error| DynamicsError::new(error.to_string()))?;
+        let runtime = &snapshot["runtime"];
+        self.chains = required_u64(runtime, "chains")?;
+        self.collisions = required_u64(runtime, "collisions")?;
+        self.lifted_distance = required_f64(runtime, "lifted_distance")?;
+        self.audit_interval = required_u64(runtime, "audit_interval")?;
+        self.validate()
+    }
+
+    fn validate_snapshot_header(&self, snapshot: &Json) -> Result<[f64; D], DynamicsError> {
         if snapshot["format"].as_str() != Some("cmc-rs-hard-sphere-event-chain-v1") {
             return Err(DynamicsError::new(
                 "unknown hard-sphere event-chain snapshot format",
@@ -322,39 +343,31 @@ impl<const D: usize> HardSphereEventChain<D> {
         {
             return Err(DynamicsError::new("event-chain snapshot cell mismatch"));
         }
-        let positions = snapshot["positions"]
-            .as_array()
-            .ok_or_else(|| DynamicsError::new("event-chain snapshot positions must be an array"))?
-            .iter()
-            .map(|value| parse_array::<D>(value, "position"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let species = snapshot["species"]
-            .as_array()
-            .ok_or_else(|| DynamicsError::new("event-chain snapshot species must be an array"))?
-            .iter()
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|number| u16::try_from(number).ok())
-                    .ok_or_else(|| DynamicsError::new("event-chain snapshot species is invalid"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if positions.len() != self.configuration.len() || species != self.configuration.species() {
-            return Err(DynamicsError::new(
-                "event-chain snapshot particle identity mismatch",
-            ));
-        }
-        let cell = OrthorhombicCell::new(lengths)
-            .map_err(|error| DynamicsError::new(error.to_string()))?;
-        self.configuration = ParticleConfiguration::new(positions, species, cell)
-            .map_err(|error| DynamicsError::new(error.to_string()))?;
-        let runtime = &snapshot["runtime"];
-        self.chains = required_u64(runtime, "chains")?;
-        self.collisions = required_u64(runtime, "collisions")?;
-        self.lifted_distance = required_f64(runtime, "lifted_distance")?;
-        self.audit_interval = required_u64(runtime, "audit_interval")?;
-        self.validate()
+        Ok(lengths)
     }
+}
+
+fn parse_positions<const D: usize>(snapshot: &Json) -> Result<Vec<[f64; D]>, DynamicsError> {
+    snapshot["positions"]
+        .as_array()
+        .ok_or_else(|| DynamicsError::new("event-chain snapshot positions must be an array"))?
+        .iter()
+        .map(|value| parse_array::<D>(value, "position"))
+        .collect()
+}
+
+fn parse_species(snapshot: &Json) -> Result<Vec<u16>, DynamicsError> {
+    snapshot["species"]
+        .as_array()
+        .ok_or_else(|| DynamicsError::new("event-chain snapshot species must be an array"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|number| u16::try_from(number).ok())
+                .ok_or_else(|| DynamicsError::new("event-chain snapshot species is invalid"))
+        })
+        .collect()
 }
 
 fn parse_array<const D: usize>(value: &Json, field: &str) -> Result<[f64; D], DynamicsError> {

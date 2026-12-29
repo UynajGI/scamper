@@ -17,12 +17,13 @@ hooks-disable:
     lefthook uninstall
     @echo "lefthook hooks uninstalled"
 
-# Quick feedback (format + lint + test). Lint level is set in
+# Quick feedback (format + lint + parallel quick tests). Lint level is set in
 # [workspace.lints] (Cargo.toml) — clippy here picks it up automatically.
 check:
     cargo fmt --check
     cargo clippy --all-targets --workspace
-    python3 .github/scripts/test-parallel.py --profile test-fast --workspace
+    just complexity
+    just test-fast
 
 # Format code
 fmt:
@@ -176,6 +177,35 @@ deny:
 # cargo install typos-cli
 typos:
     typos
+
+# Install the pinned complexity analyzer (Lizard) into the project venv.
+complexity-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -x .venv/bin/python ]; then
+        python3 -m venv .venv
+    fi
+    .venv/bin/python -m ensurepip --upgrade >/dev/null
+    .venv/bin/python -m pip install --quiet --upgrade 'lizard==1.24.1'
+    .venv/bin/lizard --version
+
+# Code complexity gate (Lizard). Ratchet thresholds: CCN 20, function NLOC 150,
+# parameters 10. The tree is clean at these thresholds, so any new warning
+# fails; tighten the thresholds further when refactoring. Skips when lizard is
+# absent (CI runs the authoritative gate). Install: just complexity-setup
+complexity:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -x .venv/bin/lizard ]; then
+        LIZARD=.venv/bin/lizard
+    elif command -v lizard >/dev/null 2>&1; then
+        LIZARD=lizard
+    else
+        echo "lizard not installed; skipping (CI runs it). Install: just complexity-setup" >&2
+        exit 0
+    fi
+    "$LIZARD" -l rust -C 20 -L 150 -a 10 -w -i 0 -t 4 \
+        Carlo.rs/src CMC.rs/src QMC.rs/src StatMC.rs/src scamper/src
 
 # Cargo rewrites workspace paths to registry dependencies during packaging, so
 # dependent dev versions cannot be packaged until carlo-rs has landed. The tag
