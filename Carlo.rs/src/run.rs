@@ -403,6 +403,9 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
         }
         let (estimates, arrays) = self.context.finalize_measurements_split();
         let mut results = Results::from_measurements_with_arrays(&estimates, &arrays);
+        for (name, estimate) in self.context.finalize_complex_measurements() {
+            results.add_complex(&name, estimate);
+        }
         results.set_metadata(Metadata {
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp: jiff::Timestamp::now(),
@@ -412,6 +415,13 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
             n_tasks: 1,
             attributes: std::collections::BTreeMap::new(),
         });
+        if let Some(width) = self
+            .context
+            .measurements()
+            .uniform_bin_capacity(self.sweeps_done)
+        {
+            results.set_attribute("binsize", width);
+        }
         (results, self.mc)
     }
 }
@@ -421,14 +431,43 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send + crate::RngCheckpoint
 where
     MC: crate::MonteCarloCheckpoint,
 {
+    /// Scope supported by the model's versioned state hooks.
+    pub fn restorable_checkpoint_scope() -> crate::CheckpointScope {
+        if MC::checkpoint_schema().is_some() {
+            crate::CheckpointScope::ModelState
+        } else {
+            crate::CheckpointScope::ContextOnly
+        }
+    }
+
     /// Write checkpoint to HDF5 file.
     ///
-    /// Automatically records checkpoint_write_time as observable.
+    /// Automatically records checkpoint_write_time as observable, and stamps
+    /// the scope of what was written into the file's `metadata` group.
     pub fn write_checkpoint(&mut self, path: &Path) -> Result<(), CarloError> {
         self.mc.check_runtime()?;
+        if self.context.measurement_namespace().is_some() {
+            return Err(CarloError::InvalidConfig {
+                field: "measurement_namespace".into(),
+                reason: "finish the namespaced measurement before checkpointing".into(),
+            });
+        }
         let checkpoint_start = Instant::now();
 
-        let file = Hdf5File::create(path).map_err(|e| CarloError::InvalidConfig {
+        // Never truncate the published generation. TempPath also unlinks on
+        // early returns, after all HDF5 handles have gone out of scope.
+        let io_error = |source| CarloError::IoError {
+            path: path.to_owned(),
+            source,
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staged = tempfile::NamedTempFile::new_in(parent)
+            .map_err(io_error)?
+            .into_temp_path();
+        let file = Hdf5File::create(&staged).map_err(|e| CarloError::InvalidConfig {
             field: "checkpoint".into(),
             reason: format!("Cannot create checkpoint file {}: {}", path.display(), e),
         })?;
@@ -477,6 +516,13 @@ where
                 })?;
 
         self.mc.write_checkpoint(&mut mc_group)?;
+        if let Some(tag) = self.mc.checkpoint_context_tag(&self.context)? {
+            mc_group
+                .new_dataset_builder()
+                .with_data(&[self.context.measurement_tag(tag)])
+                .create("context_tag")?;
+        }
+        let written_scope = crate::CheckpointScope::of_group(&mc_group);
 
         // Write run metadata
         let meta_group = file
@@ -522,6 +568,33 @@ where
                 reason: format!("Cannot write target_sweeps: {}", e),
             })?;
 
+        if written_scope != Self::restorable_checkpoint_scope() {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: "model did not write its declared checkpoint scope".into(),
+            });
+        }
+        meta_group
+            .new_dataset_builder()
+            .with_data(written_scope.as_str().as_bytes())
+            .create("checkpoint_scope")
+            .map_err(|e| CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot write checkpoint_scope: {}", e),
+            })?;
+
+        drop((
+            meta_group,
+            mc_group,
+            rank_group,
+            context_group,
+            version_group,
+        ));
+        file.flush()?;
+        file.close()?;
+        std::fs::File::open(&staged)
+            .and_then(|f| f.sync_all())
+            .map_err(io_error)?;
+        staged.persist(path).map_err(|e| io_error(e.error))?;
         // Record checkpoint write time
         let checkpoint_time = checkpoint_start.elapsed().as_secs_f64();
         self.context
@@ -530,19 +603,60 @@ where
         Ok(())
     }
 
-    /// Read checkpoint from HDF5 file and restore run state.
+    /// Compatibility loader. Context-only files reconstruct a fresh model and
+    /// cannot establish trajectory equivalence. Use resume for continuation.
     ///
     /// Automatically records checkpoint_read_time as observable.
     pub fn read_checkpoint(
         path: &Path,
         params: &Params,
         config: &RunConfig,
-        _seed: u64,
+        seed: u64,
     ) -> Result<Option<Self>, CarloError>
     where
         MC: FromParams<Rng = R>,
     {
-        if !path.exists() {
+        Self::load(path, config, false, || {
+            MC::from_params(params, &mut R::seed_from_u64(seed))
+        })
+    }
+
+    /// Continue only models with explicit state or a stream-only guarantee.
+    pub fn resume(
+        path: &Path,
+        params: &Params,
+        config: &RunConfig,
+        seed: u64,
+    ) -> Result<Option<Self>, CarloError>
+    where
+        MC: FromParams<Rng = R>,
+    {
+        Self::load(path, config, true, || {
+            MC::from_params(params, &mut R::seed_from_u64(seed))
+        })
+    }
+
+    /// Strict continuation for Run::from_parts callers with external objects.
+    pub fn resume_from_parts(
+        path: &Path,
+        mc: MC,
+        config: &RunConfig,
+    ) -> Result<Option<Self>, CarloError> {
+        Self::load(path, config, true, || Ok(mc))
+    }
+
+    fn load(
+        path: &Path,
+        config: &RunConfig,
+        strict: bool,
+        build: impl FnOnce() -> Result<MC, CarloError>,
+    ) -> Result<Option<Self>, CarloError> {
+        if !path
+            .try_exists()
+            .map_err(|e| CarloError::CheckpointCorrupted {
+                detail: e.to_string(),
+            })?
+        {
             return Ok(None);
         }
 
@@ -561,53 +675,19 @@ where
                 reason: format!("Cannot open metadata group: {}", e),
             })?;
 
-        let task_id: u64 = meta_group
-            .dataset("task_id")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read task_id: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse task_id: {}", e),
-            })?[0];
-
-        let run_id: u64 = meta_group
-            .dataset("run_id")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read run_id: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse run_id: {}", e),
-            })?[0];
-
-        let sweeps_done: u64 = meta_group
-            .dataset("sweeps_done")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read sweeps_done: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse sweeps_done: {}", e),
-            })?[0];
-
-        let target_sweeps: u64 = meta_group
-            .dataset("target_sweeps")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read target_sweeps: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse target_sweeps: {}", e),
-            })?[0];
+        let scalar = |group: &hdf5::Group, name: &str| -> Result<u64, CarloError> {
+            let data = group.dataset(name)?.read_1d::<u64>()?;
+            match data.as_slice() {
+                Some([value]) => Ok(*value),
+                _ => Err(CarloError::CheckpointCorrupted {
+                    detail: format!("expected one {name}"),
+                }),
+            }
+        };
+        let task_id = scalar(&meta_group, "task_id")?;
+        let run_id = scalar(&meta_group, "run_id")?;
+        let sweeps_done = scalar(&meta_group, "sweeps_done")?;
+        let target_sweeps = scalar(&meta_group, "target_sweeps")?;
 
         // Read context
         let context_group = file
@@ -624,7 +704,8 @@ where
             }
         })?;
 
-        let mut context = Context::read_checkpoint_hdf5_full(&rank_group, config.binsize)?;
+        let (mut context, report) =
+            Context::<R>::read_checkpoint_hdf5_with_report(&rank_group, config.binsize)?;
 
         // Read MC state (if available)
         let mc_group = file
@@ -634,11 +715,88 @@ where
                 reason: format!("Cannot open simulation group: {}", e),
             })?;
 
-        // Create MC from params then restore state. Re-entering the restored
-        // phase lets lifecycle-aware kernels rebuild/freeze phase-local state.
-        let mut mc = MC::from_params(params, &mut context.rng)?;
+        // Reject a checkpoint written by a model that saved more (or less) than
+        // this one restores: resuming a stateful run into a context-only model
+        // would silently continue from the wrong state. Files written before
+        // this dataset existed carry context only, which matches the default.
+        let stored_scope = if meta_group.link_exists("checkpoint_scope") {
+            let raw = meta_group.dataset("checkpoint_scope")?.read_1d::<u8>()?;
+            String::from_utf8_lossy(&raw.to_vec())
+                .parse::<crate::CheckpointScope>()
+                .map_err(|e| CarloError::CheckpointCorrupted {
+                    detail: e.to_string(),
+                })?
+        } else {
+            crate::CheckpointScope::ContextOnly
+        };
+        let restorable = Self::restorable_checkpoint_scope();
+        let actual = if mc_group.member_names()?.is_empty() {
+            crate::CheckpointScope::ContextOnly
+        } else {
+            crate::CheckpointScope::ModelState
+        };
+        if stored_scope != restorable || stored_scope != actual {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: format!(
+                    "checkpoint_scope mismatch: file records `{}`, simulation contains `{}`, model restores \
+                     `{}` (checkpoint at `{}`)",
+                    stored_scope.as_str(),
+                    actual.as_str(),
+                    restorable.as_str(),
+                    path.display()
+                ),
+            });
+        }
+
+        if strict
+            && stored_scope == crate::CheckpointScope::ContextOnly
+            && !MC::context_only_resume_safe()
+        {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: "context_only does not guarantee model continuation".into(),
+            });
+        }
+        if !strict
+            && stored_scope == crate::CheckpointScope::ContextOnly
+            && !MC::context_only_resume_safe()
+        {
+            tracing::warn!("loading context_only checkpoint with a fresh model, trajectory continuity is not guaranteed");
+        }
+        if report.defaulted_any() {
+            tracing::warn!(missing = ?report.legacy_defaults, "checkpoint lacks algorithm clocks");
+        }
+        let warmup = config.thermalization_sweeps;
+        if target_sweeps != config.measurement_sweeps
+            || context.thermalization_sweeps() != warmup
+            || context.sweep_count().saturating_sub(warmup) != sweeps_done
+            || scalar(&rank_group, "measurements/default_binsize")? != config.binsize as u64
+            || (stored_scope == crate::CheckpointScope::ModelState && report.defaulted_any())
+        {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: "incompatible run config, clocks or sweep counters".into(),
+            });
+        }
+        // Run switches phases at the beginning of the NEXT step.
+        if warmup > 0 && context.sweep_count() == warmup {
+            context.enter_phase(RunPhase::Thermalization);
+        }
+        let mut mc = build()?;
         mc.read_checkpoint(&mc_group)?;
-        mc.on_phase_start(context.phase(), &mut context);
+        if let Some(tag) = mc.checkpoint_context_tag(&context)? {
+            let schema = mc_group.dataset("schema")?.read_1d::<u8>()?;
+            let current = MC::checkpoint_schema().map(str::as_bytes) == schema.as_slice();
+            let tagged = mc_group.link_exists("context_tag");
+            if (current && !tagged)
+                || (tagged && scalar(&mc_group, "context_tag")? != context.measurement_tag(tag))
+            {
+                return Err(CarloError::CheckpointCorrupted {
+                    detail: "model and context integrity check failed".into(),
+                });
+            }
+        }
+        if !strict && stored_scope == crate::CheckpointScope::ContextOnly {
+            mc.on_phase_start(context.phase(), &mut context);
+        }
 
         // Record checkpoint read time
         let checkpoint_time = checkpoint_start.elapsed().as_secs_f64();

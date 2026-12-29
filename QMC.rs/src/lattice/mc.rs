@@ -2,31 +2,39 @@
 
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 
+use crate::adapters::carlo::{reject_unknown_keys, required};
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 use crate::graph::{CsrGraph, EdgeSpec};
-use crate::local_space::SpinSpace;
+use crate::lattice::local_space::SpinSpace;
 
 use super::configuration::LatticeConfiguration;
 use super::error::LatticeQmcError;
-use super::model::{EdgeCoupling, GaugePolicy, SiteCoupling, SpinLatticeModel, SpinModelBuilder};
-use super::observables::measure_observables;
+use super::model::{
+    EdgeCoupling, GaugePolicy, PositiveOperatorModel, SiteCoupling, SpinLatticeModel,
+    SpinModelBuilder,
+};
+use super::observables::{LatticeMeasureView, LatticeObservablePlan};
 use super::scattering::ScatteringPolicy;
 use super::updates::ContinuousLatticeEngine;
 
-/// Runnable continuous-time spin-lattice simulation.
-pub struct LatticeSpinQmc {
+/// Runnable continuous-time lattice simulation.
+///
+/// The default model is [`SpinLatticeModel`]; custom models implement
+/// [`PositiveOperatorModel`] and use [`crate::carlo_rs::Run::from_parts`].
+pub struct LatticeQmc<M: PositiveOperatorModel + 'static = SpinLatticeModel> {
     configuration: LatticeConfiguration,
-    engine: ContinuousLatticeEngine,
+    engine: ContinuousLatticeEngine<M>,
+    observables: LatticeObservablePlan<M>,
     adaptive_schedule: bool,
     adaptation_interval: usize,
     adaptation_samples: usize,
     adaptation_order_sum: usize,
 }
 
-impl LatticeSpinQmc {
+impl<M: PositiveOperatorModel + 'static> LatticeQmc<M> {
     /// Construct from a compiled model.
     pub fn new(
-        model: SpinLatticeModel,
+        model: M,
         beta: f64,
         schedule: UpdateSchedule,
         rng: &mut rand_xoshiro::Xoshiro256PlusPlus,
@@ -35,6 +43,7 @@ impl LatticeSpinQmc {
         Ok(Self {
             configuration,
             engine: ContinuousLatticeEngine::new(model, schedule),
+            observables: LatticeObservablePlan::default_set(),
             adaptive_schedule: false,
             adaptation_interval: 100,
             adaptation_samples: 0,
@@ -48,8 +57,24 @@ impl LatticeSpinQmc {
     }
 
     /// Update engine and compiled model.
-    pub fn engine(&self) -> &ContinuousLatticeEngine {
+    pub fn engine(&self) -> &ContinuousLatticeEngine<M> {
         &self.engine
+    }
+
+    /// Current observable plan.
+    pub fn observables(&self) -> &LatticeObservablePlan<M> {
+        &self.observables
+    }
+
+    /// Replace the observable plan.
+    pub fn set_observables(&mut self, observables: LatticeObservablePlan<M>) {
+        self.observables = observables;
+    }
+
+    /// Replace the observable plan, consuming the simulation.
+    pub fn with_observables(mut self, observables: LatticeObservablePlan<M>) -> Self {
+        self.observables = observables;
+        self
     }
 
     /// Enable warmup-only schedule adaptation.
@@ -79,7 +104,7 @@ impl LatticeSpinQmc {
     }
 }
 
-impl MonteCarlo for LatticeSpinQmc {
+impl<M: PositiveOperatorModel + 'static> MonteCarlo for LatticeQmc<M> {
     type Rng = rand_xoshiro::Xoshiro256PlusPlus;
 
     fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
@@ -90,114 +115,77 @@ impl MonteCarlo for LatticeSpinQmc {
     }
 
     fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
-        let observables = measure_observables(&self.configuration, self.engine.model())
+        let Self {
+            configuration,
+            engine,
+            observables,
+            ..
+        } = self;
+        let mut view = LatticeMeasureView::new(configuration, engine.model(), engine.stats());
+        observables
+            .measure_all(&mut view, |name, value| ctx.measure(name, value))
             .unwrap_or_else(|error| panic!("lattice measurement failed: {error}"));
-        ctx.measure("MagnetizationZ", observables.magnetization_z);
-        ctx.measure("AbsMagnetizationZ", observables.abs_magnetization_z);
-        ctx.measure("M2Z", observables.magnetization_z_squared);
-        ctx.measure("M4Z", observables.magnetization_z_fourth);
-        ctx.measure(
-            "StaggeredMagnetizationZ",
-            observables.staggered_magnetization_z,
-        );
-        ctx.measure(
-            "StaggeredM2Z",
-            observables.staggered_magnetization_z_squared,
-        );
-        ctx.measure("ChiZRaw", observables.susceptibility_z_raw);
-        ctx.measure(
-            "StaggeredChiZRaw",
-            observables.staggered_susceptibility_z_raw,
-        );
-        ctx.measure("Energy", observables.energy_total);
-        ctx.measure("EnergyPerSite", observables.energy_per_site);
-        ctx.measure("ExpansionOrder", observables.expansion_order);
-        ctx.measure("DiagonalOrder", observables.diagonal_order);
-        ctx.measure("OffDiagonalOrder", observables.offdiagonal_order);
-        ctx.measure("VertexDensity", observables.vertex_density);
-        ctx.measure(
-            "NearestNeighborSzCorrelation",
-            observables.nearest_neighbor_sz_correlation,
-        );
-        ctx.measure("EdgeVertexFraction", observables.edge_vertex_fraction);
-        ctx.measure("AverageSign", observables.average_sign);
-
-        let stats = self.engine.stats();
-        ctx.measure("DiagonalAcceptance", stats.diagonal_acceptance());
-        ctx.measure("MeanLoopSteps", stats.mean_loop_steps());
-        ctx.measure("BounceFraction", stats.bounce_fraction());
-        ctx.measure("SpatialExitFraction", stats.spatial_exit_fraction());
-        ctx.measure("AbortedLoops", stats.aborted_loops as f64);
     }
 
     fn name(&self) -> &'static str {
-        "LatticeSpinQmc"
+        "LatticeQmc"
     }
 }
 
-impl FromParams for LatticeSpinQmc {
+/// Every parameter key the adapters in this module read.
+///
+/// The entry points here share one parameter grammar, so a key that is
+/// valid for a sibling adapter is not a typo. Anything outside this list
+/// would be silently ignored by the shared helpers, which is exactly the
+/// failure mode [`reject_unknown_keys`] exists to close.
+const LATTICE_KNOWN_KEYS: &[&str] = &[
+    "adaptation_interval",
+    "adaptive_schedule",
+    "adjacency",
+    "beta",
+    "bond_shift",
+    "D",
+    "diagonal_proposals",
+    "dims",
+    "directed_loops",
+    "edges",
+    "gauge",
+    "h_x",
+    "h_z",
+    "J",
+    "J_x",
+    "J_xy",
+    "J_y",
+    "J_z",
+    "L",
+    "Lx",
+    "Ly",
+    "max_loop_steps_factor",
+    "model",
+    "n_sites",
+    "observables",
+    "pbc",
+    "scattering",
+    "shift_margin",
+    "site_shift",
+    "spin",
+    "spins_by_site",
+    "strict_loop_limits",
+    "topology",
+    "two_s",
+    "two_s_by_site",
+    "validate_each_sweep",
+];
+
+impl FromParams for LatticeQmc<SpinLatticeModel> {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
-        let graph = graph_from_params(params).map_err(to_carlo_error)?;
-        let space = spin_space_from_params(params, graph.site_count()).map_err(to_carlo_error)?;
-        let model_name = params
-            .get::<String>("model")
-            .unwrap_or_else(|| "heisenberg".into())
-            .to_ascii_lowercase();
-        let edge = edge_coupling_from_params(params, &model_name)?;
-        let site = SiteCoupling {
-            h_x: params.get::<f64>("h_x").unwrap_or(0.0),
-            h_z: params.get::<f64>("h_z").unwrap_or(0.0),
-            single_ion: params.get::<f64>("D").unwrap_or(0.0),
-            shift: params.get::<f64>("site_shift"),
-        };
-        let gauge_policy = match params
-            .get::<String>("gauge")
-            .unwrap_or_else(|| "auto".into())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "auto" | "marshall" => GaugePolicy::Auto,
-            "identity" | "none" => GaugePolicy::Identity,
-            other => {
-                return Err(CarloError::InvalidConfig {
-                    field: "gauge".into(),
-                    reason: format!("unsupported gauge policy `{other}`"),
-                })
-            }
-        };
-        let scattering_policy = match params
-            .get::<String>("scattering")
-            .unwrap_or_else(|| "low_bounce".into())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "low_bounce" | "low-bounce" => ScatteringPolicy::LowBounce,
-            "metropolis" => ScatteringPolicy::Metropolis,
-            other => {
-                return Err(CarloError::InvalidConfig {
-                    field: "scattering".into(),
-                    reason: format!("unsupported scattering policy `{other}`"),
-                })
-            }
-        };
-        let mut builder = SpinModelBuilder::new(graph, space)
-            .name(model_name)
-            .uniform_edge(edge)
-            .uniform_site(site)
-            .gauge_policy(gauge_policy)
-            .scattering_policy(scattering_policy);
-        if let Some(margin) = params.get::<f64>("shift_margin") {
-            builder = builder.shift_margin(margin);
-        }
-        let model = builder.build().map_err(to_carlo_error)?;
-        let schedule = UpdateSchedule::new(
-            params.get::<usize>("diagonal_proposals").unwrap_or(1),
-            params.get::<usize>("directed_loops").unwrap_or(1),
-            params.get::<usize>("max_loop_steps_factor").unwrap_or(32),
-        );
+        let model = spin_model_from_params(params)?;
+        let schedule = schedule_from_params(params);
         let beta = required::<f64>(params, "beta")?;
+        let observables = observable_plan_from_params(params)?;
         let mut simulation = Self::new(model, beta, schedule, rng).map_err(to_carlo_error)?;
+        simulation.observables = observables;
         simulation
             .engine
             .set_validate_each_sweep(params.get::<bool>("validate_each_sweep").unwrap_or(false));
@@ -212,6 +200,7 @@ impl FromParams for LatticeSpinQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, LATTICE_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {
@@ -226,11 +215,108 @@ impl FromParams for LatticeSpinQmc {
             .unwrap_or_else(|| "heisenberg".into())
             .to_ascii_lowercase();
         edge_coupling_from_params(params, &model_name)?;
+        observable_plan_from_params(params)?;
         Ok(())
     }
 }
 
-fn graph_from_params(params: &Params) -> Result<CsrGraph, LatticeQmcError> {
+pub(crate) fn spin_model_from_params(params: &Params) -> Result<SpinLatticeModel, CarloError> {
+    let graph = graph_from_params(params).map_err(to_carlo_error)?;
+    let space = spin_space_from_params(params, graph.site_count()).map_err(to_carlo_error)?;
+    let model_name = params
+        .get::<String>("model")
+        .unwrap_or_else(|| "heisenberg".into())
+        .to_ascii_lowercase();
+    let edge = edge_coupling_from_params(params, &model_name)?;
+    let site = SiteCoupling {
+        h_x: params.get::<f64>("h_x").unwrap_or(0.0),
+        h_z: params.get::<f64>("h_z").unwrap_or(0.0),
+        single_ion: params.get::<f64>("D").unwrap_or(0.0),
+        shift: params.get::<f64>("site_shift"),
+    };
+    let gauge_policy = match params
+        .get::<String>("gauge")
+        .unwrap_or_else(|| "auto".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "auto" | "marshall" => GaugePolicy::Auto,
+        "identity" | "none" => GaugePolicy::Identity,
+        other => {
+            return Err(CarloError::InvalidConfig {
+                field: "gauge".into(),
+                reason: format!("unsupported gauge policy `{other}`"),
+            })
+        }
+    };
+    let scattering_policy = scattering_policy_from_params(params)?;
+    let mut builder = SpinModelBuilder::new(graph, space)
+        .name(model_name)
+        .uniform_edge(edge)
+        .uniform_site(site)
+        .gauge_policy(gauge_policy)
+        .scattering_policy(scattering_policy);
+    if let Some(margin) = params.get::<f64>("shift_margin") {
+        builder = builder.shift_margin(margin);
+    }
+    builder.build().map_err(to_carlo_error)
+}
+
+fn observable_plan_from_params(
+    params: &Params,
+) -> Result<LatticeObservablePlan<SpinLatticeModel>, CarloError> {
+    let Some(raw) = params.get::<String>("observables") else {
+        return Ok(LatticeObservablePlan::default_set());
+    };
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => Err(CarloError::InvalidConfig {
+            field: "observables".into(),
+            reason: "empty value; use `default`, `none`, or a comma-separated list".into(),
+        }),
+        "default" | "all" => Ok(LatticeObservablePlan::default_set()),
+        "none" => Ok(LatticeObservablePlan::none()),
+        _ => {
+            let names: Vec<&str> = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect();
+            LatticeObservablePlan::from_names(&names).map_err(|error| CarloError::InvalidConfig {
+                field: "observables".into(),
+                reason: error.to_string(),
+            })
+        }
+    }
+}
+
+pub(crate) fn scattering_policy_from_params(
+    params: &Params,
+) -> Result<ScatteringPolicy, CarloError> {
+    match params
+        .get::<String>("scattering")
+        .unwrap_or_else(|| "low_bounce".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "low_bounce" | "low-bounce" => Ok(ScatteringPolicy::LowBounce),
+        "metropolis" => Ok(ScatteringPolicy::Metropolis),
+        other => Err(CarloError::InvalidConfig {
+            field: "scattering".into(),
+            reason: format!("unsupported scattering policy `{other}`"),
+        }),
+    }
+}
+
+pub(crate) fn schedule_from_params(params: &Params) -> UpdateSchedule {
+    UpdateSchedule::new(
+        params.get::<usize>("diagonal_proposals").unwrap_or(1),
+        params.get::<usize>("directed_loops").unwrap_or(1),
+        params.get::<usize>("max_loop_steps_factor").unwrap_or(32),
+    )
+}
+
+pub(crate) fn graph_from_params(params: &Params) -> Result<CsrGraph, LatticeQmcError> {
     let topology = params
         .get::<String>("topology")
         .unwrap_or_else(|| "chain".into())
@@ -483,15 +569,6 @@ fn parse_adjacency(encoded: &str) -> Result<Vec<Vec<usize>>, LatticeQmcError> {
         .collect()
 }
 
-fn required<T: std::str::FromStr>(params: &Params, field: &str) -> Result<T, CarloError> {
-    params
-        .get::<T>(field)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: field.into(),
-            reason: "missing or unparsable".into(),
-        })
-}
-
 fn required_lattice<T: std::str::FromStr>(
     params: &Params,
     field: &str,
@@ -501,7 +578,7 @@ fn required_lattice<T: std::str::FromStr>(
         .ok_or_else(|| LatticeQmcError::parameter(field, "missing or unparsable"))
 }
 
-fn to_carlo_error(error: LatticeQmcError) -> CarloError {
+pub(crate) fn to_carlo_error(error: LatticeQmcError) -> CarloError {
     CarloError::InvalidConfig {
         field: "lattice_qmc".into(),
         reason: error.to_string(),

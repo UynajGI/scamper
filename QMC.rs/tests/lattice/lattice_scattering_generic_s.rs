@@ -10,10 +10,14 @@
 //! The identities are purely algebraic (exact integer `2S` ladder algebra),
 //! so any violation is a bug, not noise: tolerance 1e-12, no statistics.
 
-use qmc_rs::{
-    CsrGraph, EdgeCoupling, LocalHilbertSpace, ScatteringPolicy, SiteCoupling, SpinLatticeModel,
-    SpinModelBuilder, SpinSpace,
-};
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::lattice::local_space::LocalHilbertSpace;
+use qmc_rs::lattice::local_space::SpinSpace;
+use qmc_rs::lattice::EdgeCoupling;
+use qmc_rs::lattice::ScatteringPolicy;
+use qmc_rs::lattice::SiteCoupling;
+use qmc_rs::lattice::SpinLatticeModel;
+use qmc_rs::lattice::SpinModelBuilder;
 
 const POLICIES: [ScatteringPolicy; 2] = [ScatteringPolicy::LowBounce, ScatteringPolicy::Metropolis];
 

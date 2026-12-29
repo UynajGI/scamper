@@ -1,10 +1,10 @@
 //! Carlo.rs adapter for the longitudinal spin-boson continuous-time cluster
 //! solver.
 
-use carlo_rs::{CarloError, Context, Evaluator, FromParams, MonteCarlo, Params};
+use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
-use crate::impurity::core::estimator::register_connected_susceptibility;
+use crate::adapters::carlo::{csv_f64, reject_unknown_keys, required_named as required};
 use crate::impurity::spin_boson::bath::{Bath, PowerLawBath, SingleModeBath, TabulatedBath};
 use crate::impurity::spin_boson::cluster::cluster_builder::ContinuousTimeClusterEngine;
 use crate::impurity::spin_boson::cluster::retarded_bonds::LongitudinalSpinBosonModel;
@@ -57,39 +57,6 @@ pub fn measure_cluster_observables(
         transverse_field_energy: -kink_count / worldline.beta(),
         longitudinal_field_energy: 0.5 * model.bias() * magnetization_sigma_z,
     }
-}
-
-/// Register jackknife-safe connected susceptibilities for direct and
-/// cluster-improved longitudinal estimators.
-pub fn register_cluster_evaluables(evaluator: &mut Evaluator, beta: f64) -> Result<(), CarloError> {
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterChiSigmaZConnected",
-        "ClusterMagnetizationSigmaZ",
-        "ClusterM2SigmaZ",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterChiSzConnected",
-        "ClusterMagnetizationSz",
-        "ClusterM2Sz",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterImprovedChiSigmaZConnected",
-        "ClusterImprovedMagnetizationSigmaZ",
-        "ClusterImprovedM2SigmaZ",
-        beta,
-    )?;
-    register_connected_susceptibility(
-        evaluator,
-        "ClusterImprovedChiSzConnected",
-        "ClusterImprovedMagnetizationSz",
-        "ClusterImprovedM2Sz",
-        beta,
-    )
 }
 
 /// Runnable longitudinal spin-boson continuous-time cluster simulation.
@@ -176,8 +143,10 @@ impl MonteCarlo for LongitudinalSpinBosonClusterQmc {
             "ClusterChiSzRaw",
             beta * observables.magnetization_s_z * observables.magnetization_s_z,
         );
-        ctx.measure_array("ClusterCorrelationSigmaZ", &observables.correlation_sigma_z);
-        ctx.measure_array("ClusterCorrelationSz", &observables.correlation_s_z);
+        ctx.try_measure_array("ClusterCorrelationSigmaZ", &observables.correlation_sigma_z)
+            .expect("ClusterCorrelationSigmaZ length changed mid-run");
+        ctx.try_measure_array("ClusterCorrelationSz", &observables.correlation_s_z)
+            .expect("ClusterCorrelationSz length changed mid-run");
         ctx.measure("ClusterKinkCount", observables.kink_count);
         ctx.measure(
             "ClusterTransverseFieldEnergy",
@@ -218,6 +187,33 @@ impl MonteCarlo for LongitudinalSpinBosonClusterQmc {
         "LongitudinalSpinBosonClusterQmc"
     }
 }
+
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const CLUSTER_KNOWN_KEYS: &[&str] = &[
+    "alpha",
+    "bath",
+    "bath_omegas",
+    "bath_weights",
+    "beta",
+    "bias",
+    "correlation_bins",
+    "delta",
+    "epsilon",
+    "g",
+    "g_s",
+    "g_sigma",
+    "kernel_quadrature",
+    "lambda",
+    "max_auxiliary_cuts",
+    "omega0",
+    "omega_c",
+    "s",
+    "tunnelling",
+    "validate_each_sweep",
+];
 
 impl FromParams for LongitudinalSpinBosonClusterQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
@@ -261,6 +257,7 @@ impl FromParams for LongitudinalSpinBosonClusterQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, CLUSTER_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {
@@ -332,25 +329,7 @@ fn parse_csv(params: &Params, key: &str) -> Result<Vec<f64>, ImpurityError> {
     let raw = params
         .get::<String>(key)
         .ok_or_else(|| ImpurityError::parameter(key, "comma-separated values are required"))?;
-    raw.split(',')
-        .map(|part| {
-            part.trim().parse::<f64>().map_err(|_| {
-                ImpurityError::parameter(key, format!("cannot parse `{}` as f64", part.trim()))
-            })
-        })
-        .collect()
-}
-
-fn required<T>(params: &Params, key: &str) -> Result<T, CarloError>
-where
-    T: std::str::FromStr,
-{
-    params
-        .get::<T>(key)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: key.into(),
-            reason: format!("parameter `{key}` is required"),
-        })
+    csv_f64(&raw).map_err(|reason| ImpurityError::parameter(key, reason))
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {

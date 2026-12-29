@@ -250,3 +250,44 @@ fn try_run_one_matches_run_one_on_valid_params() {
         fallible.get("SweepCount").unwrap().mean
     );
 }
+
+// ── checkpoint_interval scope (axiomatic-design fix R3) ───────────────────
+//
+// The field is consumed by the MPI backend only. A caller who sets it on a
+// Rayon run must be told it did nothing, rather than believing the run was
+// checkpointed.
+
+#[test]
+fn run_config_documents_wants_periodic_checkpoints() {
+    assert!(!RunConfig::default().wants_periodic_checkpoints());
+
+    let config = RunConfig {
+        checkpoint_interval: 25,
+        ..Default::default()
+    };
+    assert!(config.wants_periodic_checkpoints());
+}
+
+#[test]
+fn ignoring_checkpoint_interval_is_stamped_on_results() {
+    let config = RunConfig {
+        checkpoint_interval: 25,
+        ..tiny_config()
+    };
+    let scheduler = Scheduler::new(RayonBackend::new(1), config);
+    let results = scheduler.run_one::<CountingMC>(&Params::new());
+
+    let stamped = results
+        .attribute("checkpoint_interval_ignored")
+        .expect("a scheduler run with checkpoint_interval set must record that it ignored it");
+    assert_eq!(stamped, &serde_json::json!(25));
+}
+
+#[test]
+fn default_run_config_stamps_nothing() {
+    // Bit-identical default output: the attribute must be absent unless the
+    // caller actually asked for periodic checkpoints.
+    let scheduler = Scheduler::new(RayonBackend::new(1), tiny_config());
+    let results = scheduler.run_one::<CountingMC>(&Params::new());
+    assert!(results.attribute("checkpoint_interval_ignored").is_none());
+}

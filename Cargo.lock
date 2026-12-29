@@ -186,7 +186,7 @@ checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
 
 [[package]]
 name = "carlo-rs"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "clap",
  "criterion",
@@ -334,7 +334,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cmc-rs"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "allocation-counter",
  "approx",
@@ -1218,15 +1218,18 @@ dependencies = [
 
 [[package]]
 name = "qmc-rs"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "approx",
  "argmin",
  "argmin-math",
  "carlo-rs",
+ "criterion",
  "nalgebra",
+ "ndarray 0.17.2",
  "rand 0.10.2",
  "rand_xoshiro 0.8.0",
+ "rayon",
  "serde_json",
  "thiserror",
 ]
@@ -1437,11 +1440,13 @@ dependencies = [
 
 [[package]]
 name = "scamper"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "carlo-rs",
  "cmc-rs",
  "qmc-rs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

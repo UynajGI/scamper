@@ -16,8 +16,10 @@
 use crate::zscore_seeds::zscore_seeds;
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use qmc_rs::impurity::spin_boson::occupation::transfer::{multiply, SymmetricEigensystem};
-use qmc_rs::OccupationWorldlineQmc;
-use qmc_rs::{CavityMode, OccupationSpinBosonModel, OccupationWorldlineSampler};
+use qmc_rs::impurity::CavityMode;
+use qmc_rs::impurity::OccupationSpinBosonModel;
+use qmc_rs::impurity::OccupationWorldlineQmc;
+use qmc_rs::impurity::OccupationWorldlineSampler;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::VecDeque;
@@ -317,7 +319,7 @@ fn sigma_z_operator(dimension: usize) -> Matrix {
     operator
 }
 
-fn number_operator(basis: &qmc_rs::OccupationBasis) -> Matrix {
+fn number_operator(basis: &qmc_rs::impurity::OccupationBasis) -> Matrix {
     let dimension = basis.dimension();
     let mut operator = vec![vec![0.0; dimension]; dimension];
     for (state, row) in operator.iter_mut().enumerate() {

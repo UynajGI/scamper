@@ -2,6 +2,17 @@
 
 A Rust implementation of the [Carlo.jl](https://github.com/lukas-weber/Carlo.jl) Monte Carlo simulation framework with **100% core feature parity**.
 
+## Research runs in this checkout
+
+`job::grid::TaskGrid` assigns logical streams independently of execution order. `output::archive` stores summaries, bins or series. Use `output::reanalyze` for paired resampling and `diagnostics::{series, chains, precision}` for correlation, convergence and stopping decisions. `evaluable::multistate` accepts positive frequencies and reports free-energy differences only within connected components.
+
+`job::resume::Session` supports deterministic single-stream replay with Xoshiro256++ and one scalar per production sweep. A restart must reproduce the committed prefix. `job::slurm` generates a preview. Submission remains with the caller.
+
+```bash
+cargo test --locked -p carlo-rs --test upgrade_b01 --test upgrade_b02 --test upgrade_c01 --test upgrade_c02 --test upgrade_c03
+cargo test --locked -p carlo-rs --test upgrade_e01 --test upgrade_e02 --test upgrade_f01 --test upgrade_h01 --test upgrade_h02
+```
+
 ## Overview
 
 Carlo.rs is a framework for developing high-performance, distributed Monte Carlo simulations. It handles model-independent tasks:
@@ -20,7 +31,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-carlo-rs = "0.1.0-dev2"
+carlo-rs = "0.1.0-dev3"
 rand_xoshiro = "0.8"
 ```
 
@@ -156,12 +167,34 @@ cargo build --release --features mpi
 cargo build --release --features "hdf5 mpi"
 ```
 
+## Migrating from 0.1.0-dev2
+
+- Replace `carlo-rs --job-dir my_job run` with `carlo-rs --job-dir my_job plan`.
+  The old spelling exits with code 2. `plan` prepares directories. Your application
+  runs the simulation, including any MPI work. The Rust entry point `cli_run()`
+  keeps its name.
+- `plan` reads an optional sibling `my_job.json` and creates `my_job/.data/`.
+  Use single file names for the job and its tasks. The CLI rejects paths in these names
+  and stops if a task lacks `sweeps`, `thermalization`, or `binsize` in `params`.
+  Check where older runs wrote their output before using `delete` or `plan --restart`.
+  Older versions could resolve a nested job relative to the working directory, or use
+  `./.data` when a configuration was present. Existing files are not moved.
+- `Results::estimates()` and `Results::complex_estimates()` now return references to
+  `BTreeMap` instead of `HashMap`. Update explicit types or use `get(name)` and
+  `get_complex(name)`. The new `array_estimates()` also returns a `BTreeMap`
+  reference and `get_array(name)` looks up one array.
+- `Results::to_json()` sorts names within each observable map lexicographically
+  (`Energy10` precedes `Energy2`). Read by key, for example
+  `data["observables"]["Energy"]["mean"]`. For a table, select columns by a
+  list of names in the desired order. Array elements keep their original order.
+  Identical bytes require identical metadata, including the timestamp.
+
 ## CLI Usage
 
 ```bash
-# `run` creates job infrastructure; application code owns the model and its
-# simulation loop.
-carlo-rs run --job-dir my_job/
+# `plan` creates job infrastructure; it does not run sweeps. Application code
+# owns the model and its simulation loop.
+carlo-rs plan --job-dir my_job/
 
 # Check progress (with sweep rate and elapsed time)
 carlo-rs status --job-dir my_job/

@@ -7,7 +7,7 @@
 
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use qmc_rs::impurity::ImpurityQmc;
-use qmc_rs::LongitudinalSpinBosonClusterQmc;
+use qmc_rs::impurity::LongitudinalSpinBosonClusterQmc;
 
 #[test]
 fn wormhole_and_cluster_smoke_both_run_on_longitudinal_model() {

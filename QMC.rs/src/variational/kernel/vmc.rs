@@ -453,6 +453,20 @@ impl<W: WaveFunctionParams<Config = Positions>> VmcKernel<W> {
     /// non-finite stored values, and stored `log_psi` inconsistent with the
     /// recomputation from the stored positions (tamper detection).
     pub fn load_snapshot(&mut self, snapshot: &Json) -> Result<(), VariationalError> {
+        self.validate_vmc_snapshot_metadata(snapshot)?;
+        let walkers = self.parse_vmc_walkers(snapshot)?;
+        self.stats = VmcStats {
+            sweeps: required_u64(snapshot, "sweeps")?,
+            attempted_moves: required_u64(snapshot, "attempted_moves")?,
+            accepted_moves: required_u64(snapshot, "accepted_moves")?,
+        };
+        self.reported_attempts = self.stats.attempted_moves;
+        self.reported_accepts = self.stats.accepted_moves;
+        self.walkers = walkers;
+        Ok(())
+    }
+
+    fn validate_vmc_snapshot_metadata(&self, snapshot: &Json) -> Result<(), VariationalError> {
         if snapshot["format"].as_str() != Some(VMC_CHECKPOINT_FORMAT) {
             return Err(VariationalError::checkpoint(format!(
                 "unknown VMC snapshot format {:?}, expected {VMC_CHECKPOINT_FORMAT:?}",
@@ -472,15 +486,16 @@ impl<W: WaveFunctionParams<Config = Positions>> VmcKernel<W> {
         // adopting snapshot parameters would mask loading a snapshot into a
         // differently parameterized run.
         let params = f64_array(&snapshot["params"], "params")?;
-        let current = self.wave_function.param_values();
-        if params != current {
+        if params != self.wave_function.param_values() {
             return Err(VariationalError::checkpoint(
                 "snapshot parameter mismatch: construct the kernel with the \
                  snapshot's ansatz parameters before loading",
             ));
         }
-        self.validate_hamiltonian_snapshot(&snapshot["hamiltonian"])?;
+        self.validate_hamiltonian_snapshot(&snapshot["hamiltonian"])
+    }
 
+    fn parse_vmc_walkers(&self, snapshot: &Json) -> Result<Vec<Walker>, VariationalError> {
         let walker_json = snapshot["walkers"]
             .as_array()
             .ok_or_else(|| VariationalError::checkpoint("walkers must be an array"))?;
@@ -490,55 +505,60 @@ impl<W: WaveFunctionParams<Config = Positions>> VmcKernel<W> {
             ));
         }
         let expected_len = DIM * self.n_particles();
-        let mut walkers = Vec::with_capacity(walker_json.len());
-        for (index, entry) in walker_json.iter().enumerate() {
-            let coords = f64_array(&entry["positions"], "walkers[].positions")?;
-            if coords.len() != expected_len {
-                return Err(VariationalError::checkpoint(format!(
-                    "walker {index}: expected {expected_len} coordinates, got {}",
-                    coords.len()
-                )));
-            }
-            if let Some(bad) = coords.iter().position(|x| !x.is_finite()) {
-                return Err(VariationalError::checkpoint(format!(
-                    "walker {index}: coordinate {bad} is non-finite"
-                )));
-            }
-            let stored_log_psi = entry["log_psi"].as_f64().ok_or_else(|| {
-                VariationalError::checkpoint(format!("walker {index}: log_psi must be a number"))
-            })?;
-            if !stored_log_psi.is_finite() {
-                return Err(VariationalError::checkpoint(format!(
-                    "walker {index}: log_psi is non-finite"
-                )));
-            }
-            let cfg = Positions::from_flat(coords)?;
-            // Tamper detection: the cached value must agree with a fresh
-            // full recompute (pure deterministic function of positions and
-            // parameters) to tight relative tolerance.
-            let recomputed = self.wave_function.log_psi(&cfg);
-            let scale = stored_log_psi.abs().max(recomputed.abs()).max(1.0);
-            if (stored_log_psi - recomputed).abs() > 1e-12 * scale {
-                return Err(VariationalError::checkpoint(format!(
-                    "walker {index}: stored log_psi {stored_log_psi} inconsistent with \
-                     recomputed {recomputed}"
-                )));
-            }
-            walkers.push(Walker {
-                cfg,
-                log_psi: stored_log_psi,
-            });
-        }
+        walker_json
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| self.parse_vmc_walker(index, entry, expected_len))
+            .collect()
+    }
 
-        self.stats = VmcStats {
-            sweeps: required_u64(snapshot, "sweeps")?,
-            attempted_moves: required_u64(snapshot, "attempted_moves")?,
-            accepted_moves: required_u64(snapshot, "accepted_moves")?,
-        };
-        self.reported_attempts = self.stats.attempted_moves;
-        self.reported_accepts = self.stats.accepted_moves;
-        self.walkers = walkers;
-        Ok(())
+    fn parse_vmc_walker(
+        &self,
+        index: usize,
+        entry: &Json,
+        expected_len: usize,
+    ) -> Result<Walker, VariationalError> {
+        let coords = f64_array(&entry["positions"], "walkers[].positions")?;
+        if coords.len() != expected_len {
+            return Err(VariationalError::checkpoint(format!(
+                "walker {index}: expected {expected_len} coordinates, got {}",
+                coords.len()
+            )));
+        }
+        if let Some(bad) = coords.iter().position(|x| !x.is_finite()) {
+            return Err(VariationalError::checkpoint(format!(
+                "walker {index}: coordinate {bad} is non-finite"
+            )));
+        }
+        let stored_log_psi = entry["log_psi"].as_f64().ok_or_else(|| {
+            VariationalError::checkpoint(format!("walker {index}: log_psi must be a number"))
+        })?;
+        if !stored_log_psi.is_finite() {
+            return Err(VariationalError::checkpoint(format!(
+                "walker {index}: log_psi is non-finite"
+            )));
+        }
+        let cfg = Positions::from_flat(coords)?;
+        // Tamper detection: the cached value must agree with a fresh
+        // full recompute (pure deterministic function of positions and
+        // parameters) to tight relative tolerance.
+        let recomputed = self.wave_function.log_psi(&cfg);
+        if !recomputed.is_finite() {
+            return Err(VariationalError::checkpoint(format!(
+                "walker {index}: recomputed log_psi is non-finite"
+            )));
+        }
+        let scale = stored_log_psi.abs().max(recomputed.abs()).max(1.0);
+        if (stored_log_psi - recomputed).abs() > 1e-12 * scale {
+            return Err(VariationalError::checkpoint(format!(
+                "walker {index}: stored log_psi {stored_log_psi} inconsistent with \
+                 recomputed {recomputed}"
+            )));
+        }
+        Ok(Walker {
+            cfg,
+            log_psi: stored_log_psi,
+        })
     }
 
     /// Bit-exact Hamiltonian identity check (CMC `validate_snapshot_model`

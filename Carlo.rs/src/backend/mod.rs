@@ -40,11 +40,9 @@
 //! # Install MPI (Ubuntu/Debian)
 //! sudo apt-get install libopenmpi-dev openmpi-bin
 //!
-//! # Build with MPI
-//! cargo build --features mpi
-//!
-//! # Run with mpirun
-//! mpirun -np 16 ./carlo-rs run
+//! # After building your application with the carlo-rs/mpi feature, launch
+//! # the executable that calls carlo_rs::backend::run_distributed.
+//! mpirun -np 16 ./target/release/my_simulation
 //! ```
 
 use rand_core::Rng;

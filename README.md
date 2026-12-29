@@ -19,8 +19,12 @@ guarantees.
 ## Quick Start
 
 ```bash
-cargo add scamper@0.1.0-dev2
+cargo add scamper@0.1.0-dev3
 ```
+
+The [Rust examples](scamper/README.md#extending-scamper-from-rust) cover a constrained classical model, a quantum bond estimator and a custom Carlo sampler. The [research workflow](scamper/README.md#research-workflow-in-this-checkout) uses the `research` executable and an optional Python reader.
+
+To create a portable project from this checkout, run `python3 -B .github/scripts/bundle_research.py` with Python 3.11+, Git, Cargo, uv and cached dependencies. The resulting archive under `target/scamper-upgrade/dist/` contains editable Rust sources, the four local crates, vendored dependencies, a lockfile, the command-line program source and a Python wheel.
 
 ## Development
 

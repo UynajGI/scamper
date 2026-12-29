@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use rand::Rng;
 use rand::RngExt;
 
-use crate::local_space::BasisState;
+use crate::lattice::local_space::BasisState;
 
 use super::error::LatticeQmcError;
 use super::vertex::VertexKind;

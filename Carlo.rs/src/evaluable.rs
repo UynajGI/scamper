@@ -13,6 +13,10 @@
 //! computes the derived observable on each, and estimates error from
 //! the variance of these jackknife estimates.
 
+pub mod multistate;
+mod ratio;
+pub use ratio::{paired_ratio, PairedRatio};
+
 use crate::merge::ResultObservable;
 use crate::CarloError;
 use ndarray::ArrayD;
@@ -21,12 +25,12 @@ use std::collections::HashMap;
 /// Result type for jackknife resampling: (mean, error, covariance)
 pub type JackknifeResult = (ArrayD<f64>, ArrayD<f64>, Option<ArrayD<f64>>);
 
-/// Perform jackknife resampling.
-#[allow(clippy::type_complexity)]
+/// Resample synchronized bins on the last axis. Scalar `bin_matrix` columns
+/// `[n, 1]` also accept the original `[0, 0]` callback indexing.
 pub fn jackknife<F, T>(
     func: F,
     sample_sets: &[ArrayD<T>],
-    _estimate_covariance: bool,
+    estimate_covariance: bool,
 ) -> Result<JackknifeResult, CarloError>
 where
     F: Fn(&[ArrayD<T>]) -> ArrayD<T>,
@@ -36,66 +40,96 @@ where
         + num_traits::FromPrimitive
         + ndarray::ScalarOperand,
 {
-    let sample_count = sample_sets.iter().map(|s| s.len()).min().unwrap_or(0);
-    if sample_count == 0 {
+    use ndarray::Axis;
+    let invalid = |reason: &str| CarloError::InvalidConfig {
+        field: "samples".into(),
+        reason: reason.into(),
+    };
+    if sample_sets.is_empty() || sample_sets.iter().any(|s| s.is_empty() || s.ndim() == 0) {
+        return Err(invalid("empty sample set or missing bin axis"));
+    }
+    let bin_axis = |s: &ArrayD<T>| match s.shape() {
+        [_, 1] => Axis(0),
+        _ => Axis(s.ndim() - 1),
+    };
+    let first = &sample_sets[0];
+    let count = first.len_of(bin_axis(first));
+    if sample_sets.iter().any(|s| s.len_of(bin_axis(s)) != count) {
+        return Err(invalid("unaligned bin counts"));
+    }
+    let sums: Vec<_> = sample_sets
+        .iter()
+        .map(|s| s.sum_axis(bin_axis(s)))
+        .collect();
+    let evaluate = |skip: Option<usize>| {
+        let divisor = T::from_usize(count - usize::from(skip.is_some()))
+            .ok_or_else(|| invalid("bin count out of range"))?;
+        let args: Vec<_> = sample_sets
+            .iter()
+            .zip(&sums)
+            .map(|(s, sum)| {
+                let mean = match skip {
+                    Some(k) => (sum - &s.index_axis(bin_axis(s), k)) / divisor,
+                    None => sum / divisor,
+                };
+                if mean.ndim() == 0 || matches!(s.shape(), [_, 1]) {
+                    mean.insert_axis(Axis(0))
+                } else {
+                    mean
+                }
+            })
+            .collect();
+        let output = func(&args).mapv(|v| v.to_f64().unwrap_or(f64::NAN));
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("nonfinite jackknife estimate"));
+        }
+        Ok(output)
+    };
+    let full = evaluate(None)?;
+    if count == 1 {
+        let error = ArrayD::from_elem(full.raw_dim(), f64::NAN);
+        return Ok((full, error, None));
+    }
+    let pseudo = jackknife_pseudovalues(&full, count, |k| evaluate(Some(k)))?;
+    Ok(jackknife_statistics(&pseudo, estimate_covariance))
+}
+
+fn jackknife_pseudovalues(
+    full: &ArrayD<f64>,
+    count: usize,
+    deletion: impl Fn(usize) -> Result<ArrayD<f64>, CarloError>,
+) -> Result<ArrayD<f64>, CarloError> {
+    let mut shape = full.shape().to_vec();
+    shape.push(count);
+    let mut pseudo = ArrayD::zeros(shape);
+    for (k, mut column) in pseudo.axis_iter_mut(ndarray::Axis(full.ndim())).enumerate() {
+        let deleted = deletion(k)?;
+        if deleted.shape() != full.shape() {
+            return Err(CarloError::InvalidConfig {
+                field: "jackknife".into(),
+                reason: "derived observable changed shape on deletion".into(),
+            });
+        }
+        column.assign(&(full + &((full - &deleted) * (count - 1) as f64)));
+    }
+    if !pseudo.iter().all(|x| x.is_finite()) {
         return Err(CarloError::InvalidConfig {
-            field: "samples".into(),
-            reason: "Empty sample set".into(),
+            field: "jackknife".into(),
+            reason: "nonfinite full or deleted estimate".into(),
         });
     }
+    Ok(pseudo)
+}
 
-    // Compute means (sum / n for each sample set)
-    let n = T::from_usize(sample_count).unwrap_or(T::one());
-    let means: Vec<ArrayD<T>> = sample_sets
-        .iter()
-        .map(|s| {
-            let sum = s.sum();
-            ArrayD::from_elem(s.shape(), sum / n)
-        })
-        .collect();
-    let complete_eval = func(&means);
-
-    // Convert complete_eval to f64 for output
-    let complete_f64 = complete_eval.mapv(|v| v.to_f64().unwrap_or(0.0));
-
-    // Compute jackknife evaluations
-    let jacked_evals: Vec<ArrayD<T>> = (0..sample_count)
-        .map(|k| {
-            let jacked_means: Vec<ArrayD<T>> = sample_sets
-                .iter()
-                .map(|s| {
-                    let sum = s.sum();
-                    let val_k = s.iter().nth(k).copied().unwrap_or(T::zero());
-                    let n_minus_1 = T::from_usize(sample_count - 1).unwrap_or(T::one());
-                    ArrayD::from_elem(s.shape(), (sum - val_k) / n_minus_1)
-                })
-                .collect();
-            func(&jacked_means)
-        })
-        .collect();
-
-    // Jackknife mean
-    let zero_arr = ArrayD::zeros(complete_eval.raw_dim());
-    let jacked_mean: ArrayD<T> = jacked_evals.iter().fold(zero_arr, |acc, e| acc + e.clone()) / n;
-    let jacked_mean_f64 = jacked_mean.mapv(|v| v.to_f64().unwrap_or(0.0));
-
-    // Bias-corrected mean: n * complete - (n-1) * jacked_mean
-    let n_f64 = sample_count as f64;
-    let n_minus_1_f64 = (sample_count - 1) as f64;
-    let bias_corrected_mean = complete_f64 * n_f64 - jacked_mean_f64.clone() * n_minus_1_f64;
-
-    // Error: sqrt((n-1)/n * Σ(jacked_eval - jacked_mean)^2)
-    let zero_f64 = ArrayD::zeros(complete_eval.raw_dim());
-    let sum_sq_diff = jacked_evals.iter().fold(zero_f64, |acc, e| {
-        let e_f64 = e.mapv(|v| v.to_f64().unwrap_or(0.0));
-        let diff = &e_f64 - &jacked_mean_f64;
-        acc + diff.mapv(|v| v * v)
-    });
-
-    let scale = n_minus_1_f64 / n_f64;
-    let error = sum_sq_diff.mapv(|v: f64| (scale * v).sqrt());
-
-    Ok((bias_corrected_mean, error, None))
+fn jackknife_statistics(pseudo: &ArrayD<f64>, covariance: bool) -> JackknifeResult {
+    let axis = ndarray::Axis(pseudo.ndim() - 1);
+    let n = pseudo.len_of(axis) as f64;
+    let mean = pseudo.sum_axis(axis) / n;
+    let error = pseudo
+        .var_axis(axis, 1.)
+        .mapv(|variance| (variance / n).sqrt());
+    let covariance = (covariance && mean.len() > 1).then(|| crate::merge::cov_of_mean(pseudo));
+    (mean, error, covariance)
 }
 
 /// Evaluator for defining derived observables.
@@ -104,7 +138,7 @@ where
 pub struct Evaluator {
     observables: HashMap<String, ResultObservable<f64>>,
     evaluables: HashMap<String, ArrayD<f64>>,
-    #[allow(dead_code)]
+    derived: HashMap<String, ResultObservable<f64>>,
     estimate_covariance: bool,
 }
 
@@ -116,6 +150,7 @@ impl Evaluator {
         Self {
             observables,
             evaluables: HashMap::new(),
+            derived: HashMap::new(),
             estimate_covariance,
         }
     }
@@ -165,31 +200,81 @@ impl Evaluator {
             return Ok(());
         }
 
-        // Collect rebin_means from ingredients
-        let sample_sets: Vec<ArrayD<f64>> = ingredients
-            .iter()
-            .map(|i| {
-                self.observables
-                    .get(*i)
-                    .map(|obs| obs.rebin_means.clone())
-                    .unwrap_or_else(|| ArrayD::zeros(vec![0]))
-            })
-            .collect();
-
-        // Check that we have samples
-        let bin_count = sample_sets.first().map(|s| s.len()).unwrap_or(0);
-        if bin_count == 0 {
-            return Ok(());
-        }
-
-        // Run jackknife
-        let (mean, _error, _cov) = jackknife(func, &sample_sets, self.estimate_covariance)?;
-
-        // Store result
-        self.evaluables.insert(name.to_string(), mean);
-
+        let inputs: Vec<_> = ingredients.iter().map(|i| &self.observables[*i]).collect();
+        let result = evaluate_bins(&inputs, func, self.estimate_covariance)?;
+        self.evaluables.insert(name.to_owned(), result.mean.clone());
+        self.derived.insert(name.to_owned(), result);
         Ok(())
     }
+
+    pub fn into_results(mut self) -> HashMap<String, ResultObservable<f64>> {
+        self.observables.extend(self.derived);
+        self.observables
+    }
+}
+
+fn evaluate_bins(
+    inputs: &[&ResultObservable<f64>],
+    func: impl Fn(&[ArrayD<f64>]) -> ArrayD<f64>,
+    covariance: bool,
+) -> Result<ResultObservable<f64>, CarloError> {
+    use ndarray::Axis;
+    let invalid = |reason: &str| CarloError::InvalidConfig {
+        field: "jackknife".into(),
+        reason: reason.into(),
+    };
+    let first = inputs
+        .first()
+        .ok_or_else(|| invalid("missing ingredients"))?;
+    let count = first.rebin_means.shape().last().copied().unwrap_or(0);
+    if count < 2
+        || inputs.iter().any(|obs| {
+            obs.internal_bin_length != first.internal_bin_length
+                || obs.rebin_length != first.rebin_length
+                || obs.rebin_means.shape().last() != Some(&count)
+                || obs.rebin_means.is_empty()
+        })
+    {
+        return Err(invalid("need at least two aligned bins of the same width"));
+    }
+    let n = count as f64;
+    let sums: Vec<_> = inputs
+        .iter()
+        .map(|obs| {
+            let bins = &obs.rebin_means;
+            bins.sum_axis(Axis(bins.ndim() - 1))
+        })
+        .collect();
+    let evaluate = |skip: Option<usize>| {
+        let args: Vec<_> = inputs
+            .iter()
+            .zip(&sums)
+            .map(|(obs, sum)| {
+                let bins = &obs.rebin_means;
+                let mean = match skip {
+                    None => sum / n,
+                    Some(k) => (sum - &bins.index_axis(Axis(bins.ndim() - 1), k)) / (n - 1.),
+                };
+                if mean.ndim() == 0 {
+                    mean.insert_axis(Axis(0))
+                } else {
+                    mean
+                }
+            })
+            .collect();
+        func(&args)
+    };
+    let pseudo = jackknife_pseudovalues(&evaluate(None), count, |k| Ok(evaluate(Some(k))))?;
+    let (mean, error, covariance) = jackknife_statistics(&pseudo, covariance);
+    Ok(ResultObservable {
+        internal_bin_length: first.internal_bin_length,
+        rebin_length: first.rebin_length,
+        autocorrelation_time: ArrayD::zeros(mean.raw_dim()),
+        mean,
+        error,
+        covariance,
+        rebin_means: pseudo,
+    })
 }
 
 /// MultiplexEvaluator for parallel tempering chains.
@@ -282,25 +367,7 @@ impl MultiplexEvaluator {
                 });
             }
 
-            // Collect sample sets from ingredients
-            let sample_sets: Vec<ArrayD<f64>> = ingredients
-                .iter()
-                .filter_map(|i| evaluator.observables.get(i))
-                .map(|obs| obs.rebin_means.clone())
-                .collect();
-
-            if sample_sets.len() != ingredients.len() {
-                tracing::warn!(
-                    "Evaluable '{}': some ingredients not found. Skipping...",
-                    name
-                );
-                continue;
-            }
-
-            let bin_count = sample_sets.first().map(|s| s.len()).unwrap_or(0);
-            if bin_count == 0 {
-                continue;
-            }
+            let inputs: Vec<_> = ingredients.iter().map(String::as_str).collect();
 
             // Create stacked evaluation function
             let stacked_func = move |args: &[ArrayD<f64>]| -> ArrayD<f64> {
@@ -333,11 +400,16 @@ impl MultiplexEvaluator {
                     .unwrap_or_else(|_| ArrayD::zeros(vec![0]))
             };
 
-            // Run jackknife with stacked function
-            let (mean, _error, _cov) =
-                jackknife(stacked_func, &sample_sets, evaluator.estimate_covariance)?;
-
-            evaluator.evaluables.insert(name.clone(), mean);
+            evaluator.evaluate(name, &inputs, stacked_func)?;
+            // Preserve the legacy per-bin view of scalar chain means.
+            if let Some(result) = evaluator.derived.get(name) {
+                if result.mean.shape() == [self.entry_count, 1] {
+                    let count = crate::merge::rebin_count(result) as usize;
+                    if let Some(view) = result.mean.broadcast(vec![self.entry_count, count]) {
+                        evaluator.evaluables.insert(name.clone(), view.to_owned());
+                    }
+                }
+            }
         }
 
         Ok(())

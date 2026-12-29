@@ -20,6 +20,7 @@
 //! [`WaveFunction`] trait without touching this layer.
 
 pub mod adapters;
+pub mod electronic_structure;
 pub mod error;
 pub mod estimators;
 pub mod hamiltonian;
@@ -28,18 +29,22 @@ pub mod optimizer;
 pub mod wavefunction;
 
 pub use error::VariationalError;
-pub use estimators::{local_energy, LocalEnergy};
+pub use estimators::{correlated_energy, local_energy, CorrelatedEnergy, LocalEnergy};
 pub use hamiltonian::{ContinuumHamiltonian, HarmonicTrap, PairPotential};
 pub use kernel::{
-    DmcKernel, DmcStats, VmcKernel, VmcStats, Walker, DMC_CHECKPOINT_FORMAT, VMC_CHECKPOINT_FORMAT,
+    DmcKernel, DmcStats, GfmcKernel, PigsKernel, PigsStats, PowerSubspace, ReptationSampler,
+    ReptationTarget, VmcKernel, VmcStats, Walker, DMC_CHECKPOINT_FORMAT, GFMC_NAME,
+    VMC_CHECKPOINT_FORMAT,
 };
 pub use optimizer::{
-    BlockStats, LinearMethod, Optimizer, ReferenceSample, StochasticReconfiguration,
-    VarianceMinimization, VarianceMinimizationResult, VarianceObjective,
+    natural_gradient_minimize, newton_minimize, BlockStats, DecayingShift, LinearMethod,
+    NaturalGradientReport, Newton, NewtonModel, NewtonOptions, NewtonReport, Optimizer,
+    ReferenceSample, StochasticReconfiguration, VarianceMinimization, VarianceMinimizationResult,
+    VarianceObjective,
 };
 pub use wavefunction::{
     harmonic_closed_shell_electrons, harmonic_closed_shell_energy, harmonic_trap_orbitals,
     Backflow, DeltaLog, GaussianTrap, GradBuffer, GtoOrbital, HarmonicJastrow, McMillanJastrow,
-    ParamGradBuffer, Point, Positions, Product, SlaterDeterminant, WaveFunction,
-    WaveFunctionParams, DIM,
+    NqsExactStatistics, OddHarmonicTrap, ParamGradBuffer, Point, Positions, Product, RbmNqs,
+    RbmSampler, SlaterDeterminant, WaveFunction, WaveFunctionParams, DIM,
 };

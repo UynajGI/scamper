@@ -2,7 +2,7 @@
 //! invalid input must produce an error, never a panic on user data and
 //! never silent acceptance of garbage.
 //!
-//! Covers every scheduler-ready `FromParams` surface (LatticeSpinQmc,
+//! Covers every scheduler-ready `FromParams` surface (LatticeQmc,
 //! ImpurityQmc, OccupationWorldlineQmc, LongitudinalSpinBosonClusterQmc)
 //! plus the direct public constructors they build on. Two source-side holes
 //! were found by this audit and fixed in `src/lattice/mc.rs` (2026-08-19):
@@ -11,12 +11,27 @@
 //! compile a coupling-free model.
 
 use carlo_rs::{CarloError, FromParams, Params};
-use qmc_rs::{
-    CavityMode, CsrGraph, EdgeCoupling, EdgeSpec, ImpurityQmc, LatticeSpinQmc,
-    LongitudinalSpinBosonClusterQmc, LongitudinalSpinBosonModel, LongitudinalWorldline,
-    OccupationSpinBosonModel, OccupationWorldlineQmc, OccupationWorldlineSampler, PowerLawBath,
-    RetardedKernel, SingleModeBath, SpinModelBuilder, SpinSpace, TabulatedBath,
-};
+use qmc_rs::diagrammatic::{CdetPolaron, EpCtintHolstein};
+use qmc_rs::fermion::{AfqmcHubbard, CtauxHubbard, CtintHubbard, DqmcHubbard};
+use qmc_rs::graph::CsrGraph;
+use qmc_rs::graph::EdgeSpec;
+use qmc_rs::impurity::CavityMode;
+use qmc_rs::impurity::ImpurityQmc;
+use qmc_rs::impurity::LongitudinalSpinBosonClusterQmc;
+use qmc_rs::impurity::LongitudinalSpinBosonModel;
+use qmc_rs::impurity::LongitudinalWorldline;
+use qmc_rs::impurity::OccupationSpinBosonModel;
+use qmc_rs::impurity::OccupationWorldlineQmc;
+use qmc_rs::impurity::OccupationWorldlineSampler;
+use qmc_rs::impurity::PowerLawBath;
+use qmc_rs::impurity::RetardedKernel;
+use qmc_rs::impurity::SingleModeBath;
+use qmc_rs::impurity::TabulatedBath;
+use qmc_rs::lattice::local_space::SpinSpace;
+use qmc_rs::lattice::EdgeCoupling;
+use qmc_rs::lattice::LatticeQmc;
+use qmc_rs::lattice::SpinModelBuilder;
+use qmc_rs::steady::mc::{KeldyshRealTime, LindbladTrajectory};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -56,25 +71,25 @@ const LATTICE_BASE: [(&str, &str); 2] = [("beta", "1.0"), ("L", "4")];
 #[test]
 fn lattice_rejects_invalid_beta_and_model_names() {
     for value in ["-0.5", "0", "NaN", "not-a-number"] {
-        with_param::<LatticeSpinQmc>(&LATTICE_BASE, "beta", value);
+        with_param::<LatticeQmc>(&LATTICE_BASE, "beta", value);
     }
     // A typo in the model name must be an error, not free spins.
     for value in ["heisenberk", "ising", "TFIM "] {
-        with_param::<LatticeSpinQmc>(&LATTICE_BASE, "model", value);
+        with_param::<LatticeQmc>(&LATTICE_BASE, "model", value);
     }
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "topology", "penrose-tiles");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "gauge", "marx");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "scattering", "boltzmann");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "topology", "penrose-tiles");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "gauge", "marx");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "scattering", "boltzmann");
 }
 
 #[test]
 fn lattice_rejects_invalid_geometry() {
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "L", "0");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "L", "0");
     let mut params = Params::new();
     params.set("beta", 1.0);
     params.set("topology", "hypercubic");
     params.set("dims", "0,2");
-    assert_build_rejects::<LatticeSpinQmc>(&params, "dims=0");
+    assert_build_rejects::<LatticeQmc>(&params, "dims=0");
 
     for (label, edges) in [
         ("empty edge list", ""),
@@ -87,30 +102,30 @@ fn lattice_rejects_invalid_geometry() {
         params.set("topology", "edges");
         params.set("n_sites", 3);
         params.set("edges", edges);
-        assert_build_rejects::<LatticeSpinQmc>(&params, label);
+        assert_build_rejects::<LatticeQmc>(&params, label);
     }
     let mut params = Params::new();
     params.set("beta", 1.0);
     params.set("topology", "edges");
     params.set("n_sites", 3);
     params.set("edges", "0:1, 0:1");
-    assert_build_rejects::<LatticeSpinQmc>(&params, "duplicate edge");
+    assert_build_rejects::<LatticeQmc>(&params, "duplicate edge");
 
     let mut params = Params::new();
     params.set("beta", 1.0);
     params.set("topology", "adjacency");
     params.set("adjacency", "1;");
-    assert_build_rejects::<LatticeSpinQmc>(&params, "asymmetric adjacency");
+    assert_build_rejects::<LatticeQmc>(&params, "asymmetric adjacency");
 }
 
 #[test]
 fn lattice_rejects_invalid_spin_and_coupling_data() {
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "two_s", "0");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "spin", "0.6");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "spin", "-0.5");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "spin", "NaN");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "spins_by_site", "0.5, 0.5");
-    with_param::<LatticeSpinQmc>(&LATTICE_BASE, "two_s_by_site", "1, 1");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "two_s", "0");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "spin", "0.6");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "spin", "-0.5");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "spin", "NaN");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "spins_by_site", "0.5, 0.5");
+    with_param::<LatticeQmc>(&LATTICE_BASE, "two_s_by_site", "1, 1");
 
     // Non-finite couplings are caught on the construction path.
     for (label, field, value) in [
@@ -124,7 +139,7 @@ fn lattice_rejects_invalid_spin_and_coupling_data() {
         params.set("beta", 1.0);
         params.set("L", 4);
         params.set(field, value);
-        assert_build_rejects::<LatticeSpinQmc>(&params, label);
+        assert_build_rejects::<LatticeQmc>(&params, label);
     }
     // Frustrated (non-stoquastic after gauge) geometry is rejected loudly.
     let mut params = Params::new();
@@ -134,14 +149,14 @@ fn lattice_rejects_invalid_spin_and_coupling_data() {
     params.set("n_sites", 3);
     params.set("edges", "0:1, 1:2, 2:0");
     params.set("J", "1.0");
-    assert_build_rejects::<LatticeSpinQmc>(&params, "frustrated triangle");
+    assert_build_rejects::<LatticeQmc>(&params, "frustrated triangle");
 
     // Sanity: the valid base configuration still builds.
     let mut params = Params::new();
     params.set("beta", 1.0);
     params.set("L", 4);
     let mut rng = seeded();
-    assert!(LatticeSpinQmc::from_params(&params, &mut rng).is_ok());
+    assert!(LatticeQmc::from_params(&params, &mut rng).is_ok());
 }
 
 // ── Wormhole (spin-boson) solver ───────────────────────────────────────────
@@ -372,7 +387,7 @@ fn direct_constructors_reject_invalid_input() {
     assert!(OccupationSpinBosonModel::rabi(1.0, vec![]).is_err());
 
     // Longitudinal cluster model and worldline.
-    let bath = qmc_rs::Bath::SingleMode(SingleModeBath::new(1.0).unwrap());
+    let bath = qmc_rs::impurity::Bath::SingleMode(SingleModeBath::new(1.0).unwrap());
     assert!(
         LongitudinalSpinBosonModel::with_default_quadrature(bath.clone(), -0.1, 0.5, 0.0).is_err()
     );
@@ -400,4 +415,101 @@ fn direct_constructors_reject_invalid_input() {
         .uniform_edge(EdgeCoupling::heisenberg(1.0))
         .build()
         .is_ok());
+}
+
+// ── Unknown parameter keys ─────────────────────────────────────────────────
+//
+// `Params::get` returns `None` for a key it has never seen, and every adapter
+// falls back to a default, so `betta = 2.0` used to run a perfectly valid
+// simulation with the default coupling. Each adapter now declares the key set
+// it reads and rejects anything else, naming the key in the error.
+
+/// Require the build to fail on `field`, and require the error to name it.
+fn assert_unknown_key_rejected<T: FromParams<Rng = Rng>>(base: &[(&str, &str)], field: &str) {
+    let mut params = Params::new();
+    for (key, raw) in base {
+        params.set(key, raw);
+    }
+    params.set(field, "1.0");
+    let mut rng = seeded();
+    match T::from_params(&params, &mut rng) {
+        Err(CarloError::InvalidConfig {
+            field: reported, ..
+        }) => assert_eq!(reported, field, "wrong field named for `{field}`"),
+        Err(other) => panic!("{field}: expected InvalidConfig, got {other:?}"),
+        Ok(_) => panic!("{field}: unknown parameter was silently accepted"),
+    }
+}
+
+#[test]
+fn lattice_rejects_unknown_parameters() {
+    assert_unknown_key_rejected::<LatticeQmc>(&LATTICE_BASE, "betta");
+    assert_unknown_key_rejected::<LatticeQmc>(&LATTICE_BASE, "Jxy");
+    assert_unknown_key_rejected::<LatticeQmc>(&LATTICE_BASE, "observable");
+}
+
+#[test]
+fn wormhole_rejects_unknown_parameters() {
+    assert_unknown_key_rejected::<ImpurityQmc>(&WORMHOLE_BASE, "betta");
+    assert_unknown_key_rejected::<ImpurityQmc>(&WORMHOLE_BASE, "omega_0");
+}
+
+#[test]
+fn occupation_and_cluster_reject_unknown_parameters() {
+    assert_unknown_key_rejected::<OccupationWorldlineQmc>(&OCCUPATION_BASE, "betta");
+    assert_unknown_key_rejected::<LongitudinalSpinBosonClusterQmc>(&CLUSTER_BASE, "betta");
+}
+
+#[test]
+fn diagrammatic_rejects_unknown_parameters() {
+    let cdet: [(&str, &str); 4] = [("sites", "4"), ("t_c", "0.5"), ("t_d", "0.3"), ("U", "0.4")];
+    let mut cdet = cdet.to_vec();
+    cdet.push(("beta", "2.0"));
+    cdet.push(("eps_d", "0.2"));
+    assert_unknown_key_rejected::<CdetPolaron>(&cdet, "max_ordr");
+
+    let ep: [(&str, &str); 7] = [
+        ("sites", "6"),
+        ("flavors", "2"),
+        ("t", "1.0"),
+        ("eps", "-0.35"),
+        ("omega", "1.0"),
+        ("g", "0.0"),
+        ("beta", "4.0"),
+    ];
+    assert_unknown_key_rejected::<EpCtintHolstein>(&ep, "g_coupling");
+}
+
+#[test]
+fn fermion_rejects_unknown_parameters() {
+    let base: [(&str, &str); 8] = [
+        ("beta", "2.0"),
+        ("U", "2.0"),
+        ("t", "1.0"),
+        ("mu", "0.0"),
+        ("slices", "4"),
+        ("topology", "chain"),
+        ("L", "4"),
+        ("pbc", "false"),
+    ];
+    assert_unknown_key_rejected::<DqmcHubbard>(&base, "stabliize");
+    assert_unknown_key_rejected::<CtintHubbard>(&base, "proposals");
+    assert_unknown_key_rejected::<CtauxHubbard>(&base, "kappa");
+    assert_unknown_key_rejected::<AfqmcHubbard>(&base, "walker");
+}
+
+#[test]
+fn steady_rejects_unknown_parameters() {
+    let keldysh: [(&str, &str); 6] = [
+        ("energy", "-0.3"),
+        ("coupling", "0.8"),
+        ("beta", "5.0"),
+        ("max_time", "4.0"),
+        ("offsets", "0.0,0.5"),
+        ("U", "0.0"),
+    ];
+    assert_unknown_key_rejected::<KeldyshRealTime>(&keldysh, "couplin");
+
+    let lindblad: [(&str, &str); 3] = [("model", "two_level"), ("steps", "5"), ("dt", "0.01")];
+    assert_unknown_key_rejected::<LindbladTrajectory>(&lindblad, "trajectory");
 }

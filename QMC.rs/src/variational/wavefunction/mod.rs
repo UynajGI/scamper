@@ -41,6 +41,12 @@ pub mod backflow;
 pub mod determinant;
 pub mod gaussian;
 pub mod jastrow;
+pub mod molecular;
+pub mod nqs;
+pub mod odd;
+pub mod symmetry;
+pub mod tensor_network;
+pub mod valence_bond;
 
 use super::error::VariationalError;
 pub use backflow::Backflow;
@@ -50,6 +56,10 @@ pub use determinant::{
 };
 pub use gaussian::GaussianTrap;
 pub use jastrow::{HarmonicJastrow, McMillanJastrow};
+pub use nqs::{NqsExactStatistics, RbmNqs, RbmSampler};
+pub use odd::OddHarmonicTrap;
+pub use tensor_network::{MpsSampler, MpsWalker, MpsWavefunction};
+pub use valence_bond::{HeisenbergGraph, RvbSampler, RvbWavefunction, SpinConfig};
 
 /// Spatial dimension of L0 continuum configurations.
 ///
@@ -284,6 +294,14 @@ pub trait WaveFunction {
     /// `ln|ψ_T(cfg)|`.
     fn log_psi(&self, cfg: &Self::Config) -> f64;
 
+    /// Sign of `ψ_T(cfg)`; nodeless ansätze return `+1`.
+    ///
+    /// Fixed-node kernels reject moves that would flip this sign, keeping
+    /// each walker inside its initial nodal pocket.
+    fn sign(&self, _cfg: &Self::Config) -> f64 {
+        1.0
+    }
+
     /// Per-particle gradient `∇_i ln|ψ_T|` **added** into `out`
     /// (flattened as `DIM * i + k`).
     ///
@@ -392,6 +410,11 @@ where
     #[inline]
     fn log_psi(&self, cfg: &Self::Config) -> f64 {
         self.left.log_psi(cfg) + self.right.log_psi(cfg)
+    }
+
+    #[inline]
+    fn sign(&self, cfg: &Self::Config) -> f64 {
+        self.left.sign(cfg) * self.right.sign(cfg)
     }
 
     #[inline]

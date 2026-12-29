@@ -3,6 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
+use crate::adapters::carlo::{reject_unknown_keys_matching, required_named as required};
 use crate::impurity::spin_boson::occupation::model::{
     CavityMode, OccupationModelKind, OccupationSpinBosonModel,
 };
@@ -47,18 +48,24 @@ impl MonteCarlo for OccupationWorldlineQmc {
         ctx.measure("OccupationBosonNumber", obs.total_boson_number);
         ctx.measure("OccupationParity", obs.parity);
         ctx.measure("OccupationReducedSpinPurity", obs.reduced_spin_purity);
-        ctx.measure_array("OccupationModeNumber", &obs.mode_occupations);
-        ctx.measure_array("OccupationModeNumberSquared", &obs.mode_number_squared);
-        ctx.measure_array("OccupationModeFactorialMoment", &obs.mode_factorial_moments);
-        ctx.measure_array("OccupationModeG2Zero", &obs.mode_g2_zero);
-        ctx.measure_array(
+        ctx.try_measure_array("OccupationModeNumber", &obs.mode_occupations)
+            .expect("OccupationModeNumber length changed mid-run");
+        ctx.try_measure_array("OccupationModeNumberSquared", &obs.mode_number_squared)
+            .expect("OccupationModeNumberSquared length changed mid-run");
+        ctx.try_measure_array("OccupationModeFactorialMoment", &obs.mode_factorial_moments)
+            .expect("OccupationModeFactorialMoment length changed mid-run");
+        ctx.try_measure_array("OccupationModeG2Zero", &obs.mode_g2_zero)
+            .expect("OccupationModeG2Zero length changed mid-run");
+        ctx.try_measure_array(
             "OccupationModeNumberCorrelations",
             &obs.mode_cross_correlations,
-        );
-        ctx.measure_array(
+        )
+        .expect("OccupationModeNumberCorrelations length changed mid-run");
+        ctx.try_measure_array(
             "OccupationSpinBosonCovarianceZn",
             &obs.spin_boson_covariance_z_n,
-        );
+        )
+        .expect("OccupationSpinBosonCovarianceZn length changed mid-run");
         ctx.measure(
             "OccupationWorldlineChangeFraction",
             self.sampler.acceptance_fraction(),
@@ -68,6 +75,36 @@ impl MonteCarlo for OccupationWorldlineQmc {
     fn name(&self) -> &'static str {
         "OccupationWorldlineQmc"
     }
+}
+
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const OCCUPATION_KNOWN_KEYS: &[&str] = &[
+    "beta",
+    "cutoff",
+    "epsilon",
+    "g",
+    "g_sigma",
+    "initial_state",
+    "kind",
+    "omega0",
+    "omega_q",
+    "slices",
+    "spin_splitting",
+];
+
+/// Whether `key` belongs to the indexed multi-mode family.
+///
+/// The mode list is unbounded (`omega_0`, `omega_1`, ...), so it cannot live in
+/// a fixed key table; the suffix must parse as a mode index.
+fn is_indexed_mode_key(key: &str) -> bool {
+    const PREFIXES: [&str; 3] = ["omega_", "cutoff_", "g_"];
+    PREFIXES.iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|index| !index.is_empty() && index.parse::<usize>().is_ok())
+    })
 }
 
 impl FromParams for OccupationWorldlineQmc {
@@ -96,6 +133,7 @@ impl FromParams for OccupationWorldlineQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys_matching(params, OCCUPATION_KNOWN_KEYS, is_indexed_mode_key)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {
@@ -173,18 +211,6 @@ fn modes_from_params(params: &Params) -> Result<Vec<CavityMode>, ImpurityError> 
         index += 1;
     }
     Ok(modes)
-}
-
-fn required<T>(params: &Params, key: &str) -> Result<T, CarloError>
-where
-    T: std::str::FromStr,
-{
-    params
-        .get::<T>(key)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: key.into(),
-            reason: format!("parameter `{key}` is required"),
-        })
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {

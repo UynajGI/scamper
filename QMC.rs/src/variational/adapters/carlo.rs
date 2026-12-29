@@ -20,7 +20,7 @@
 
 use carlo_rs::{Context, MonteCarlo, RngPhase, RunPhase};
 
-use super::super::kernel::VmcKernel;
+use super::super::kernel::{GfmcKernel, VmcKernel};
 use super::super::wavefunction::{Positions, WaveFunctionParams};
 
 /// Carlo.rs-visible name of the variational Metropolis kernel.
@@ -47,6 +47,28 @@ impl<W: WaveFunctionParams<Config = Positions>> MonteCarlo for VmcKernel<W> {
         });
     }
 
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_schema() -> Option<&'static str> {
+        Some("qmc/vmc/typed-v1")
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn checkpoint_bytes(&self) -> Result<Vec<u8>, carlo_rs::CarloError> {
+        serde_json::to_vec(&(std::any::type_name::<W>(), self.save_snapshot()))
+            .map_err(crate::adapters::carlo::corrupt)
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), carlo_rs::CarloError> {
+        use crate::adapters::carlo::corrupt;
+        let (kind, state): (String, serde_json::Value) =
+            serde_json::from_slice(bytes).map_err(corrupt)?;
+        if kind != std::any::type_name::<W>() {
+            return Err(corrupt("VMC wave function type mismatch"));
+        }
+        self.load_snapshot(&state).map_err(corrupt)
+    }
+
     fn name(&self) -> &'static str {
         VARIATIONAL_METROPOLIS_NAME
     }
@@ -59,5 +81,37 @@ fn rng_phase(phase: RunPhase) -> RngPhase {
         RunPhase::Thermalization => RngPhase::Thermalization,
         RunPhase::Measurement => RngPhase::Measurement,
         RunPhase::Finished => RngPhase::Finished,
+    }
+}
+
+impl<W: WaveFunctionParams<Config = Positions>> MonteCarlo for GfmcKernel<W> {
+    type Rng = rand_xoshiro::Xoshiro256PlusPlus;
+
+    fn sweep(&mut self, ctx: &mut Context<Self::Rng>) {
+        self.inner_mut()
+            .step(&mut ctx.rng)
+            .unwrap_or_else(|error| panic!("GFMC projection step failed: {error}"));
+    }
+
+    fn measure(&mut self, ctx: &mut Context<Self::Rng>) {
+        let stats = *self.stats();
+        ctx.measure("GfmcMixedEnergy", stats.mixed_energy());
+        if stats.n_pure_samples > 0 {
+            ctx.measure("GfmcPureEnergy", stats.pure_energy());
+        }
+        ctx.measure("GfmcPopulation", self.population() as f64);
+        let acceptance = if stats.attempted_moves == 0 {
+            0.0
+        } else {
+            stats.accepted_moves as f64 / stats.attempted_moves as f64
+        };
+        ctx.measure("GfmcAcceptance", acceptance);
+        ctx.measure("GfmcNodeRejections", self.inner().node_rejections() as f64);
+        ctx.measure("GfmcBirths", stats.total_births as f64);
+        ctx.measure("GfmcDeaths", stats.total_deaths as f64);
+    }
+
+    fn name(&self) -> &'static str {
+        super::super::kernel::GFMC_NAME
     }
 }

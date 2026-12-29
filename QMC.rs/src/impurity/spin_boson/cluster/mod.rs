@@ -19,8 +19,7 @@ pub mod segments;
 
 pub use cluster_builder::{ClusterDiagnostics, ClusterUpdateReport, ContinuousTimeClusterEngine};
 pub use mc::{
-    measure_cluster_observables, register_cluster_evaluables, LongitudinalClusterObservables,
-    LongitudinalSpinBosonClusterQmc,
+    measure_cluster_observables, LongitudinalClusterObservables, LongitudinalSpinBosonClusterQmc,
 };
 pub use retarded_bonds::{LongitudinalSpinBosonModel, RetardedKernel};
 pub use segments::{build_segments, LongitudinalWorldline, TimeInterval, WorldlineSegment};

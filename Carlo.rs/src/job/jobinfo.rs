@@ -5,7 +5,7 @@ use crate::{
     CarloError,
 };
 use jiff::Timestamp;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -73,12 +73,14 @@ impl JobInfo {
         ranks_per_run: usize,
     ) -> Self {
         let expanded = shellexpand::tilde(job_file);
+        // `.` and `..` have no file name; fall back so a job rooted at the
+        // current directory still reports a usable label.
+        let name = std::path::Path::new(expanded.as_ref())
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "carlo".to_string());
         Self {
-            name: std::path::Path::new(expanded.as_ref())
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
+            name,
             dir: std::path::PathBuf::from(expanded.as_ref()).join(".data"),
             mc_type: mc_type.to_string(),
             rng_type: rng_type.to_string(),
@@ -87,6 +89,12 @@ impl JobInfo {
             run_time,
             ranks_per_run,
         }
+    }
+
+    /// Use the directory selected by the CLI while keeping the configured job name.
+    pub(crate) fn with_job_dir(mut self, job_dir: &Path) -> Self {
+        self.dir = job_dir.join(".data");
+        self
     }
 
     /// Directory for a specific task's output files.
@@ -185,10 +193,25 @@ impl JobInfo {
         self.checkpoint_time
     }
 
-    /// Build JobInfo from JSON config file.
+    /// Build job metadata, retaining the legacy behavior of skipping invalid tasks.
     pub fn from_config(json: &str) -> Result<Self, CarloError> {
+        Self::parse_config(json, false)
+    }
+
+    /// CLI operations can delete data, so every configured task must be valid.
+    pub(crate) fn from_cli_config(json: &str) -> Result<Self, CarloError> {
+        Self::parse_config(json, true)
+    }
+
+    fn parse_config(json: &str, require_valid_tasks: bool) -> Result<Self, CarloError> {
         let config: serde_json::Value =
             serde_json::from_str(json).map_err(CarloError::SerializationError)?;
+        if require_valid_tasks && !config.is_object() {
+            return Err(CarloError::InvalidConfig {
+                field: "job".into(),
+                reason: "expected a JSON object".into(),
+            });
+        }
 
         let name = config["name"].as_str().unwrap_or("carlo").to_string();
         let mc_type = config["mc_type"].as_str().unwrap_or("unknown").to_string();
@@ -209,28 +232,33 @@ impl JobInfo {
 
         let ranks_per_run = config["ranks_per_run"].as_u64().unwrap_or(1) as usize;
 
-        // Parse tasks
-        let tasks: Vec<TaskInfo> = config["tasks"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| {
-                        let name = t["name"].as_str().unwrap_or("task").to_string();
-                        let params = t["params"]
-                            .as_object()
-                            .map(|m| {
-                                m.iter()
-                                    .map(|(k, v)| {
-                                        (k.clone(), v.to_string().trim_matches('"').to_string())
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        TaskInfo::new(&name, params).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let entries = match config.get("tasks") {
+            Some(serde_json::Value::Array(tasks)) => tasks.as_slice(),
+            Some(_) if require_valid_tasks => {
+                return Err(CarloError::InvalidConfig {
+                    field: "tasks".into(),
+                    reason: "expected an array of tasks".into(),
+                });
+            }
+            _ => &[],
+        };
+        let mut tasks = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let task_name = entry["name"].as_str().unwrap_or("task");
+            let params = entry["params"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.to_string().trim_matches('"').to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match TaskInfo::new(task_name, params) {
+                Ok(task) => tasks.push(task),
+                Err(err) if require_valid_tasks => return Err(err),
+                Err(_) => continue,
+            }
+        }
 
         Ok(Self {
             name,

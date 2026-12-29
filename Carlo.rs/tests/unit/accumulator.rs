@@ -35,6 +35,88 @@ fn test_accumulator_multiple_bins() {
 }
 
 #[test]
+fn partial_bin_sample_weights() {
+    let mut scalar = Accumulator::new(5);
+    let mut array = Accumulator::new(5);
+    let mut complex = carlo_rs::ComplexAccumulator::new(5);
+    for i in 0..12 {
+        let x = if i < 10 { 0.0 } else { 1.0 };
+        scalar.add(x);
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
+        complex.add(x, -3.0 * x);
+    }
+    let s = scalar.finalize();
+    let a = array.finalize_array().unwrap();
+    let z = complex.finalize();
+    let first = a.element(0).unwrap();
+    assert_eq!([s.mean, first.mean, z.re.mean], [1.0 / 6.0; 3]);
+    assert_eq!(array.finalize().mean, -1.0 / 6.0);
+    for (e, scale) in [
+        (&s, 1.0),
+        (first, 1.0),
+        (&z.re, 1.0),
+        (a.element(1).unwrap(), -3.0),
+        (&z.im, -3.0),
+    ] {
+        assert_eq!(e.n_bins, 3);
+        assert_eq!(e.mean, scale / 6.0);
+        assert!((e.stderr - scale.abs() * (5.0_f64 / 72.0).sqrt()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn partial_bin_only_then_complete() {
+    let mut array = Accumulator::new(3);
+    let mut complex = carlo_rs::ComplexAccumulator::new(3);
+    for x in [1.0, 3.0] {
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
+        complex.add(x, -3.0 * x);
+    }
+    let elements = array.finalize_array().unwrap();
+    let z = complex.finalize();
+    let collapsed = array.finalize();
+    for (e, expected) in [
+        (&collapsed, -2.0),
+        (elements.element(0).unwrap(), 2.0),
+        (elements.element(1).unwrap(), -6.0),
+        (&z.re, 2.0),
+        (&z.im, -6.0),
+    ] {
+        assert_eq!((e.mean, e.stderr, e.n_bins), (expected, 0.0, 1));
+    }
+    assert_eq!((array.num_bins(), complex.num_bins()), (0, 0));
+    for x in [5.0, 9.0, 9.0, 9.0] {
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
+        complex.add(x, -3.0 * x);
+    }
+    // Two complete bins with collapsed means -3 and -9.
+    let e = array.finalize();
+    assert_eq!((e.mean, e.n_bins), (-6.0, 2));
+    assert!((e.stderr - 3.0).abs() < 1e-12);
+    let z = complex.finalize();
+    assert_eq!((z.re.mean, z.im.mean, z.im.n_bins), (6.0, -18.0, 2));
+    assert!((z.im.stderr - 9.0).abs() < 1e-12);
+}
+
+#[test]
+fn partial_bin_excluded_from_array_covariance() {
+    let mut array = Accumulator::new(2);
+    for x in [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 100.0] {
+        array.try_add_array(&[x, -3.0 * x]).unwrap();
+    }
+    // Complete first-column means 1, 2, 3 have sample variance 1.
+    let cov = array.covariance().unwrap();
+    assert_eq!(cov[[0, 0]], 1.0);
+    assert_eq!(cov[[0, 1]], -3.0);
+    assert_eq!(cov[[1, 1]], 9.0);
+    let e = array.finalize();
+    assert_eq!(e.mean, -112.0 / 7.0);
+    assert_eq!(e.n_bins, 4);
+    // Collapsed bin means -1, -2, -3, -100, weighted residual sum 8236.
+    assert!((e.stderr - (8236.0_f64 / 21.0).sqrt()).abs() < 1e-12);
+}
+
+#[test]
 fn test_accumulator_partial_bin() {
     let bin_length = 10;
     let mut acc = Accumulator::new(bin_length);
@@ -120,8 +202,9 @@ fn test_accumulator_negative_values() {
 
     let est = acc.finalize();
     // binsize=3: bin0=[-3,-2,-1] mean=-2.0, partial bin1=[0] mean=0.0
-    // finalize mean = (-2.0 + 0.0) / 2 = -1.0
-    assert!((est.mean - (-1.0)).abs() < 1e-10);
+    // The four raw samples sum to -6.
+    assert_eq!(est.mean, -1.5);
+    assert!((est.stderr - 0.75_f64.sqrt()).abs() < 1e-12);
 }
 
 #[test]
@@ -403,7 +486,7 @@ fn test_finalize_array_matches_independent_scalar_accumulators() {
 #[test]
 fn test_finalize_array_partial_bin_included_per_element() {
     // 5 samples with bin capacity 2 → 2 complete bins + 1 partial sample.
-    // The partial bin must join each element's column as a normalized mean.
+    // The partial bin contributes one sample to each element mean.
     let mut acc = Accumulator::new(2);
     acc.try_add_array(&[4.0, 8.0]).unwrap();
     acc.try_add_array(&[4.0, 8.0]).unwrap(); // bin 0 mean: [4, 8]
@@ -413,11 +496,11 @@ fn test_finalize_array_partial_bin_included_per_element() {
 
     let array = acc.finalize_array().expect("array accumulator");
     let est = array.element(0).unwrap();
-    // Element 0 column: [4, 2, 9] → mean 5, n_bins 3.
+    // Raw column sums are 4+4+2+2+9 and 8+8+6+6+3.
     assert_eq!(est.n_bins, 3);
-    assert!((est.mean - 5.0).abs() < 1e-12);
+    assert_eq!(est.mean, 21.0 / 5.0);
     let est = array.element(1).unwrap();
-    assert!((est.mean - 17.0 / 3.0).abs() < 1e-12);
+    assert_eq!(est.mean, 31.0 / 5.0);
 }
 
 #[test]

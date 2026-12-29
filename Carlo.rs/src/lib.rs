@@ -121,7 +121,7 @@
 //! | [`Scheduler`] | Runs thermalization → measurement loops. |
 //! | [`RunConfig`] | Sweep counts, binsize, seed, progress/checkpoint intervals. |
 //! | [`Backend`] | Parallel execution. [`RayonBackend`] for threads, `MpiBackend` for MPI. |
-//! | [`Results`] | `HashMap<String, Estimate>`. Serialize to JSON, merge across tasks. |
+//! | [`Results`] | Estimates in `BTreeMap`s keyed by observable name. Serialize to JSON, merge across tasks. |
 //! | [`Estimate`] | `{ mean, stderr, autocorr_time, n_bins }` |
 //!
 //! ## Features
@@ -129,7 +129,7 @@
 //! | Feature | Effect |
 //! |---------|--------|
 //! | `hdf5` | HDF5 checkpoint + measurement files |
-//! | `mpi` | MPI distributed backend (`mpirun -np N ./carlo-rs run`) |
+//! | `mpi` | Distributed execution via `backend::run_distributed` in your application. |
 //!
 //! ## Module map
 //!
@@ -149,7 +149,7 @@
 //! | [`output`] | JSON/HDF5 save/load, `dataframe()` |
 //! | [`parallel_tempering`] | PT MC with chain scheduling |
 //! | [`job`] | `JobInfo`, `TaskInfo`, `TaskMaker` — multi-run job management |
-//! | [`cli`] | `carlo-rs run/status/merge/delete` CLI |
+//! | [`cli`] | `carlo-rs plan/status/merge/delete` CLI |
 //! | [`progress`] | Progress bars and status tables |
 
 mod acceptance;
@@ -157,6 +157,7 @@ pub mod backend;
 pub mod cli;
 mod clock;
 mod context;
+pub mod diagnostics;
 mod error;
 mod estimate;
 pub mod evaluable;
@@ -204,7 +205,7 @@ pub use merge::{
     iterate_measfile_observables, merge_results, merge_results_from_files, merge_task_results,
 };
 #[cfg(feature = "hdf5")]
-pub use monte_carlo::MonteCarloCheckpoint;
+pub use monte_carlo::{CheckpointScope, MonteCarloCheckpoint, UnknownCheckpointScope};
 pub use monte_carlo::{FromParams, MonteCarlo, MonteCarloExt};
 pub use progress::{print_status_table, spinner, MultiTaskProgress, SimProgress};
 pub use rng_checkpoint::{RngCheckpointHdf5, RNG_TYPE, RNG_VERSION};
@@ -212,7 +213,10 @@ pub use run::{timing, Run, RunId, TaskId};
 pub use version::Version;
 
 // Re-export CLI types for library users
-pub use cli::run as cli_run;
+pub use cli::{
+    config_file_for, dispatch as cli_dispatch, run as cli_run, Cli as CliArgs,
+    Commands as CliCommands,
+};
 pub use output::{
     dataframe, make_scalar, make_scalar_owned, measurement_from_obs, recursive_stack, save_hdf5,
     save_json, ResultRow,

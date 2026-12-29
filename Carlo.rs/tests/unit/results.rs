@@ -670,3 +670,114 @@ fn test_results_attribute_convenience_on_finalized_results() {
         Some("degree-descending/stable-id")
     );
 }
+
+// ── Serialization order is a contract (axiomatic-design fix R2) ───────────
+//
+// `Results` used `HashMap` for its estimate maps. `HashMap` seeds its hasher
+// per instance, so two processes with identical statistics serialized their
+// observables in different orders — the same run wrote different bytes. The
+// maps are `BTreeMap` now; these tests pin the guarantee instead of leaving it
+// to a doc comment.
+
+const FIXED_TIMESTAMP: &str = "2026-01-01T00:00:00Z";
+
+/// Statistics-only fixture with a pinned timestamp.
+///
+/// The timestamp is part of the payload, so byte comparison is only meaningful
+/// once it is fixed: the property under test is that *estimates* serialise in a
+/// deterministic order, not that wall-clock time stands still.
+fn seeded_results(entries: &[(&'static str, f64)]) -> Results {
+    let mut results = Results::new();
+    for (name, mean) in entries {
+        results.add(
+            name,
+            Estimate {
+                mean: *mean,
+                stderr: 0.1,
+                autocorr_time: 1.0,
+                n_bins: 8,
+            },
+        );
+    }
+    results.set_metadata(Metadata {
+        version: "0.1.0".to_string(),
+        timestamp: FIXED_TIMESTAMP.parse().expect("valid fixture timestamp"),
+        base_seed: 7,
+        thermalization_sweeps: 100,
+        measurement_sweeps: 1000,
+        n_tasks: 1,
+        attributes: Default::default(),
+    });
+    results
+}
+
+const FORWARD: [(&str, f64); 4] = [
+    ("Energy", 0.0),
+    ("Magnetization", 1.0),
+    ("SpecificHeat", 2.0),
+    ("Susceptibility", 3.0),
+];
+
+const REVERSED: [(&str, f64); 4] = [
+    ("Susceptibility", 3.0),
+    ("SpecificHeat", 2.0),
+    ("Magnetization", 1.0),
+    ("Energy", 0.0),
+];
+
+#[test]
+fn results_json_round_trip_keeps_values_attached_to_names() {
+    let mut results = seeded_results(&REVERSED);
+    for (name, value) in REVERSED {
+        let scalar = results.get(name).unwrap().clone();
+        let negative = Estimate {
+            mean: -value,
+            ..scalar.clone()
+        };
+        results.add_complex(name, ComplexEstimate::new(scalar.clone(), negative.clone()));
+        results.add_array(
+            name,
+            carlo_rs::ArrayEstimate::new(vec![2], vec![scalar, negative]).unwrap(),
+        );
+    }
+    let json = results.to_json().unwrap();
+    let restored = Results::from_json(&json).unwrap();
+    for (name, value) in FORWARD {
+        assert_eq!(restored.get(name).unwrap().mean, value);
+        let complex = restored.get_complex(name).unwrap();
+        assert_eq!((complex.re.mean, complex.im.mean), (value, -value));
+        let elements = &restored.get_array(name).unwrap().elements;
+        assert_eq!((elements[0].mean, elements[1].mean), (value, -value));
+    }
+    assert_eq!(json, restored.to_json().unwrap());
+}
+
+#[test]
+fn results_estimates_are_ordered_by_name() {
+    let results = seeded_results(&REVERSED);
+    let names: Vec<&str> = results.estimates().keys().map(String::as_str).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "estimate iteration order must be name order");
+}
+
+#[test]
+fn results_json_orders_observables_lexicographically() {
+    let json = seeded_results(&REVERSED).to_json().unwrap();
+    let energy = json.find("\"Energy\"").expect("Energy entry");
+    let magnetization = json.find("\"Magnetization\"").expect("Magnetization entry");
+    let specific_heat = json.find("\"SpecificHeat\"").expect("SpecificHeat entry");
+    assert!(
+        energy < magnetization && magnetization < specific_heat,
+        "observables must serialize in name order, got: {json}"
+    );
+}
+
+#[test]
+fn results_json_order_is_independent_of_insertion_order() {
+    assert_eq!(
+        seeded_results(&FORWARD).to_json().unwrap(),
+        seeded_results(&REVERSED).to_json().unwrap(),
+        "insertion order must not leak into the serialized output"
+    );
+}

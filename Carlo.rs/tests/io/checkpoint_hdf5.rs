@@ -379,6 +379,7 @@ fn hdf5_checkpoint_roundtrip_preserves_array_finalize() {
     assert_eq!(curve.shape(), &[2]);
     // Samples 0..5 with bin capacity 2 → bins [0.5, 5], [2.5, 25], partial [4, 40].
     assert_eq!(curve.element(0).unwrap().n_bins, 3);
-    assert!((curve.element(0).unwrap().mean - (0.5 + 2.5 + 4.0) / 3.0).abs() < 1e-12);
-    assert!((curve.element(1).unwrap().mean - (5.0 + 25.0 + 40.0) / 3.0).abs() < 1e-12);
+    // The five samples sum to 10 and 100, including the restored partial bin.
+    assert_eq!(curve.element(0).unwrap().mean, 2.0);
+    assert_eq!(curve.element(1).unwrap().mean, 20.0);
 }

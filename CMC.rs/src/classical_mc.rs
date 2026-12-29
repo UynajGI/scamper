@@ -94,15 +94,21 @@ where
     /// Restore a snapshot and verify it against the current model/lattice.
     /// Cached energy is recomputed rather than blindly trusted.
     pub fn load_snapshot(&mut self, snapshot: &Json) -> Result<(), CarloError> {
-        let format = snapshot["format"].as_str().unwrap_or("");
-        if format != "cmc-rs-snapshot-v2" {
-            return Err(CarloError::CheckpointCorrupted {
-                detail: format!(
-                    "unknown snapshot format: expected 'cmc-rs-snapshot-v2', got '{format}'"
-                ),
-            });
-        }
+        validate_snapshot_format(snapshot)?;
+        let spins = self.parse_snapshot_spins(snapshot)?;
+        self.validate_snapshot_topology(snapshot)?;
+        let beta = snapshot["beta"]
+            .as_f64()
+            .ok_or_else(|| invalid_checkpoint("snapshot.beta", "missing or invalid"))?;
+        self.system
+            .set_beta(beta)
+            .map_err(|reason| invalid_checkpoint("snapshot.beta", reason))?;
+        self.system.spins.copy_from_slice(&spins);
+        self.system.recompute_energy(&self.model);
+        Ok(())
+    }
 
+    fn parse_snapshot_spins(&self, snapshot: &Json) -> Result<Vec<f64>, CarloError> {
         let values = snapshot["spins"]
             .as_array()
             .ok_or_else(|| invalid_checkpoint("snapshot.spins", "missing or invalid array"))?;
@@ -119,7 +125,6 @@ where
             }
             spins.push(spin);
         }
-
         if spins.len() != self.system.spins.len() {
             return Err(invalid_checkpoint(
                 "snapshot.spins",
@@ -133,6 +138,10 @@ where
         self.model
             .validate_configuration(&spins, self.system.n_sites())
             .map_err(|reason| invalid_checkpoint("snapshot.spins", reason))?;
+        Ok(spins)
+    }
+
+    fn validate_snapshot_topology(&self, snapshot: &Json) -> Result<(), CarloError> {
         if let Some(n_sites) = snapshot["n_sites"].as_u64() {
             if n_sites as usize != self.system.n_sites() {
                 return Err(invalid_checkpoint("snapshot.n_sites", "topology mismatch"));
@@ -151,18 +160,20 @@ where
         validate_snapshot_usize_array(snapshot, "offsets", &self.system.lattice.offsets)?;
         validate_snapshot_usize_array(snapshot, "neighbors", &self.system.lattice.neighbors)?;
         validate_snapshot_usize_array(snapshot, "edge_ids", &self.system.lattice.edge_ids)?;
-        validate_snapshot_edges(snapshot, &self.system.lattice)?;
-
-        let beta = snapshot["beta"]
-            .as_f64()
-            .ok_or_else(|| invalid_checkpoint("snapshot.beta", "missing or invalid"))?;
-        self.system
-            .set_beta(beta)
-            .map_err(|reason| invalid_checkpoint("snapshot.beta", reason))?;
-        self.system.spins.copy_from_slice(&spins);
-        self.system.recompute_energy(&self.model);
-        Ok(())
+        validate_snapshot_edges(snapshot, &self.system.lattice)
     }
+}
+
+fn validate_snapshot_format(snapshot: &Json) -> Result<(), CarloError> {
+    let format = snapshot["format"].as_str().unwrap_or("");
+    if format != "cmc-rs-snapshot-v2" {
+        return Err(CarloError::CheckpointCorrupted {
+            detail: format!(
+                "unknown snapshot format: expected 'cmc-rs-snapshot-v2', got '{format}'"
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl<H, A, O> MonteCarlo for ClassicalMC<H, A, O>
@@ -334,86 +345,14 @@ fn positive_dimension(params: &Params, name: &str, default: usize) -> Result<usi
 
 /// Build a CMC arbitrary graph from standard lattice parameters.
 pub fn build_lattice_from_params(params: &Params, pbc: bool) -> Result<CsrLattice, CarloError> {
-    let inferred = if params.contains("Lx") {
-        "hypercubic"
-    } else {
-        "chain"
-    };
-    let lattice_type = params
-        .get::<String>("lattice_type")
-        .unwrap_or_else(|| inferred.to_string())
-        .to_ascii_lowercase();
-
+    let lattice_type = lattice_type_from_params(params);
     match lattice_type.as_str() {
-        "chain" => {
-            let length = if params.contains("L") {
-                positive_dimension(params, "L", 10)?
-            } else {
-                positive_dimension(params, "Lx", 10)?
-            };
-            Ok(build_chain(length, pbc))
-        }
-        "square" => {
-            let lx = positive_dimension(params, "Lx", 4)?;
-            let ly = positive_dimension(params, "Ly", lx)?;
-            Ok(build_square(lx, ly, pbc))
-        }
-        "cubic" => {
-            let lx = positive_dimension(params, "Lx", 4)?;
-            let ly = positive_dimension(params, "Ly", lx)?;
-            let lz = positive_dimension(params, "Lz", lx)?;
-            Ok(build_hypercubic(
-                &[lx, ly, lz],
-                &[BondType::CubicX, BondType::CubicY, BondType::CubicZ],
-                pbc,
-            ))
-        }
-        "hypercubic" => {
-            if params.contains("Lx") {
-                let lx = positive_dimension(params, "Lx", 4)?;
-                let ly = positive_dimension(params, "Ly", lx)?;
-                if params.contains("Lz") {
-                    let lz = positive_dimension(params, "Lz", lx)?;
-                    Ok(build_hypercubic(
-                        &[lx, ly, lz],
-                        &[BondType::CubicX, BondType::CubicY, BondType::CubicZ],
-                        pbc,
-                    ))
-                } else {
-                    Ok(build_square(lx, ly, pbc))
-                }
-            } else {
-                Ok(build_chain(positive_dimension(params, "L", 10)?, pbc))
-            }
-        }
+        "chain" => build_chain_topology(params, pbc),
+        "square" => build_square_topology(params, pbc),
+        "cubic" => build_cubic_topology(params, pbc),
+        "hypercubic" => build_hypercubic_topology(params, pbc),
         "triangular" | "honeycomb" | "kagome" => {
-            if !pbc {
-                return Err(invalid(
-                    "pbc",
-                    format!("lattice_type `{lattice_type}` currently requires periodic boundaries"),
-                ));
-            }
-            let default = if lattice_type == "kagome" { 2 } else { 4 };
-            let lx = positive_dimension(params, "Lx", default)?;
-            let ly = positive_dimension(params, "Ly", lx)?;
-            match lattice_type.as_str() {
-                "triangular" if lx < 2 || ly < 2 => Err(invalid(
-                    "Lx/Ly",
-                    "triangular lattice requires both dimensions >= 2",
-                )),
-                "honeycomb" if lx < 2 || ly < 2 || !lx.is_multiple_of(2) => Err(invalid(
-                    "Lx/Ly",
-                    "honeycomb lattice requires even Lx >= 2 and Ly >= 2",
-                )),
-                "kagome" if lx < 2 || ly < 2 => Err(invalid(
-                    "Lx/Ly",
-                    "kagome lattice requires both dimensions >= 2",
-                )),
-                "triangular" => Ok(build_triangular(lx, ly)),
-                "honeycomb" => Ok(build_honeycomb(lx, ly)),
-                "kagome" => Ok(build_kagome(lx, ly)),
-                _ => unreachable!(),
-            }
+            build_compact_topology(params, &lattice_type, pbc)
         }
         _ => Err(invalid(
             "lattice_type",
@@ -421,6 +360,102 @@ pub fn build_lattice_from_params(params: &Params, pbc: bool) -> Result<CsrLattic
                 "unknown lattice `{lattice_type}`; expected chain, square, cubic, hypercubic, triangular, honeycomb, or kagome"
             ),
         )),
+    }
+}
+
+fn lattice_type_from_params(params: &Params) -> String {
+    let inferred = if params.contains("Lx") {
+        "hypercubic"
+    } else {
+        "chain"
+    };
+    params
+        .get::<String>("lattice_type")
+        .unwrap_or_else(|| inferred.to_string())
+        .to_ascii_lowercase()
+}
+
+fn build_chain_topology(params: &Params, pbc: bool) -> Result<CsrLattice, CarloError> {
+    let length = if params.contains("L") {
+        positive_dimension(params, "L", 10)?
+    } else {
+        positive_dimension(params, "Lx", 10)?
+    };
+    Ok(build_chain(length, pbc))
+}
+
+fn build_square_topology(params: &Params, pbc: bool) -> Result<CsrLattice, CarloError> {
+    let lx = positive_dimension(params, "Lx", 4)?;
+    let ly = positive_dimension(params, "Ly", lx)?;
+    Ok(build_square(lx, ly, pbc))
+}
+
+fn build_cubic_topology(params: &Params, pbc: bool) -> Result<CsrLattice, CarloError> {
+    let lx = positive_dimension(params, "Lx", 4)?;
+    let ly = positive_dimension(params, "Ly", lx)?;
+    let lz = positive_dimension(params, "Lz", lx)?;
+    Ok(build_hypercubic(
+        &[lx, ly, lz],
+        &[BondType::CubicX, BondType::CubicY, BondType::CubicZ],
+        pbc,
+    ))
+}
+
+fn build_hypercubic_topology(params: &Params, pbc: bool) -> Result<CsrLattice, CarloError> {
+    if !params.contains("Lx") {
+        return Ok(build_chain(positive_dimension(params, "L", 10)?, pbc));
+    }
+    let lx = positive_dimension(params, "Lx", 4)?;
+    let ly = positive_dimension(params, "Ly", lx)?;
+    if params.contains("Lz") {
+        let lz = positive_dimension(params, "Lz", lx)?;
+        return Ok(build_hypercubic(
+            &[lx, ly, lz],
+            &[BondType::CubicX, BondType::CubicY, BondType::CubicZ],
+            pbc,
+        ));
+    }
+    Ok(build_square(lx, ly, pbc))
+}
+
+fn build_compact_topology(
+    params: &Params,
+    lattice_type: &str,
+    pbc: bool,
+) -> Result<CsrLattice, CarloError> {
+    if !pbc {
+        return Err(invalid(
+            "pbc",
+            format!("lattice_type `{lattice_type}` currently requires periodic boundaries"),
+        ));
+    }
+    let default = if lattice_type == "kagome" { 2 } else { 4 };
+    let lx = positive_dimension(params, "Lx", default)?;
+    let ly = positive_dimension(params, "Ly", lx)?;
+    validate_compact_dimensions(lattice_type, lx, ly)?;
+    match lattice_type {
+        "triangular" => Ok(build_triangular(lx, ly)),
+        "honeycomb" => Ok(build_honeycomb(lx, ly)),
+        "kagome" => Ok(build_kagome(lx, ly)),
+        _ => unreachable!("caller matches the compact lattice family"),
+    }
+}
+
+fn validate_compact_dimensions(lattice_type: &str, lx: usize, ly: usize) -> Result<(), CarloError> {
+    match lattice_type {
+        "triangular" if lx < 2 || ly < 2 => Err(invalid(
+            "Lx/Ly",
+            "triangular lattice requires both dimensions >= 2",
+        )),
+        "honeycomb" if lx < 2 || ly < 2 || !lx.is_multiple_of(2) => Err(invalid(
+            "Lx/Ly",
+            "honeycomb lattice requires even Lx >= 2 and Ly >= 2",
+        )),
+        "kagome" if lx < 2 || ly < 2 => Err(invalid(
+            "Lx/Ly",
+            "kagome lattice requires both dimensions >= 2",
+        )),
+        _ => Ok(()),
     }
 }
 

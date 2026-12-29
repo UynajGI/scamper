@@ -1,6 +1,8 @@
 pub mod correlation;
+pub mod disorder;
 pub mod energy;
 pub mod magnetization;
+pub mod scaling;
 
 mod common;
 

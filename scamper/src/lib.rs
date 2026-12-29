@@ -13,9 +13,8 @@
 //! - [`qmc_rs`] — quantum kernels: continuous-time interaction-expansion
 //!   lattice QMC, wormhole impurity QMC, variational Monte Carlo.
 //!
-//! The statistical MCMC member is not re-exported: its crate name is
-//! unavailable on crates.io, so it stays workspace-only under a path
-//! dependency.
+//! The statistical MCMC member, `statmc-rs`, is not re-exported while it
+//! remains under development and unpublished.
 //!
 //! The `hdf5` and `mpi` features forward to every member crate.
 

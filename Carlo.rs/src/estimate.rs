@@ -58,6 +58,37 @@ impl Estimate {
         }
     }
 
+    /// Combine equal-width bin means with the unfinished bin's raw sum.
+    pub(crate) fn from_bins_with_partial(
+        bins: &[f64],
+        capacity: usize,
+        partial_sum: f64,
+        filling: usize,
+        autocorr_time: f64,
+    ) -> Self {
+        if filling == 0 {
+            return Self::from_bins_with_autocorr(bins, autocorr_time);
+        }
+        let partial_mean = partial_sum / filling as f64;
+        if bins.is_empty() {
+            return Self::from_bins(&[partial_mean]);
+        }
+
+        let width = capacity as f64;
+        let total = width * bins.len() as f64 + filling as f64;
+        let mean = (width * bins.iter().sum::<f64>() + partial_sum) / total;
+        // Bin mean variance scales inversely with sample count. Weight squared
+        // residuals by count, with k - 1 degrees of freedom for k bins.
+        let residuals = width * bins.iter().map(|b| (b - mean).powi(2)).sum::<f64>()
+            + filling as f64 * (partial_mean - mean).powi(2);
+        Self {
+            mean,
+            stderr: (residuals / total / bins.len() as f64).sqrt(),
+            autocorr_time: autocorr_time.max(1.0),
+            n_bins: bins.len() + 1,
+        }
+    }
+
     /// Convenience: format as "mean ± stderr".
     pub fn format(&self) -> String {
         format!("{:.6} ± {:.6}", self.mean, self.stderr)

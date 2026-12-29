@@ -1,5 +1,9 @@
 # CMC.rs — Physics Validation & Validated Domain
 
+## Research workflow checks
+
+`cargo test --locked -p cmc-rs --test upgrade_f02` covers finite-size fits, singular covariance and crossing multiplicity. `cargo test --locked -p scamper --test research_e2e independent_diagnostics_preserve_sampling_levels` exercises hierarchical averaging from an external consumer. C04, C05 and C07 retain their original research criteria.
+
 ## Library acceptance
 
 Run `bash CMC.rs/check-library.sh` from a clean checkout with the workspace toolchain, MPI and HDF5 development libraries. The script checks formatting, minimal features, lint, the default and full Rust suites, example tests, and an independent Cargo application built from the README. It exits on the first failure. All inputs come from the checkout and Cargo dependencies. See [PERCOLATION.md](PERCOLATION.md) for validation by family.

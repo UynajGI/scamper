@@ -23,10 +23,18 @@
 //! branching weight is identical, and the whole drift-diffusion +
 //! branching + population-control machinery reduces to an identity.
 
-use qmc_rs::{
-    ContinuumHamiltonian, DmcKernel, GaussianTrap, HarmonicJastrow, HarmonicTrap, PairPotential,
-    Positions, Product, VariationalError, VmcKernel, WaveFunctionParams, DIM,
-};
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::DmcKernel;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::HarmonicJastrow;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::Product;
+use qmc_rs::variational::VariationalError;
+use qmc_rs::variational::VmcKernel;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

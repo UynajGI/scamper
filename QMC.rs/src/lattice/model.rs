@@ -11,7 +11,7 @@ use rand::Rng;
 use rand::RngExt;
 
 use crate::graph::CsrGraph;
-use crate::local_space::{BasisState, LocalHilbertSpace, SpinSpace};
+use crate::lattice::local_space::{BasisState, LocalHilbertSpace, SpinSpace};
 
 use super::error::LatticeQmcError;
 use super::scattering::{ScatteringPolicy, ScatteringTable};
@@ -324,6 +324,18 @@ pub trait PositiveOperatorModel: Send + Sync {
     fn term_probability(&self, term: usize) -> f64;
     /// Draw one term from the model proposal distribution.
     fn sample_term<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<usize>;
+
+    /// Diagonal magnetization of `state` at `site`, used by built-in
+    /// observables. Non-spin models must define what their measured diagonal
+    /// density is.
+    fn site_magnetization(&self, site: usize, state: BasisState) -> f64;
+
+    /// Gauge phase used by staggered observables. The default means "no
+    /// gauge"; spin models on bipartite graphs override it.
+    fn gauge_phase(&self, site: usize) -> f64 {
+        let _ = site;
+        1.0
+    }
 }
 
 /// Compiled sign-problem-free spin-lattice model.
@@ -479,6 +491,259 @@ impl PositiveOperatorModel for SpinLatticeModel {
 
     fn sample_term<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<usize> {
         SpinLatticeModel::sample_term(self, rng)
+    }
+
+    fn site_magnetization(&self, site: usize, state: BasisState) -> f64 {
+        self.space.m(site, state)
+    }
+
+    fn gauge_phase(&self, site: usize) -> f64 {
+        f64::from(self.gauge[site])
+    }
+}
+
+/// A compiled spin model assembled from public [`OperatorTerm`] values.
+///
+/// This is the low-friction custom-Hamiltonian path: build positive local
+/// terms with [`OperatorTerm::from_sparse`], append them to the builder, and
+/// run the result through [`crate::lattice::LatticeQmc`]. The more general
+/// [`PositiveOperatorModel`] trait remains available for models that need a
+/// custom local space or a non-trivial proposal distribution.
+#[derive(Debug, Clone)]
+pub struct CustomSpinModel {
+    name: String,
+    graph: CsrGraph,
+    space: SpinSpace,
+    terms: Vec<OperatorTerm>,
+    proposal_cdf: Vec<f64>,
+    proposal_probabilities: Vec<f64>,
+    constant_shift: f64,
+}
+
+impl CustomSpinModel {
+    /// Start a builder on a graph and local spin space.
+    pub fn builder(graph: CsrGraph, space: SpinSpace) -> CustomSpinModelBuilder {
+        CustomSpinModelBuilder {
+            name: "CustomSpinModel".into(),
+            graph,
+            space,
+            terms: Vec::new(),
+        }
+    }
+
+    /// Model label.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Topology.
+    pub fn graph(&self) -> &CsrGraph {
+        &self.graph
+    }
+
+    /// Local spin space.
+    pub fn space(&self) -> &SpinSpace {
+        &self.space
+    }
+
+    /// Sparse positive operator terms.
+    pub fn terms(&self) -> &[OperatorTerm] {
+        &self.terms
+    }
+
+    /// Constant shift in `H = C - sum K_t`.
+    pub fn constant_shift(&self) -> f64 {
+        self.constant_shift
+    }
+}
+
+pub(crate) struct CompiledTerms {
+    pub(crate) terms: Vec<OperatorTerm>,
+    pub(crate) proposal_cdf: Vec<f64>,
+    pub(crate) proposal_probabilities: Vec<f64>,
+    pub(crate) constant_shift: f64,
+}
+
+/// Validate a term catalog against a graph/local space and build the
+/// proposal distribution and constant shift shared by all custom models.
+pub(crate) fn compile_terms(
+    graph: &CsrGraph,
+    space: &impl LocalHilbertSpace,
+    terms: Vec<OperatorTerm>,
+) -> Result<CompiledTerms, LatticeQmcError> {
+    if terms.is_empty() {
+        return Err(LatticeQmcError::InvalidModel(
+            "custom model requires at least one operator term".into(),
+        ));
+    }
+    for term in &terms {
+        match term.location() {
+            TermLocation::Site(site) => {
+                if site >= graph.site_count() {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` targets site {site} outside the graph",
+                        term.label()
+                    )));
+                }
+                if term.sites() != [site] {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` is a site term but lists sites {:?}",
+                        term.label(),
+                        term.sites()
+                    )));
+                }
+            }
+            TermLocation::Edge(edge_id) => {
+                if edge_id >= graph.edge_count() {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` targets edge {edge_id} outside the graph",
+                        term.label()
+                    )));
+                }
+                let edge = graph.edge(edge_id);
+                if term.sites() != [edge.source, edge.target] {
+                    return Err(LatticeQmcError::InvalidModel(format!(
+                        "term `{}` lists sites {:?} but edge {edge_id} connects {} and {}",
+                        term.label(),
+                        term.sites(),
+                        edge.source,
+                        edge.target
+                    )));
+                }
+            }
+        }
+        for kind in term.kinds() {
+            for (local_site, &site) in term.sites().iter().enumerate() {
+                let dimension = space.dimension(site);
+                for leg in [kind.legs()[2 * local_site], kind.legs()[2 * local_site + 1]] {
+                    if usize::from(leg) >= dimension {
+                        return Err(LatticeQmcError::InvalidModel(format!(
+                            "term `{}` kind `{}` uses state {leg} outside dimension {dimension} at site {site}",
+                            term.label(),
+                            kind.name()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let total_weight: f64 = terms.iter().map(OperatorTerm::proposal_weight).sum();
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        return Err(LatticeQmcError::InvalidModel(
+            "custom model term proposal weights must be finite and positive".into(),
+        ));
+    }
+    let mut proposal_probabilities = Vec::with_capacity(terms.len());
+    let mut proposal_cdf = Vec::with_capacity(terms.len());
+    let mut cumulative = 0.0;
+    for term in &terms {
+        let probability = term.proposal_weight() / total_weight;
+        proposal_probabilities.push(probability);
+        cumulative += probability;
+        proposal_cdf.push(cumulative);
+    }
+    if let Some(last) = proposal_cdf.last_mut() {
+        *last = 1.0;
+    }
+    let constant_shift = terms.iter().map(OperatorTerm::shift).sum();
+    Ok(CompiledTerms {
+        terms,
+        proposal_cdf,
+        proposal_probabilities,
+        constant_shift,
+    })
+}
+
+/// Builder for [`CustomSpinModel`].
+#[derive(Debug, Clone)]
+pub struct CustomSpinModelBuilder {
+    name: String,
+    graph: CsrGraph,
+    space: SpinSpace,
+    terms: Vec<OperatorTerm>,
+}
+
+impl CustomSpinModelBuilder {
+    /// Set the model label.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Append one operator term.
+    pub fn term(mut self, term: OperatorTerm) -> Self {
+        self.terms.push(term);
+        self
+    }
+
+    /// Append several operator terms.
+    pub fn terms(mut self, terms: impl IntoIterator<Item = OperatorTerm>) -> Self {
+        self.terms.extend(terms);
+        self
+    }
+
+    /// Validate and compile the model.
+    pub fn build(self) -> Result<CustomSpinModel, LatticeQmcError> {
+        self.space.require_site_count(self.graph.site_count())?;
+        let compiled = compile_terms(&self.graph, &self.space, self.terms)?;
+        Ok(CustomSpinModel {
+            name: self.name,
+            graph: self.graph,
+            space: self.space,
+            terms: compiled.terms,
+            proposal_cdf: compiled.proposal_cdf,
+            proposal_probabilities: compiled.proposal_probabilities,
+            constant_shift: compiled.constant_shift,
+        })
+    }
+}
+
+impl PositiveOperatorModel for CustomSpinModel {
+    type Space = SpinSpace;
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn graph(&self) -> &CsrGraph {
+        &self.graph
+    }
+
+    fn space(&self) -> &Self::Space {
+        &self.space
+    }
+
+    fn terms(&self) -> &[OperatorTerm] {
+        &self.terms
+    }
+
+    fn term(&self, term: usize) -> &OperatorTerm {
+        &self.terms[term]
+    }
+
+    fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    fn constant_shift(&self) -> f64 {
+        self.constant_shift
+    }
+
+    fn term_probability(&self, term: usize) -> f64 {
+        self.proposal_probabilities[term]
+    }
+
+    fn sample_term<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<usize> {
+        if self.terms.is_empty() {
+            return None;
+        }
+        let u = rng.random::<f64>();
+        let index = self.proposal_cdf.partition_point(|&value| value <= u);
+        Some(index.min(self.terms.len() - 1))
+    }
+
+    fn site_magnetization(&self, site: usize, state: BasisState) -> f64 {
+        self.space.m(site, state)
     }
 }
 

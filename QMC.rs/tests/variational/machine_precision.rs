@@ -8,11 +8,22 @@
 //! finite-difference agreement of every hand-derived derivative, this pins
 //! the whole pipeline (ansatz derivatives, estimator, kernel).
 
-use qmc_rs::{
-    local_energy, Backflow, ContinuumHamiltonian, GaussianTrap, GradBuffer, HarmonicJastrow,
-    HarmonicTrap, McMillanJastrow, PairPotential, ParamGradBuffer, Positions, Product,
-    SlaterDeterminant, WaveFunction, WaveFunctionParams, DIM,
-};
+use qmc_rs::variational::local_energy;
+use qmc_rs::variational::Backflow;
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::GradBuffer;
+use qmc_rs::variational::HarmonicJastrow;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::McMillanJastrow;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::ParamGradBuffer;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::Product;
+use qmc_rs::variational::SlaterDeterminant;
+use qmc_rs::variational::WaveFunction;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -98,7 +109,7 @@ fn zero_variance_survives_the_metropolis_pipeline() {
     // The same Gaussian exactness, sampled through the full kernel: after
     // every sweep of single-particle Metropolis the population mean local
     // energy must equal the exact value to machine precision.
-    use qmc_rs::VmcKernel;
+    use qmc_rs::variational::VmcKernel;
 
     let omega = 1.1;
     let (n_walkers, n_particles) = (6, 5);
@@ -171,7 +182,7 @@ fn slater_zero_variance_survives_the_metropolis_pipeline() {
     // shell energy to machine precision — exercising the Sherman-Morrison
     // proposal path, the per-pass rebuild re-anchoring, and the fresh-LU
     // measurement path together.
-    use qmc_rs::VmcKernel;
+    use qmc_rs::variational::VmcKernel;
 
     let omega = 1.2;
     let n_electrons = 8;

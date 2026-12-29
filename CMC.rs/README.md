@@ -1,5 +1,13 @@
 # CMC.rs
 
+## Research analysis in this checkout
+
+Use `observables::disorder` to separate realizations, independent thermal repeats and replicas. `observables::scaling` computes magnetization moments, Binder crossings and covariance-weighted fits over a specified window. Keep every crossing bracket and the selected fit model with the output. The example uses a finite periodic lattice.
+
+```bash
+cargo test --locked -p cmc-rs --test upgrade_f02
+```
+
 CMC.rs is Scamper's classical Monte Carlo sampling layer. It is intentionally built **on Carlo.rs** rather than duplicating execution infrastructure:
 
 - **Carlo.rs** owns RNG contexts, explicit run phases, scheduling, backends, accumulation/results, checkpoint orchestration and parallel tempering.

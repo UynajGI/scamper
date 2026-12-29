@@ -39,6 +39,17 @@ use std::collections::HashMap;
 #[cfg(feature = "hdf5")]
 use hdf5::Group;
 
+#[cfg(feature = "hdf5")]
+fn checkpoint_count(group: &Group, name: &str) -> Result<usize, crate::CarloError> {
+    let values = group.dataset(name)?.read_1d::<u64>()?;
+    match values.as_slice() {
+        Some([value]) => Ok(*value as usize),
+        _ => Err(crate::CarloError::CheckpointCorrupted {
+            detail: format!("expected one {name}"),
+        }),
+    }
+}
+
 /// Complex number representation for observables.
 /// Stored as separate real/imaginary parts matching Carlo.jl HDF5 format.
 #[derive(Debug, Clone)]
@@ -194,57 +205,31 @@ impl Accumulator {
             return None;
         }
 
-        // Column i collects the bin means of element i across all bins.
-        let n_bins = self.bins.len();
-        let mut columns: Vec<Vec<f64>> = vec![Vec::with_capacity(n_bins + 1); flat_size];
-        for bin in &self.bins {
-            for (i, &value) in bin.iter().enumerate() {
-                columns[i].push(value);
-            }
-        }
-        // Completed-bin columns (before the partial bin) drive the
-        // autocorrelation estimate, mirroring `autocorr_time()`.
-        let completed: Vec<Vec<f64>> = columns.clone();
-        if self.current_filling > 0 && !self.current_bin.is_empty() {
-            let scale = 1.0 / self.current_filling as f64;
-            for (i, column) in columns.iter_mut().enumerate() {
-                column.push(self.current_bin[i] * scale);
-            }
-        }
-
-        let elements = columns
-            .iter()
-            .zip(&completed)
-            .map(|(column, completed_column)| {
-                let tau = variance_ratio_autocorr(completed_column);
-                Estimate::from_bins_with_autocorr(column, tau)
+        let mut column = Vec::with_capacity(self.bins.len());
+        let elements = (0..flat_size)
+            .map(|i| {
+                column.clear();
+                column.extend(self.bins.iter().map(|bin| bin[i]));
+                self.estimate_column(&column, self.current_bin[i])
             })
             .collect();
-
         ArrayEstimate::new(self.shape.clone(), elements).ok()
+    }
+
+    fn estimate_column(&self, completed: &[f64], partial_sum: f64) -> Estimate {
+        Estimate::from_bins_with_partial(
+            completed,
+            self.bin_capacity,
+            partial_sum,
+            self.current_filling,
+            variance_ratio_autocorr(completed),
+        )
     }
 
     /// Finalize and return estimate.
     pub fn finalize(&self) -> Estimate {
-        let mut all_bins: Vec<f64> = Vec::new();
-
-        // Completed bins: compute mean of flattened bin values
-        for bin in &self.bins {
-            if bin.is_empty() {
-                all_bins.push(0.0);
-            } else {
-                all_bins.push(bin.sum() / bin.len() as f64);
-            }
-        }
-
-        // Partial bin
-        if self.current_filling > 0 && !self.current_bin.is_empty() {
-            let partial_mean = self.current_bin.sum()
-                / (self.current_filling as f64 * self.current_bin.len() as f64);
-            all_bins.push(partial_mean);
-        }
-
-        Estimate::from_bins_with_autocorr(&all_bins, self.autocorr_time())
+        let partial_sum = self.current_bin.sum() / self.current_bin.len().max(1) as f64;
+        self.estimate_column(&self.rebin_means(), partial_sum)
     }
 
     /// Check if any complete bins exist.
@@ -319,10 +304,10 @@ impl Accumulator {
         variance_ratio_autocorr(&means)
     }
 
-    /// Compute covariance matrix from bins.
+    /// Compute sample covariance of at least two completed array bin means.
     /// Returns None for scalar observables or if not enough bins.
     pub fn covariance(&self) -> Option<ArrayD<f64>> {
-        if self.shape.is_empty() || self.bins.len() < 3 {
+        if self.shape.is_empty() || self.bins.len() < 2 {
             return None;
         }
 
@@ -451,10 +436,18 @@ impl ComplexAccumulator {
 
     /// Finalize and return complex estimate.
     pub fn finalize(&self) -> crate::estimate::ComplexEstimate {
-        use crate::estimate::ComplexEstimate;
+        let component = |bins: &[f64], sum| {
+            Estimate::from_bins_with_partial(
+                bins,
+                self.bin_capacity,
+                sum,
+                self.current_filling,
+                1.0,
+            )
+        };
         ComplexEstimate::new(
-            Estimate::from_bins(&self.re_bins),
-            Estimate::from_bins(&self.im_bins),
+            component(&self.re_bins, self.re_current),
+            component(&self.im_bins, self.im_current),
         )
     }
 
@@ -630,6 +623,22 @@ impl Measurements {
             .collect()
     }
 
+    pub(crate) fn uniform_bin_capacity(&self, sweeps: u64) -> Option<usize> {
+        let mut layouts = self
+            .observables
+            .iter()
+            .filter(|(name, _)| !name.starts_with("_ll_"))
+            .map(|(_, a)| (a.bin_capacity, a.total_count))
+            .chain(
+                self.complex_observables
+                    .values()
+                    .map(|a| (a.bin_capacity, a.total_count)),
+            );
+        let first = layouts.next()?;
+        (first.0 > 0 && first.1 as u64 == sweeps && layouts.all(|layout| layout == first))
+            .then_some(first.0)
+    }
+
     /// Get observables map (for iteration).
     pub fn observables(&self) -> &HashMap<String, Accumulator> {
         &self.observables
@@ -672,9 +681,9 @@ impl Accumulator {
                 reason: format!("Cannot write shape: {}", e),
             })?;
 
-        // Write bins as 2D array: (flat_size, n_bins)
-        if !self.bins.is_empty() {
-            let flat_size = self.bins[0].len();
+        // Keep samples rectangular, including a zero-length dataset for an unfinished run.
+        if self.total_count > 0 {
+            let flat_size = self.shape.iter().product::<usize>();
             let mut data: Vec<f64> = Vec::with_capacity(flat_size * self.bins.len());
             for bin in &self.bins {
                 data.extend(bin.iter().copied());
@@ -690,90 +699,13 @@ impl Accumulator {
                 })?;
         }
 
-        Ok(())
+        self.write_partial(&obs_group)
     }
 
-    /// Read accumulator from HDF5 group.
+    /// Read completed samples and optional partial-bin data from a measurement file.
     pub fn read_hdf5(group: &Group) -> Result<Self, crate::CarloError> {
-        let bin_length: u64 = group
-            .dataset("bin_length")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot read bin_length: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot parse bin_length: {}", e),
-            })?[0];
-
-        let shape: Vec<usize> = group
-            .dataset("shape")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot read shape: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot parse shape: {}", e),
-            })?
-            .iter()
-            .map(|&x| x as usize)
-            .collect();
-
-        let bins: Vec<Array1<f64>> = if shape.is_empty() {
-            // Scalar case
-            group
-                .dataset("samples")
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot read samples: {}", e),
-                })?
-                .read_1d::<f64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot parse samples: {}", e),
-                })?
-                .to_vec()
-                .into_iter()
-                .map(|v| Array1::from_vec(vec![v]))
-                .collect()
-        } else {
-            // Array case
-            let flat_size: usize = shape.iter().product();
-            let data: Vec<f64> = group
-                .dataset("samples")
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot read samples: {}", e),
-                })?
-                .read_1d::<f64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot parse samples: {}", e),
-                })?
-                .to_vec();
-
-            data.chunks(flat_size)
-                .map(|chunk| Array1::from_vec(chunk.to_vec()))
-                .collect()
-        };
-
-        let total_count = bins.len() * bin_length as usize;
-
-        Ok(Self {
-            bins,
-            current_bin: Array1::zeros(if shape.is_empty() {
-                0
-            } else {
-                shape.iter().product()
-            }),
-            bin_capacity: bin_length as usize,
-            current_filling: 0,
-            shape,
-            total_count,
-        })
+        let capacity = checkpoint_count(group, "bin_length")?;
+        Self::read_bins(group, capacity, "samples", None)
     }
 
     /// Write accumulator checkpoint (includes partial bin).
@@ -828,9 +760,29 @@ impl Accumulator {
                 })?;
         }
 
+        self.write_partial(&obs_group)?;
+
+        // Write total count
+        obs_group
+            .new_dataset_builder()
+            .with_data(&[self.total_count as u64])
+            .create("total_count")
+            .map_err(|e| crate::CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot write total_count: {}", e),
+            })?;
+
+        Ok(())
+    }
+
+    fn write_partial(&self, obs_group: &Group) -> Result<(), crate::CarloError> {
         // Write partial bin (current_bin, only up to current_filling)
         if self.current_filling > 0 && !self.current_bin.is_empty() {
-            // current_bin contains sum of current_filling samples
+            // Keep the legacy mean but avoid a lossy sum -> mean -> sum round trip.
+            obs_group
+                .new_dataset_builder()
+                .with_data(&self.current_bin.to_vec())
+                .create("partial_bin_sum")?;
             let scale = 1.0 / self.current_filling as f64;
             let partial_mean: Vec<f64> = self.current_bin.iter().map(|x| x * scale).collect();
 
@@ -853,33 +805,22 @@ impl Accumulator {
                 })?;
         }
 
-        // Write total count
-        obs_group
-            .new_dataset_builder()
-            .with_data(&[self.total_count as u64])
-            .create("total_count")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot write total_count: {}", e),
-            })?;
-
         Ok(())
     }
 
     /// Read accumulator checkpoint (includes partial bin).
     pub fn read_checkpoint_hdf5(group: &Group) -> Result<Self, crate::CarloError> {
-        let bin_capacity: usize = group
-            .dataset("bin_capacity")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read bin_capacity: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse bin_capacity: {}", e),
-            })?[0] as usize;
+        let bin_capacity = checkpoint_count(group, "bin_capacity")?;
+        let total = checkpoint_count(group, "total_count")?;
+        Self::read_bins(group, bin_capacity, "bins", Some(total))
+    }
 
+    fn read_bins(
+        group: &Group,
+        bin_capacity: usize,
+        dataset: &str,
+        expected_total: Option<usize>,
+    ) -> Result<Self, crate::CarloError> {
         let shape: Vec<usize> = group
             .dataset("shape")
             .map_err(|e| crate::CarloError::InvalidConfig {
@@ -895,13 +836,17 @@ impl Accumulator {
             .map(|&x| x as usize)
             .collect();
 
-        let flat_size: usize = if shape.is_empty() {
-            0
-        } else {
-            shape.iter().product()
-        };
+        let width = shape
+            .iter()
+            .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+            .filter(|&size| size > 0 && size <= isize::MAX as usize / size_of::<f64>())
+            .ok_or_else(|| crate::CarloError::CheckpointCorrupted {
+                detail: "invalid observable shape".into(),
+            })?;
+        let flat_size = if shape.is_empty() { 0 } else { width };
 
-        let bins: Vec<Array1<f64>> = if let Ok(ds) = group.dataset("bins") {
+        let bins: Vec<Array1<f64>> = if group.link_exists(dataset) {
+            let ds = group.dataset(dataset)?;
             let data: Vec<f64> = ds
                 .read_1d::<f64>()
                 .map_err(|e| crate::CarloError::InvalidConfig {
@@ -910,17 +855,19 @@ impl Accumulator {
                 })?
                 .to_vec();
 
-            let effective_flat = if flat_size > 0 {
-                flat_size
-            } else {
-                // Scalar: each element is one bin
-                data.len()
-            };
-
-            if effective_flat == 0 {
+            if shape.is_empty() {
+                // Scalar observable: `write_checkpoint_hdf5` stores the bin
+                // means back to back, so every element is one bin. Chunking by
+                // `data.len()` here would collapse all bins into a single
+                // many-element bin and silently destroy the bin structure the
+                // error estimate depends on.
+                data.iter()
+                    .map(|value| Array1::from_vec(vec![*value]))
+                    .collect()
+            } else if flat_size == 0 {
                 Vec::new()
             } else {
-                data.chunks(effective_flat)
+                data.chunks(flat_size)
                     .map(|chunk| Array1::from_vec(chunk.to_vec()))
                     .collect()
             }
@@ -928,20 +875,9 @@ impl Accumulator {
             Vec::new()
         };
 
-        let total_count: usize = group
-            .dataset("total_count")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read total_count: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse total_count: {}", e),
-            })?[0] as usize;
-
         // Restore partial bin if present
-        let (current_bin, current_filling) = if let Ok(ds) = group.dataset("partial_bin_mean") {
+        let (current_bin, current_filling) = if group.link_exists("partial_bin_mean") {
+            let ds = group.dataset("partial_bin_mean")?;
             let partial_mean: Vec<f64> = ds
                 .read_1d::<f64>()
                 .map_err(|e| crate::CarloError::InvalidConfig {
@@ -950,28 +886,36 @@ impl Accumulator {
                 })?
                 .to_vec();
 
-            let filling: u64 = group
-                .dataset("partial_bin_filling")
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "checkpoint".into(),
-                    reason: format!("Cannot read partial_bin_filling: {}", e),
-                })?
-                .read_1d::<u64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "checkpoint".into(),
-                    reason: format!("Cannot parse partial_bin_filling: {}", e),
-                })?[0];
+            let filling = checkpoint_count(group, "partial_bin_filling")?;
 
-            // Convert mean back to sum
-            let sum = partial_mean
-                .iter()
-                .map(|x| x * filling as f64)
-                .collect::<Vec<f64>>();
-
-            (Array1::from_vec(sum), filling as usize)
+            let sum = if group.link_exists("partial_bin_sum") {
+                Array1::from_vec(group.dataset("partial_bin_sum")?.read_1d::<f64>()?.to_vec())
+            } else {
+                Array1::from_iter(partial_mean.iter().map(|x| x * filling as f64))
+            };
+            (sum, filling)
         } else {
             (Array1::zeros(flat_size), 0)
         };
+        let total_count = bins
+            .len()
+            .checked_mul(bin_capacity)
+            .and_then(|n| n.checked_add(current_filling))
+            .ok_or_else(|| crate::CarloError::CheckpointCorrupted {
+                detail: "sample count overflow".into(),
+            })?;
+        if bin_capacity == 0
+            || group.link_exists("partial_bin_filling") != (current_filling > 0)
+            || (group.link_exists("partial_bin_sum") && current_filling == 0)
+            || current_filling >= bin_capacity
+            || bins.iter().any(|bin| bin.len() != width)
+            || (current_filling > 0 && current_bin.len() != width)
+            || expected_total.is_some_and(|n| n != total_count)
+        {
+            return Err(crate::CarloError::CheckpointCorrupted {
+                detail: "inconsistent accumulator bins".into(),
+            });
+        }
 
         Ok(Self {
             bins,
@@ -986,6 +930,55 @@ impl Accumulator {
 
 #[cfg(feature = "hdf5")]
 impl Measurements {
+    // Extend a model's integrity tag in deterministic name order, including
+    // the exact partial sums that will contribute to the next completed bin.
+    pub(crate) fn checkpoint_tag(&self, mut tag: u64) -> u64 {
+        let mut add = |value: u64| {
+            for byte in value.to_le_bytes() {
+                tag = (tag ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        };
+        add(self.default_binsize as u64);
+        let mut real: Vec<_> = self.observables.iter().collect();
+        real.sort_unstable_by_key(|(key, _)| *key);
+        add(real.len() as u64);
+        for (name, a) in real {
+            add(name.len() as u64);
+            name.bytes().map(u64::from).for_each(&mut add);
+            add(a.bin_capacity as u64);
+            add(a.total_count as u64);
+            add(a.current_filling as u64);
+            add(a.shape.len() as u64);
+            for &size in &a.shape {
+                add(size as u64);
+            }
+            for x in a.bins.iter().flatten() {
+                add(x.to_bits());
+            }
+            if a.current_filling != 0 {
+                for x in &a.current_bin {
+                    add(x.to_bits());
+                }
+            }
+        }
+        let mut complex: Vec<_> = self.complex_observables.iter().collect();
+        complex.sort_unstable_by_key(|(key, _)| *key);
+        add(complex.len() as u64);
+        for (name, a) in complex {
+            add(name.len() as u64);
+            name.bytes().map(u64::from).for_each(&mut add);
+            add(a.bin_capacity as u64);
+            add(a.total_count as u64);
+            add(a.current_filling as u64);
+            for x in a.re_bins.iter().chain(&a.im_bins) {
+                add(x.to_bits());
+            }
+            add(a.re_current.to_bits());
+            add(a.im_current.to_bits());
+        }
+        tag
+    }
+
     /// Write all measurements to HDF5 file.
     pub fn write_hdf5(&self, file: &mut Group) -> Result<(), crate::CarloError> {
         let mut obs_group =
@@ -1024,11 +1017,8 @@ impl Measurements {
             let name = name_result;
             if let Ok(obs) = obs_group.group(&name) {
                 // Check if this is a complex observable
-                let is_complex = obs
-                    .dataset("is_complex")
-                    .ok()
-                    .and_then(|ds| ds.read_1d::<u64>().ok().map(|arr| arr[0] == 1))
-                    .unwrap_or(false);
+                let is_complex =
+                    obs.link_exists("is_complex") && checkpoint_count(&obs, "is_complex")? == 1;
 
                 if is_complex {
                     if let Ok(acc) = ComplexAccumulator::read_hdf5(&obs) {
@@ -1084,17 +1074,7 @@ impl Measurements {
 
     /// Read measurements checkpoint (includes partial bins).
     pub fn read_checkpoint_hdf5(group: &Group) -> Result<Self, crate::CarloError> {
-        let default_binsize: usize = group
-            .dataset("default_binsize")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot read default_binsize: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot parse default_binsize: {}", e),
-            })?[0] as usize;
+        let default_binsize = checkpoint_count(group, "default_binsize")?;
 
         let mut measurements = Self::new(default_binsize);
 
@@ -1106,24 +1086,16 @@ impl Measurements {
                     reason: format!("Cannot open observables group: {}", e),
                 })?;
 
-        for name_result in obs_group.member_names().unwrap_or_default() {
-            let name = name_result;
-            if let Ok(obs) = obs_group.group(&name) {
-                if let Ok(acc) = Accumulator::read_checkpoint_hdf5(&obs) {
-                    measurements.observables.insert(name, acc);
-                }
-            }
+        for name in obs_group.member_names()? {
+            let acc = Accumulator::read_checkpoint_hdf5(&obs_group.group(&name)?)?;
+            measurements.observables.insert(name, acc);
         }
-
-        // Read complex observables
-        if let Ok(complex_group) = group.group("complex_observables") {
-            for name_result in complex_group.member_names().unwrap_or_default() {
-                let name = name_result;
-                if let Ok(obs) = complex_group.group(&name) {
-                    if let Ok(acc) = ComplexAccumulator::read_hdf5(&obs) {
-                        measurements.complex_observables.insert(name, acc);
-                    }
-                }
+        if group.link_exists("complex_observables") {
+            let complex = group.group("complex_observables")?;
+            for name in complex.member_names()? {
+                let obs = complex.group(&name)?;
+                let acc = ComplexAccumulator::read_hdf5(&obs)?;
+                measurements.complex_observables.insert(name, acc);
             }
         }
 
@@ -1182,58 +1154,58 @@ impl ComplexAccumulator {
                 })?;
         }
 
+        obs_group
+            .new_dataset_builder()
+            .with_data(&[self.re_current, self.im_current])
+            .create("partial_sum")?;
+        obs_group
+            .new_dataset_builder()
+            .with_data(&[self.total_count as u64])
+            .create("total_count")?;
         Ok(())
     }
 
     /// Read complex accumulator from HDF5 group.
     pub fn read_hdf5(group: &Group) -> Result<Self, crate::CarloError> {
-        let bin_length: u64 = group
-            .dataset("bin_length")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot read bin_length: {}", e),
-            })?
-            .read_1d::<u64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot parse bin_length: {}", e),
-            })?[0];
+        let bin_length = checkpoint_count(group, "bin_length")?;
+        let (re_bins, im_bins) =
+            if group.link_exists("samples_re") || group.link_exists("samples_im") {
+                (
+                    group.dataset("samples_re")?.read_1d::<f64>()?.to_vec(),
+                    group.dataset("samples_im")?.read_1d::<f64>()?.to_vec(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
-        let re_bins: Vec<f64> = group
-            .dataset("samples_re")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot read samples_re: {}", e),
-            })?
-            .read_1d::<f64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot parse samples_re: {}", e),
-            })?
-            .to_vec();
+        let total_count = re_bins
+            .len()
+            .checked_mul(bin_length)
+            .filter(|_| bin_length > 0 && re_bins.len() == im_bins.len())
+            .ok_or_else(|| crate::CarloError::CheckpointCorrupted {
+                detail: "invalid complex sample counts".into(),
+            })?;
 
-        let im_bins: Vec<f64> = group
-            .dataset("samples_im")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot read samples_im: {}", e),
-            })?
-            .read_1d::<f64>()
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot parse samples_im: {}", e),
-            })?
-            .to_vec();
-
-        let total_count = re_bins.len() * bin_length as usize;
-
+        let (re_current, im_current, total_count) =
+            if group.link_exists("partial_sum") || group.link_exists("total_count") {
+                let total = checkpoint_count(group, "total_count")?;
+                let sum = group.dataset("partial_sum")?.read_1d::<f64>()?;
+                if sum.len() != 2 || total / bin_length != re_bins.len() {
+                    return Err(crate::CarloError::CheckpointCorrupted {
+                        detail: "invalid complex partial bin".into(),
+                    });
+                }
+                (sum[0], sum[1], total)
+            } else {
+                (0., 0., total_count)
+            };
         Ok(Self {
             re_bins,
             im_bins,
-            re_current: 0.0,
-            im_current: 0.0,
-            bin_capacity: bin_length as usize,
-            current_filling: 0,
+            re_current,
+            im_current,
+            bin_capacity: bin_length,
+            current_filling: total_count % bin_length,
             total_count,
         })
     }

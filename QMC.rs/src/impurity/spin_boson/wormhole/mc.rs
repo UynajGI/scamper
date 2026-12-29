@@ -3,6 +3,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params, RunPhase};
 use rand::RngExt;
 
+use crate::adapters::carlo::{csv_f64, reject_unknown_keys, required_named as required};
 use crate::algorithm::{QmcKernel, UpdateSchedule};
 
 use crate::impurity::core::operators::PhysicalAxis;
@@ -160,10 +161,14 @@ impl MonteCarlo for ImpurityQmc {
             observables.physical_correlation_s_half,
         );
 
-        ctx.measure_array("SampledCorrelationSx", &transverse.sampled_x);
-        ctx.measure_array("SampledCorrelationSy", &transverse.sampled_y);
-        ctx.measure_array("SampledCorrelationNormal", &transverse.normal);
-        ctx.measure_array("SampledCorrelationAnomalous", &transverse.anomalous);
+        ctx.try_measure_array("SampledCorrelationSx", &transverse.sampled_x)
+            .expect("SampledCorrelationSx length changed mid-run");
+        ctx.try_measure_array("SampledCorrelationSy", &transverse.sampled_y)
+            .expect("SampledCorrelationSy length changed mid-run");
+        ctx.try_measure_array("SampledCorrelationNormal", &transverse.normal)
+            .expect("SampledCorrelationNormal length changed mid-run");
+        ctx.try_measure_array("SampledCorrelationAnomalous", &transverse.anomalous)
+            .expect("SampledCorrelationAnomalous length changed mid-run");
         ctx.measure("SampledCorrelationSxHalf", transverse.sampled_x_half);
         ctx.measure("SampledCorrelationSyHalf", transverse.sampled_y_half);
         ctx.measure("ChiSampledXImproved", transverse.susceptibility_x);
@@ -190,7 +195,8 @@ impl MonteCarlo for ImpurityQmc {
                 .physical_for_sampled(sampled_axis);
             let label = physical.axis.label();
             // The sign cancels in same-axis two-point functions.
-            ctx.measure_array(&format!("PhysicalCorrelationS{label}"), correlations);
+            ctx.try_measure_array(&format!("PhysicalCorrelationS{label}"), correlations)
+                .expect("PhysicalCorrelation length changed mid-run");
             ctx.measure(&format!("PhysicalCorrelationS{label}Half"), half);
             ctx.measure(&format!("ChiPhysical{label}Improved"), susceptibility);
         }
@@ -234,101 +240,76 @@ impl MonteCarlo for ImpurityQmc {
     }
 }
 
+/// Every parameter key these adapters read.
+///
+/// Anything outside this list used to be dropped on the floor: the shared
+/// helpers fall back to a default, so a typo looked like a working run.
+const WORMHOLE_KNOWN_KEYS: &[&str] = &[
+    "C",
+    "adaptation_interval",
+    "adaptive_schedule",
+    "alpha",
+    "alpha_x",
+    "alpha_xy",
+    "alpha_y",
+    "alpha_z",
+    "bath",
+    "bath_omegas",
+    "bath_weights",
+    "beta",
+    "correlation_samples",
+    "coupling_normalization",
+    "crw_ratio",
+    "delta",
+    "diagonal_proposals",
+    "diagonal_shift",
+    "directed_loops",
+    "g",
+    "g_sigma",
+    "g_x",
+    "g_xy",
+    "g_y",
+    "g_z",
+    "h_x",
+    "h_z",
+    "lambda",
+    "lambda_x",
+    "lambda_xy",
+    "lambda_y",
+    "lambda_z",
+    "loop_start",
+    "max_loop_steps_factor",
+    "model",
+    "omega0",
+    "omega_c",
+    "s",
+    "transverse_bins",
+    "tunnelling",
+    "validate_each_sweep",
+    "vertex_scale",
+];
+
 impl FromParams for ImpurityQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
         Self::validate_params(params)?;
         let beta = required::<f64>(params, "beta")?;
         let bath = bath_from_params(params).map_err(to_carlo_error)?;
-        let model_name = params
-            .get::<String>("model")
-            .unwrap_or_else(|| "xxz".into())
-            .to_ascii_lowercase();
-        let constant = params.get::<f64>("C");
-        let h_z = params.get::<f64>("h_z").unwrap_or(0.0);
-
-        let model = match model_name.as_str() {
-            "jc" | "jaynes_cummings" | "jaynes-cummings" => {
-                let lambda = effective_coupling(params, &bath, "lambda", "g", "alpha")?;
-                ImpurityModel::jaynes_cummings(bath, lambda, h_z, constant)
-            }
-            "rw_crw" | "rw-crw" | "weber" => {
-                let vertex_scale = effective_rw_crw_scale(params, &bath)?;
-                let crw_ratio = params
-                    .get::<f64>("crw_ratio")
-                    .or_else(|| params.get::<f64>("delta"))
-                    .unwrap_or(0.0);
-                let tunnelling = params
-                    .get::<f64>("tunnelling")
-                    .or_else(|| params.get::<f64>("h_x"))
-                    .unwrap_or(0.0);
-                let normalization = coupling_normalization_from_params(params)?;
-                let rw_crw_constant = rw_crw_constant_from_params(params, tunnelling)?;
-                ImpurityModel::rw_crw(
-                    bath,
-                    vertex_scale,
-                    crw_ratio,
-                    tunnelling,
-                    normalization,
-                    rw_crw_constant,
-                )
-            }
-            "xxz" => {
-                let lambda_xy = effective_coupling(params, &bath, "lambda_xy", "g_xy", "alpha_xy")?;
-                let lambda_z = effective_coupling(params, &bath, "lambda_z", "g_z", "alpha_z")?;
-                ImpurityModel::xxz(bath, lambda_xy, lambda_z, h_z, constant)
-            }
-            "xyz" => {
-                let lambda_x = effective_coupling(params, &bath, "lambda_x", "g_x", "alpha_x")?;
-                let lambda_y = effective_coupling(params, &bath, "lambda_y", "g_y", "alpha_y")?;
-                let lambda_z = effective_coupling(params, &bath, "lambda_z", "g_z", "alpha_z")?;
-                ImpurityModel::xyz(bath, lambda_x, lambda_y, lambda_z, h_z, constant)
-            }
-            "impurity" | "rabi" | "rotated_impurity" => {
-                let lambda = effective_rabi_coupling(params, &bath)?;
-                let tunnelling = params
-                    .get::<f64>("tunnelling")
-                    .or_else(|| params.get::<f64>("h_x"))
-                    .unwrap_or(h_z);
-                ImpurityModel::rotated_impurity(bath, lambda, tunnelling, constant)
-            }
-            other => Err(ImpurityError::parameter(
-                "model",
-                format!("unsupported model `{other}`"),
-            )),
-        }
-        .map_err(to_carlo_error)?;
-
-        let schedule = UpdateSchedule::new(
-            params.get::<usize>("diagonal_proposals").unwrap_or(1),
-            params.get::<usize>("directed_loops").unwrap_or(1),
-            params.get::<usize>("max_loop_steps_factor").unwrap_or(16),
-        );
+        let model = model_from_params(params, bath)?;
         let empty_spin = if rng.random::<bool>() { 1 } else { -1 };
         let mut simulation = Self::new(
             model,
             beta,
             empty_spin,
-            schedule,
+            update_schedule_from_params(params),
             params.get::<usize>("correlation_samples").unwrap_or(16),
         )
         .map_err(to_carlo_error)?;
-        simulation
-            .engine
-            .set_validate_each_sweep(params.get::<bool>("validate_each_sweep").unwrap_or(false));
-        simulation
-            .engine
-            .set_loop_start_policy(loop_start_policy_from_params(params)?);
-        simulation
-            .engine
-            .set_transverse_bins(params.get::<usize>("transverse_bins").unwrap_or(64));
-        simulation.set_adaptive_schedule(
-            params.get::<bool>("adaptive_schedule").unwrap_or(true),
-            params.get::<usize>("adaptation_interval").unwrap_or(100),
-        );
+        configure_impurity_engine(&mut simulation, params)?;
         Ok(simulation)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
+        reject_unknown_keys(params, WORMHOLE_KNOWN_KEYS)?;
         let beta = required::<f64>(params, "beta")?;
         if !beta.is_finite() || beta <= 0.0 {
             return Err(CarloError::InvalidConfig {
@@ -338,6 +319,95 @@ impl FromParams for ImpurityQmc {
         }
         Ok(())
     }
+}
+
+fn update_schedule_from_params(params: &Params) -> UpdateSchedule {
+    UpdateSchedule::new(
+        params.get::<usize>("diagonal_proposals").unwrap_or(1),
+        params.get::<usize>("directed_loops").unwrap_or(1),
+        params.get::<usize>("max_loop_steps_factor").unwrap_or(16),
+    )
+}
+
+fn configure_impurity_engine(
+    simulation: &mut ImpurityQmc,
+    params: &Params,
+) -> Result<(), CarloError> {
+    simulation
+        .engine
+        .set_validate_each_sweep(params.get::<bool>("validate_each_sweep").unwrap_or(false));
+    simulation
+        .engine
+        .set_loop_start_policy(loop_start_policy_from_params(params)?);
+    simulation
+        .engine
+        .set_transverse_bins(params.get::<usize>("transverse_bins").unwrap_or(64));
+    simulation.set_adaptive_schedule(
+        params.get::<bool>("adaptive_schedule").unwrap_or(true),
+        params.get::<usize>("adaptation_interval").unwrap_or(100),
+    );
+    Ok(())
+}
+
+fn model_from_params(params: &Params, bath: Bath) -> Result<ImpurityModel, CarloError> {
+    let model_name = params
+        .get::<String>("model")
+        .unwrap_or_else(|| "xxz".into())
+        .to_ascii_lowercase();
+    let constant = params.get::<f64>("C");
+    let h_z = params.get::<f64>("h_z").unwrap_or(0.0);
+
+    let model = match model_name.as_str() {
+        "jc" | "jaynes_cummings" | "jaynes-cummings" => {
+            let lambda = effective_coupling(params, &bath, "lambda", "g", "alpha")?;
+            ImpurityModel::jaynes_cummings(bath, lambda, h_z, constant)
+        }
+        "rw_crw" | "rw-crw" | "weber" => {
+            let vertex_scale = effective_rw_crw_scale(params, &bath)?;
+            let crw_ratio = params
+                .get::<f64>("crw_ratio")
+                .or_else(|| params.get::<f64>("delta"))
+                .unwrap_or(0.0);
+            let tunnelling = params
+                .get::<f64>("tunnelling")
+                .or_else(|| params.get::<f64>("h_x"))
+                .unwrap_or(0.0);
+            let normalization = coupling_normalization_from_params(params)?;
+            let rw_crw_constant = rw_crw_constant_from_params(params, tunnelling)?;
+            ImpurityModel::rw_crw(
+                bath,
+                vertex_scale,
+                crw_ratio,
+                tunnelling,
+                normalization,
+                rw_crw_constant,
+            )
+        }
+        "xxz" => {
+            let lambda_xy = effective_coupling(params, &bath, "lambda_xy", "g_xy", "alpha_xy")?;
+            let lambda_z = effective_coupling(params, &bath, "lambda_z", "g_z", "alpha_z")?;
+            ImpurityModel::xxz(bath, lambda_xy, lambda_z, h_z, constant)
+        }
+        "xyz" => {
+            let lambda_x = effective_coupling(params, &bath, "lambda_x", "g_x", "alpha_x")?;
+            let lambda_y = effective_coupling(params, &bath, "lambda_y", "g_y", "alpha_y")?;
+            let lambda_z = effective_coupling(params, &bath, "lambda_z", "g_z", "alpha_z")?;
+            ImpurityModel::xyz(bath, lambda_x, lambda_y, lambda_z, h_z, constant)
+        }
+        "impurity" | "rabi" | "rotated_impurity" => {
+            let lambda = effective_rabi_coupling(params, &bath)?;
+            let tunnelling = params
+                .get::<f64>("tunnelling")
+                .or_else(|| params.get::<f64>("h_x"))
+                .unwrap_or(h_z);
+            ImpurityModel::rotated_impurity(bath, lambda, tunnelling, constant)
+        }
+        other => Err(ImpurityError::parameter(
+            "model",
+            format!("unsupported model `{other}`"),
+        )),
+    };
+    model.map_err(to_carlo_error)
 }
 
 fn bath_from_params(params: &Params) -> Result<Bath, ImpurityError> {
@@ -498,25 +568,7 @@ fn parse_csv(params: &Params, key: &str) -> Result<Vec<f64>, ImpurityError> {
     let raw = params
         .get::<String>(key)
         .ok_or_else(|| ImpurityError::parameter(key, "comma-separated values are required"))?;
-    raw.split(',')
-        .map(|part| {
-            part.trim().parse::<f64>().map_err(|_| {
-                ImpurityError::parameter(key, format!("cannot parse `{}` as f64", part.trim()))
-            })
-        })
-        .collect()
-}
-
-fn required<T>(params: &Params, key: &str) -> Result<T, CarloError>
-where
-    T: std::str::FromStr,
-{
-    params
-        .get::<T>(key)
-        .ok_or_else(|| CarloError::InvalidConfig {
-            field: key.into(),
-            reason: format!("parameter `{key}` is required"),
-        })
+    csv_f64(&raw).map_err(|reason| ImpurityError::parameter(key, reason))
 }
 
 fn to_carlo_error(error: ImpurityError) -> CarloError {

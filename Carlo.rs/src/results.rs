@@ -12,19 +12,23 @@ use crate::{ArrayEstimate, CarloError, ComplexEstimate, Estimate};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Results {
     /// Observable estimates (scalar).
+    ///
+    /// Ordered by name so JSON output is byte-reproducible across processes:
+    /// a `HashMap` iterates in a per-instance random order, which made two
+    /// runs with identical statistics serialize differently.
     #[serde(default)]
-    estimates: HashMap<String, Estimate>,
+    estimates: BTreeMap<String, Estimate>,
 
     /// Array observable estimates, element-preserving.
     ///
-    /// Serialized as `array_observables` and omitted entirely when empty, so
-    /// JSON written before this field existed round-trips unchanged.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    array_estimates: HashMap<String, ArrayEstimate>,
+    /// `to_json` omits `array_observables` when empty. Legacy files without
+    /// this field load with an empty map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    array_estimates: BTreeMap<String, ArrayEstimate>,
 
     /// Complex observable estimates (stored as {re, im}).
     #[serde(default)]
-    complex_estimates: HashMap<String, ComplexResult>,
+    complex_estimates: BTreeMap<String, ComplexResult>,
 
     /// Run metadata.
     #[serde(default)]
@@ -120,9 +124,9 @@ impl Results {
     /// Create an empty result set with default metadata.
     pub fn new() -> Self {
         Self {
-            estimates: HashMap::new(),
-            array_estimates: HashMap::new(),
-            complex_estimates: HashMap::new(),
+            estimates: BTreeMap::new(),
+            array_estimates: BTreeMap::new(),
+            complex_estimates: BTreeMap::new(),
             metadata: Metadata::default(),
         }
     }
@@ -130,9 +134,12 @@ impl Results {
     /// Create from measurements finalize output.
     pub fn from_measurements(measurements: &HashMap<String, Estimate>) -> Self {
         Self {
-            estimates: measurements.clone(),
-            array_estimates: HashMap::new(),
-            complex_estimates: HashMap::new(),
+            estimates: measurements
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            array_estimates: BTreeMap::new(),
+            complex_estimates: BTreeMap::new(),
             metadata: Metadata::default(),
         }
     }
@@ -147,9 +154,12 @@ impl Results {
         arrays: &HashMap<String, ArrayEstimate>,
     ) -> Self {
         Self {
-            estimates: measurements.clone(),
-            array_estimates: arrays.clone(),
-            complex_estimates: HashMap::new(),
+            estimates: measurements
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            array_estimates: arrays.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            complex_estimates: BTreeMap::new(),
             metadata: Metadata::default(),
         }
     }
@@ -160,8 +170,11 @@ impl Results {
         complex: &HashMap<String, ComplexEstimate>,
     ) -> Self {
         Self {
-            estimates: measurements.clone(),
-            array_estimates: HashMap::new(),
+            estimates: measurements
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            array_estimates: BTreeMap::new(),
             complex_estimates: complex
                 .iter()
                 .map(|(k, v)| (k.clone(), ComplexResult::from_estimate(v)))
@@ -217,10 +230,10 @@ impl Results {
         }
 
         // Merge estimates using weighted average
-        let mut merged_estimates: HashMap<String, Estimate> = HashMap::new();
+        let mut merged_estimates: BTreeMap<String, Estimate> = BTreeMap::new();
 
         // Collect all observable names
-        let all_names: std::collections::HashSet<String> = results
+        let all_names: std::collections::BTreeSet<String> = results
             .iter()
             .flat_map(|r| r.estimates.keys().cloned())
             .collect();
@@ -256,10 +269,10 @@ impl Results {
         };
 
         // Merge complex estimates
-        let merged_complex: HashMap<String, ComplexResult> = results
+        let merged_complex: BTreeMap<String, ComplexResult> = results
             .iter()
             .flat_map(|r| r.complex_estimates.keys().cloned())
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .filter_map(|name| {
                 let re_estimates: Vec<&Estimate> = results
@@ -293,21 +306,20 @@ impl Results {
         }
     }
 
-    /// Export to JSON string.
-    /// Complex observables are serialized in {re, im} format matching Carlo.jl.
+    /// Export to JSON with observable names in lexicographic order within each map.
+    /// Look up an observable by name. Key positions do not encode measurement order.
+    /// Byte comparisons require identical metadata, including the timestamp.
     ///
-    /// Array observables appear under `array_observables` with their shape
-    /// and one element estimate per element; the key is omitted when there
-    /// are none, so scalar-only output is byte-identical to the legacy
-    /// format.
+    /// Complex observables use `{re, im}` as in Carlo.jl. Array observables retain
+    /// their shape and element order. Empty array and complex maps are omitted.
     pub fn to_json(&self) -> Result<String, CarloError> {
         #[derive(Serialize)]
         struct JsonResults<'a> {
-            observables: &'a HashMap<String, Estimate>,
-            #[serde(skip_serializing_if = "HashMap::is_empty")]
-            array_observables: &'a HashMap<String, ArrayEstimate>,
-            #[serde(skip_serializing_if = "HashMap::is_empty")]
-            complex_observables: &'a HashMap<String, ComplexResult>,
+            observables: &'a BTreeMap<String, Estimate>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            array_observables: &'a BTreeMap<String, ArrayEstimate>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            complex_observables: &'a BTreeMap<String, ComplexResult>,
             metadata: &'a Metadata,
         }
 
@@ -332,11 +344,11 @@ impl Results {
         #[derive(Deserialize)]
         struct JsonResults {
             #[serde(default)]
-            observables: HashMap<String, Estimate>,
+            observables: BTreeMap<String, Estimate>,
             #[serde(default)]
-            array_observables: HashMap<String, ArrayEstimate>,
+            array_observables: BTreeMap<String, ArrayEstimate>,
             #[serde(default)]
-            complex_observables: HashMap<String, ComplexResult>,
+            complex_observables: BTreeMap<String, ComplexResult>,
             #[serde(default)]
             metadata: Metadata,
         }
@@ -378,17 +390,17 @@ impl Results {
     }
 
     /// Get all estimates.
-    pub fn estimates(&self) -> &HashMap<String, Estimate> {
+    pub fn estimates(&self) -> &BTreeMap<String, Estimate> {
         &self.estimates
     }
 
     /// Get all array estimates.
-    pub fn array_estimates(&self) -> &HashMap<String, ArrayEstimate> {
+    pub fn array_estimates(&self) -> &BTreeMap<String, ArrayEstimate> {
         &self.array_estimates
     }
 
     /// Get all complex estimates.
-    pub fn complex_estimates(&self) -> &HashMap<String, ComplexResult> {
+    pub fn complex_estimates(&self) -> &BTreeMap<String, ComplexResult> {
         &self.complex_estimates
     }
 }
@@ -452,13 +464,13 @@ fn merge_weighted(estimates: &[&Estimate]) -> Estimate {
 /// the same shape; otherwise the observable is skipped with a warning (never
 /// flattened or truncated). Observables missing from some results merge the
 /// ones present, matching the scalar behavior.
-fn merge_array_estimates(results: &[Results]) -> HashMap<String, ArrayEstimate> {
-    let all_names: std::collections::HashSet<String> = results
+fn merge_array_estimates(results: &[Results]) -> BTreeMap<String, ArrayEstimate> {
+    let all_names: std::collections::BTreeSet<String> = results
         .iter()
         .flat_map(|r| r.array_estimates.keys().cloned())
         .collect();
 
-    let mut merged = HashMap::new();
+    let mut merged = BTreeMap::new();
     for name in all_names {
         let entries: Vec<&ArrayEstimate> = results
             .iter()

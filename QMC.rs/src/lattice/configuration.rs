@@ -3,7 +3,7 @@
 use rand::Rng;
 use rand::RngExt;
 
-use crate::local_space::{BasisState, LocalHilbertSpace, ParticleStatistics};
+use crate::lattice::local_space::{BasisState, LocalHilbertSpace, ParticleStatistics};
 
 use super::error::LatticeQmcError;
 use super::model::PositiveOperatorModel;
@@ -32,7 +32,8 @@ impl LatticeConfiguration {
         }
         if model.space().statistics() == ParticleStatistics::Fermion {
             return Err(LatticeQmcError::InvalidModel(
-                "fermionic local spaces require the reserved signed/determinant backend;                  the positive worldline engine must not silently discard exchange signs"
+                "fermionic local spaces require the reserved signed/determinant backend; \
+                 the positive worldline engine must not silently discard exchange signs"
                     .into(),
             ));
         }

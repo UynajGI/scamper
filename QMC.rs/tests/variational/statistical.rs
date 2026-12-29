@@ -23,10 +23,17 @@
 //! that a bulk liquid would get from PBC (documented L0 debt). Reducing
 //! the interaction entirely (pure Gaussian) is the dilute reference.
 
-use qmc_rs::{
-    ContinuumHamiltonian, GaussianTrap, HarmonicTrap, McMillanJastrow, PairPotential, Positions,
-    Product, SlaterDeterminant, VmcKernel, WaveFunctionParams, DIM,
-};
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::McMillanJastrow;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::Product;
+use qmc_rs::variational::SlaterDeterminant;
+use qmc_rs::variational::VmcKernel;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

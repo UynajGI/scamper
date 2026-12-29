@@ -20,11 +20,14 @@
 //! (`g_k^2 = lambda w_k omega_k` for normalized tabulated masses `w_k`).
 
 use crate::zscore_seeds::zscore_seeds;
+use qmc_rs::impurity::Bath;
+use qmc_rs::impurity::ContinuousTimeClusterEngine;
 use qmc_rs::impurity::ImpurityQmc;
-use qmc_rs::{
-    Bath, ContinuousTimeClusterEngine, LongitudinalSpinBosonModel, LongitudinalWorldline,
-    RetardedKernel, SingleModeBath, TabulatedBath,
-};
+use qmc_rs::impurity::LongitudinalSpinBosonModel;
+use qmc_rs::impurity::LongitudinalWorldline;
+use qmc_rs::impurity::RetardedKernel;
+use qmc_rs::impurity::SingleModeBath;
+use qmc_rs::impurity::TabulatedBath;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::CarloError;
+
 /// Generic parameter container with string keys.
 ///
 /// Values are stored as strings internally and parsed on retrieval via
@@ -35,6 +37,54 @@ impl Params {
     /// Check if a parameter exists.
     pub fn contains(&self, key: &str) -> bool {
         self.values.contains_key(key)
+    }
+
+    /// Iterate over the keys this set carries, in sorted order.
+    ///
+    /// Sorted so diagnostics are reproducible regardless of insertion order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        let mut keys: Vec<&str> = self.values.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.into_iter()
+    }
+
+    /// Number of parameters in the set.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether the set carries no parameters.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Reject keys the consumer does not understand.
+    ///
+    /// [`Params`] deliberately has no schema: `get()` returns `None` for an
+    /// unknown key and every consumer silently falls back to a default. That
+    /// turns `betta=2.0` (a typo) into a run with the default coupling, which
+    /// looks like a successful simulation. A consumer that knows its own key
+    /// set calls this first and fails loudly instead.
+    ///
+    /// Returns [`CarloError::InvalidConfig`] naming the first unknown key in
+    /// sorted order, with the accepted keys listed in the reason so the caller
+    /// can fix the parameter file without reading the source.
+    ///
+    /// # Errors
+    ///
+    /// [`CarloError::InvalidConfig`] when `params` carries a key outside
+    /// `known`.
+    pub fn assert_known(&self, known: &[&str]) -> Result<(), CarloError> {
+        let Some(unknown) = self
+            .keys()
+            .find(|key| !known.iter().any(|allowed| allowed == key))
+        else {
+            return Ok(());
+        };
+        Err(CarloError::InvalidConfig {
+            field: unknown.to_string(),
+            reason: format!("unknown parameter; accepted keys are: {}", known.join(", ")),
+        })
     }
 
     /// Merge another Params, overwriting duplicates.

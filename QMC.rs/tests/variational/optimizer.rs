@@ -23,11 +23,20 @@
 //!    real Metropolis kernel: the force vanishes for an exact state, and
 //!    SR improves a genuinely two-parameter droplet.
 
-use qmc_rs::{
-    BlockStats, ContinuumHamiltonian, GaussianTrap, HarmonicTrap, LinearMethod, McMillanJastrow,
-    Optimizer, PairPotential, Positions, Product, StochasticReconfiguration, VmcKernel,
-    WaveFunctionParams, DIM,
-};
+use qmc_rs::variational::BlockStats;
+use qmc_rs::variational::ContinuumHamiltonian;
+use qmc_rs::variational::GaussianTrap;
+use qmc_rs::variational::HarmonicTrap;
+use qmc_rs::variational::LinearMethod;
+use qmc_rs::variational::McMillanJastrow;
+use qmc_rs::variational::Optimizer;
+use qmc_rs::variational::PairPotential;
+use qmc_rs::variational::Positions;
+use qmc_rs::variational::Product;
+use qmc_rs::variational::StochasticReconfiguration;
+use qmc_rs::variational::VmcKernel;
+use qmc_rs::variational::WaveFunctionParams;
+use qmc_rs::variational::DIM;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -397,7 +406,9 @@ fn sr_improves_the_two_parameter_droplet() {
 
 // ---- L2-b: correlated-sampling variance minimization (argmin) ---------
 
-use qmc_rs::{ReferenceSample, VarianceMinimization, VarianceObjective};
+use qmc_rs::variational::ReferenceSample;
+use qmc_rs::variational::VarianceMinimization;
+use qmc_rs::variational::VarianceObjective;
 
 /// Uniform-grid reference samples for the one-particle Gaussian toy at
 /// reference parameter `alpha0`: with the correlated reweighting
@@ -550,3 +561,14 @@ fn variance_minimization_on_kernel_sampled_configurations() {
         omega / 2.0
     );
 }
+
+// Lattice-spin anchor for the F4-W6 optimizers (dense ED at the
+// Majumdar-Ghosh point).
+#[path = "optimizer_lattice.rs"]
+mod optimizer_lattice;
+
+// Literature conformance of the RBM neural quantum state and of SR
+// (Carleo–Troyer 2017); kept in its own file and pulled in here because the
+// suite wires its modules from this file.
+#[path = "nqs_lit.rs"]
+mod nqs_lit;

@@ -318,6 +318,20 @@ impl BklIsingKernel {
     }
 
     pub fn load_snapshot(&mut self, snapshot: &Json) -> Result<(), DynamicsError> {
+        self.validate_snapshot_model(snapshot)?;
+        let state = &snapshot["state"];
+        self.state.spins = parse_spin_array(state, self.state.n_sites())?;
+        self.state.energy = required_f64(state, "energy")?;
+        self.event_time = required_f64(state, "event_time")?;
+        self.events = required_u64(state, "events")?;
+        self.audit_interval = required_u64(snapshot, "audit_interval")?;
+        let (rates, tree) = parse_rate_cache(&snapshot["rate_cache"])?;
+        self.rates = rates;
+        self.tree = tree;
+        self.validate()
+    }
+
+    fn validate_snapshot_model(&self, snapshot: &Json) -> Result<(), DynamicsError> {
         if snapshot["format"].as_str() != Some("cmc-rs-bkl-ising-v1") {
             return Err(DynamicsError::new("unknown BKL Ising snapshot format"));
         }
@@ -331,32 +345,33 @@ impl BklIsingKernel {
         if model["rate_law"] != rate_law_json(self.model.rate_law()) {
             return Err(DynamicsError::new("BKL snapshot rate-law mismatch"));
         }
-        let state = &snapshot["state"];
-        let spins = state["spins"]
-            .as_array()
-            .ok_or_else(|| DynamicsError::new("BKL snapshot spins must be an array"))?
-            .iter()
-            .map(|value| {
-                value
-                    .as_f64()
-                    .ok_or_else(|| DynamicsError::new("BKL snapshot contains a non-f64 spin"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if spins.len() != self.state.n_sites() {
-            return Err(DynamicsError::new("BKL snapshot spin-count mismatch"));
-        }
-        self.state.spins = spins;
-        self.state.energy = required_f64(state, "energy")?;
-        self.event_time = required_f64(state, "event_time")?;
-        self.events = required_u64(state, "events")?;
-        self.audit_interval = required_u64(snapshot, "audit_interval")?;
-        let cache = &snapshot["rate_cache"];
-        self.rates = required_f64_vec(cache, "rates")?;
-        let fenwick_tree = required_f64_vec(cache, "fenwick_tree")?;
-        let fenwick_values = required_f64_vec(cache, "fenwick_values")?;
-        self.tree = FenwickRates::from_parts(fenwick_tree, fenwick_values)?;
-        self.validate()
+        Ok(())
     }
+}
+
+fn parse_spin_array(state: &Json, n_sites: usize) -> Result<Vec<f64>, DynamicsError> {
+    let spins = state["spins"]
+        .as_array()
+        .ok_or_else(|| DynamicsError::new("BKL snapshot spins must be an array"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| DynamicsError::new("BKL snapshot contains a non-f64 spin"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if spins.len() != n_sites {
+        return Err(DynamicsError::new("BKL snapshot spin-count mismatch"));
+    }
+    Ok(spins)
+}
+
+fn parse_rate_cache(cache: &Json) -> Result<(Vec<f64>, FenwickRates), DynamicsError> {
+    let rates = required_f64_vec(cache, "rates")?;
+    let fenwick_tree = required_f64_vec(cache, "fenwick_tree")?;
+    let fenwick_values = required_f64_vec(cache, "fenwick_values")?;
+    let tree = FenwickRates::from_parts(fenwick_tree, fenwick_values)?;
+    Ok((rates, tree))
 }
 
 /// Canonical nearest-bond spin-exchange (Kawasaki) dynamics.

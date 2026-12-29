@@ -20,11 +20,15 @@ carlo-rs = { workspace = true }
 nalgebra = { workspace = true }
 rand = "0.10.0"
 rand_xoshiro = "0.8"
+rayon = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 approx = "0.5"
+ndarray = { workspace = true }
+criterion = { version = "0.5", features = ["html_reports"] }
+rayon = { workspace = true }
 
 [features]
 default = []
@@ -33,3 +37,87 @@ mpi = ["carlo-rs/mpi"]
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "sse_heisenberg_sweep"
+harness = false
+
+[[bench]]
+name = "worm_heisenberg_sweep"
+harness = false
+
+[[bench]]
+name = "su_n_loop_sweep"
+harness = false
+
+[[bench]]
+name = "rotated_measurement_sweep"
+harness = false
+
+[[bench]]
+name = "ctint_siam_sweep"
+harness = false
+
+[[bench]]
+name = "fermion_prod"
+harness = false
+
+[[bench]]
+name = "lattice_prod"
+harness = false
+
+[[bench]]
+name = "impurity_prod"
+harness = false
+
+[[bench]]
+name = "steady_prod"
+harness = false
+
+[[bench]]
+name = "lattice_p2"
+harness = false
+
+[[bench]]
+name = "impurity_p2"
+harness = false
+
+[[bench]]
+name = "mixed_p2"
+harness = false
+
+[[bench]]
+name = "lattice_d1"
+harness = false
+
+[[bench]]
+name = "impurity_d1"
+harness = false
+
+[[bench]]
+name = "variational_d1"
+harness = false
+
+[[bench]]
+name = "steady_d1"
+harness = false
+
+[[bench]]
+name = "resummation_d1"
+harness = false
+
+[[bench]]
+name = "impurity_diag_d1"
+harness = false
+
+[[bench]]
+name = "fermion_d2"
+harness = false
+
+[[bench]]
+name = "var_d2a"
+harness = false
+
+[[bench]]
+name = "var_d2b"
+harness = false

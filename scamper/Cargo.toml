@@ -14,6 +14,16 @@ categories = ["science", "simulation"]
 carlo-rs = { workspace = true }
 cmc-rs = { workspace = true }
 qmc-rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[example]]
+name = "extensions"
+path = "tests/research/extensions.rs"
+
+[[bench]]
+name = "research"
+harness = false
 
 [features]
 default = []

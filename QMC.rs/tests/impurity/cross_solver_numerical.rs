@@ -19,7 +19,7 @@
 
 use carlo_rs::{Params, RayonBackend, RunConfig, Scheduler};
 use qmc_rs::impurity::ImpurityQmc;
-use qmc_rs::OccupationWorldlineQmc;
+use qmc_rs::impurity::OccupationWorldlineQmc;
 
 // ─── P1.1: Wormhole ↔ Occupation (free two-level system) ────────────────
 
