@@ -89,6 +89,12 @@ pub enum MatrixError {
         /// Columns.
         columns: usize,
     },
+    /// The absolute weight cannot be represented as a positive finite f64.
+    #[error("absolute determinant weight out of range (log weight {log_abs_weight})")]
+    WeightOutOfRange {
+        /// Logarithmic weight computed by the current factorization.
+        log_abs_weight: f64,
+    },
     /// The pivoted LU factorization hit a zero pivot.
     #[error("matrix is singular")]
     Singular,

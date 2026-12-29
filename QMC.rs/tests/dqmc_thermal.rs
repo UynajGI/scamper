@@ -16,6 +16,31 @@ fn max_difference(left: &DenseMatrix, right: &DenseMatrix) -> f64 {
 }
 
 #[test]
+fn full_product_rejects_unrepresentable_weight_without_resampling() {
+    use qmc_rs::capabilities::determinant::DeterminantPath;
+    use qmc_rs::fermion::dqmc::DqmcSampler;
+
+    let model =
+        HubbardModel::new(CsrGraph::chain(2, false).unwrap(), 0., 0., 200., 1., 32).unwrap();
+    let fields = vec![1; model.field_count()];
+    let stable = stabilized_configuration(&model, &fields).unwrap();
+    assert!((stable.sign_and_log_abs_weight().1 - 800.).abs() < 1e-10);
+    for path in [DeterminantPath::Cached, DeterminantPath::Recompute] {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+        let mut expected = rng.clone();
+        for _ in &fields {
+            expected.random::<bool>();
+        }
+        let result = DqmcSampler::with_update_path(model.clone(), &mut rng, path, 8, true);
+        assert!(matches!(result,
+            Err(qmc_rs::capabilities::determinant::MatrixError::WeightOutOfRange { log_abs_weight })
+                if (log_abs_weight - 800.).abs() < 1e-10
+        ));
+        assert_eq!(rng.random::<u64>(), expected.random::<u64>());
+    }
+}
+
+#[test]
 fn degenerate_complete_graph_preserves_uniform_orbital() {
     use qmc_rs::capabilities::FreeFermionBasis;
     use qmc_rs::graph::EdgeSpec;

@@ -276,7 +276,7 @@ impl AfqmcSampler {
                 for fields in path.fields.iter().rev() {
                     if let Some(norms) = parity
                         .as_ref()
-                        .and_then(|p| p.step(fields, &mut left, &mut down))
+                        .map(|p| p.step(fields, &mut left, &mut down))
                     {
                         for norm in norms {
                             log += norm.ln();
@@ -387,7 +387,7 @@ impl AfqmcSampler {
                 // orientation of the two-spin Slater state at the join.
                 if let Some(norms) = parity
                     .as_ref()
-                    .and_then(|p| p.step(&fields, &mut walker.up, &mut walker.down))
+                    .map(|p| p.step(&fields, &mut walker.up, &mut walker.down))
                 {
                     for norm in norms {
                         walker.weight *= norm;

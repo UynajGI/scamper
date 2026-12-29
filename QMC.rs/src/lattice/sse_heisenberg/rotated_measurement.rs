@@ -275,8 +275,8 @@ pub struct RotatedPostMeasurementHeisenberg {
 
 /// One admissible `(trace, channels)` combination at a fixed string.
 struct TraceCandidate {
-    trace: Vec<i8>,
-    channels: Vec<RotatedChannel>,
+    basis: usize,
+    combination: usize,
     weight: f64,
 }
 
@@ -324,6 +324,12 @@ impl RotatedPostMeasurementHeisenberg {
             return Err(LatticeQmcError::parameter(
                 "model",
                 "must contain at least one site",
+            ));
+        }
+        if sites >= usize::BITS as usize {
+            return Err(LatticeQmcError::parameter(
+                "model",
+                "trace enumeration exceeds the addressable basis size",
             ));
         }
         if coloring.len() != sites {
@@ -810,15 +816,9 @@ impl RotatedPostMeasurementHeisenberg {
     /// weight -- impossible for a configuration the chain holds, but the guard
     /// keeps the cached weight and the state in step.
     fn redraw_trace(&mut self, rng: &mut impl Rng) -> Option<()> {
-        let saved_trace = self.trace.clone();
-        let saved_channels: Vec<RotatedChannel> =
-            self.measured.iter().map(|bond| bond.channel).collect();
-        let (candidates, total) = self.trace_candidates();
+        let mut candidates = Vec::new();
+        let total = self.trace_candidates(|candidate| candidates.push(candidate));
         if candidates.is_empty() || total <= 0.0 {
-            self.trace = saved_trace;
-            for (bond, channel) in self.measured.iter_mut().zip(&saved_channels) {
-                bond.channel = *channel;
-            }
             return None;
         }
         let mut target = rng.random::<f64>() * total;
@@ -831,10 +831,8 @@ impl RotatedPostMeasurementHeisenberg {
             }
         }
         let candidate = &candidates[chosen];
-        self.trace.clone_from(&candidate.trace);
-        for (bond, channel) in self.measured.iter_mut().zip(&candidate.channels) {
-            bond.channel = *channel;
-        }
+        decode_trace(candidate.basis, &mut self.trace);
+        decode_channels(candidate.combination, &mut self.measured);
         let (log, sign) = configuration_weight(
             &self.model,
             &self.measured,
@@ -853,47 +851,35 @@ impl RotatedPostMeasurementHeisenberg {
     /// This is the exact conditional law of the auxiliary variables at a fixed
     /// string, obtained by enumerating the `2^sites * 2^measured` combinations
     /// and evaluating [`configuration_weight`] for each of them.
-    fn trace_candidates(&mut self) -> (Vec<TraceCandidate>, f64) {
+    fn trace_candidates(&mut self, mut visit: impl FnMut(TraceCandidate)) -> f64 {
         let sites = self.model.sites();
-        let measured = self.measured.len();
-        let mut candidates: Vec<TraceCandidate> = Vec::new();
+        let mut trace = vec![0; sites];
+        let mut bonds = self.measured.clone();
+        let prefactor = string_log_weight(&self.model, self.vertices.len());
         let mut total = 0.0;
         for basis in 0..(1usize << sites) {
-            let trace: Vec<i8> = (0..sites)
-                .map(|site| if (basis >> site) & 1 == 1 { 1 } else { -1 })
-                .collect();
-            for combination in 0..(1usize << measured) {
-                let channels: Vec<RotatedChannel> = (0..measured)
-                    .map(|index| {
-                        if (combination >> index) & 1 == 0 {
-                            RotatedChannel::Diagonal
-                        } else {
-                            RotatedChannel::Exchange
-                        }
-                    })
-                    .collect();
-                self.trace.clone_from(&trace);
-                for (bond, channel) in self.measured.iter_mut().zip(&channels) {
-                    bond.channel = *channel;
-                }
-                if let Some((log, _)) = configuration_weight(
+            decode_trace(basis, &mut trace);
+            for combination in 0..(1usize << bonds.len()) {
+                decode_channels(combination, &mut bonds);
+                if let Some((log, _)) = attachment_weight(
                     &self.model,
-                    &self.measured,
-                    &self.trace,
+                    &bonds,
+                    &trace,
                     &self.vertices,
                     &mut self.scratch,
+                    prefactor,
                 ) {
                     let weight = log.exp();
                     total += weight;
-                    candidates.push(TraceCandidate {
-                        trace: trace.clone(),
-                        channels,
+                    visit(TraceCandidate {
+                        basis,
+                        combination,
                         weight,
                     });
                 }
             }
         }
-        (candidates, total)
+        total
     }
 
     /// `Z(s) = sum_{alpha, channels} |W|` of the current string: the string
@@ -901,23 +887,9 @@ impl RotatedPostMeasurementHeisenberg {
     ///
     /// The acceptance of [`Self::exchange_pair_update`] uses this marginal so
     /// that a joint insertion or removal is accepted with `Z'/Z` once the new
-    /// `(alpha, channels)` is drawn from its conditional law. The cached weight
-    /// and sign are restored afterwards, because [`Self::trace_candidates`]
-    /// writes the scratch trace while it enumerates.
+    /// `(alpha, channels)` is drawn from its conditional law.
     fn string_marginal(&mut self) -> f64 {
-        let saved_trace = self.trace.clone();
-        let saved_channels: Vec<RotatedChannel> =
-            self.measured.iter().map(|bond| bond.channel).collect();
-        let saved_weight = self.log_weight;
-        let saved_sign = self.sign;
-        let (_, total) = self.trace_candidates();
-        self.trace = saved_trace;
-        for (bond, channel) in self.measured.iter_mut().zip(&saved_channels) {
-            bond.channel = *channel;
-        }
-        self.log_weight = saved_weight;
-        self.sign = saved_sign;
-        total
+        self.trace_candidates(|_| {})
     }
 
     /// Ordered pairs of distinct bonds that share a site.
@@ -1424,10 +1396,46 @@ fn configuration_weight(
     vertices: &[RotatedVertex],
     scratch: &mut [i8],
 ) -> Option<(f64, f64)> {
-    scratch.copy_from_slice(trace);
-    let count = vertices.len();
+    attachment_weight(
+        model,
+        bonds,
+        trace,
+        vertices,
+        scratch,
+        string_log_weight(model, vertices.len()),
+    )
+}
+
+fn decode_trace(basis: usize, trace: &mut [i8]) {
+    for (site, spin) in trace.iter_mut().enumerate() {
+        *spin = if (basis >> site) & 1 == 1 { 1 } else { -1 };
+    }
+}
+
+fn decode_channels(combination: usize, bonds: &mut [RotatedBond]) {
+    for (index, bond) in bonds.iter_mut().enumerate() {
+        bond.channel = if (combination >> index) & 1 == 0 {
+            RotatedChannel::Diagonal
+        } else {
+            RotatedChannel::Exchange
+        };
+    }
+}
+
+fn string_log_weight(model: &SseHeisenbergModel, count: usize) -> f64 {
     let weight = 0.5 * model.beta() * model.coupling();
-    let mut log = count as f64 * weight.ln() - log_factorial(count);
+    count as f64 * weight.ln() - log_factorial(count)
+}
+
+fn attachment_weight(
+    model: &SseHeisenbergModel,
+    bonds: &[RotatedBond],
+    trace: &[i8],
+    vertices: &[RotatedVertex],
+    scratch: &mut [i8],
+    mut log: f64,
+) -> Option<(f64, f64)> {
+    scratch.copy_from_slice(trace);
     let mut sign = 1.0;
     // Right measurement attachments, in list order.
     for bond in bonds {
@@ -1807,6 +1815,64 @@ mod tests {
             }
         }
         matrix
+    }
+
+    #[test]
+    fn trace_enumeration_preserves_weights_order_and_state() {
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(712);
+        let bonds = vec![
+            ((0, 1), vec![BondOperator::singlet()]),
+            ((2, 3), vec![BondOperator::triplet()]),
+        ];
+        let model = |sites| {
+            SseHeisenbergModel::new(CsrGraph::chain(sites, false).unwrap(), 1., 1.5, 64).unwrap()
+        };
+        assert!(RotatedPostMeasurementHeisenberg::new(
+            model(usize::BITS as usize),
+            bonds.clone(),
+            &mut rng
+        )
+        .is_err());
+        let mut sampler = RotatedPostMeasurementHeisenberg::new(model(4), bonds, &mut rng).unwrap();
+        for _ in 0..16 {
+            let saved = (sampler.trace.clone(), sampler.channel_configuration());
+            let mut reference = Vec::new();
+            let mut measured = sampler.measured.clone();
+            for basis in 0..16 {
+                let trace = [0, 1, 2, 3].map(|site| spin(basis, site));
+                for combination in 0..4 {
+                    for (i, bond) in measured.iter_mut().enumerate() {
+                        bond.channel = if combination & (1 << i) == 0 {
+                            RotatedChannel::Diagonal
+                        } else {
+                            RotatedChannel::Exchange
+                        };
+                    }
+                    if let Some((log, _)) = configuration_weight(
+                        &sampler.model,
+                        &measured,
+                        &trace,
+                        &sampler.vertices,
+                        &mut [0; 4],
+                    ) {
+                        reference.push((basis, combination, log.exp()));
+                    }
+                }
+            }
+            let mut actual = Vec::new();
+            let total =
+                sampler.trace_candidates(|c| actual.push((c.basis, c.combination, c.weight)));
+            assert_eq!(actual, reference);
+            assert_eq!(total, reference.iter().map(|v| v.2).sum::<f64>());
+            assert_eq!(total, sampler.string_marginal());
+            assert_eq!(
+                saved,
+                (sampler.trace.clone(), sampler.channel_configuration())
+            );
+            sampler.sweep(&mut rng);
+        }
     }
 
     #[test]

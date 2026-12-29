@@ -45,7 +45,7 @@ impl SseTfimSampler {
             .collect();
         let slices = model.slices();
         let spins = vec![initial.clone(); slices];
-        let mut sampler = Self {
+        let sampler = Self {
             operators: vec![Operator::Null; slices],
             model,
             spins,
@@ -55,7 +55,7 @@ impl SseTfimSampler {
             cluster_proposed: 0,
             cluster_accepted: 0,
         };
-        if !sampler.recompute_spins() {
+        if !sampler.trace_valid() {
             return Err(LatticeQmcError::parameter(
                 "initial_state",
                 "the initial SSE trace is inconsistent",
@@ -110,24 +110,41 @@ impl SseTfimSampler {
 
     /// Slice-averaged nearest-neighbor `sigma_z sigma_z`.
     pub fn nearest_neighbor_z(&self) -> f64 {
-        let mut sum = 0.0;
-        for spins in &self.spins {
+        let sum = self.sum_over_slices(|spins| {
+            let mut total = 0.0;
             for edge in self.model.graph().edges() {
-                sum += (spins[edge.source] * spins[edge.target]) as f64;
+                total += (spins[edge.source] * spins[edge.target]) as f64;
             }
-        }
+            total
+        });
         sum / (self.spins.len() * self.model.bonds()) as f64
     }
 
     /// Slice-averaged absolute uniform magnetization.
     pub fn abs_magnetization_z(&self) -> f64 {
         let sites = self.model.sites();
-        let mut sum = 0.0;
-        for spins in &self.spins {
+        let sum = self.sum_over_slices(|spins| {
             let total: i32 = spins.iter().map(|&spin| spin as i32).sum();
-            sum += (total as f64 / sites as f64).abs();
-        }
+            (total as f64 / sites as f64).abs()
+        });
         sum / self.spins.len() as f64
+    }
+
+    // Only off-diagonal site operators change the next row. Keep one
+    // addition per slice to preserve the magnetization's rounding order.
+    fn sum_over_slices(&self, measure: impl Fn(&[i8]) -> f64) -> f64 {
+        let mut value = measure(&self.spins[0]);
+        let mut sum = value;
+        for (operator, row) in self.operators.iter().zip(&self.spins[1..]) {
+            if let Operator::Site {
+                diagonal: false, ..
+            } = operator
+            {
+                value = measure(row);
+            }
+            sum += value;
+        }
+        sum
     }
 
     fn diagonal_update(&mut self, rng: &mut impl Rng) {
@@ -182,115 +199,80 @@ impl SseTfimSampler {
     }
 
     fn cluster_update(&mut self, rng: &mut impl Rng) {
-        let slices = self.model.slices();
         let sites = self.model.sites();
-        let nodes = slices * sites;
-        let mut parent: Vec<usize> = (0..nodes).collect();
-        for slot in 0..slices {
-            match self.operators[slot] {
+        // Only site operators cut worldlines. Number segments in first-visit
+        // order (slice zero, then each cut) to preserve the order of RNG draws.
+        let mut current: Vec<_> = (0..sites).collect();
+        let mut parent = current.clone();
+        for &operator in &self.operators {
+            match operator {
                 Operator::Site { site, .. } => {
-                    for other in 0..sites {
-                        if other == site {
-                            continue;
-                        }
-                        union(
-                            &mut parent,
-                            slot * sites + other,
-                            ((slot + 1) % slices) * sites + other,
-                        );
-                    }
+                    current[site] = parent.len();
+                    parent.push(parent.len());
                 }
                 Operator::Bond { bond } => {
                     let edge = self.model.graph().edge(bond);
-                    for site in 0..sites {
-                        union(
-                            &mut parent,
-                            slot * sites + site,
-                            ((slot + 1) % slices) * sites + site,
-                        );
-                    }
-                    union(
-                        &mut parent,
-                        slot * sites + edge.source,
-                        slot * sites + edge.target,
-                    );
+                    union(&mut parent, current[edge.source], current[edge.target]);
                 }
-                Operator::Null => {
-                    for site in 0..sites {
-                        union(
-                            &mut parent,
-                            slot * sites + site,
-                            ((slot + 1) % slices) * sites + site,
-                        );
-                    }
-                }
+                Operator::Null => {}
             }
         }
-        let mut root = vec![0; nodes];
-        for (node, root_slot) in root.iter_mut().enumerate() {
-            *root_slot = find(&mut parent, node);
+        // Close the trace. A cut at the last slot starts a segment already
+        // represented at slice zero, so it never needs another draw.
+        for (site, &last) in current.iter().enumerate() {
+            union(&mut parent, last, site);
         }
-        let mut flip = vec![false; nodes];
-        let mut decided = vec![false; nodes];
-        for &root_node in &root {
-            if !decided[root_node] {
-                decided[root_node] = true;
-                flip[root_node] = rng.random::<bool>();
+        let mut flip = vec![0i8; parent.len()];
+        for segment in 0..parent.len() {
+            let root = find(&mut parent, segment);
+            if flip[root] == 0 {
+                flip[root] = if rng.random::<bool>() { -1 } else { 1 };
             }
+            flip[segment] = flip[root];
         }
-        let old_spins = self.spins.clone();
-        let old_operators = self.operators.clone();
-        let old_initial = self.initial.clone();
-        let mut new_spins = self.spins.clone();
-        for slot in 0..slices {
-            for site in 0..sites {
-                if flip[root[slot * sites + site]] {
-                    new_spins[slot][site] = -new_spins[slot][site];
-                }
-            }
-        }
-        let mut new_operators = self.operators.clone();
-        for (slot, &operator) in self.operators.iter().enumerate() {
-            if let Operator::Site { site, diagonal } = operator {
-                let input = slot * sites + site;
-                let output = ((slot + 1) % slices) * sites + site;
-                if flip[root[input]] ^ flip[root[output]] {
-                    new_operators[slot] = Operator::Site {
-                        site,
-                        diagonal: !diagonal,
-                    };
-                }
-            }
-        }
-        self.operators = new_operators;
-        self.spins = new_spins.clone();
-        self.initial = new_spins[0].clone();
+
         self.cluster_proposed += 1;
-        let trace_ok = self.recompute_spins();
-        let consistent = trace_ok && self.spins == new_spins && self.bonds_valid();
-        if consistent {
+        self.apply_flips(&flip);
+        if self.trace_valid() && self.bonds_valid() {
             self.cluster_accepted += 1;
         } else {
-            self.spins = old_spins;
-            self.operators = old_operators;
-            self.initial = old_initial;
+            // Applying the same signs twice restores spins and site operators.
+            self.apply_flips(&flip);
         }
     }
 
-    fn recompute_spins(&mut self) -> bool {
-        let sites = self.model.sites();
+    fn apply_flips(&mut self, flip: &[i8]) {
+        let (first, rest) = flip.split_at(self.model.sites());
+        let mut signs = first.to_vec();
+        let mut outputs = rest.iter();
+        for (row, operator) in self.spins.iter_mut().zip(&mut self.operators) {
+            for (spin, sign) in row.iter_mut().zip(&signs) {
+                *spin *= sign;
+            }
+            if let Operator::Site { site, diagonal } = operator {
+                let output = *outputs.next().expect("one segment per site operator");
+                *diagonal ^= signs[*site] != output;
+                signs[*site] = output;
+            }
+        }
+        self.initial.copy_from_slice(&self.spins[0]);
+    }
+
+    fn trace_valid(&self) -> bool {
         let mut state = self.initial.clone();
-        for slot in 0..self.spins.len() {
-            self.spins[slot].copy_from_slice(&state);
+        for (row, operator) in self.spins.iter().zip(&self.operators) {
+            if *row != state {
+                return false;
+            }
             if let Operator::Site {
                 site,
                 diagonal: false,
-            } = self.operators[slot]
+            } = *operator
             {
                 state[site] = -state[site];
             }
         }
-        state == self.initial && state.len() == sites
+        state == self.initial
     }
 
     fn bonds_valid(&self) -> bool {

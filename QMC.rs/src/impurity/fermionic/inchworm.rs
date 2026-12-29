@@ -881,9 +881,12 @@ impl<H: Hybridization> InchwormSolver<H> {
     /// [`Self::bare_kernel`] and `split = slices` recovers the fully dressed
     /// kernel.
     pub fn extended_kernel(&self, green: &[f64], split: usize) -> Vec<f64> {
+        self.extended_kernel_with_bare(green, split, &self.bare_kernel())
+    }
+
+    fn extended_kernel_with_bare(&self, green: &[f64], split: usize, bare: &[f64]) -> Vec<f64> {
         let slices = self.taus.len();
         let split = split.min(slices);
-        let bare = self.bare_kernel();
         let dressed = self.dressed_kernel(green);
         let boundary = split.min(slices - 1);
         midpoint_kernel(slices, |row, column| {
@@ -1109,7 +1112,11 @@ impl<H: Hybridization> InchwormSolver<H> {
     /// with the window index. The request is capped at `slices / MINIMUM_SLICES`
     /// windows so that every window adds at least `MINIMUM_SLICES` slices;
     /// otherwise a small grid would report the same end point several times.
-    fn advance(&self, green: &mut [f64]) -> Result<Vec<InchwormWindow>, ImpurityError> {
+    fn advance(
+        &self,
+        green: &mut [f64],
+        bare_kernel: &[f64],
+    ) -> Result<Vec<InchwormWindow>, ImpurityError> {
         let slices = self.taus.len();
         let windows = self
             .config
@@ -1132,7 +1139,7 @@ impl<H: Hybridization> InchwormSolver<H> {
                 let hartree_shift = self.config.hartree_fraction * self.interaction * density;
                 let sigma = self.interaction_self_energy(green, rungs);
                 let sigma_kernel = self.self_energy_kernel(&sigma, density);
-                let cell_kernel = self.extended_kernel(green, split);
+                let cell_kernel = self.extended_kernel_with_bare(green, split, bare_kernel);
                 let (updated, counted) =
                     self.restricted_dyson(&sigma_kernel, &cell_kernel, hartree_shift, end)?;
                 terms = counted;
@@ -1160,7 +1167,8 @@ impl<H: Hybridization> InchwormSolver<H> {
         let slices = self.taus.len();
         let bare_kernel = self.bare_kernel();
         let mut green = self.bare.clone();
-        let advance = self.advance(&mut green)?;
+        // The bath and midpoint grid are fixed throughout advance and closure.
+        let advance = self.advance(&mut green, &bare_kernel)?;
 
         let mut self_energy = vec![0.0; slices];
         let mut density;

@@ -98,7 +98,7 @@ fn fixed_field_growth_preserves_both_parities_across_windows() {
 
 // For one walker the common replay weight cancels. Contract the same
 // ancestor with an independently projected bra in reversed field order.
-fn check_replay(ids: &[u32]) {
+fn check_replay(ids: &[u32]) -> [f64; 2] {
     let mut rng = Fixed::new(ids.to_vec());
     let mut sampler = AfqmcSampler::with_paired_norm_guide(model(0.), 1, 0.5).unwrap();
     sampler.sweep(&mut rng);
@@ -123,6 +123,7 @@ fn check_replay(ids: &[u32]) {
         ids[ids.len() - 1]
     );
     assert!((result.back_propagated.double_occupancy - estimate.double_occupancy).abs() < 1e-10);
+    [result.back_propagated.energy, 4. * estimate.energy]
 }
 
 // Start from the analytic occupied orbitals and retain the full four-site
@@ -157,7 +158,11 @@ fn asymmetric_fields_keep_the_full_state_in_both_directions() {
     let mut path = vec![10];
     path.extend([9; 96]);
     path.extend([12, 6, 15]);
-    for _ in 0..2 {
+    // Independent 100-digit propagation in the six-dimensional exterior square.
+    for (energy, growth) in [
+        (-85.83704379840502, 75.751_614_584_870_3),
+        (-474.3346797192511, 76.80199501636447),
+    ] {
         let mut rng = Fixed::new(path.clone());
         let rows = AfqmcSampler::paired_projection_with_growth(
             model(0.),
@@ -172,7 +177,14 @@ fn asymmetric_fields_keep_the_full_state_in_both_directions() {
         assert!((rows[1].1[0] - dense_growth(&path)).abs() < 1e-10);
         let mut ids = vec![5];
         ids.extend_from_slice(&path);
-        check_replay(&ids);
+        assert!((rows[1].1[0] - growth).abs() < 1e-10);
+        for measured in check_replay(&ids) {
+            assert!(
+                (measured - energy).abs() < 1e-10,
+                "first={} measured={measured:.16} expected={energy:.16}",
+                path[0]
+            );
+        }
         path.reverse();
     }
 }
