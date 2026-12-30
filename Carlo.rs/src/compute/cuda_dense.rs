@@ -96,10 +96,28 @@ impl CudaDense {
     }
 
     pub(super) fn solver(n: usize, nrhs: usize, limit: usize) -> Result<Self, ComputeError> {
+        Self::open_solver(b"CS01", &[n, nrhs], limit)
+    }
+
+    pub(super) fn solver_v2(
+        complex: bool,
+        rows: usize,
+        cols: usize,
+        nrhs: usize,
+        limit: usize,
+    ) -> Result<Self, ComputeError> {
+        Self::open_solver(b"CS02", &[usize::from(complex), rows, cols, nrhs], limit)
+    }
+
+    fn open_solver(
+        protocol: &[u8; 4],
+        dimensions: &[usize],
+        limit: usize,
+    ) -> Result<Self, ComputeError> {
         let mut device = Self::native_worker(0)?;
         let (name, bytes) = device.exchange(|input, output| {
-            input.write_all(b"CS01")?;
-            for dim in [n, nrhs] {
+            input.write_all(protocol)?;
+            for &dim in dimensions {
                 let value = i32::try_from(dim).map_err(io::Error::other)?;
                 input.write_all(&value.to_le_bytes())?;
             }
@@ -125,6 +143,26 @@ impl CudaDense {
         b: &[f64],
         output_len: usize,
     ) -> Result<Vec<f64>, ComputeError> {
+        self.factor_frame(tag, a, b, output_len)
+    }
+
+    pub(super) fn factor_complex(
+        &mut self,
+        tag: &[u8; 4],
+        a: &[Complex64],
+        b: &[Complex64],
+        output_len: usize,
+    ) -> Result<Vec<Complex64>, ComputeError> {
+        self.factor_frame(tag, a, b, output_len)
+    }
+
+    fn factor_frame<T: Wire>(
+        &mut self,
+        tag: &[u8; 4],
+        a: &[T],
+        b: &[T],
+        output_len: usize,
+    ) -> Result<Vec<T>, ComputeError> {
         self.exchange(|input, output| {
             input.write_all(tag)?;
             write_values(input, a)?;
@@ -147,6 +185,26 @@ impl CudaDense {
             }
             check_tag(output, reply, b"DATA")?;
             read_payload(output, output_len).map(Ok)
+        })?
+    }
+
+    pub(super) fn resident_fft(&mut self, args: [u64; 8]) -> Result<(), ComputeError> {
+        self.exchange(|input, output| {
+            write_command(input, b"ZFFT", args)?;
+            let mut reply = [0; 4];
+            output.read_exact(&mut reply)?;
+            if &reply == b"BUDG" {
+                let mut bytes = [0; 8];
+                output.read_exact(&mut bytes)?;
+                let requested =
+                    usize::try_from(u64::from_le_bytes(bytes)).map_err(io::Error::other)?;
+                return Ok(Err(ComputeError::BudgetExceeded {
+                    requested,
+                    available: args[7] as usize,
+                }));
+            }
+            check_tag(output, reply, b"OKAY")?;
+            Ok(Ok(()))
         })?
     }
 

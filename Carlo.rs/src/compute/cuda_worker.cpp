@@ -1,4 +1,4 @@
-// CD01: fixed shape. Optional CR01: resident arena, CS01: dense solver.
+// CD01: fixed shape. Optional CR01: resident arena, CS01/CS02: dense solver.
 // stdout is reserved for binary replies.
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
@@ -322,9 +322,8 @@ int main() {
         }
 #endif
 #ifdef CARLO_SOLVER
-        if (protocol == "CS01") {
-            SolverWorker worker;
-            worker.run();
+        if (protocol == "CS01" || protocol == "CS02") {
+            run_solver(protocol);
             return 0;
         }
 #endif

@@ -85,6 +85,16 @@ Alternatively, omit `compute` in the file and pass the object once as `--compute
 
 `job.factor(items, order=2, rhs_cols=1, backend="cpu")` uses the same plan for all items. The example returns `solution` `[1,2]` with `relative_residual` and the Cholesky factor `l` `[2,0,1,2]`. `lu` returns `l`, `u`, and a zero-based row `permutation`; `qr` returns `q` and `r`. Inspect each entry in `results` for `error` before consuming it. The response also includes `workspace_bytes` and `device`.
 
+`research complex-factor -` and `job.complex_factor(items, order=2)` take the same fields, encoding each matrix entry as `[real, imaginary]`. Permutations remain integer arrays; residuals are real. Native complex factorization and rectangular QR require a worker rebuilt with CS02 support.
+
+`research qr -` or `job.qr(matrices, rows=3, cols=2, complex_values=False, backend="cpu")` computes reduced QR for a batch of tall or wide matrices. For example:
+
+```json
+{"backend":"cpu","rows":3,"cols":2,"complex_values":false,"matrices":[[1,0,0,1,1,1]]}
+```
+
+Each result contains flat row-major `q` and `r` arrays (here 3 × 2 and 2 × 2) or an `error`. With `complex_values` enabled, encode each entry as a real/imaginary pair.
+
 `research resident -` sends an entire sequence to one CPU or native CUDA session. For CUDA, build the worker with `CARLO_RESIDENT`. For example, compute `y = 2a + b` and return only `yᵀy`:
 
 ```json

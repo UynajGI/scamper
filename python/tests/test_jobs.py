@@ -157,6 +157,59 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(result['results'][0]['solution'], [1.5])
         self.assertFalse(self.job.root.exists())
 
+    def test_complex_factor_recovers_after_invalid_pairs_and_singular_systems(self):
+        a = [[0, 0], [0, 2], [4, 0], [1, 1]]
+        items = [dict(op='lu', matrix=a), dict(op='qr', matrix=[[1]] * 4),
+                 dict(op='solve', matrix=[[0, 0]] * 4, rhs=a),
+                 dict(op='cholesky', matrix=[[4, 0], [0, -2], [0, 2], [10, 0]]),
+                 dict(op='cholesky', matrix=[[4, 1], [0, -2], [0, 2], [10, 0]]),
+                 dict(op='solve', matrix=a, rhs=[[0, 6], [-2, 0], [7, 7], [-1, -7]])]
+        run = self.job.complex_factor(iter(items), order=2, rhs_cols=2)
+        self.assertEqual(run['device'], 'carlo-cpu')
+        self.assertGreater(run['workspace_bytes'], 0)
+        self.assertEqual([v['op'] for v in run['results']], [v['op'] for v in items])
+        lu, malformed, singular, chol, invalid, solve = run['results']
+        self.assertEqual(lu['permutation'], [1, 0])
+        self.assertEqual(lu['u'], [[4, 0], [1, 1], [0, 0], [0, 2]])
+        self.assertTrue(malformed['error'] and singular['error'] and invalid['error'])
+        self.assertEqual(chol['l'], [[2, 0], [0, 0], [0, 1], [3, 0]])
+        self.assertEqual(solve['solution'], [[1, 1], [0, -2], [3, 0], [0, 1]])
+        self.assertLess(solve['relative_residual'], 1e-12)
+        self.assertFalse(self.job.root.exists())
+
+    def test_qr_reconstructs_tall_and_wide_matrices_in_row_major_order(self):
+        for rows, cols in [(3, 2), (2, 3)]:
+            for pairs in [False, True]:
+                matrix = [[i, 2 - i] if pairs else i for i in range(6)]
+                run = self.job.qr(iter([matrix[:-1], matrix]), rows=rows, cols=cols,
+                                  complex_values=pairs)
+                bad, qr = run['results']
+                self.assertTrue(bad['error'])
+                rank = min(rows, cols)
+                self.assertEqual(len(qr['q']), rows * rank)
+                self.assertEqual(len(qr['r']), rank * cols)
+
+                def decode(values):
+                    return [complex(*v) if pairs else v for v in values]
+
+                q, r = decode(qr['q']), decode(qr['r'])
+                for i, expected in enumerate(decode(matrix)):
+                    value = sum(q[i // cols * rank + k] * r[k * cols + i % cols]
+                                for k in range(rank))
+                    self.assertLess(abs(value - expected), 1e-12)
+        self.assertFalse(self.job.root.exists())
+
+    def test_qr_and_complex_factor_respect_compute_budget(self):
+        tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 1})
+        for operation in [lambda: tiny.qr([[1, 2]], rows=2, cols=1),
+                          lambda: tiny.complex_factor([dict(op='lu', matrix=[[1, 0]])], order=1),
+                          lambda: self.job.qr([], rows=0, cols=2)]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                operation()
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertFalse(caught.exception.stdout)
+        self.assertFalse(self.job.root.exists())
+
     def test_resident_chain_reads_only_requested_outputs(self):
         buffers = [dict(len=4, values=[1, 2, 3, 4]), dict(len=4), dict(len=4),
                    dict(len=4), dict(len=1)]

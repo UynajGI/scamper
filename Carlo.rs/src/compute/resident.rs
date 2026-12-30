@@ -1,6 +1,9 @@
 //! Single-stream real and complex operations on reusable storage. Slots are local to one session.
 mod complex;
+mod sparse;
+mod transform;
 pub use complex::{ComplexProduct, ComplexSlot};
+pub use sparse::ResidentCsr;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -61,6 +64,8 @@ pub struct ResidentSession {
     arena: Arena,
     live: BTreeMap<usize, Allocation>,
     stats: ResidentStats,
+    #[cfg(feature = "cuda")]
+    fft_memory: Option<MemoryReservation>,
     _memory: MemoryReservation,
 }
 
@@ -110,6 +115,8 @@ impl ComputeContext {
                 capacity,
                 ..ResidentStats::default()
             },
+            #[cfg(feature = "cuda")]
+            fft_memory: None,
             _memory: memory,
         })
     }

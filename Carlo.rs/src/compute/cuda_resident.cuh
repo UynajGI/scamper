@@ -1,8 +1,10 @@
 #pragma once
 
 // Included by cuda_worker.cpp after the shared framing and CUDA helpers.
+#include <array>
 #include <cstring>
 #include "cuda_random.cuh"
+#include "cuda_sparse.cuh"
 
 namespace {
 __global__ void carlo_binary(double* out, const double* a, const double* b, int n,
@@ -19,6 +21,7 @@ public:
 
     ~ResidentWorker() {
         if (stream_) cudaStreamSynchronize(stream_);
+        release_fft();
         if (blas_) cublasDestroy(blas_);
         if (arena_) cudaFree(arena_);
         if (host_) cudaFreeHost(host_);
@@ -91,6 +94,46 @@ private:
         }
     }
 
+    void release_fft() noexcept {
+        if (fft_plan_) cufftDestroy(fft_plan_);
+        if (fft_work_) cudaFree(fft_work_);
+        fft_plan_ = 0;
+        fft_work_ = nullptr;
+        fft_bytes_ = 0;
+    }
+
+    bool prepare_fft(std::array<int, 3> axes, int rank, int distance, int batch, uint64_t limit) {
+        if (!fft_plan_ || fft_axes_ != axes || fft_batch_ != batch) {
+            // The preceding command has completed; never hold two plans at once.
+            release_fft();
+            check(cufftCreate(&fft_plan_), "cufftCreate");
+            check(cufftSetAutoAllocation(fft_plan_, 0), "cufftSetAutoAllocation");
+            check(cufftMakePlanMany(fft_plan_, rank, axes.data(),
+                                    axes.data(), 1, distance, axes.data(), 1, distance,
+                                    CUFFT_Z2Z, batch, &fft_bytes_), "cufftMakePlanMany");
+            check(cufftSetStream(fft_plan_, stream_), "cufftSetStream");
+            check(cufftGetSize(fft_plan_, &fft_bytes_), "cufftGetSize");
+            fft_axes_ = axes;
+            fft_batch_ = batch;
+        }
+
+        // Check even on cache hits. A rejected first request can retry the plan.
+        if (fft_bytes_ > limit) {
+            unsigned char bytes[8];
+            for (size_t i = 0; i < sizeof(bytes); ++i) {
+                bytes[i] = static_cast<unsigned char>(static_cast<uint64_t>(fft_bytes_) >> (8 * i));
+            }
+            write_exact("BUDG", 4);
+            write_exact(bytes, sizeof(bytes));
+            return false;
+        }
+        if (fft_bytes_ && !fft_work_) {
+            check(cudaMalloc(&fft_work_, fft_bytes_), "cudaMalloc(cuFFT work area)");
+            check(cufftSetWorkArea(fft_plan_, fft_work_), "cufftSetWorkArea");
+        }
+        return true;
+    }
+
     void execute(std::string_view tag) {
         uint64_t fields[8];
         for (auto& field : fields) field = read_le<uint64_t>();
@@ -101,6 +144,35 @@ private:
             reserved(a | b | k | n | p | q);
             transfer(range(dst, m), rows, tag == "PUT!");
             if (tag == "GET!") return;
+        } else if (tag == "SPMV") {
+            carlo_sparse(arena_, elements_, stream_, fields);
+        } else if (tag == "ZFFT") {
+            // [dst, d0, d1, batch, d2, inverse, scale bits, workspace limit]
+            if ((dst & 1ULL) || n > 1) throw std::runtime_error("invalid CR01 FFT layout or direction");
+            const int batch = rows;
+            const uint64_t dims[3] = {a, b, k};
+            const int rank = k ? 3 : (b ? 2 : 1);
+            std::array<int, 3> axes{};
+            int distance = 1;
+            for (int i = 0; i < rank; ++i) {
+                axes[i] = positive_int(dims[i]);
+                // Bound both the complex batch stride and the total f64 count before multiplying.
+                if (distance > elements_ / 2 / batch / axes[i]) {
+                    throw std::runtime_error("CR01 FFT batch exceeds arena");
+                }
+                distance *= axes[i];
+            }
+            const int words = 2 * distance * batch;
+            double* out = range(dst, words);
+            if (!prepare_fft(axes, rank, distance, batch, q)) return;
+            auto* data = reinterpret_cast<cufftDoubleComplex*>(out);
+            const int direction = n ? CUFFT_INVERSE : CUFFT_FORWARD;
+            check(cufftExecZ2Z(fft_plan_, data, data, direction), "cufftExecZ2Z");
+            double scale;
+            std::memcpy(&scale, &p, sizeof(scale));
+            if (scale != 1.0) {
+                check(cublasDscal(blas_, words, &scale, out, 1), "cublasDscal");
+            }
         } else if (tag == "ZGMB") {
             const int inner = positive_int(k), cols = positive_int(n), batch = positive_int(q);
             if ((dst | a | b) & 1ULL || p > 15) throw std::runtime_error("invalid CR01 complex layout");
@@ -172,6 +244,11 @@ private:
     size_t page_ = 0;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t blas_ = nullptr;
+    cufftHandle fft_plan_ = 0;
+    std::array<int, 3> fft_axes_{};
+    int fft_batch_ = 0;
+    size_t fft_bytes_ = 0;
+    void* fft_work_ = nullptr;
     double* arena_ = nullptr;
     double* host_ = nullptr;
 };

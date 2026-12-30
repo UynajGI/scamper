@@ -63,6 +63,16 @@ class Job:
         return self._kernel('factor', {'backend': backend, 'order': order,
                                        'rhs_cols': rhs_cols, 'items': list(items)})
 
+    def complex_factor(self, items, *, order, rhs_cols=1, backend='cpu'):
+        """Like factor, with flat row-major [real, imaginary] pairs for matrices and RHS."""
+        return self._kernel('complex-factor', {'backend': backend, 'order': order,
+                                               'rhs_cols': rhs_cols, 'items': list(items)})
+
+    def qr(self, matrices, *, rows, cols, complex_values=False, backend='cpu'):
+        """Batch reduced QR on flat row-major matrices; complex entries are [real, imaginary]."""
+        return self._kernel('qr', {'backend': backend, 'rows': rows, 'cols': cols,
+                                   'complex_values': complex_values, 'matrices': list(matrices)})
+
     def resident(self, buffers, ops, outputs, *, backend='cpu'):
         """Run an f64 operation chain in one session and read back only the requested slots."""
         return self._kernel('resident', {'backend': backend, 'buffers': list(buffers),

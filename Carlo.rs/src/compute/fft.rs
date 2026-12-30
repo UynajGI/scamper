@@ -352,6 +352,10 @@ impl FftPlan {
         })
     }
 
+    pub(super) fn storage_bytes(&self) -> usize {
+        self._storage.bytes()
+    }
+
     /// Required lengths of the gather line and transform workspace respectively.
     pub fn scratch_lengths(&self) -> (usize, usize) {
         (self.line_len, self.temp_len)

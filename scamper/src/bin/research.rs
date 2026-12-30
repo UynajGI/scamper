@@ -14,7 +14,7 @@ use scamper::carlo_rs::job::resume::{
 use scamper::carlo_rs::output::archive::{self, Observable, Stream};
 use scamper::carlo_rs::{FromParams, MonteCarlo, Params};
 use scamper::cmc_rs::{ClassicalMC, HeatBathCore, IsingModel};
-use scamper::compute::DMatrix;
+use scamper::compute::{Complex64, DMatrix};
 use scamper::qmc_rs::lattice::sse::SseTfim;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,7 +139,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|factor|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -410,37 +410,93 @@ struct FactorInput {
     compute: ComputeConfig,
 }
 
-fn factor_len(rows: usize, cols: usize) -> Fallible<usize> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QrInput {
+    backend: scamper::compute::resident::ResidentBackend,
+    rows: usize,
+    cols: usize,
+    #[serde(default)]
+    complex_values: bool,
+    matrices: Vec<Value>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+trait MatrixEntry: Copy + PartialEq + std::fmt::Debug + 'static {
+    type Output: Serialize;
+    fn parse(value: &Value) -> Option<Self>;
+    fn output(self) -> Option<Self::Output>;
+}
+
+impl MatrixEntry for f64 {
+    type Output = f64;
+
+    fn parse(value: &Value) -> Option<Self> {
+        value.as_f64()
+    }
+
+    fn output(self) -> Option<Self::Output> {
+        self.is_finite().then_some(self)
+    }
+}
+
+impl MatrixEntry for Complex64 {
+    type Output = [f64; 2];
+
+    fn parse(value: &Value) -> Option<Self> {
+        let [re, im] = value.as_array()?.as_slice() else {
+            return None;
+        };
+        Some(Self::new(re.as_f64()?, im.as_f64()?))
+    }
+
+    fn output(self) -> Option<Self::Output> {
+        Some([self.re.output()?, self.im.output()?])
+    }
+}
+
+fn factor_len<T: MatrixEntry>(rows: usize, cols: usize) -> Fallible<usize> {
     rows.checked_mul(cols)
-        .filter(|&len| len > 0 && len <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .filter(|&len| len > 0 && len <= isize::MAX as usize / std::mem::size_of::<T>())
         .ok_or_else(|| "invalid or overflowing factor dimensions".into())
 }
 
-fn factor_matrix(item: &Value, key: &str, rows: usize, cols: usize) -> Fallible<DMatrix<f64>> {
-    let len = factor_len(rows, cols)?;
-    let values = item[key]
+fn factor_matrix<T: MatrixEntry>(
+    value: &Value,
+    key: &str,
+    rows: usize,
+    cols: usize,
+) -> Fallible<DMatrix<T>> {
+    let len = factor_len::<T>(rows, cols)?;
+    let values = value
         .as_array()
         .filter(|values| values.len() == len)
         .ok_or_else(|| format!("expected {len} row-major values in {key}"))?;
     let data = values
         .iter()
-        .map(|v| v.as_f64().ok_or_else(|| format!("invalid number in {key}")))
+        .map(|v| T::parse(v).ok_or_else(|| format!("invalid number in {key}")))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DMatrix::from_row_slice(rows, cols, &data))
 }
 
-fn row_major(matrix: &DMatrix<f64>) -> Fallible<Vec<f64>> {
-    if !matrix.iter().all(|v| v.is_finite()) {
-        return Err("non-finite factor result".into());
-    }
+fn row_major<T: MatrixEntry>(matrix: &DMatrix<T>) -> Fallible<Vec<T::Output>> {
     let mut values = Vec::with_capacity(matrix.len());
     for row in matrix.row_iter() {
-        values.extend(row.iter().copied());
+        for entry in row.iter() {
+            values.push(entry.output().ok_or("non-finite factor result")?);
+        }
     }
     Ok(values)
 }
 
-fn factor(input: &Path) -> Fallible<Value> {
+fn batch_response(device: &str, workspace_bytes: usize, results: Vec<Value>) -> Value {
+    let mut response = json!({"device": device, "workspace_bytes": workspace_bytes});
+    response["results"] = Value::Array(results);
+    response
+}
+
+fn factor(input: &Path, complex_values: bool) -> Fallible<Value> {
     let FactorInput {
         backend,
         order,
@@ -448,45 +504,85 @@ fn factor(input: &Path) -> Fallible<Value> {
         items,
         compute,
     } = kernel_input(input)?;
-    factor_len(order, order)?;
-    factor_len(order, rhs_cols)?;
-    let ctx = compute.build()?;
-    let mut plan = ctx.prepare_solver(backend, order, rhs_cols)?;
-    let mut results = Vec::with_capacity(items.len());
-    for item in items {
-        let op = item["op"].as_str().unwrap_or_default();
-        let result = (|| -> Fallible<Value> {
-            let a = factor_matrix(&item, "matrix", order, order)?;
-            match op {
-                "solve" => {
-                    let b = factor_matrix(&item, "rhs", order, rhs_cols)?;
-                    let run = plan.solve(&a, &b)?;
-                    if !run.relative_residual.is_finite() {
-                        return Err("non-finite relative residual".into());
+    macro_rules! run {
+        ($entry:ty, $prepare:ident) => {{
+            factor_len::<$entry>(order, order)?;
+            factor_len::<$entry>(order, rhs_cols)?;
+            let ctx = compute.build()?;
+            let mut plan = ctx.$prepare(backend, order, rhs_cols)?;
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                let op = item["op"].as_str().unwrap_or_default();
+                let result = (|| -> Fallible<Value> {
+                    let a = factor_matrix::<$entry>(&item["matrix"], "matrix", order, order)?;
+                    match op {
+                        "solve" => {
+                            let b = factor_matrix(&item["rhs"], "rhs", order, rhs_cols)?;
+                            let run = plan.solve(&a, &b)?;
+                            if !run.relative_residual.is_finite() {
+                                return Err("non-finite relative residual".into());
+                            }
+                            Ok(json!({"op": op, "solution": row_major(&run.solution)?,
+                                      "relative_residual": run.relative_residual}))
+                        }
+                        "lu" => {
+                            let lu = plan.lu(&a)?;
+                            Ok(
+                                json!({"op": op, "l": row_major(&lu.l)?, "u": row_major(&lu.u)?,
+                                      "permutation": lu.permutation}),
+                            )
+                        }
+                        "qr" => {
+                            let qr = plan.qr(&a)?;
+                            Ok(json!({"op": op, "q": row_major(&qr.q)?, "r": row_major(&qr.r)?}))
+                        }
+                        "cholesky" => Ok(json!({"op": op, "l": row_major(&plan.cholesky(&a)?)?})),
+                        _ => Err("invalid factor operation".into()),
                     }
-                    Ok(json!({"op": op, "solution": row_major(&run.solution)?,
-                              "relative_residual": run.relative_residual}))
-                }
-                "lu" => {
-                    let lu = plan.lu(&a)?;
-                    Ok(
-                        json!({"op": op, "l": row_major(&lu.l)?, "u": row_major(&lu.u)?,
-                              "permutation": lu.permutation}),
-                    )
-                }
-                "qr" => {
-                    let qr = plan.qr(&a)?;
-                    Ok(json!({"op": op, "q": row_major(&qr.q)?, "r": row_major(&qr.r)?}))
-                }
-                "cholesky" => Ok(json!({"op": op, "l": row_major(&plan.cholesky(&a)?)?})),
-                _ => Err("invalid factor operation".into()),
+                })();
+                results.push(result.unwrap_or_else(|e| json!({"op": op, "error": e.to_string()})));
             }
-        })();
-        results.push(result.unwrap_or_else(|e| json!({"op": op, "error": e.to_string()})));
+            batch_response(plan.name(), plan.workspace_bytes(), results)
+        }};
     }
-    let mut response = json!({"device": plan.name(), "workspace_bytes": plan.workspace_bytes()});
-    response["results"] = Value::Array(results);
-    Ok(response)
+    Ok(if complex_values {
+        run!(Complex64, prepare_complex_solver)
+    } else {
+        run!(f64, prepare_solver)
+    })
+}
+
+fn qr(input: &Path) -> Fallible<Value> {
+    let QrInput {
+        backend,
+        rows,
+        cols,
+        complex_values,
+        matrices,
+        compute,
+    } = kernel_input(input)?;
+    macro_rules! run {
+        ($entry:ty, $prepare:ident) => {{
+            factor_len::<$entry>(rows, cols)?;
+            let ctx = compute.build()?;
+            let mut plan = ctx.$prepare(backend, rows, cols)?;
+            let mut results = Vec::with_capacity(matrices.len());
+            for matrix in matrices {
+                let result = (|| -> Fallible<Value> {
+                    let a = factor_matrix::<$entry>(&matrix, "matrix", rows, cols)?;
+                    let qr = plan.qr(&a)?;
+                    Ok(json!({"q": row_major(&qr.q)?, "r": row_major(&qr.r)?}))
+                })();
+                results.push(result.unwrap_or_else(|e| json!({"error": e.to_string()})));
+            }
+            batch_response(plan.name(), plan.workspace_bytes(), results)
+        }};
+    }
+    Ok(if complex_values {
+        run!(Complex64, prepare_complex_qr)
+    } else {
+        run!(f64, prepare_qr)
+    })
 }
 
 #[derive(Deserialize)]
@@ -806,7 +902,9 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         }
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
-        [command, input] if command == "factor" => factor(Path::new(input)),
+        [command, input] if command == "factor" => factor(Path::new(input), false),
+        [command, input] if command == "complex-factor" => factor(Path::new(input), true),
+        [command, input] if command == "qr" => qr(Path::new(input)),
         [command, input] if command == "resident" => resident(Path::new(input)),
         [command, input] if command == "complex-dense" => complex_dense(Path::new(input)),
         [command, input] if command == "calibrate-dense" => calibrate_dense(Path::new(input)),

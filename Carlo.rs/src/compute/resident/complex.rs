@@ -2,7 +2,7 @@ use super::{Arena, ComputeError, DenseShape, InvalidInput, ResidentSession, Shap
 use crate::compute::{linalg::MatrixOp, Complex64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComplexSlot(Slot);
+pub struct ComplexSlot(pub(super) Slot);
 
 /// Contiguous batches of row-major operands. Shape refers to the operated matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,43 +1,62 @@
-//! Fixed-size real factorizations and linear solves. Each batch reuses one
-//! workspace sequentially; returned host matrices belong to the caller.
+//! Fixed-size real and complex factorizations and linear solves. Each batch
+//! reuses one workspace sequentially; returned host matrices belong to the caller.
 
+use std::marker::PhantomData;
 use std::mem::size_of;
 
 use nalgebra::{DMatrix, DVector};
 
-use super::linalg::{LinalgError, QrFactors, SolveReport};
+use super::linalg::{LinalgError, LinalgScalar, QrFactors, SolveReport};
 use super::resident::ResidentBackend;
-#[cfg(feature = "cuda")]
-use super::{array::finite, cuda_dense::CudaDense};
-use super::{ComputeContext, ComputeError, MemoryReservation};
+use super::{Complex64, ComputeContext, ComputeError, MemoryReservation};
 use ComputeError::{InvalidInput, ShapeOverflow};
+
+#[cfg(feature = "cuda")]
+mod cuda;
+
+// Only construction needs to select a wire format. The public plans use
+// linalg's scalar bound regardless of which backends were compiled in.
+#[cfg(not(feature = "cuda"))]
+use super::linalg::LinalgScalar as PlanScalar;
+#[cfg(feature = "cuda")]
+use cuda::PlanScalar;
 
 /// Partial-pivot LU with `A[permutation, :] = L U` (zero-based row indices).
 #[derive(Debug)]
-pub struct LuFactors {
-    pub l: DMatrix<f64>,
-    pub u: DMatrix<f64>,
+pub struct LuFactors<T = f64> {
+    pub l: DMatrix<T>,
+    pub u: DMatrix<T>,
     pub permutation: Vec<usize>,
 }
 
+pub type ComplexLuFactors = LuFactors<Complex64>;
+
 #[derive(Debug)]
-enum Engine {
-    Cpu(ComputeContext),
+enum Engine<T> {
+    Cpu(ComputeContext, PhantomData<T>),
     #[cfg(feature = "cuda")]
-    Cuda {
-        device: Box<CudaDense>,
-        workspace: MemoryReservation,
-    },
+    Cuda(cuda::Device<T>),
 }
+
+/// Thin QR for a fixed nonempty matrix shape, including wide matrices.
+#[derive(Debug)]
+pub struct QrPlan<T = f64> {
+    rows: usize,
+    cols: usize,
+    engine: Engine<T>,
+    host: MemoryReservation,
+}
+
+pub type ComplexQrPlan = QrPlan<Complex64>;
 
 /// A plan for `n × n` matrices and `n × nrhs` right-hand sides.
 #[derive(Debug)]
-pub struct SolverPlan {
-    n: usize,
+pub struct SolverPlan<T = f64> {
+    qr: QrPlan<T>,
     nrhs: usize,
-    engine: Engine,
-    host: MemoryReservation,
 }
+
+pub type ComplexSolverPlan = SolverPlan<Complex64>;
 
 fn bytes<T>(rows: usize, cols: usize) -> Result<usize, ComputeError> {
     rows.checked_mul(cols)
@@ -62,52 +81,86 @@ impl ComputeContext {
         n: usize,
         nrhs: usize,
     ) -> Result<SolverPlan, ComputeError> {
-        if n == 0 || nrhs == 0 {
+        let qr = self.factor_plan(backend, n, n, Some(nrhs))?;
+        Ok(SolverPlan { qr, nrhs })
+    }
+
+    /// Prepare a square solver for complex double-precision inputs.
+    pub fn prepare_complex_solver(
+        &self,
+        backend: ResidentBackend,
+        n: usize,
+        nrhs: usize,
+    ) -> Result<ComplexSolverPlan, ComputeError> {
+        let qr = self.factor_plan(backend, n, n, Some(nrhs))?;
+        Ok(SolverPlan { qr, nrhs })
+    }
+
+    /// Prepare real thin QR for `rows × cols` inputs.
+    pub fn prepare_qr(
+        &self,
+        backend: ResidentBackend,
+        rows: usize,
+        cols: usize,
+    ) -> Result<QrPlan, ComputeError> {
+        self.factor_plan(backend, rows, cols, None)
+    }
+
+    /// Prepare complex thin QR for `rows × cols` inputs.
+    pub fn prepare_complex_qr(
+        &self,
+        backend: ResidentBackend,
+        rows: usize,
+        cols: usize,
+    ) -> Result<ComplexQrPlan, ComputeError> {
+        self.factor_plan(backend, rows, cols, None)
+    }
+
+    // Only square solvers request RHS storage. The host reservation for QR
+    // alone excludes LU, permutations and solves, even when rows == cols.
+    fn factor_plan<T: PlanScalar>(
+        &self,
+        backend: ResidentBackend,
+        rows: usize,
+        cols: usize,
+        nrhs: Option<usize>,
+    ) -> Result<QrPlan<T>, ComputeError> {
+        if rows == 0 || cols == 0 || nrhs == Some(0) {
             return Err(InvalidInput("empty solver dimension"));
         }
-        let a = bytes::<f64>(n, n)?;
-        let b = bytes::<f64>(n, nrhs)?;
-        let permutation = bytes::<usize>(n, 1)?;
+        let a = bytes::<T>(rows, cols)?;
+        let b = nrhs.map(|rhs| bytes::<T>(rows, rhs)).transpose()?;
         let (engine, host) = match backend {
             ResidentBackend::Cpu => {
                 // Match linalg's per-call reservations. LU::unpack reuses the
                 // packed matrix for L; its swap sequence lives alongside U.
-                let pivots = bytes::<(usize, usize)>(n, 1)?;
-                let lu = total(&[a, a, pivots, permutation])?;
-                let qr = total(&[a, a, a, a])?;
-                let solve = total(&[a, pivots, b, b])?;
-                let host = self.reserve_bytes(lu.max(qr).max(solve))?;
-                // Bound linalg's internal accounting to this reservation instead
-                // of charging its scratch a second time to the parent context.
+                let mut peak = total(&[a, a, a, a])?;
+                if let Some(b) = b {
+                    let pivots = bytes::<(usize, usize)>(rows, 1)?;
+                    let permutation = bytes::<usize>(rows, 1)?;
+                    let lu = total(&[a, a, pivots, permutation])?;
+                    let solve = total(&[a, pivots, b, b])?;
+                    peak = peak.max(lu).max(solve);
+                }
+                let host = self.reserve_bytes(peak)?;
+                // Account linalg scratch against this reservation, not twice
+                // against the preparing context.
                 let context = ComputeContext::cpu(1, host.bytes())?;
-                (Engine::Cpu(context), host)
+                (Engine::Cpu(context, PhantomData), host)
             }
             #[cfg(feature = "cuda")]
             ResidentBackend::CudaNative => {
-                if i32::try_from(n).is_err() || i32::try_from(nrhs).is_err() {
-                    return Err(ShapeOverflow);
-                }
-                // Inputs are borrowed. LU reuses the reply for U; QR splits
-                // the reply into two matrices; solve also materializes A X.
-                let lu = total(&[a, bytes::<f64>(n, 1)?, a, permutation])?;
-                let qr = total(&[a, a, a])?;
-                let solve = total(&[b, b])?;
-                let host = self.reserve_bytes(lu.max(qr).max(solve))?;
-                let limit = self.memory_limit_bytes() - self.reserved_bytes();
-                let device = Box::new(CudaDense::solver(n, nrhs, limit)?);
-                // The worker reports all explicit device allocations, including
-                // operands and pivots, not just the library scratch buffer.
-                let workspace = self.reserve_bytes(device.workspace_bytes())?;
-                (Engine::Cuda { device, workspace }, host)
+                let (device, host) = cuda::Device::<T>::prepare(self, rows, cols, nrhs)?;
+                (Engine::Cuda(device), host)
             }
             #[cfg(not(feature = "cuda"))]
             ResidentBackend::CudaNative => {
                 return Err(ComputeError::Unsupported("CUDA solver requires cuda"));
             }
         };
-        Ok(SolverPlan {
-            n,
-            nrhs,
+        Ok(QrPlan {
+            rows,
+            cols,
             engine,
             host,
         })
@@ -117,49 +170,73 @@ impl ComputeContext {
 fn compute_error(error: LinalgError) -> ComputeError {
     match error {
         LinalgError::Compute(error) => error,
-        LinalgError::NotHermitian => InvalidInput("Cholesky requires a symmetric matrix"),
+        LinalgError::NotHermitian => InvalidInput("Cholesky requires a Hermitian matrix"),
         other => ComputeError::Execution(other.to_string()),
     }
 }
 
-impl SolverPlan {
+impl<T: LinalgScalar> QrPlan<T> {
     pub fn name(&self) -> &str {
         match &self.engine {
-            Engine::Cpu(_) => "carlo-cpu",
+            Engine::Cpu(..) => "carlo-cpu",
             #[cfg(feature = "cuda")]
-            Engine::Cuda { device, .. } => device.name(),
+            Engine::Cuda(device) => device.name(),
         }
     }
 
     /// Total bytes reserved on the preparing context until this plan drops.
     pub fn workspace_bytes(&self) -> usize {
         match &self.engine {
-            Engine::Cpu(_) => self.host.bytes(),
+            Engine::Cpu(..) => self.host.bytes(),
             #[cfg(feature = "cuda")]
-            Engine::Cuda { workspace, .. } => self.host.bytes() + workspace.bytes(),
+            Engine::Cuda(device) => self.host.bytes() + device.workspace_bytes(),
         }
     }
 
-    fn check_matrix(&self, a: &DMatrix<f64>) -> Result<(), ComputeError> {
-        if a.shape() != (self.n, self.n) {
+    fn check_matrix(&self, a: &DMatrix<T>) -> Result<(), ComputeError> {
+        if a.shape() != (self.rows, self.cols) {
             return Err(InvalidInput("solver matrix dimensions"));
         }
-        // CPU linalg already checks its inputs before factoring.
+        // As in CPU linalg, reject non-finite entries before symmetry checks.
         #[cfg(feature = "cuda")]
-        if let Engine::Cuda { .. } = &self.engine {
-            finite(a.as_slice(), "solver matrix")?;
+        if let Engine::Cuda(_) = &self.engine {
+            cuda::finite(a.as_slice(), "solver matrix")?;
         }
         Ok(())
     }
 
-    /// Factor a nonsingular matrix using partial pivoting.
-    pub fn lu(&mut self, a: &DMatrix<f64>) -> Result<LuFactors, ComputeError> {
+    /// Return `Q(m, r)` and `R(r, n)` for `r = min(m, n)`, even at deficient rank.
+    pub fn qr(&mut self, a: &DMatrix<T>) -> Result<QrFactors<T>, ComputeError> {
         self.check_matrix(a)?;
-        let n = self.n;
         match &mut self.engine {
-            Engine::Cpu(context) => {
+            Engine::Cpu(context, _) => context.qr(a).map_err(compute_error),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda(device) => device.qr(a),
+        }
+    }
+
+    pub fn qr_batch(&mut self, inputs: &[DMatrix<T>]) -> Vec<Result<QrFactors<T>, ComputeError>> {
+        inputs.iter().map(|a| self.qr(a)).collect()
+    }
+}
+
+impl<T: LinalgScalar> SolverPlan<T> {
+    pub fn name(&self) -> &str {
+        self.qr.name()
+    }
+
+    /// Total bytes reserved on the preparing context until this plan drops.
+    pub fn workspace_bytes(&self) -> usize {
+        self.qr.workspace_bytes()
+    }
+
+    /// Factor a nonsingular matrix using partial pivoting.
+    pub fn lu(&mut self, a: &DMatrix<T>) -> Result<LuFactors<T>, ComputeError> {
+        self.qr.check_matrix(a)?;
+        match &mut self.qr.engine {
+            Engine::Cpu(context, _) => {
                 let (p, l, u) = context.lu(a).map_err(compute_error)?.unpack();
-                let mut rows = DVector::from_iterator(n, 0..n);
+                let mut rows = DVector::from_iterator(a.nrows(), 0..a.nrows());
                 p.permute_rows(&mut rows);
                 Ok(LuFactors {
                     l,
@@ -168,151 +245,61 @@ impl SolverPlan {
                 })
             }
             #[cfg(feature = "cuda")]
-            Engine::Cuda { device, .. } => {
-                let mut packed = factor(device, b"LU!!", a, &[], a.len() + n)?;
-                let mut permutation: Vec<_> = (0..n).collect();
-                for (i, &pivot) in packed[a.len()..].iter().enumerate() {
-                    if pivot.fract() != 0.0 || pivot < i as f64 || pivot >= n as f64 {
-                        return Err(ComputeError::Execution("invalid CUDA LU pivot".into()));
-                    }
-                    permutation.swap(i, pivot as usize);
-                }
-                packed.truncate(a.len());
-                let mut u = DMatrix::from_vec(n, n, packed);
-                let mut l = DMatrix::identity(n, n);
-                for j in 0..n {
-                    if u[(j, j)] == 0.0 {
-                        return Err(compute_error(LinalgError::Singular));
-                    }
-                    for i in j + 1..n {
-                        l[(i, j)] = u[(i, j)];
-                        u[(i, j)] = 0.0;
-                    }
-                }
-                Ok(LuFactors { l, u, permutation })
-            }
+            Engine::Cuda(device) => device.lu(a),
         }
     }
 
     /// QR decomposition, including rank-deficient matrices.
-    pub fn qr(&mut self, a: &DMatrix<f64>) -> Result<QrFactors<f64>, ComputeError> {
-        self.check_matrix(a)?;
-        match &mut self.engine {
-            Engine::Cpu(context) => context.qr(a).map_err(compute_error),
-            #[cfg(feature = "cuda")]
-            Engine::Cuda { device, .. } => {
-                let mut q = factor(device, b"QR!!", a, &[], 2 * a.len())?;
-                let r = q.split_off(a.len());
-                q.shrink_to_fit();
-                Ok(QrFactors {
-                    q: DMatrix::from_vec(self.n, self.n, q),
-                    r: DMatrix::from_vec(self.n, self.n, r),
-                })
-            }
-        }
+    pub fn qr(&mut self, a: &DMatrix<T>) -> Result<QrFactors<T>, ComputeError> {
+        self.qr.qr(a)
     }
 
-    /// Lower Cholesky factor of an exactly symmetric positive-definite matrix.
-    pub fn cholesky(&mut self, a: &DMatrix<f64>) -> Result<DMatrix<f64>, ComputeError> {
-        self.check_matrix(a)?;
-        match &mut self.engine {
-            Engine::Cpu(context) => context.cholesky(a).map_err(compute_error),
+    /// Lower Cholesky factor of an exactly Hermitian positive-definite matrix.
+    pub fn cholesky(&mut self, a: &DMatrix<T>) -> Result<DMatrix<T>, ComputeError> {
+        self.qr.check_matrix(a)?;
+        match &mut self.qr.engine {
+            Engine::Cpu(context, _) => context.cholesky(a).map_err(compute_error),
             #[cfg(feature = "cuda")]
-            Engine::Cuda { device, .. } => {
-                for j in 0..self.n {
-                    for i in j + 1..self.n {
-                        if a[(i, j)] != a[(j, i)] {
-                            return Err(compute_error(LinalgError::NotHermitian));
-                        }
-                    }
-                }
-                let values = factor(device, b"CHOL", a, &[], a.len())?;
-                let mut l = DMatrix::from_vec(self.n, self.n, values);
-                if (0..self.n).any(|i| l[(i, i)] <= 0.0) {
-                    return Err(compute_error(LinalgError::NotPositiveDefinite));
-                }
-                l.fill_upper_triangle(0.0, 1);
-                Ok(l)
-            }
+            Engine::Cuda(device) => device.cholesky(a),
         }
     }
 
     /// Solve `A X = B`, checking the residual on the CPU against the inputs.
     pub fn solve(
         &mut self,
-        a: &DMatrix<f64>,
-        b: &DMatrix<f64>,
-    ) -> Result<SolveReport<f64>, ComputeError> {
-        self.check_matrix(a)?;
-        if b.shape() != (self.n, self.nrhs) {
+        a: &DMatrix<T>,
+        b: &DMatrix<T>,
+    ) -> Result<SolveReport<T>, ComputeError> {
+        self.qr.check_matrix(a)?;
+        if b.shape() != (self.qr.rows, self.nrhs) {
             return Err(InvalidInput("solver right-hand side dimensions"));
         }
-        match &mut self.engine {
-            Engine::Cpu(context) => context.solve(a, b).map_err(compute_error),
+        match &mut self.qr.engine {
+            Engine::Cpu(context, _) => context.solve(a, b).map_err(compute_error),
             #[cfg(feature = "cuda")]
-            Engine::Cuda { device, .. } => {
-                let values = factor(device, b"SOLV", a, b.as_slice(), b.len())?;
-                let solution = DMatrix::from_vec(self.n, self.nrhs, values);
-                let ax = a * &solution;
-                let mut norm = 0.0_f64;
-                let mut scale = 0.0_f64;
-                for (&lhs, &rhs) in ax.iter().zip(b.iter()) {
-                    norm = norm.hypot(lhs - rhs);
-                    scale = scale.hypot(rhs);
-                }
-                let relative_residual = if scale == 0.0 { norm } else { norm / scale };
-                if !scale.is_finite() || !relative_residual.is_finite() {
-                    return Err(ComputeError::NonFinite("linear residual"));
-                }
-                Ok(SolveReport {
-                    solution,
-                    relative_residual,
-                })
-            }
+            Engine::Cuda(device) => device.solve(a, b),
         }
     }
 
-    pub fn lu_batch(&mut self, inputs: &[DMatrix<f64>]) -> Vec<Result<LuFactors, ComputeError>> {
+    pub fn lu_batch(&mut self, inputs: &[DMatrix<T>]) -> Vec<Result<LuFactors<T>, ComputeError>> {
         inputs.iter().map(|a| self.lu(a)).collect()
     }
 
-    pub fn qr_batch(
-        &mut self,
-        inputs: &[DMatrix<f64>],
-    ) -> Vec<Result<QrFactors<f64>, ComputeError>> {
-        inputs.iter().map(|a| self.qr(a)).collect()
+    pub fn qr_batch(&mut self, inputs: &[DMatrix<T>]) -> Vec<Result<QrFactors<T>, ComputeError>> {
+        self.qr.qr_batch(inputs)
     }
 
     pub fn cholesky_batch(
         &mut self,
-        inputs: &[DMatrix<f64>],
-    ) -> Vec<Result<DMatrix<f64>, ComputeError>> {
+        inputs: &[DMatrix<T>],
+    ) -> Vec<Result<DMatrix<T>, ComputeError>> {
         inputs.iter().map(|a| self.cholesky(a)).collect()
     }
 
     pub fn solve_batch(
         &mut self,
-        inputs: &[(DMatrix<f64>, DMatrix<f64>)],
-    ) -> Vec<Result<SolveReport<f64>, ComputeError>> {
+        inputs: &[(DMatrix<T>, DMatrix<T>)],
+    ) -> Vec<Result<SolveReport<T>, ComputeError>> {
         inputs.iter().map(|(a, b)| self.solve(a, b)).collect()
     }
-}
-
-#[cfg(feature = "cuda")]
-fn factor(
-    device: &mut CudaDense,
-    tag: &[u8; 4],
-    a: &DMatrix<f64>,
-    b: &[f64],
-    output_len: usize,
-) -> Result<Vec<f64>, ComputeError> {
-    finite(b, "right-hand side")?;
-    let values = device.factor(tag, a.as_slice(), b, output_len)?;
-    if values.len() != output_len {
-        return Err(ComputeError::Execution(
-            "incorrect CUDA solver output length".into(),
-        ));
-    }
-    finite(&values, "CUDA solver output")?;
-    Ok(values)
 }

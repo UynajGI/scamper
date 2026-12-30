@@ -46,6 +46,10 @@ impl<'a> CsrView<'a> {
         })
     }
 
+    pub(super) fn parts(&self) -> (&[usize], &[usize], &[f64]) {
+        (self.offsets, self.indices, self.values)
+    }
+
     pub fn rows(&self) -> usize {
         self.offsets.len() - 1
     }
