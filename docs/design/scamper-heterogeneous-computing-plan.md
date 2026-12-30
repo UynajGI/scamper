@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-前八轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`。下表汇总 CPU 路径，表后列出截至第九轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前九轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`、`d1e6fd1`。下表汇总 CPU 路径，表后列出截至第十轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -138,7 +138,11 @@
 
 **矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理实数及复数双精度方阵，提供带部分选主元的 LU、显式 QR、对称或厄米正定 Cholesky 及多右端线性求解。矩形 QR 支持宽矩阵和高矩阵，取 `r = min(m,n)`，返回 `m × r` 的 Q 和 `r × n` 的 R。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor`、`research complex-factor`、`research qr` 及 Python 对应接口以行主序收发矩阵。
 
-**QMC 单卡计算。** Carlo 的 `gemm_batch` 按列主序连续存放实数矩阵，与 QR 输入布局一致。[AFQMC 实数路径](../../QMC.rs/src/fermion/afqmc/compute.rs)按自旋批量传播 walker，吸收边界对接受的轨道矩阵执行 QR 并统一 R 的对角符号，主机依次处理权重和种群控制。复相位和范数引导保留 CPU 路径。[DQMC 独立构型](../../QMC.rs/src/fermion/dqmc/compute.rs)将双自旋短块乘法和等时格林函数的移位方程求解交给指定后端，主机按最多四个时间片一组做对数尺度稳定化并计算行列式符号与对数模。链内局部更新保持原实现。[矩阵自由 SR 驻留迭代](../../QMC.rs/src/variational/optimizer/matrix_free/resident.rs)在一次求解中复用中心化雅可比矩阵、对角位移及工作向量，每步读回曲率与残差平方。候选解由 CPU 重算残差，重启时再上传修正残差。
+**QMC 单卡计算。** Carlo 的 `gemm_batch` 按列主序连续存放实数矩阵，与 QR 输入布局一致。[AFQMC 实数路径](../../QMC.rs/src/fermion/afqmc/compute.rs)按自旋批量传播 walker，吸收边界对接受的轨道矩阵执行 QR 并统一 R 的对角符号，主机依次处理权重和种群控制。[复数传播](../../QMC.rs/src/fermion/afqmc/compute/phase.rs)合并两个自旋扇区，用两次复数批量矩阵乘完成约束相位、释放相位和复数范数引导的轨道传播。范数引导的 QR、相位修正与种群控制在主机完成，实数配对范数引导仍沿用原入口。[DQMC 独立构型](../../QMC.rs/src/fermion/dqmc/compute.rs)将双自旋短块乘法和等时格林函数的移位方程求解交给指定后端，主机按最多四个时间片一组做对数尺度稳定化并计算行列式符号与对数模。链内局部更新保持原实现。[矩阵自由 SR 驻留迭代](../../QMC.rs/src/variational/optimizer/matrix_free/resident.rs)在一次求解中复用中心化雅可比矩阵、对角位移及工作向量，每步读回曲率与残差平方。候选解由 CPU 重算残差，重启时再上传修正残差。
+
+**世界线与 SSE。** [费米子世界线传播](../../QMC.rs/src/fermion/fft/resident.rs)用 Carlo 的 `scale_complex` 和驻留 FFT 连续作用于复振幅，整段传播结束后读回一次。该路径保留相位，模长抽样沿用原实现。[连续时间格点](../../QMC.rs/src/lattice/matsubara.rs)在主机按世界线事件计算傅里叶分量，后端按 Matsubara 频率批量计算纵向关联矩阵。[横场 Ising SSE](../../QMC.rs/src/lattice/sse/sampler.rs)按连续相同切片的次数加权，[Heisenberg SSE](../../QMC.rs/src/lattice/sse_heisenberg/sampler.rs)分块计算指定格点对关联和静态结构因子。算符串更新保留在主机。
+
+**杂质测量。** [分段 CT-HYB](../../QMC.rs/src/impurity/fermionic/cthyb.rs)按展开阶复用求解计划，求解格林函数连通项所需的杂化矩阵，插入项仍在主机计算。[矩阵 CT-HYB](../../QMC.rs/src/impurity/fermionic/matrix_cthyb.rs)按各味的展开阶复用 LU 分解计划，复核热浴行列式符号与时间排序、局域迹组合后的总符号。两种接口均保留输入顺序及逐构型错误，未迁移链内更新。
 
 **设备校准。** [实数矩阵乘校准](../../Carlo.rs/src/compute/calibration.rs)由调用方显式指定候选设备。CPU 与候选各准备一次，预热后交替测量 12 至 128 对调用，包含传输、排除准备时间。按逐项误差界核对每次输出，只有配对加速比中位数的双侧 95% 置信区间下界大于 1 才保留候选。`research calibrate-dense` 和 `Job.calibrate_dense` 返回选择依据和测量记录。选择只适用于当前常驻矩阵，跨作业性能记录及科研作业端到端校准仍待开发。
 

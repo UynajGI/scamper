@@ -13,6 +13,11 @@ __global__ void carlo_binary(double* out, const double* a, const double* b, int 
     if (i < static_cast<unsigned>(n)) out[i] = multiply ? a[i] * b[i] : scale * a[i] + b[i];
 }
 
+__global__ void carlo_scale_complex(double* out, const double* src, const double* factors, int words) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < static_cast<unsigned>(words)) out[i] = src[i] * factors[i / 2];
+}
+
 class ResidentWorker {
 public:
     ResidentWorker() = default;
@@ -173,6 +178,14 @@ private:
             if (scale != 1.0) {
                 check(cublasDscal(blas_, words, &scale, out, 1), "cublasDscal");
             }
+        } else if (tag == "ZSCM") {
+            reserved(k | n | p | q);
+            if ((dst | a | m) & 1ULL) throw std::runtime_error("invalid CR01 complex scale layout");
+            double* out = range(dst, m);
+            const double* src = input(a, m, dst, m);
+            const double* factors = input(b, m / 2, dst, m);
+            carlo_scale_complex<<<blocks, 256, 0, stream_>>>(out, src, factors, rows);
+            check(cudaGetLastError(), "carlo_scale_complex");
         } else if (tag == "DGMB") {
             reserved(p);
             const int inner = positive_int(k), cols = positive_int(n), batch = positive_int(q);

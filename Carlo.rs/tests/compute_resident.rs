@@ -215,7 +215,37 @@ fn column_batches(ctx: &ComputeContext, backend: ResidentBackend) {
     assert_eq!(s.download(dst).unwrap(), [0.; 24]);
 }
 
+fn complex_diagonal(ctx: &ComputeContext, backend: ResidentBackend) {
+    use carlo_rs::compute::Complex64;
+    const N: usize = 513;
+    let mut s = ctx.resident(backend, 8 * N).unwrap();
+    let src = s.allocate_complex(N).unwrap();
+    let dst = s.allocate_complex(N).unwrap();
+    let short = s.allocate_complex(N - 1).unwrap();
+    let factors = s.allocate(N).unwrap();
+    let wrong = s.allocate(N - 1).unwrap();
+    let input: Vec<_> = (0..N)
+        .map(|i| Complex64::new(i as f64 - 1., 0.5 - i as f64))
+        .collect();
+    let scale: Vec<_> = (0..N).map(|i| (i % 7) as f64 - 3.).collect();
+    s.upload_complex(src, &input).unwrap();
+    assert!(s.scale_complex(dst, src, factors).is_err());
+    s.upload(factors, &scale).unwrap();
+    s.upload(wrong, &scale[1..]).unwrap();
+    assert!(s.scale_complex(src, src, factors).is_err());
+    assert!(s.scale_complex(short, src, factors).is_err());
+    assert!(s.scale_complex(dst, src, wrong).is_err());
+    assert!(s.download_complex(dst).is_err());
+    s.scale_complex(dst, src, factors).unwrap();
+    assert_eq!(s.stats().operations, 1);
+    assert_eq!(s.stats().readback_bytes, 0);
+    let expected: Vec<_> = input.iter().zip(scale).map(|(z, x)| z * x).collect();
+    assert_eq!(s.download_complex(dst).unwrap(), expected);
+    assert_eq!(s.download_complex(src).unwrap(), input);
+}
+
 fn exercise(ctx: ComputeContext, backend: ResidentBackend) {
+    complex_diagonal(&ctx, backend);
     column_batches(&ctx, backend);
     chain(&ctx, backend);
     transposes(&ctx, backend);

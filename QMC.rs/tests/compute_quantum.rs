@@ -1,4 +1,4 @@
-//! One contract for real resident quantum kernels on CPU and one native device.
+//! One contract for resident quantum kernels on CPU and one native device.
 use carlo_rs::compute::{resident::ResidentBackend, ComputeContext, ComputeError};
 use nalgebra::DMatrix;
 use qmc_rs::fermion::afqmc::{Constraint, PopulationControl};
@@ -22,17 +22,15 @@ fn chain(beta: f64, slices: usize) -> HubbardModel {
 fn walkers(ctx: &ComputeContext, backend: ResidentBackend) {
     let model = chain(0.5, 10);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(93);
-    for mut sampler in [
-        AfqmcSampler::with_constraint(model.clone(), 7, Constraint::Phase).unwrap(),
-        AfqmcSampler::with_paired_norm_guide(model.clone(), 7, 0.5).unwrap(),
-    ] {
-        let before = rng.clone();
-        assert!(matches!(
-            sampler.sweep_with_backend(ctx, backend, &mut rng),
-            Err(ComputeError::Unsupported(_))
-        ));
-        assert_eq!(before, rng);
-    }
+    let mut sampler = AfqmcSampler::with_paired_norm_guide(model.clone(), 7, 0.5).unwrap();
+    let before = rng.clone();
+    let state = format!("{sampler:?}");
+    assert!(matches!(
+        sampler.sweep_with_backend(ctx, backend, &mut rng),
+        Err(ComputeError::Unsupported(_))
+    ));
+    assert_eq!(before, rng);
+    assert_eq!(state, format!("{sampler:?}"));
     let unequal = AfqmcSampler::with_filling(model.clone(), 7, Constraint::Path, 2, 1).unwrap();
     for mut serial in [
         AfqmcSampler::new(model, 7).unwrap(),
@@ -74,6 +72,72 @@ fn walkers(ctx: &ComputeContext, backend: ResidentBackend) {
             assert_eq!(a.correlations.len(), pairs.len());
             for (x, y) in a.correlations.into_iter().zip(b.correlations) {
                 close(x, y);
+            }
+            assert_eq!(ctx.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn complex_walkers_replay_phase_draws_and_rollback() {
+    phase_walkers(
+        &ComputeContext::cpu(3, 1 << 20).unwrap(),
+        ResidentBackend::Cpu,
+    );
+}
+
+fn phase_walkers(ctx: &ComputeContext, backend: ResidentBackend) {
+    let model = chain(0.8, 10);
+    for mut serial in [
+        AfqmcSampler::with_constraint(model.clone(), 7, Constraint::Phase).unwrap(),
+        AfqmcSampler::with_filling(model.clone(), 7, Constraint::Phase, 2, 1)
+            .unwrap()
+            .with_population_control(PopulationControl::Comb),
+        AfqmcSampler::with_released_phase(model.clone(), 7, 2, 1).unwrap(),
+        AfqmcSampler::with_phase_norm_guide(model, 7, 2, 1).unwrap(),
+    ] {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2718);
+        let mut original = rng.clone();
+        let mut batch = serial.clone();
+        for step in 0..8 {
+            if step == 2 {
+                // Enough to draw the fields, but not to upload both orbital blocks.
+                let small = ComputeContext::cpu(1, 6800).unwrap();
+                let before = format!("{batch:?}");
+                assert!(matches!(
+                    batch.sweep_with_backend(&small, backend, &mut rng),
+                    Err(ComputeError::BudgetExceeded { .. })
+                ));
+                assert!(small.peak_reserved_bytes() >= 5000);
+                assert_eq!(small.reserved_bytes(), 0);
+                assert_eq!(before, format!("{batch:?}"));
+                assert_eq!(rng, original);
+            }
+            serial.sweep(&mut original);
+            batch.sweep_with_backend(ctx, backend, &mut rng).unwrap();
+            assert_eq!(rng, original);
+            assert_eq!(batch.population(), serial.population());
+            assert_eq!(batch.phase_totals().1, serial.phase_totals().1);
+            close(batch.mean_cos_phase(), serial.mean_cos_phase());
+            close(
+                batch.mean_effective_samples(),
+                serial.mean_effective_samples(),
+            );
+            let pairs = [(0, 1), (0, 3)];
+            let a = batch.current_observables(&pairs);
+            let b = serial.current_observables(&pairs);
+            close(a.energy, b.energy);
+            close(a.density, b.density);
+            close(a.double_occupancy, b.double_occupancy);
+            assert_eq!(a.correlations.len(), pairs.len());
+            for (x, y) in a.correlations.into_iter().zip(b.correlations) {
+                close(x, y);
+            }
+            if let Some(signal) = serial.released_phase_signal() {
+                close(batch.released_phase_signal().unwrap(), signal);
+                assert!(signal.abs() < 1. - 1e-8);
+            } else {
+                assert!(batch.released_phase_signal().is_none());
             }
             assert_eq!(ctx.reserved_bytes(), 0);
         }
@@ -281,7 +345,8 @@ fn quantum_single_device() {
     let ctx = ComputeContext::serial();
     let backend = ResidentBackend::CudaNative;
     walkers(&ctx, backend);
-    eprintln!("AFQMC replay and rollback OK");
+    phase_walkers(&ctx, backend);
+    eprintln!("AFQMC real, phase, released, norm replay and rollback OK");
     fixed_fields(&ctx, backend);
     eprintln!("DQMC signed determinant and low temperature OK");
     conjugate_gradient(&ctx, backend);

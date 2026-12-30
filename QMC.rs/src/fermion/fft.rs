@@ -2169,8 +2169,10 @@ pub struct CoupledWorldlineSampler {
 }
 
 mod mc;
+mod resident;
 mod strict;
 pub use mc::{resolved_ratio, try_resolved_ratio, RatioError, RingRun};
+pub use resident::ResidentForwardBatch;
 
 impl CoupledWorldlineSampler {
     /// Build a sampler with random fields, random momenta and the identity

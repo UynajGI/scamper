@@ -11,11 +11,16 @@ mod mc;
 
 pub use g4::{MatrixG4, MatrixG4Measurement};
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use carlo_rs::compute::resident::ResidentBackend;
+use carlo_rs::compute::solver::SolverPlan;
+use carlo_rs::ComputeContext;
 use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
 
+use super::cthyb::{bath_error, bath_solver};
 use super::local_matrix_trace::{
     LocalMatrixTrace, LocalOperator,
     LocalOperatorKind::{Annihilate, Create},
@@ -271,7 +276,12 @@ impl MatrixCthyb {
         events: &[LocalOperator],
         external: Option<(usize, f64)>,
     ) -> Result<(LocalTraceValue, LocalTraceValue), &'static str> {
-        let pair = external.map(|(flavour, tau)| {
+        let pair = Self::external_pair(external);
+        self.evaluate_string(events, pair.as_slice().as_flattened())
+    }
+
+    fn external_pair(external: Option<(usize, f64)>) -> Option<[LocalOperator; 2]> {
+        external.map(|(flavour, tau)| {
             [
                 LocalOperator {
                     flavour,
@@ -284,8 +294,49 @@ impl MatrixCthyb {
                     kind: Annihilate,
                 },
             ]
-        });
-        self.evaluate_string(events, pair.as_slice().as_flattened())
+        })
+    }
+
+    // Wick order is (create_i, annihilate_i) for each matched index, grouped
+    // by flavour. Determinants account for all other bath pairings.
+    fn wick_string(&self, events: &[LocalOperator], extra: usize) -> Vec<LocalOperator> {
+        let mut string = Vec::with_capacity(events.len() + extra);
+        for f in 0..self.local.flavours() {
+            let times = |kind| {
+                events
+                    .iter()
+                    .filter(move |e| e.flavour == f && e.kind == kind)
+                    .copied()
+            };
+            for (start, end) in times(Create).zip(times(Annihilate)) {
+                string.extend([start, end]);
+            }
+        }
+        string
+    }
+
+    fn bath_matrix(&self, pairs: &[LocalOperator]) -> DMatrix<f64> {
+        let k = pairs.len() / 2;
+        let f = pairs[0].flavour;
+        DMatrix::from_fn(k, k, |i, j| {
+            // Delta(-delta), with antiperiodic continuation. Keep both
+            // exponents nonpositive even for deep occupied bath levels.
+            let delta = pairs[2 * i + 1].tau - pairs[2 * j].tau;
+            let beta = self.local.beta();
+            let (t, sign) = if delta < 0. {
+                (delta + beta, -1.)
+            } else {
+                (delta, 1.)
+            };
+            sign * self.bath[f / 2]
+                .iter()
+                .map(|level| {
+                    let e = level.energy;
+                    let exponent = if e < 0. { e * t } else { -e * (beta - t) };
+                    level.coupling.powi(2) * exponent.exp() / (1. + (-beta * e.abs()).exp())
+                })
+                .sum::<f64>()
+        })
     }
 
     fn evaluate_string(
@@ -293,50 +344,17 @@ impl MatrixCthyb {
         events: &[LocalOperator],
         external: &[LocalOperator],
     ) -> Result<(LocalTraceValue, LocalTraceValue), &'static str> {
-        // Wick order is (create_i, annihilate_i) for each matched index.
-        // Count inversions into chronological order, including external
-        // operators. Determinants account for all other bath pairings.
-        let mut string = Vec::with_capacity(events.len() + external.len());
+        let mut string = self.wick_string(events, external.len());
         let mut sign = 1.;
         let mut log_abs = 0.;
-        for f in 0..self.local.flavours() {
-            let times = |kind| {
-                events
-                    .iter()
-                    .filter(|e| e.flavour == f && e.kind == kind)
-                    .copied()
-                    .collect::<Vec<_>>()
-            };
-            let c = times(Create);
-            if c.is_empty() {
-                continue;
-            }
-            let a = times(Annihilate);
-            let matrix = DMatrix::from_fn(c.len(), c.len(), |i, j| {
-                // Delta(-delta), with antiperiodic continuation. Keep both
-                // exponents nonpositive even for deep occupied bath levels.
-                let delta = a[i].tau - c[j].tau;
-                let beta = self.local.beta();
-                let (t, sign) = if delta < 0. {
-                    (delta + beta, -1.)
-                } else {
-                    (delta, 1.)
-                };
-                sign * self.bath[f / 2]
-                    .iter()
-                    .map(|level| {
-                        let e = level.energy;
-                        let exponent = if e < 0. { e * t } else { -e * (beta - t) };
-                        level.coupling.powi(2) * exponent.exp() / (1. + (-beta * e.abs()).exp())
-                    })
-                    .sum::<f64>()
-            });
+        for pairs in string.chunk_by(|a, b| a.flavour == b.flavour) {
+            let matrix = self.bath_matrix(pairs);
             if matrix.iter().any(|x| !x.is_finite()) {
                 return Err("nonfinite matrix CT-HYB bath kernel");
             }
             let lu = matrix.lu();
             sign *= lu.p().determinant::<f64>();
-            for i in 0..c.len() {
+            for i in 0..pairs.len() / 2 {
                 let pivot = lu.lu_internal()[(i, i)];
                 if !pivot.is_finite() {
                     return Err("nonfinite matrix CT-HYB pivot");
@@ -347,19 +365,9 @@ impl MatrixCthyb {
                 sign *= pivot.signum();
                 log_abs += pivot.abs().ln();
             }
-            for (start, end) in c.into_iter().zip(a) {
-                string.extend([start, end]);
-            }
         }
         string.extend_from_slice(external);
-        for i in 1..string.len() {
-            let mut j = i;
-            while j > 0 && string[j].tau < string[j - 1].tau {
-                string.swap(j, j - 1);
-                sign = -sign;
-                j -= 1;
-            }
-        }
+        sign *= Self::chronological_sign(&mut string);
         let trace = self.local.trace_sorted(&string);
         let weight = LocalTraceValue {
             sign: sign * trace.sign,
@@ -371,6 +379,40 @@ impl MatrixCthyb {
             return Err("invalid matrix CT-HYB weight");
         }
         Ok((trace, weight))
+    }
+
+    // Count inversions into chronological order, including external operators.
+    fn chronological_sign(string: &mut [LocalOperator]) -> f64 {
+        let mut sign = 1.;
+        for i in 1..string.len() {
+            let mut j = i;
+            while j > 0 && string[j].tau < string[j - 1].tau {
+                string.swap(j, j - 1);
+                sign = -sign;
+                j -= 1;
+            }
+        }
+        sign
+    }
+
+    fn bath_sign(
+        &self,
+        plan: &mut SolverPlan,
+        pairs: &[LocalOperator],
+    ) -> Result<f64, ImpurityError> {
+        let mut lu = plan.lu(&self.bath_matrix(pairs)).map_err(bath_error)?;
+        // Carlo returns the final row permutation, not a list of swaps.
+        // Undo its cycles in place; det(P) = det(P^-1) for P A = L U.
+        let mut sign = 1.;
+        for i in 0..lu.permutation.len() {
+            while lu.permutation[i] != i {
+                let j = lu.permutation[i];
+                lu.permutation.swap(i, j);
+                sign = -sign;
+            }
+            sign *= lu.u[(i, i)].signum();
+        }
+        Ok(sign)
     }
 
     /// Measure independent configurations in parallel, in `samplers` order.
@@ -385,10 +427,72 @@ impl MatrixCthyb {
         ctx.map_indexed(samplers.len(), |i| samplers[i].measure())
     }
 
+    /// Recompute bath determinant signs on the selected backend, sharing a
+    /// solver across all flavours and configurations of the same nonzero order.
+    /// The local trace, occupation cache and Green binning stay on the host.
+    /// A failed factorization or disagreement with the sampled sign invalidates
+    /// only that measurement, without changing the chain or switching backends.
+    pub fn measure_batch_with_backend(
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        samplers: &[Self],
+    ) -> Vec<Result<MatrixMeasurement, ImpurityError>> {
+        let mut signs: Vec<_> = samplers
+            .iter()
+            .map(|s| s.check_state().map(|()| s.trace.sign))
+            .collect();
+        let mut strings = ctx.map_indexed(samplers.len(), |i| {
+            let sampler = &samplers[i];
+            if signs[i].is_err() || sampler.events.is_empty() {
+                Vec::new()
+            } else {
+                sampler.wick_string(&sampler.events, 2)
+            }
+        });
+        let mut groups = BTreeMap::<usize, Vec<(usize, &[LocalOperator])>>::new();
+        for (i, string) in strings.iter().enumerate() {
+            for pairs in string.chunk_by(|a, b| a.flavour == b.flavour) {
+                groups.entry(pairs.len() / 2).or_default().push((i, pairs));
+            }
+        }
+        for (k, jobs) in groups {
+            let mut workspace = bath_solver(ctx, backend, k, 0);
+            for (i, pairs) in jobs {
+                let Ok(sign) = &mut signs[i] else {
+                    continue;
+                };
+                let determinant = match &mut workspace {
+                    Ok((plan, _)) => samplers[i].bath_sign(plan, pairs),
+                    Err(error) => Err(error.clone()),
+                };
+                match determinant {
+                    Ok(value) => *sign *= value,
+                    Err(error) => signs[i] = Err(error),
+                }
+            }
+        }
+        ctx.map_indexed_mut(&mut strings, |i, string| {
+            let sampler = &samplers[i];
+            let mut sign = signs[i].clone()?;
+            let pair = Self::external_pair(sampler.external);
+            string.extend_from_slice(pair.as_slice().as_flattened());
+            sign *= Self::chronological_sign(string);
+            if sign != sampler.weight.sign {
+                return Err(ImpurityError::InvalidConfiguration(
+                    "matrix CT-HYB backend sign differs from sampled weight".into(),
+                ));
+            }
+            sampler.measure_signed(sign)
+        })
+    }
+
     /// Record once per fixed number of proposals, including rejected moves.
     pub fn measure(&self) -> Result<MatrixMeasurement, ImpurityError> {
         self.check_state()?;
-        let sign = self.weight.sign;
+        self.measure_signed(self.weight.sign)
+    }
+
+    fn measure_signed(&self, sign: f64) -> Result<MatrixMeasurement, ImpurityError> {
         let flavours = self.local.flavours();
         let mut green = vec![0.; flavours * self.bins];
         let (denominator, occupations) = if let Some((f, tau)) = self.external {

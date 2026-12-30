@@ -111,6 +111,18 @@ impl LatticeConfiguration {
 
     /// Validate every worldline and local matrix element.
     pub fn validate(&self, model: &impl PositiveOperatorModel) -> Result<(), LatticeQmcError> {
+        self.validated_index(model).map(drop)
+    }
+
+    pub(super) fn validated_index(
+        &self,
+        model: &impl PositiveOperatorModel,
+    ) -> Result<WorldlineIndex, LatticeQmcError> {
+        if self.initial_states.len() != model.graph().site_count() {
+            return Err(LatticeQmcError::InvalidConfiguration(
+                "initial state count does not match lattice".into(),
+            ));
+        }
         for (site, &state) in self.initial_states.iter().enumerate() {
             model.space().validate_state(site, state)?;
         }
@@ -136,7 +148,7 @@ impl LatticeConfiguration {
                 }
             }
         }
-        Ok(())
+        Ok(index)
     }
 }
 

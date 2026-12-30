@@ -1411,16 +1411,27 @@ impl AfqmcSampler {
     }
 
     fn norm_update(&self, index: usize, fields: Vec<f64>) -> PhaseUpdate {
+        let slice = self.phase_slice(&fields);
+        let w = &self.phase_walkers[index];
+        self.norm_update_from_orbitals(index, fields, &slice * &w.up, &slice * &w.down)
+    }
+
+    fn norm_update_from_orbitals(
+        &self,
+        index: usize,
+        fields: Vec<f64>,
+        up: DMatrix<C>,
+        down: DMatrix<C>,
+    ) -> PhaseUpdate {
         // The positive det R is the norm increment. Q retains the relative
         // phase even through a trial node.
-        let slice = self.phase_slice(&fields);
-        let propagate = |q: &DMatrix<C>| {
-            let (next, r) = (&slice * q).qr().unpack();
+        let factor = |orbitals: DMatrix<C>| {
+            let (next, r) = orbitals.qr().unpack();
             (next, r.diagonal().iter().map(|x| x.re).product::<f64>())
         };
         let w = &self.phase_walkers[index];
-        let (up, a) = propagate(&w.up);
-        let (down, b) = propagate(&w.down);
+        let (up, a) = factor(up);
+        let (down, b) = factor(down);
         let overlap = self.phase_overlap(&up, &down);
         let (phase, cosine) = if overlap.norm() > 0.0 {
             let phase = overlap / overlap.norm();
@@ -1547,7 +1558,7 @@ impl AfqmcSampler {
     /// Draw `phi ~ N(mean, P^-1)` and evaluate the Gaussian factor of the
     /// importance ratio.
     fn phase_sample(
-        &mut self,
+        &self,
         moments: &PhaseMoments,
         rng: &mut impl Rng,
         sites: usize,
@@ -1598,10 +1609,19 @@ impl AfqmcSampler {
 
     fn phase_update(&self, index: usize, sample: PhaseSample) -> PhaseUpdate {
         let walker = &self.phase_walkers[index];
-        let old_overlap = self.phase_overlap(&walker.up, &walker.down);
         let slice = self.phase_slice(&sample.fields);
-        let new_up = &slice * &walker.up;
-        let new_down = &slice * &walker.down;
+        self.phase_update_from_orbitals(index, sample, &slice * &walker.up, &slice * &walker.down)
+    }
+
+    fn phase_update_from_orbitals(
+        &self,
+        index: usize,
+        sample: PhaseSample,
+        new_up: DMatrix<C>,
+        new_down: DMatrix<C>,
+    ) -> PhaseUpdate {
+        let walker = &self.phase_walkers[index];
+        let old_overlap = self.phase_overlap(&walker.up, &walker.down);
         let new_overlap = self.phase_overlap(&new_up, &new_down);
         if !new_overlap.norm().is_finite() || new_overlap.norm() == 0.0 {
             return PhaseUpdate::Reject(None);
@@ -1657,12 +1677,16 @@ impl AfqmcSampler {
         (&self.adjoint_up * up).determinant() * (&self.adjoint_down * down).determinant()
     }
 
+    fn phase_factor(&self, field: f64) -> C {
+        let angle = self.gamma * field;
+        C::new(angle.cos(), angle.sin())
+    }
+
     fn phase_slice(&self, fields: &[f64]) -> DMatrix<C> {
         let sites = self.model.site_count();
         let mut diagonal = DMatrix::<C>::zeros(sites, sites);
-        for (site, value) in fields.iter().enumerate() {
-            let angle = self.gamma * value;
-            diagonal[(site, site)] = C::new(angle.cos(), angle.sin());
+        for (site, &value) in fields.iter().enumerate() {
+            diagonal[(site, site)] = self.phase_factor(value);
         }
         &self.half_hop * diagonal * &self.half_hop
     }
@@ -2293,7 +2317,7 @@ mod tests {
             4,
         )
         .unwrap();
-        let mut sampler = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1).unwrap();
+        let sampler = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1).unwrap();
         let moments = PhaseMoments {
             mean: vec![0.3, -0.4, 0.2, 0.1],
             basis: DMatrix::identity(4, 4),

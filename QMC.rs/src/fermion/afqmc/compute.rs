@@ -1,4 +1,6 @@
-//! Explicit resident propagation for the real Hirsch path.
+//! Explicit resident propagation for Hirsch and charge-channel slices.
+
+mod phase;
 
 use carlo_rs::compute::dense::DenseShape;
 use carlo_rs::compute::resident::ResidentBackend;
@@ -15,12 +17,12 @@ struct Proposal {
 }
 
 impl AfqmcSampler {
-    /// Advance the real overlap-guided path on an explicit CPU or CUDA backend.
+    /// Advance one projection step on an explicit CPU or CUDA backend.
     /// Fields and population control follow [`Self::sweep`] in walker order;
     /// batched products and QR can differ in rounding. No backend fallback.
     ///
     /// # Errors
-    /// Phase and norm-guided projections are unsupported. On error the sampler
+    /// Real paired norm guidance is unsupported. On error the sampler
     /// and RNG are unchanged. Cloning the RNG must snapshot its stream (not
     /// share a handle to the same mutable generator).
     pub fn sweep_with_backend(
@@ -29,7 +31,10 @@ impl AfqmcSampler {
         backend: ResidentBackend,
         rng: &mut (impl Rng + Clone),
     ) -> Result<(), ComputeError> {
-        if self.constraint != Constraint::Path || self.norm_guided {
+        if self.constraint == Constraint::Phase {
+            return self.sweep_phase_with_backend(ctx, backend, rng);
+        }
+        if self.norm_guided {
             return Err(ComputeError::Unsupported(
                 "resident AFQMC requires a real overlap-guided path",
             ));

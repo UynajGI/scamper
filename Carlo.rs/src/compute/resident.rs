@@ -125,6 +125,7 @@ impl ComputeContext {
 #[derive(Clone, Copy)]
 enum Binary {
     Multiply,
+    ScaleComplex,
     Axpy(f64),
     Dot,
     Gemm(DenseShape, bool, bool),
@@ -154,6 +155,7 @@ impl Binary {
                 ) == (a.len, b.len, dst.len)
             }
             Self::Dot => a.len == b.len && dst.len == 1,
+            Self::ScaleComplex => a.len == dst.len && a.len / 2 == b.len,
             _ => a.len == b.len && dst.len == a.len,
         };
         if !valid {
@@ -165,6 +167,7 @@ impl Binary {
     fn cpu(self, ctx: &ComputeContext, out: &mut [f64], a: &[f64], b: &[f64]) {
         match self {
             Self::Multiply => ctx.for_each_mut(out, |i, v| *v = a[i] * b[i]),
+            Self::ScaleComplex => ctx.for_each_mut(out, |i, v| *v = a[i] * b[i / 2]),
             Self::Axpy(alpha) => ctx.for_each_mut(out, |i, v| *v = alpha.mul_add(a[i], b[i])),
             Self::Dot => out[0] = compensated(a.iter().zip(b).map(|(x, y)| x * y)),
             Self::ColumnBatch(s, _) => ctx.for_each_mut(out, |i, v| {
@@ -215,6 +218,7 @@ impl Binary {
         ];
         let tag = match self {
             Self::Multiply => b"MUL!",
+            Self::ScaleComplex => b"ZSCM",
             Self::Axpy(alpha) => {
                 args[6] = alpha.to_bits();
                 b"AXPY"
@@ -435,6 +439,16 @@ impl ResidentSession {
 
     pub fn multiply(&mut self, dst: Slot, a: Slot, b: Slot) -> Result<(), ComputeError> {
         self.binary(Binary::Multiply, dst, a, b)
+    }
+
+    /// Multiply each complex element by one real factor, writing to a distinct slot.
+    pub fn scale_complex(
+        &mut self,
+        dst: ComplexSlot,
+        src: ComplexSlot,
+        factors: Slot,
+    ) -> Result<(), ComputeError> {
+        self.binary(Binary::ScaleComplex, dst.0, src.0, factors)
     }
 
     pub fn axpy(&mut self, dst: Slot, a: Slot, b: Slot, alpha: f64) -> Result<(), ComputeError> {

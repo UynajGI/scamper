@@ -9,12 +9,14 @@
 //! site operators on the cluster boundary. Both site operator types carry the
 //! same weight `h`, so the cluster flip is weight-neutral.
 
+use carlo_rs::compute::resident::ResidentBackend;
 use carlo_rs::{ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 
 use crate::lattice::error::LatticeQmcError;
 
 use super::model::SseTfimModel;
+use super::resident::SpinDots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operator {
@@ -152,18 +154,7 @@ impl SseTfimSampler {
             return (self.nearest_neighbor_z(), self.abs_magnetization_z());
         }
         let slices = self.spins.len();
-        let mut starts = vec![0];
-        for (slot, operator) in self.operators[..slices - 1].iter().enumerate() {
-            if matches!(
-                operator,
-                Operator::Site {
-                    diagonal: false,
-                    ..
-                }
-            ) {
-                starts.push(slot + 1);
-            }
-        }
+        let mut starts: Vec<_> = self.spin_run_starts().collect();
         let values = ctx.map_indexed(starts.len(), |i| {
             let spins = &self.spins[starts[i]];
             (self.neighbor_sum(spins), self.abs_magnetization(spins))
@@ -182,6 +173,72 @@ impl SseTfimSampler {
             neighbors / (slices * self.model.bonds()) as f64,
             magnetization / slices as f64,
         )
+    }
+
+    fn spin_run_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        let changes = self.operators[..self.spins.len() - 1]
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, op)| {
+                matches!(
+                    op,
+                    Operator::Site {
+                        diagonal: false,
+                        ..
+                    }
+                )
+                .then_some(slot + 1)
+            });
+        std::iter::once(0).chain(changes)
+    }
+
+    /// Slice-averaged `(nearest_neighbor_z, abs_magnetization_z)` on the selected backend.
+    pub fn spin_observables_with_backend(
+        &self,
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+    ) -> Result<(f64, f64), ComputeError> {
+        let slices = self.spins.len();
+        let sites = self.model.sites();
+        let edges = self.model.graph().edges();
+        let run_count = self.spin_run_starts().count();
+        let mut dots = SpinDots::new(ctx, backend, run_count, sites.max(edges.len()))?;
+        let rows = dots.rows();
+        let _scratch = ctx.reserve::<(usize, f64, f64)>(rows)?;
+        let mut starts = Vec::with_capacity(rows);
+        let mut bonds = vec![0.0; rows];
+        let mut spins = vec![0.0; rows];
+        let mut runs = self.spin_run_starts().peekable();
+        let mut neighbors = 0.0;
+        let mut magnetization = 0.0;
+        while runs.peek().is_some() {
+            starts.clear();
+            starts.extend(runs.by_ref().take(rows));
+            let n = starts.len();
+            bonds[..n].fill(0.0);
+            spins[..n].fill(0.0);
+            dots.accumulate(&mut bonds[..n], edges.len(), |row, bond| {
+                let state = &self.spins[starts[row]];
+                let edge = &edges[bond];
+                (state[edge.source], state[edge.target])
+            })?;
+            dots.accumulate(&mut spins[..n], sites, |row, site| {
+                (self.spins[starts[row]][site], 1)
+            })?;
+            let next = runs.peek().copied().unwrap_or(slices);
+            for (i, &start) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(next);
+                let m = (spins[i] / sites as f64).abs();
+                for _ in start..end {
+                    neighbors += bonds[i];
+                    magnetization += m;
+                }
+            }
+        }
+        Ok((
+            neighbors / (slices as f64 * edges.len() as f64),
+            magnetization / slices as f64,
+        ))
     }
 
     // Only off-diagonal site operators change the next row. Keep one
