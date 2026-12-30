@@ -75,6 +75,16 @@ Alternatively, omit `compute` in the file and pass the object once as `--compute
 
 `job.dense([1,2,3,4,5,6], [1,0,-1], rows=2, inner=3, cols=1, backend="cpu")` returns the same `values` (`[-2,-2]`), `device`, `plan`, `prepare_ns` and `elapsed_ns`. The optional `compute` object controls the host pool and managed workspace. The backend selects the operator independently of model execution. With `gpu-wgpu`, `vulkan_software` and `vulkan_gpu` require a matching adapter with double precision. With `cuda`, `cuda_cupy` starts a separate `python3 -I` process with NumPy and CUDA CuPy; restrict visibility to one allocated GPU before invoking it. Rust callers can reuse a prepared left operand via `scamper::compute::ComputeContext::prepare_dense`. Each CLI invocation prepares a new matrix.
 
+`cuda_native` uses the native worker built as described in the Carlo README. Enable `cuda`, set `CARLO_CUDA_WORKER` to the trusted absolute executable path, and expose one allocated GPU. Neither Python nor CuPy is required by the native Rust or CLI path.
+
+`research complex-dense -` accepts the same matrix fields as `dense`, using `[real, imaginary]` for each value. `research fft -` accepts one to three dimensions and independent contiguous batches. Both support `cpu` and `cuda_native`. The following input transforms two length-three signals:
+
+```json
+{"backend":"cpu","shape":[3],"batch":2,"direction":"forward","normalization":"inverse","values":[[1,0],[0,0],[0,0],[1,0],[1,0],[1,0]]}
+```
+
+Use `forward` or `inverse` for direction and `none`, `forward`, `inverse` or `ortho` for normalization. `research calibrate-dense -` takes the real `dense` fields plus `pairs` (12–128), with `backend` naming the physical candidate. It returns the selected product, plan and `calibration` report. Python exposes `job.complex_dense`, `job.fft` and `job.calibrate_dense` with the same field names. Selection applies only to the calibrated executor; CLI invocations do not share device state.
+
 ## Word operations in this checkout
 
 `research devices` lists model execution devices. `research word-devices` separately identifies adapters for the integer kernels in `scamper::compute::words`. The default build provides `cpu`. Add `--features gpu-wgpu` when building `scamper` to enable `vulkan_software` and `vulkan_gpu` on compatible systems. An unavailable backend fails explicitly. Vulkan word support does not move a sampling job or its double-precision operators onto a GPU.

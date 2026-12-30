@@ -240,6 +240,56 @@ fn rectangular_momentum_transform_matches_plane_waves() {
 }
 
 #[test]
+fn batched_momentum_uses_grid_order_and_commits_only_on_success() {
+    use carlo_rs::compute::device_fft::FftBackend;
+
+    let ctx = ComputeContext::cpu(3, 1 << 20).unwrap();
+    let grid = MomentumGrid::square(5, 3).unwrap();
+    let input: Vec<_> = (0..30)
+        .map(|i| C64::new(f64::from(i % 7), f64::from(i % 11) - 2.))
+        .collect();
+    let mut data = input.clone();
+    let mut wrong = ctx.prepare_fft(FftBackend::Cpu, &[5, 3], 2).unwrap();
+    assert!(grid
+        .transform_batch_with_plan(&mut wrong, &mut data, false)
+        .is_err());
+    let mut plan = ctx.prepare_fft(FftBackend::Cpu, &[3, 5], 2).unwrap();
+    assert!(grid
+        .transform_batch_with_plan(&mut plan, &mut data[..15], false)
+        .is_err());
+    assert_eq!(data, input);
+    data[29].im = f64::INFINITY;
+    let invalid = data.clone();
+    assert!(matches!(
+        grid.transform_batch_with_plan(&mut plan, &mut data, false),
+        Err(ComputeError::NonFinite(_))
+    ));
+    assert_eq!(data, invalid);
+    data[29] = input[29];
+    grid.transform_batch_with_plan(&mut plan, &mut data, false)
+        .unwrap();
+    for (source, row) in input
+        .as_chunks::<15>()
+        .0
+        .iter()
+        .zip(data.as_chunks::<15>().0)
+    {
+        for (k, &actual) in row.iter().enumerate() {
+            let expected = source
+                .iter()
+                .enumerate()
+                .fold(C64::default(), |sum, (j, &v)| {
+                    sum + v * grid.plane_phase(k, j).conj()
+                });
+            assert!((actual - expected).abs() < 1e-11);
+        }
+    }
+    grid.transform_batch_with_plan(&mut plan, &mut data, true)
+        .unwrap();
+    assert!(data.iter().zip(input).all(|(&x, y)| (x - y).abs() < 1e-12));
+}
+
+#[test]
 fn green_batch_isolates_a_singular_product_and_preserves_the_inputs() {
     let products = [
         vec![1., 2., 0., 3.],

@@ -116,6 +116,80 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(run['plan']['upload_bytes'], 48)
         self.assertFalse(job.root.exists())
 
+    def test_complex_products_and_batched_fft_use_real_imaginary_pairs(self):
+        def pairs(xs):
+            return [[x.real, x.imag] for x in xs]
+
+        a = [1 + 2j, -3j, 4, 2 - 1j]
+        b = [2 - 3j, 1j]
+        run = self.job.complex_dense(iter(pairs(a)), pairs(b), rows=2, inner=2, cols=1)
+        self.assertEqual(run['values'], pairs([a[0] * b[0] + a[1] * b[1],
+                                               a[2] * b[0] + a[3] * b[1]]))
+        signals = pairs([1, 0, 0, 2j, 2j, 2j])
+        result = self.job.fft(iter(signals), shape=[3], batch=2)
+        self.assertEqual(result['backend'], 'cpu')
+        self.assertEqual(result['batch'], 2)
+        inverse = self.job.fft(result['values'], shape=[3], batch=2, direction='inverse')
+        for run, expected in [(result, pairs([1, 1, 1, 6j, 0, 0])), (inverse, signals)]:
+            self.assertEqual(len(run['values']), len(expected))
+            for x, y in zip(run['values'], expected):
+                self.assertLess(abs(complex(*x) - complex(*y)), 1e-12)
+        self.assertFalse(self.job.root.exists())
+
+    def test_calibration_budget_falls_back_without_timing_a_candidate(self):
+        job = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 16})
+        result = job.calibrate_dense([2], [3], rows=1, inner=1, cols=1,
+                                     backend='cuda_native', pairs=12)
+        self.assertEqual(result['values'], [6])
+        report = result['calibration']
+        self.assertEqual(report['selected'], 'cpu')
+        self.assertEqual(report['candidate'], 'cuda_native')
+        self.assertTrue(report['reason'])
+        self.assertFalse(report['validated'])
+        self.assertEqual(report['pairs'], [])
+        self.assertIsNone(report['speedup_ci95'])
+        self.assertFalse(job.root.exists())
+
+    def test_missing_native_worker_is_explicit_except_during_calibration(self):
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES='')
+        env.pop('CARLO_CUDA_WORKER', None)
+        dense = dict(backend='cuda_native', rows=1, inner=1, cols=1, left=[2], right=[3])
+        requests = {
+            'dense': dense,
+            'complex-dense': dict(dense, left=[[2, 0]], right=[[3, 0]]),
+            'fft': dict(backend='cuda_native', shape=[1], batch=1, values=[[2, 0]],
+                        direction='forward', normalization='inverse'),
+            'calibrate-dense': dict(dense, pairs=128),
+        }
+        for command, request in requests.items():
+            with self.subTest(command=command):
+                run = subprocess.run([self.binary, command, '-'], input=json.dumps(request),
+                                     capture_output=True, text=True, env=env, timeout=10)
+                if command == 'calibrate-dense':
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    result = json.loads(run.stdout)
+                    self.assertEqual(result['values'], [6])
+                    self.assertEqual(result['calibration']['selected'], 'cpu')
+                    message = result['calibration']['reason']
+                else:
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertFalse(run.stdout)
+                    message = run.stderr
+                self.assertRegex(message, 'requires cuda|CARLO_CUDA_WORKER')
+
+    def test_bad_complex_requests_fail_without_partial_output(self):
+        for call in [lambda: self.job.fft([[1, 0]], shape=[1], batch=2),
+                     lambda: self.job.fft([[1, 0]], shape=[1], direction='unknown'),
+                     lambda: self.job.complex_dense([[1]], [[0, 1]], rows=1, inner=1, cols=1),
+                     lambda: self.job.calibrate_dense([2], [3], rows=1, inner=1, cols=1,
+                                                      backend='vulkan_software')]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                call()
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertTrue(caught.exception.stderr)
+            self.assertFalse(caught.exception.stdout)
+        self.assertFalse(self.job.root.exists())
+
     def test_dense_rejects_bad_matrices_and_insufficient_budget(self):
         tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 15})
         for job, left, right, backend in [(tiny, [1], [2], 'cpu'),

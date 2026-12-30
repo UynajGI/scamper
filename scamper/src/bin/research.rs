@@ -138,7 +138,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | words <INPUT|-> | dense <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -398,6 +398,134 @@ fn dense(input: &Path) -> Fallible<Value> {
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComplexInput {
+    backend: scamper::compute::dense::DenseBackend,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: Vec<[f64; 2]>,
+    right: Vec<[f64; 2]>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FftInput {
+    backend: scamper::compute::device_fft::FftBackend,
+    shape: Vec<usize>,
+    batch: usize,
+    direction: scamper::compute::fft::FftDirection,
+    normalization: scamper::compute::fft::FftNormalization,
+    values: Vec<[f64; 2]>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn complex(values: Vec<[f64; 2]>) -> Vec<scamper::compute::Complex64> {
+    values
+        .into_iter()
+        .map(|[re, im]| scamper::compute::Complex64::new(re, im))
+        .collect()
+}
+
+fn components(values: Vec<scamper::compute::Complex64>) -> Vec<[f64; 2]> {
+    values.into_iter().map(|z| [z.re, z.im]).collect()
+}
+
+fn complex_dense(input: &Path) -> Fallible<Value> {
+    let ComplexInput {
+        backend,
+        rows,
+        inner,
+        cols,
+        left,
+        right,
+        compute,
+    } = kernel_input(input)?;
+    let ctx = compute.build()?;
+    let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+    ctx.plan_complex_dense(backend, shape)?;
+    if right.len() != inner * cols {
+        return Err("invalid complex dense right length".into());
+    }
+    let (left, right) = (complex(left), complex(right));
+    let start = std::time::Instant::now();
+    let mut matrix = ctx.prepare_complex_dense(backend, shape, &left)?;
+    let prepare_ns = start.elapsed().as_nanos();
+    let start = std::time::Instant::now();
+    let output = matrix.apply(&right)?;
+    let elapsed_ns = start.elapsed().as_nanos();
+    Ok(
+        json!({"device": matrix.name(), "plan": matrix.plan(), "prepare_ns": prepare_ns,
+              "elapsed_ns": elapsed_ns, "values": components(output)}),
+    )
+}
+
+fn fft(input: &Path) -> Fallible<Value> {
+    let FftInput {
+        backend,
+        shape,
+        batch,
+        direction,
+        normalization,
+        values,
+        compute,
+    } = kernel_input(input)?;
+    if shape.iter().copied().try_fold(batch, usize::checked_mul) != Some(values.len()) {
+        return Err("invalid FFT batch length".into());
+    }
+    let ctx = compute.build()?;
+    let data = complex(values);
+    let start = std::time::Instant::now();
+    let mut plan = ctx.prepare_fft(backend, &shape, batch)?;
+    let prepare_ns = start.elapsed().as_nanos();
+    let start = std::time::Instant::now();
+    let output = plan.transform(&data, direction, normalization)?;
+    let elapsed_ns = start.elapsed().as_nanos();
+    Ok(
+        json!({"device": plan.name(), "backend": backend, "shape": shape, "batch": batch,
+              "direction": direction, "normalization": normalization, "prepare_ns": prepare_ns,
+              "elapsed_ns": elapsed_ns, "values": components(output)}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrationInput {
+    backend: scamper::compute::dense::DenseBackend,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: Vec<f64>,
+    right: Vec<f64>,
+    pairs: usize,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn calibrate_dense(input: &Path) -> Fallible<Value> {
+    let CalibrationInput {
+        backend,
+        rows,
+        inner,
+        cols,
+        left,
+        right,
+        pairs,
+        compute,
+    } = kernel_input(input)?;
+    let ctx = compute.build()?;
+    let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+    let (mut executor, report) = ctx.calibrate_dense(backend, shape, &left, &right, pairs)?;
+    let values = executor.apply(&right)?;
+    Ok(
+        json!({"device": executor.name(), "plan": executor.plan(), "calibration": report, "values": values}),
+    )
+}
+
 fn words(input: &Path) -> Fallible<Value> {
     let request: WordInput = kernel_input(input)?;
     let ctx = request.compute.build()?;
@@ -415,6 +543,9 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         }
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
+        [command, input] if command == "complex-dense" => complex_dense(Path::new(input)),
+        [command, input] if command == "calibrate-dense" => calibrate_dense(Path::new(input)),
+        [command, input] if command == "fft" => fft(Path::new(input)),
         [command, input, root, flags @ ..] => {
             let command = command.to_str().unwrap_or_default();
             execute(command, Path::new(input), Path::new(root), flags)

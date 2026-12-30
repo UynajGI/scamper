@@ -58,6 +58,25 @@ class Job:
         return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
                                       'rows': rows, 'inner': inner, 'cols': cols})
 
+    def complex_dense(self, left, right, *, rows, inner, cols, backend='cpu'):
+        """Use [real, imaginary] pairs in row-major order."""
+        return self._kernel('complex-dense', {'backend': backend, 'left': list(left),
+                                              'right': list(right), 'rows': rows,
+                                              'inner': inner, 'cols': cols})
+
+    def fft(self, values, *, shape, batch=1, backend='cpu', direction='forward',
+            normalization='inverse'):
+        """Transform batches of flat, row-major [real, imaginary] pairs."""
+        return self._kernel('fft', {'backend': backend, 'shape': list(shape), 'batch': batch,
+                                    'values': list(values), 'direction': direction,
+                                    'normalization': normalization})
+
+    def calibrate_dense(self, left, right, *, rows, inner, cols, backend, pairs=20):
+        """Compare a physical backend with CPU for repeated real products."""
+        return self._kernel('calibrate-dense', {'backend': backend, 'left': list(left),
+                                                'right': list(right), 'rows': rows,
+                                                'inner': inner, 'cols': cols, 'pairs': pairs})
+
     def _kernel(self, command, request):
         if self._compute is not None:
             request['compute'] = json.loads(self._compute)

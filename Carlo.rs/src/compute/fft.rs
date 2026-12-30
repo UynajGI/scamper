@@ -11,7 +11,8 @@ use rayon::prelude::*;
 use super::{Complex64, ComputeContext, ComputeError, MemoryReservation};
 
 /// Sign of the exponent, independent of the scaling convention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FftDirection {
     /// Negative exponent.
     Forward,
@@ -20,7 +21,8 @@ pub enum FftDirection {
 }
 
 /// `N` is the product of the transformed lengths only, excluding batches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FftNormalization {
     /// No scaling in either direction.
     None,
@@ -33,7 +35,7 @@ pub enum FftNormalization {
 }
 
 impl FftNormalization {
-    fn scale(self, direction: FftDirection, length: usize) -> f64 {
+    pub(super) fn scale(self, direction: FftDirection, length: usize) -> f64 {
         match (self, direction) {
             (Self::Forward, FftDirection::Forward) | (Self::Inverse, FftDirection::Inverse) => {
                 1.0 / length as f64

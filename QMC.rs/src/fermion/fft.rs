@@ -144,8 +144,9 @@
 
 use std::sync::Arc;
 
+use carlo_rs::compute::device_fft::BatchedFft;
 use carlo_rs::compute::fft::{FftDirection, FftNormalization, FftPlan, FftValue};
-use carlo_rs::compute::{Complex64, ComputeContext};
+use carlo_rs::compute::{Complex64, ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 use thiserror::Error;
 
@@ -392,6 +393,48 @@ impl MomentumGrid {
         let mut scratch = vec![C64::default(); gather];
         let mut line = vec![C64::default(); temp];
         self.transform_into(data, inverse, &mut scratch, &mut line);
+    }
+
+    /// Transform `plan.batch()` contiguous worldline blocks in place.
+    ///
+    /// Each block contains `site_count()` complex values in grid order. Prepare
+    /// the plan for one to three spatial axes with `dims()` reversed: axis 0
+    /// is contiguous here, the last axis is contiguous in Carlo. The batch
+    /// axis is not transformed. As in [`Self::transform_with`], the forward
+    /// exponent is negative and only the inverse is scaled by `1 / V`.
+    /// An error leaves `data` unchanged.
+    pub fn transform_batch_with_plan(
+        &self,
+        plan: &mut BatchedFft,
+        data: &mut [C64],
+        inverse: bool,
+    ) -> Result<(), ComputeError> {
+        if !plan.shape().iter().eq(self.dims.iter().rev()) {
+            return Err(ComputeError::InvalidInput(
+                "FFT shape does not match momentum grid",
+            ));
+        }
+        let expected = self
+            .sites
+            .checked_mul(plan.batch())
+            .ok_or(ComputeError::ShapeOverflow)?;
+        if plan.batch() == 0 || data.len() != expected {
+            return Err(ComputeError::InvalidInput(
+                "worldline batch length mismatch",
+            ));
+        }
+        let direction = if inverse {
+            FftDirection::Inverse
+        } else {
+            FftDirection::Forward
+        };
+        let values: Vec<_> = data.iter().map(|z| Complex64::new(z.re, z.im)).collect();
+        // The executor checks both input and output before we overwrite data.
+        let output = plan.transform(&values, direction, FftNormalization::Inverse)?;
+        for (dst, z) in data.iter_mut().zip(output) {
+            *dst = C64::from_complex(z);
+        }
+        Ok(())
     }
 
     /// Transform in either direction reusing caller-owned scratch buffers.

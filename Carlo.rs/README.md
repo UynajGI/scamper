@@ -39,6 +39,25 @@ For repeated calls, `ComputeContext::prepare_operator` and `OperatorRegistry::pr
 
 `job::slurm::preview_single_gpu` requests one GPU per array element and limits the array to one active element. Slurm controls device visibility. The caller is responsible for coordinating across separate submissions and hosts.
 
+### Native CUDA and batched transforms
+
+Enable the `cuda` Cargo feature and build the optional native worker once on a little-endian CUDA host. From the `carlo-rs` package directory with the CUDA development toolkit available:
+
+```sh
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+mkdir -p target
+c++ -std=c++17 -O3 -I"$CUDA_HOME/include" src/compute/cuda_worker.cpp \
+  -L"$CUDA_HOME/lib64" -Wl,-rpath,"$CUDA_HOME/lib64" \
+  -lcudart -lcublas -lcufft -o target/carlo-cuda-worker
+export CARLO_CUDA_WORKER="$PWD/target/carlo-cuda-worker"
+```
+
+Use a trusted absolute executable path and exactly one visible allocated GPU. The child inherits the scheduler's device mask. `DenseBackend::CudaNative` uses cuBLAS with a persistent left operand; `prepare_complex_dense` accepts `Complex64` and supports CPU and native CUDA, without conjugation. Native execution needs neither Python nor CuPy. Each prepared CUDA object owns a separate process and stream. Transfers are asynchronous on the stream; the public call returns after readback. Driver, library-private allocations and process overhead are outside the explicit workspace budget.
+
+`ctx.prepare_fft(FftBackend::CudaNative, &[3, 5], 4)?` prepares four row-major 3×5 transforms. Pass `FftBackend::Cpu` to use the same interface on a CPU. `plan.transform(&data, direction, normalization)?` returns a new array. The last axis varies fastest; normalization uses 15, not 60. CUDA reserves one device array, staging, one output and the work area reported by cuFFT. Plans support one to three axes. CPU `FftPlan` remains available for partial-axis transforms.
+
+For repeated real products, `let (mut matrix, report) = ctx.calibrate_dense(candidate, shape, &left, &right, 20)?;` prepares CPU and one physical candidate together. The report covers alternating pairs of warm calls including transfers, excluding preparation. A numerically valid candidate wins only if the lower bound of the two-sided median speedup interval exceeds one. The interval assumes independent timing pairs under comparable load. An unavailable or slower candidate leaves the CPU matrix active and records the reason. Use `matrix.apply(&right)?` to reuse the selected instance. No policy is persisted across jobs.
+
 ## Integer kernels in this checkout
 
 `compute::words::word_devices()` lists the CPU and, with `gpu-wgpu`, Vulkan adapters for 32-bit word operations. Choose `ctx.words(WordBackend::Cpu)`, `VulkanSoftware` (CPU adapter) or `VulkanGpu` (integrated/discrete adapter). Opening a requested backend never substitutes another class. Reuse the executor across calls. `info()` reports the selected adapter. The word adapter list does not establish double-precision support. `ComputeConfig` describes host resources.

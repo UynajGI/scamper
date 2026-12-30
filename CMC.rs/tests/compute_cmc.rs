@@ -195,6 +195,45 @@ fn vector_correlation_matches_periodic_pairs_including_antipodes() {
 }
 
 #[test]
+fn batched_correlations_keep_chains_and_components_separate() {
+    use carlo_rs::compute::device_fft::FftBackend;
+    use cmc_rs::observables::correlation::compute_correlation_1d_batch_with_plan as correlate;
+
+    let ctx = pool();
+    for n in [1, 5, 6, 65] {
+        let mut plan = ctx.prepare_fft(FftBackend::Cpu, &[n], 6).unwrap();
+        let mut spins: Vec<_> = (0..6 * n).map(|i| (i % 13) as f64 - 4.).collect();
+        assert!(correlate(&mut plan, &spins, 4, n).is_err());
+        assert!(correlate(&mut plan, &spins[1..], 3, n).is_err());
+        for dim in [3, 2, 1] {
+            spins.rotate_right(1);
+            let values = correlate(&mut plan, &spins, dim, n).unwrap();
+            assert_eq!(values.len(), (6 / dim) * (n / 2 + 1));
+            for (row, chain) in values
+                .chunks_exact(n / 2 + 1)
+                .zip(spins.chunks_exact(n * dim))
+            {
+                for (lag, &actual) in row.iter().enumerate() {
+                    let expected = chain
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| x * chain[(i + dim * lag) % chain.len()])
+                        .sum::<f64>()
+                        / n as f64;
+                    assert!((actual - expected).abs() < 1e-10);
+                }
+            }
+        }
+        spins[0] = f64::INFINITY;
+        assert!(matches!(
+            correlate(&mut plan, &spins, 3, n),
+            Err(ComputeError::NonFinite(_))
+        ));
+    }
+    assert_eq!(ctx.reserved_bytes(), 0);
+}
+
+#[test]
 fn packed_sweeps_preserve_every_replica_and_next_random_draw() {
     let cpu = pool();
     let make = || {

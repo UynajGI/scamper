@@ -1,4 +1,5 @@
-use super::{ComputeContext, ComputeError, MemoryReservation};
+use super::linalg::LinalgScalar;
+use super::{Complex64, ComputeContext, ComputeError, MemoryReservation};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -9,6 +10,7 @@ pub enum DenseBackend {
     VulkanSoftware,
     VulkanGpu,
     CudaCupy,
+    CudaNative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,19 +62,26 @@ impl std::fmt::Debug for DenseMatrix {
     }
 }
 
-fn matrix_bytes(rows: usize, cols: usize) -> Result<usize, ComputeError> {
+fn matrix_bytes<T>(rows: usize, cols: usize) -> Result<usize, ComputeError> {
     rows.checked_mul(cols)
         .filter(|&len| u32::try_from(len).is_ok())
-        .and_then(|len| len.checked_mul(size_of::<f64>()))
+        .and_then(|len| len.checked_mul(size_of::<T>()))
         .filter(|&bytes| bytes <= isize::MAX as usize)
         .ok_or(ComputeError::ShapeOverflow)
 }
 
-fn validate(values: &[f64], expected: usize, operand: &'static str) -> Result<(), ComputeError> {
+fn validate<T: LinalgScalar>(
+    values: &[T],
+    expected: usize,
+    operand: &'static str,
+) -> Result<(), ComputeError> {
     if values.len() != expected {
         return Err(ComputeError::InvalidInput(operand));
     }
-    if values.iter().any(|value| !value.is_finite()) {
+    if values
+        .iter()
+        .any(|&value| !value.real().is_finite() || !value.imaginary().is_finite())
+    {
         return Err(ComputeError::NonFinite(operand));
     }
     Ok(())
@@ -85,18 +94,49 @@ impl ComputeContext {
         backend: DenseBackend,
         shape: DenseShape,
     ) -> Result<DensePlan, ComputeError> {
+        self.dense_plan::<f64>(backend, shape)
+    }
+
+    pub fn plan_complex_dense(
+        &self,
+        backend: DenseBackend,
+        shape: DenseShape,
+    ) -> Result<DensePlan, ComputeError> {
+        if !matches!(backend, DenseBackend::Cpu | DenseBackend::CudaNative) {
+            return Err(ComputeError::Unsupported(
+                "complex dense requires CPU or native CUDA",
+            ));
+        }
+        self.dense_plan::<Complex64>(backend, shape)
+    }
+
+    fn dense_plan<T>(
+        &self,
+        backend: DenseBackend,
+        shape: DenseShape,
+    ) -> Result<DensePlan, ComputeError> {
         let DenseShape { rows, inner, cols } = shape;
         if rows == 0 || inner == 0 || cols == 0 {
             return Err(ComputeError::InvalidInput("empty dense dimension"));
         }
-        let left = matrix_bytes(rows, inner)?;
-        let right = matrix_bytes(inner, cols)?;
-        let out = matrix_bytes(rows, cols)?;
+        let left = matrix_bytes::<T>(rows, inner)?;
+        let right = matrix_bytes::<T>(inner, cols)?;
+        let out = matrix_bytes::<T>(rows, cols)?;
         match backend {
             DenseBackend::VulkanSoftware | DenseBackend::VulkanGpu
                 if !cfg!(feature = "gpu-wgpu") =>
             {
                 return Err(ComputeError::Unsupported("Vulkan dense requires gpu-wgpu"));
+            }
+            DenseBackend::CudaNative if !cfg!(feature = "cuda") => {
+                return Err(ComputeError::Unsupported("native CUDA requires cuda"));
+            }
+            DenseBackend::CudaNative
+                if [rows, inner, cols]
+                    .into_iter()
+                    .any(|d| i32::try_from(d).is_err()) =>
+            {
+                return Err(ComputeError::ShapeOverflow);
             }
             DenseBackend::CudaCupy if !cfg!(feature = "cuda") => {
                 return Err(ComputeError::Unsupported("CUDA CuPy requires cuda"));
@@ -158,6 +198,10 @@ impl ComputeContext {
                     )?))
                 }
                 #[cfg(feature = "cuda")]
+                DenseBackend::CudaNative => Engine::Cuda(Box::new(
+                    super::cuda_dense::CudaDense::real(shape.rows, shape.inner, shape.cols, left)?,
+                )),
+                #[cfg(feature = "cuda")]
                 DenseBackend::CudaCupy => Engine::Cuda(Box::new(
                     super::cuda_dense::CudaDense::new(shape.rows, shape.inner, shape.cols, left)?,
                 )),
@@ -169,6 +213,101 @@ impl ComputeContext {
             engine,
             _reservation: reservation,
         })
+    }
+}
+
+fn cpu_product<T: LinalgScalar>(
+    context: &ComputeContext,
+    shape: DenseShape,
+    left: &[T],
+    right: &[T],
+) -> Vec<T> {
+    let DenseShape { rows, inner, cols } = shape;
+    context.map_indexed(rows * cols, |i| {
+        let offset = (i / cols) * inner;
+        let mut sum = T::zero();
+        let mut correction = T::zero();
+        for k in 0..inner {
+            let term = left[offset + k] * right[k * cols + i % cols] - correction;
+            let next = sum + term;
+            correction = (next - sum) - term;
+            sum = next;
+        }
+        sum
+    })
+}
+
+#[derive(Debug)]
+enum ComplexEngine {
+    Cpu(ComputeContext, Vec<Complex64>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<super::cuda_dense::CudaDense>),
+}
+
+pub struct ComplexDenseMatrix {
+    plan: DensePlan,
+    engine: ComplexEngine,
+    _reservation: MemoryReservation,
+}
+
+impl std::fmt::Debug for ComplexDenseMatrix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComplexDenseMatrix")
+            .field("plan", &self.plan)
+            .field("device", &self.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ComputeContext {
+    pub fn prepare_complex_dense(
+        &self,
+        backend: DenseBackend,
+        shape: DenseShape,
+        left: &[Complex64],
+    ) -> Result<ComplexDenseMatrix, ComputeError> {
+        let plan = self.plan_complex_dense(backend, shape)?;
+        validate(left, shape.rows * shape.inner, "complex dense left")?;
+        let reservation = self.reserve_bytes(plan.workspace_bytes)?;
+        let engine = match backend {
+            DenseBackend::Cpu => ComplexEngine::Cpu(self.clone(), left.to_vec()),
+            #[cfg(feature = "cuda")]
+            DenseBackend::CudaNative => ComplexEngine::Cuda(Box::new(
+                super::cuda_dense::CudaDense::complex(shape.rows, shape.inner, shape.cols, left)?,
+            )),
+            _ => return Err(ComputeError::Unsupported("complex backend unavailable")),
+        };
+        Ok(ComplexDenseMatrix {
+            plan,
+            engine,
+            _reservation: reservation,
+        })
+    }
+}
+
+impl ComplexDenseMatrix {
+    pub fn plan(&self) -> DensePlan {
+        self.plan
+    }
+
+    pub fn name(&self) -> &str {
+        match &self.engine {
+            ComplexEngine::Cpu(..) => "carlo-cpu",
+            #[cfg(feature = "cuda")]
+            ComplexEngine::Cuda(engine) => engine.name(),
+        }
+    }
+
+    pub fn apply(&mut self, right: &[Complex64]) -> Result<Vec<Complex64>, ComputeError> {
+        let DenseShape { rows, inner, cols } = self.plan.shape;
+        validate(right, inner * cols, "complex dense right")?;
+        let result = match &mut self.engine {
+            ComplexEngine::Cpu(context, left) => cpu_product(context, self.plan.shape, left, right),
+            #[cfg(feature = "cuda")]
+            ComplexEngine::Cuda(engine) => engine.apply_complex(right)?,
+        };
+        validate(&result, rows * cols, "complex dense output")?;
+        Ok(result)
     }
 }
 
@@ -191,18 +330,7 @@ impl DenseMatrix {
         let DenseShape { rows, inner, cols } = self.plan.shape;
         validate(right, inner * cols, "dense right")?;
         let result = match &mut self.engine {
-            Engine::Cpu(context, left) => context.map_indexed(rows * cols, |i| {
-                let offset = (i / cols) * inner;
-                let mut sum = 0.0;
-                let mut correction = 0.0;
-                for k in 0..inner {
-                    let term = left[offset + k] * right[k * cols + i % cols] - correction;
-                    let next = sum + term;
-                    correction = (next - sum) - term;
-                    sum = next;
-                }
-                sum
-            }),
+            Engine::Cpu(context, left) => cpu_product(context, self.plan.shape, left, right),
             #[cfg(feature = "gpu-wgpu")]
             Engine::Vulkan(engine) => engine.apply(right)?,
             #[cfg(feature = "cuda")]

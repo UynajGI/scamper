@@ -1,12 +1,11 @@
-//! Explicit CuPy subprocess adapter. This is not an in-process CUDA backend.
-
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::ComputeError;
+use super::{Complex64, ComputeError};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -17,9 +16,10 @@ pub(super) struct CudaDense {
     watchdog: Option<(SyncSender<()>, JoinHandle<()>)>,
     name: String,
     output_len: usize,
+    native: bool,
+    workspace: usize,
 }
 
-// Own the process from spawn onwards, including failed setup and thread creation.
 struct Worker(Child);
 
 impl Drop for Worker {
@@ -30,26 +30,26 @@ impl Drop for Worker {
 }
 
 impl CudaDense {
-    pub(super) fn new(m: usize, k: usize, n: usize, left: &[f64]) -> Result<Self, ComputeError> {
-        // Inherit CUDA_VISIBLE_DEVICES unchanged. Never leave a stderr pipe
-        // waiting for the caller to drain it while we block on the protocol.
+    fn spawn(mut command: Command, native: bool, output_len: usize) -> Result<Self, ComputeError> {
+        let label = if native {
+            "native CUDA"
+        } else {
+            "CuPy python3"
+        };
         let mut worker = Worker(
-            Command::new("python3")
-                .args(["-I", "-u", "-c", include_str!("cuda_dense.py")])
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .map_err(|e| ComputeError::Execution(format!("start CuPy python3: {e}")))?,
+                .map_err(|e| ComputeError::Execution(format!("start {label}: {e}")))?,
         );
         let input = worker.0.stdin.take().expect("piped stdin");
         let output = worker.0.stdout.take().expect("piped stdout");
-
-        // A rendezvous before and after each exchange bounds both reads and
-        // writes, without imposing a lifetime limit on an idle device.
+        // Bound both reads and writes, without imposing a lifetime limit on an idle device.
         let (signal, requests) = mpsc::sync_channel(0);
         let handle = thread::Builder::new()
-            .name("carlo-cupy-watchdog".into())
+            .name("carlo-cuda-watchdog".into())
             .spawn(move || {
                 while requests.recv().is_ok() {
                     if requests.recv_timeout(REQUEST_TIMEOUT).is_err() {
@@ -58,49 +58,143 @@ impl CudaDense {
                 }
                 drop(worker);
             })
-            .map_err(|e| ComputeError::Execution(format!("start CuPy watchdog: {e}")))?;
-        let mut device = Self {
+            .map_err(|e| ComputeError::Execution(format!("start CUDA watchdog: {e}")))?;
+        Ok(Self {
             input,
             output,
             watchdog: Some((signal, handle)),
             name: String::new(),
-            output_len: m * n,
-        };
+            output_len,
+            native,
+            workspace: 0,
+        })
+    }
+
+    pub(super) fn new(m: usize, k: usize, n: usize, left: &[f64]) -> Result<Self, ComputeError> {
+        let mut command = Command::new("python3");
+        command.args(["-I", "-u", "-c", include_str!("cuda_dense.py")]);
+        let mut device = Self::spawn(command, false, m * n)?;
         device.name = device.exchange(|input, output| {
-            // Dimensions are validated by the caller. All subsequent matrices
-            // are fixed-size row-major little-endian f64, with no length prefix.
             for dim in [m, k, n] {
                 input.write_all(&(dim as u32).to_le_bytes())?;
             }
             expect_tag(output, b"LOAD")?;
-            write_matrix(input, left)?;
-            expect_tag(output, b"RDY!")?;
-            let name = read_text::<256>(output)?;
-            if name.is_empty() {
-                return Err(io::Error::other("missing CUDA device name"));
-            }
-            Ok(format!("CuPy CUDA process (visible 0): {name}"))
+            write_values(input, left)?;
+            Ok(format!("CuPy CUDA process (visible 0): {}", ready(output)?))
         })?;
         Ok(device)
+    }
+
+    fn native<T: Wire>(
+        kind: &[u8; 4],
+        dims: [usize; 4],
+        limit: usize,
+        left: &[T],
+        output_len: usize,
+    ) -> Result<Self, ComputeError> {
+        let path = std::env::var_os("CARLO_CUDA_WORKER")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or(ComputeError::Unsupported(
+                "set CARLO_CUDA_WORKER to an absolute executable path",
+            ))?;
+        let mut device = Self::spawn(Command::new(path), true, output_len)?;
+        let (name, workspace) = device.exchange(|input, output| {
+            input.write_all(b"CD01")?;
+            input.write_all(kind)?;
+            for dim in dims {
+                let d = i32::try_from(dim).map_err(io::Error::other)?;
+                input.write_all(&d.to_le_bytes())?;
+            }
+            input.write_all(&(limit as u64).to_le_bytes())?;
+            expect_tag(output, b"LOAD")?;
+            write_values(input, left)?;
+            let name = ready(output)?;
+            let mut bytes = [0; 8];
+            output.read_exact(&mut bytes)?;
+            let size = usize::try_from(u64::from_le_bytes(bytes)).map_err(io::Error::other)?;
+            if size > limit {
+                return Err(io::Error::other("worker exceeded CUDA workspace limit"));
+            }
+            Ok((name, size))
+        })?;
+        device.name = format!("Native CUDA process (visible 0): {name}");
+        device.workspace = workspace;
+        Ok(device)
+    }
+
+    pub(super) fn real(m: usize, k: usize, n: usize, left: &[f64]) -> Result<Self, ComputeError> {
+        Self::native(b"DGEM", [m, k, n, 0], 0, left, m * n)
+    }
+
+    pub(super) fn complex(
+        m: usize,
+        k: usize,
+        n: usize,
+        left: &[Complex64],
+    ) -> Result<Self, ComputeError> {
+        Self::native(b"ZGEM", [m, k, n, 0], 0, left, m * n)
+    }
+
+    pub(super) fn fft(
+        shape: &[usize],
+        batch: usize,
+        workspace_limit: usize,
+    ) -> Result<Self, ComputeError> {
+        let mut dims = [batch, 0, 0, 0];
+        dims[1..=shape.len()].copy_from_slice(shape);
+        Self::native::<Complex64>(
+            b"ZFFT",
+            dims,
+            workspace_limit,
+            &[],
+            batch * shape.iter().product::<usize>(),
+        )
     }
 
     pub(super) fn name(&self) -> &str {
         &self.name
     }
+    pub(super) fn workspace_bytes(&self) -> usize {
+        self.workspace
+    }
 
     pub(super) fn apply(&mut self, right: &[f64]) -> Result<Vec<f64>, ComputeError> {
+        self.request(b"EXEC", right)
+    }
+
+    pub(super) fn apply_complex(
+        &mut self,
+        right: &[Complex64],
+    ) -> Result<Vec<Complex64>, ComputeError> {
+        self.request(b"EXEC", right)
+    }
+
+    pub(super) fn transform(
+        &mut self,
+        values: &[Complex64],
+        inverse: bool,
+    ) -> Result<Vec<Complex64>, ComputeError> {
+        self.request(if inverse { b"INV!" } else { b"FWD!" }, values)
+    }
+
+    fn request<T: Wire>(&mut self, tag: &[u8; 4], values: &[T]) -> Result<Vec<T>, ComputeError> {
         let len = self.output_len;
+        let native = self.native;
         self.exchange(|input, output| {
-            write_matrix(input, right)?;
+            if native {
+                input.write_all(tag)?;
+            }
+            write_values(input, values)?;
             expect_tag(output, b"DATA")?;
-            let mut result = Vec::with_capacity(len);
+            let mut result = Vec::new();
+            result.try_reserve_exact(len).map_err(io::Error::other)?;
             let mut bytes = [0; 8192];
             while result.len() < len {
-                let count = (len - result.len()).min(bytes.len() / 8);
-                let chunk = &mut bytes[..count * 8];
+                let count = (len - result.len()).min(bytes.len() / T::WIDTH);
+                let chunk = &mut bytes[..count * T::WIDTH];
                 output.read_exact(chunk)?;
-                let (words, _) = chunk.as_chunks::<8>();
-                result.extend(words.iter().copied().map(f64::from_le_bytes));
+                result.extend(chunk.chunks_exact(T::WIDTH).map(T::decode));
             }
             Ok(result)
         })
@@ -111,7 +205,7 @@ impl CudaDense {
         transfer: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> io::Result<T>,
     ) -> Result<T, ComputeError> {
         let Some((signal, _)) = &self.watchdog else {
-            return Err(ComputeError::Execution("CuPy CUDA worker closed".into()));
+            return Err(ComputeError::Execution("CUDA worker closed".into()));
         };
         let result = if signal.send(()).is_err() {
             Err(io::Error::other("watchdog stopped"))
@@ -126,7 +220,8 @@ impl CudaDense {
         result.map_err(|e| {
             // A failed exchange may have consumed only part of a frame.
             self.close();
-            ComputeError::Execution(format!("CuPy CUDA worker: {e}"))
+            let label = if self.native { "native" } else { "CuPy" };
+            ComputeError::Execution(format!("{label} CUDA worker: {e}"))
         })
     }
 
@@ -142,6 +237,15 @@ impl Drop for CudaDense {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn ready(output: &mut ChildStdout) -> io::Result<String> {
+    expect_tag(output, b"RDY!")?;
+    let name = read_text::<256>(output)?;
+    if name.is_empty() {
+        return Err(io::Error::other("missing CUDA device name"));
+    }
+    Ok(name)
 }
 
 fn expect_tag(output: &mut ChildStdout, expected: &[u8; 4]) -> io::Result<()> {
@@ -164,12 +268,39 @@ fn read_text<const N: usize>(output: &mut ChildStdout) -> io::Result<String> {
         .into())
 }
 
-fn write_matrix(input: &mut ChildStdin, matrix: &[f64]) -> io::Result<()> {
+trait Wire: Copy {
+    const WIDTH: usize;
+    fn encode(self, dst: &mut [u8]);
+    fn decode(src: &[u8]) -> Self;
+}
+
+impl Wire for f64 {
+    const WIDTH: usize = 8;
+    fn encode(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+    fn decode(src: &[u8]) -> Self {
+        Self::from_le_bytes(src.try_into().expect("fixed eight-byte chunk"))
+    }
+}
+
+impl Wire for Complex64 {
+    const WIDTH: usize = 16;
+    fn encode(self, dst: &mut [u8]) {
+        self.re.encode(&mut dst[..8]);
+        self.im.encode(&mut dst[8..]);
+    }
+    fn decode(src: &[u8]) -> Self {
+        Self::new(f64::decode(&src[..8]), f64::decode(&src[8..]))
+    }
+}
+
+fn write_values<T: Wire>(input: &mut ChildStdin, matrix: &[T]) -> io::Result<()> {
     let mut bytes = [0; 8192];
-    for values in matrix.chunks(bytes.len() / 8) {
-        let chunk = &mut bytes[..values.len() * 8];
-        for (dst, value) in chunk.as_chunks_mut::<8>().0.iter_mut().zip(values) {
-            *dst = value.to_le_bytes();
+    for values in matrix.chunks(bytes.len() / T::WIDTH) {
+        let chunk = &mut bytes[..values.len() * T::WIDTH];
+        for (dst, value) in chunk.chunks_exact_mut(T::WIDTH).zip(values) {
+            value.encode(dst);
         }
         input.write_all(chunk)?;
     }

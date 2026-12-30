@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 pub mod array;
 pub mod batch;
 pub mod buffer;
+pub mod calibration;
 #[cfg(feature = "cuda")]
 mod cuda_dense;
 pub mod dense;
+pub mod device_fft;
 mod event;
 pub mod fft;
 pub mod graph;
