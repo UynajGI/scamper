@@ -13,7 +13,10 @@ from .reader import (
 )
 from .stored import read_records
 
+__version__ = "0.1.0.dev5"
+
 __all__ = [
+    "__version__",
     "read_records",
     "Job",
     "Selection",
