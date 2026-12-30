@@ -1,8 +1,8 @@
-# Carlo 的可选 GPU 执行层
+# CMC 渗流跨越计算的 GPU 设计参考
 
-本提案基于 [Scamper v0.1.0-dev3](https://github.com/UynajGI/scamper/releases/tag/v0.1.0-dev3)，对应 [GPU 设计议题 #2](https://github.com/UynajGI/scamper/issues/2) 与 [#1 的批量调度讨论](https://github.com/UynajGI/scamper/issues/1)。下文的设备接口和 Cargo 特性均为拟议设计。
+[Scamper 异构计算升级计划](scamper-heterogeneous-computing-plan.md)规定 Carlo 的公共计算接口、后端范围和交付顺序。本文保留 [GPU 设计议题 #2](https://github.com/UynajGI/scamper/issues/2) 与 [批量调度讨论 #1](https://github.com/UynajGI/scamper/issues/1) 中渗流应用的设计推演。下文的 Rust 类型、WGSL 路径和阶段安排仅用于这一案例。
 
-建议保留 Rayon 和 MPI 的任务调度方式，在 Carlo 中引入独立的设备执行层。首版通过默认关闭的 `gpu-wgpu` 特性引入 `wgpu`。先用 [CMC 静态渗流](https://github.com/UynajGI/scamper/issues/3) 的点渗流和键渗流样本计算两组顶点之间的跨越概率。每个样本只返回一位结果，CPU 可以对同一占据构型独立求解。先确定哪类图和批量能缩短端到端耗时，再扩展到其他观测量。
+以 [CMC 静态渗流](https://github.com/UynajGI/scamper/issues/3) 为例，利用 Carlo 的 `compute` 模块在 `wgpu` 后端计算点渗流和键渗流样本中两组顶点之间的跨越概率。每个样本只返回一位结果，CPU 可以对同一占据构型独立求解。
 
 ## 接口分工
 
@@ -62,9 +62,9 @@ pub trait DeviceWorkload<D: KernelExecutor>: BatchWorkload {
 }
 ```
 
-`KernelSpec` 声明源语言、程序、入口和绑定布局。首版仅接受 WGSL。`CommandList` 支持上传、按三维工作组数分派、清零和回读。`Prepared` 只保存可共享的图、查询和编译结果，`Pending` 独占当前批次的可写缓冲区、样本区间和迭代位置。每次 `finish` 返回含输出长度和 `Report` 的 `Readback`。`advance` 根据回读结果决定继续迭代或交付最终数据。每批可以经历多次提交，只有 `Complete` 才能送入归档。队列确认最后一次使用结束后再归还缓冲区，即使调用者已经取消等待也要遵循此规则。
+`KernelSpec` 声明源语言、程序、入口和绑定布局。本例的 wgpu 实现使用 WGSL。`CommandList` 支持上传、按三维工作组数分派、清零和回读。`Prepared` 只保存可共享的图、查询和编译结果，`Pending` 独占当前批次的可写缓冲区、样本区间和迭代位置。每次 `finish` 返回含输出长度和 `Report` 的 `Readback`。`advance` 根据回读结果决定继续迭代或交付最终数据。每批可以经历多次提交，只有 `Complete` 才能送入归档。队列确认最后一次使用结束后再归还缓冲区，即使调用者已经取消等待也要遵循此规则。
 
-CPU 批量入口只要求 `BatchWorkload`。启用设备入口时增加 `DeviceWorkload` 约束。`SampleSink` 接收按逻辑编号排列的样本，设备句柄和 WGSL 类型不进入测量接口。首版将命令构造器作为 Carlo 和 CMC 之间的实验接口，保留通用的批量入口。第二个模型接入后再确定命令接口的稳定范围。
+CPU 批量入口只要求 `BatchWorkload`。启用设备入口时增加 `DeviceWorkload` 约束。`SampleSink` 接收按逻辑编号排列的样本，设备句柄和 WGSL 类型不进入测量接口。命令构造器由 Carlo 的 `compute` 模块提供，CMC 负责渗流内核及数据布局。
 
 ### 特性与选择
 
@@ -73,7 +73,7 @@ CPU 批量入口只要求 `BatchWorkload`。启用设备入口时增加 `DeviceW
 | 默认 | 现有 CPU 接口和 CPU 批量入口，无图形驱动要求 |
 | `gpu-wgpu` | `scamper` 转发到 `cmc-rs`、`carlo-rs`。CMC 提供 WGSL，Carlo 持有可选 `wgpu` 依赖 |
 | `mpi` | 现有 CPU 任务分配 |
-| `mpi,gpu-wgpu` | 两者可同时编译。首版仅支持单机明确指定设备归属的运行。未指定映射的多进程 GPU 请求返回配置错误 |
+| `mpi,gpu-wgpu` | 两者可同时编译。每个节点按进程映射设备，存在资源冲突且没有共享策略时返回配置错误 |
 
 运行时策略为 `Cpu`、`PreferGpu`、`RequireGpu`，现有入口继续走 CPU。只有显式选择 `PreferGpu` 才允许按规定回退。缓存以进程内设备选择条件、适配器标识和所需能力为键。无可用设备的结果也缓存。设备丢失或调用方要求重新枚举时失效。多线程共用一个设备队列及有上限的在途请求数。软件适配器单列为 `software`，未知适配器单列为 `unknown`，均不满足 `RequireGpu`。
 
@@ -84,19 +84,19 @@ CPU 批量入口只要求 `BatchWorkload`。启用设备入口时增加 `DeviceW
 | `OutOfMemory` | 先降低并发和批内分片大小。保持逻辑区间，达到最小分片后再按策略报错或转 CPU |
 | `DeviceLost`、`Timeout` | 丢弃所有未提交到结果档案的部分输出，失效相应设备资源，有限次重新初始化或按策略重算 |
 
-按实际适配器检查缓冲区总大小、单个存储绑定大小、绑定数、工作组数和工作组维度。字节偏移、对齐和索引使用带溢出检查的运算。`usize` 转 `u32` 必须检查范围。若整张图无法表示，返回能力错误。首版保留 `unsafe_code = "deny"`。CUDA 的独立特性与底层外部函数接口另行设计。
+按实际适配器检查缓冲区总大小、单个存储绑定大小、绑定数、工作组数和工作组维度。字节偏移、对齐和索引使用带溢出检查的运算。`usize` 转 `u32` 必须检查范围。若整张图无法表示，返回能力错误。保留 `unsafe_code = "deny"`。
 
 ## 独立样本与续跑
 
 1. [GridTask](../../Carlo.rs/src/job/grid.rs) 给出参数点、链、副本与基础种子。批量路径为每个绝对样本号 `s` 使用 `task.stream_key().with_phase(RngPhase::Measurement).with_substream(s)` 派生 CPU 随机流。样本数超出编号范围时拒绝请求。保留原有连续链的 RNG 语义，独立样本使用单独标记的流版本。
 2. 用固定逻辑区间 `[start, end)` 表示一个批次。CPU 工作线程从同一个有界队列动态领取，设备只接收已经分配的区间。设备可以继续拆分单批，分片与重试次数均不进入种子。相同图和查询共用只读上传数据。不同参数点轮流获得提交机会，限制单个参数点占用的在途批次数。
 3. 完成标识包括运行配置标识、任务、链、副本和样本区间。配置标识覆盖拓扑及边序、边界、分布、种子、流版本和观测定义。先写入包含标识、计数、结果和校验信息的独立文件，再通过同一文件系统内的原子发布使整个批次可见。每个逻辑区间最多采用一个结果。重试返回相同内容时去重，内容冲突时停止合并。
-4. 重启时从已提交批次重建完成区间，核对重叠和缺口，仅调度缺失部分。允许改变物理分片和设备并发度。读取器按绝对样本号重建数据，批次乱序到达不会改变分箱边界。首版无需保存显存、队列句柄或中间可达集合。
+4. 重启时从已提交批次重建完成区间，核对重叠和缺口，仅调度缺失部分。允许改变物理分片和设备并发度。读取器按绝对样本号重建数据，批次乱序到达不会改变分箱边界。本例无需保存显存、队列句柄或中间可达集合。
 5. [Context](../../Carlo.rs/src/context.rs) 每个样本接收一个 `0` 或 `1`，按原有时序推进测量。最终结果沿用 `Measurements` 与 `Results`。批次是调度单位，标准误的统计单位仍是独立样本。若采用提前停止，决策只读取连续完成前缀，防止耗时短的样本先进入估计。
 
-## CMC 首个内核
+## CMC 跨越查询内核
 
-CPU 参考路径沿用 [静态渗流模型](../../CMC.rs/src/percolation/carlo.rs) 和 [边界查询](../../CMC.rs/src/percolation/query/boundary.rs)。首版只处理一个边界查询。选择最大簇、簇矩、绕行数或多个相关观测时，保留整组 CPU 计算，避免为不同观测重采样。`ComponentSummary::raw_second_moment` 使用 `u128`，若后续加入 GPU 归约，需单独规定宽整数求和与溢出语义。
+CPU 参考路径沿用 [静态渗流模型](../../CMC.rs/src/percolation/carlo.rs) 和 [边界查询](../../CMC.rs/src/percolation/query/boundary.rs)。本内核处理一个边界查询。选择最大簇、簇矩、绕行数或多个相关观测时，保留整组 CPU 计算，避免为不同观测重采样。`ComponentSummary::raw_second_moment` 使用 `u128`，若后续加入 GPU 归约，需单独规定宽整数求和与溢出语义。
 
 ### 数据布局
 
@@ -145,6 +145,6 @@ answer    = valid & OR_{v in T} R[v]
 | 3 | 按图尺寸、开放概率、批量和设备比较端到端耗时及长尾。对独立随机流另用多种子统计对照，种子数经 `SCUTTLE_ZSCORE_SEEDS` 调整。退化概率按确定结果处理。没有稳定收益的区间继续推荐 CPU |
 | 4 | 根据计时决定优先优化输入生成、主机传输或连通性。引入设备随机数前固定计数器到样本、顶点或边及抽取序号的映射，记录实现版本和概率阈值的离散化规则 |
 
-多节点 GPU、通用链检查点、CUDA 专用优化、量子蒙特卡洛、量子硬件及 Wolff、Swendsen–Wang、worm 更新独立规划。
+多节点执行、通用检查点、设备后端和量子蒙特卡洛应用见[总计划](scamper-heterogeneous-computing-plan.md)。
 
 相关接口见 [wgpu 设备限制](https://docs.rs/wgpu/latest/wgpu/struct.Limits.html)、[查询集与回读](https://docs.rs/wgpu/latest/wgpu/struct.QuerySet.html) 和 [WGSL 同步语义](https://www.w3.org/TR/WGSL/#synchronization-builtin-functions)。
