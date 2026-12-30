@@ -14,6 +14,7 @@ use scamper::carlo_rs::job::resume::{
 use scamper::carlo_rs::output::archive::{self, Observable, Stream};
 use scamper::carlo_rs::{FromParams, MonteCarlo, Params};
 use scamper::cmc_rs::{ClassicalMC, HeatBathCore, IsingModel};
+use scamper::compute::DMatrix;
 use scamper::qmc_rs::lattice::sse::SseTfim;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -138,7 +139,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|factor|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -396,6 +397,96 @@ fn dense(input: &Path) -> Fallible<Value> {
         json!({"device": matrix.name(), "plan": matrix.plan(), "prepare_ns": prepare_ns,
         "elapsed_ns": run.elapsed_ns, "values": run.values}),
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FactorInput {
+    backend: scamper::compute::resident::ResidentBackend,
+    order: usize,
+    rhs_cols: usize,
+    items: Vec<Value>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn factor_len(rows: usize, cols: usize) -> Fallible<usize> {
+    rows.checked_mul(cols)
+        .filter(|&len| len > 0 && len <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .ok_or_else(|| "invalid or overflowing factor dimensions".into())
+}
+
+fn factor_matrix(item: &Value, key: &str, rows: usize, cols: usize) -> Fallible<DMatrix<f64>> {
+    let len = factor_len(rows, cols)?;
+    let values = item[key]
+        .as_array()
+        .filter(|values| values.len() == len)
+        .ok_or_else(|| format!("expected {len} row-major values in {key}"))?;
+    let data = values
+        .iter()
+        .map(|v| v.as_f64().ok_or_else(|| format!("invalid number in {key}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DMatrix::from_row_slice(rows, cols, &data))
+}
+
+fn row_major(matrix: &DMatrix<f64>) -> Fallible<Vec<f64>> {
+    if !matrix.iter().all(|v| v.is_finite()) {
+        return Err("non-finite factor result".into());
+    }
+    let mut values = Vec::with_capacity(matrix.len());
+    for row in matrix.row_iter() {
+        values.extend(row.iter().copied());
+    }
+    Ok(values)
+}
+
+fn factor(input: &Path) -> Fallible<Value> {
+    let FactorInput {
+        backend,
+        order,
+        rhs_cols,
+        items,
+        compute,
+    } = kernel_input(input)?;
+    factor_len(order, order)?;
+    factor_len(order, rhs_cols)?;
+    let ctx = compute.build()?;
+    let mut plan = ctx.prepare_solver(backend, order, rhs_cols)?;
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let op = item["op"].as_str().unwrap_or_default();
+        let result = (|| -> Fallible<Value> {
+            let a = factor_matrix(&item, "matrix", order, order)?;
+            match op {
+                "solve" => {
+                    let b = factor_matrix(&item, "rhs", order, rhs_cols)?;
+                    let run = plan.solve(&a, &b)?;
+                    if !run.relative_residual.is_finite() {
+                        return Err("non-finite relative residual".into());
+                    }
+                    Ok(json!({"op": op, "solution": row_major(&run.solution)?,
+                              "relative_residual": run.relative_residual}))
+                }
+                "lu" => {
+                    let lu = plan.lu(&a)?;
+                    Ok(
+                        json!({"op": op, "l": row_major(&lu.l)?, "u": row_major(&lu.u)?,
+                              "permutation": lu.permutation}),
+                    )
+                }
+                "qr" => {
+                    let qr = plan.qr(&a)?;
+                    Ok(json!({"op": op, "q": row_major(&qr.q)?, "r": row_major(&qr.r)?}))
+                }
+                "cholesky" => Ok(json!({"op": op, "l": row_major(&plan.cholesky(&a)?)?})),
+                _ => Err("invalid factor operation".into()),
+            }
+        })();
+        results.push(result.unwrap_or_else(|e| json!({"op": op, "error": e.to_string()})));
+    }
+    let mut response = json!({"device": plan.name(), "workspace_bytes": plan.workspace_bytes()});
+    response["results"] = Value::Array(results);
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -715,6 +806,7 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         }
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
+        [command, input] if command == "factor" => factor(Path::new(input)),
         [command, input] if command == "resident" => resident(Path::new(input)),
         [command, input] if command == "complex-dense" => complex_dense(Path::new(input)),
         [command, input] if command == "calibrate-dense" => calibrate_dense(Path::new(input)),

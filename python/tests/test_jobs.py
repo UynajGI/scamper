@@ -116,6 +116,47 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(run['plan']['upload_bytes'], 48)
         self.assertFalse(job.root.exists())
 
+    def test_factor_mixed_batch_preserves_row_order_and_recovers_per_item(self):
+        a = [0, 2, 4, 1]
+        items = [dict(op='lu', matrix=a), dict(op='solve', matrix=[0] * 4, rhs=a),
+                 dict(op='qr', matrix=a), dict(op='cholesky', matrix=[4, 2, 2, 10]),
+                 dict(op='cholesky', matrix=[4, 2, 1, 10]), dict(op='qr', matrix=[1]),
+                 dict(op='solve', matrix=a, rhs=[1]), dict(op='other', matrix=a),
+                 dict(op='solve', matrix=a, rhs=[6, 8, 7, -4])]
+        run = self.job.factor(iter(items), order=2, rhs_cols=2)
+        self.assertEqual(run['device'], 'carlo-cpu')
+        self.assertGreater(run['workspace_bytes'], 0)
+        results = run['results']
+        self.assertEqual([r['op'] for r in results], [i['op'] for i in items])
+        for index in (1, 4, 5, 6, 7):
+            self.assertTrue(results[index]['error'])
+            self.assertEqual(set(results[index]), {'op', 'error'})
+        self.assertEqual(results[0]['permutation'], [1, 0])
+        self.assertEqual(results[0]['l'], [1, 0, 0, 1])
+        self.assertEqual(results[0]['u'], [4, 1, 0, 2])
+        q, r = results[2]['q'], results[2]['r']
+        for i, expected in enumerate(a):
+            self.assertAlmostEqual(sum(q[i // 2 * 2 + k] * r[k * 2 + i % 2]
+                                       for k in range(2)), expected, places=12)
+        self.assertEqual(results[3]['l'], [2, 0, 1, 3])
+        self.assertEqual(results[-1]['solution'], [1, -2, 3, 4])
+        self.assertLess(results[-1]['relative_residual'], 1e-12)
+        self.assertFalse(self.job.root.exists())
+
+    def test_factor_plan_rejects_bad_dimensions_and_insufficient_budget(self):
+        tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 1})
+        item = dict(op='solve', matrix=[2], rhs=[3])
+        for job, order, cols in [(tiny, 1, 1), (self.job, 0, 1), (self.job, 2, 0),
+                                 (self.job, 2**63, 1)]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.factor([item], order=order, rhs_cols=cols)
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertFalse(caught.exception.stdout)
+            self.assertTrue(caught.exception.stderr)
+        result = self.job.factor([item], order=1)
+        self.assertEqual(result['results'][0]['solution'], [1.5])
+        self.assertFalse(self.job.root.exists())
+
     def test_resident_chain_reads_only_requested_outputs(self):
         buffers = [dict(len=4, values=[1, 2, 3, 4]), dict(len=4), dict(len=4),
                    dict(len=4), dict(len=1)]
@@ -192,6 +233,8 @@ class JobsTest(unittest.TestCase):
         dense = dict(backend='cuda_native', rows=1, inner=1, cols=1, left=[2], right=[3])
         requests = {
             'dense': dense,
+            'factor': dict(backend='cuda_native', order=1, rhs_cols=1,
+                           items=[dict(op='lu', matrix=[1])]),
             'resident': dict(backend='cuda_native', buffers=[dict(len=1, values=[1])],
                              ops=[], outputs=[0]),
             'complex-dense': dict(dense, left=[[2, 0]], right=[[3, 0]]),

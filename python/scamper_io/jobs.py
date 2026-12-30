@@ -58,6 +58,11 @@ class Job:
         return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
                                       'rows': rows, 'inner': inner, 'cols': cols})
 
+    def factor(self, items, *, order, rhs_cols=1, backend='cpu'):
+        """Share one solver plan across solve, lu, qr and cholesky items (flat row-major)."""
+        return self._kernel('factor', {'backend': backend, 'order': order,
+                                       'rhs_cols': rhs_cols, 'items': list(items)})
+
     def resident(self, buffers, ops, outputs, *, backend='cpu'):
         """Run an f64 operation chain in one session and read back only the requested slots."""
         return self._kernel('resident', {'backend': backend, 'buffers': list(buffers),

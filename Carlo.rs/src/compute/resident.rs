@@ -1,4 +1,6 @@
-//! Single-stream f64 operations on reusable storage. Slots are local to one session.
+//! Single-stream real and complex operations on reusable storage. Slots are local to one session.
+mod complex;
+pub use complex::{ComplexProduct, ComplexSlot};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -224,6 +226,10 @@ impl ResidentSession {
 
     /// First fit; a released range is immediately reusable in stream order.
     pub fn allocate(&mut self, len: usize) -> Result<Slot, ComputeError> {
+        self.allocate_aligned(len, 1)
+    }
+
+    fn allocate_aligned(&mut self, len: usize, alignment: usize) -> Result<Slot, ComputeError> {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         if len == 0 {
             return Err(InvalidInput("empty resident slot"));
@@ -231,14 +237,14 @@ impl ResidentSession {
         let mut offset = 0;
         let mut largest = 0;
         for entry in self.live.values() {
-            let gap = entry.slot.offset - offset;
+            let gap = entry.slot.offset.saturating_sub(offset);
             largest = largest.max(gap);
             if gap >= len {
                 break;
             }
-            offset = entry.slot.range().end;
+            offset = entry.slot.range().end.next_multiple_of(alignment);
         }
-        let remaining = self.stats.capacity - offset;
+        let remaining = self.stats.capacity.saturating_sub(offset);
         if len > remaining {
             return Err(ComputeError::BudgetExceeded {
                 requested: len.checked_mul(size_of::<f64>()).ok_or(ShapeOverflow)?,

@@ -95,6 +95,92 @@ impl CudaDense {
         Self::spawn(Command::new(path), true, output_len)
     }
 
+    pub(super) fn solver(n: usize, nrhs: usize, limit: usize) -> Result<Self, ComputeError> {
+        let mut device = Self::native_worker(0)?;
+        let (name, bytes) = device.exchange(|input, output| {
+            input.write_all(b"CS01")?;
+            for dim in [n, nrhs] {
+                let value = i32::try_from(dim).map_err(io::Error::other)?;
+                input.write_all(&value.to_le_bytes())?;
+            }
+            input.write_all(&(limit as u64).to_le_bytes())?;
+            let name = ready(output)?;
+            let mut buf = [0; 8];
+            output.read_exact(&mut buf)?;
+            let bytes = usize::try_from(u64::from_le_bytes(buf)).map_err(io::Error::other)?;
+            if bytes > limit || bytes == 0 {
+                return Err(io::Error::other("invalid CUDA solver workspace size"));
+            }
+            Ok((name, bytes))
+        })?;
+        device.name = name;
+        device.workspace = bytes;
+        Ok(device)
+    }
+
+    pub(super) fn factor(
+        &mut self,
+        tag: &[u8; 4],
+        a: &[f64],
+        b: &[f64],
+        output_len: usize,
+    ) -> Result<Vec<f64>, ComputeError> {
+        self.exchange(|input, output| {
+            input.write_all(tag)?;
+            write_values(input, a)?;
+            write_values(input, b)?;
+            let mut reply = [0; 4];
+            output.read_exact(&mut reply)?;
+            if &reply == b"INFO" {
+                // A numerical failure ends one complete frame, not the worker session.
+                let mut info = [0; 4];
+                output.read_exact(&mut info)?;
+                let index = u32::from_le_bytes(info);
+                let reason = match tag {
+                    b"CHOL" => "non-positive leading minor",
+                    b"LU!!" | b"SOLV" => "singular pivot",
+                    _ => "factorization failure",
+                };
+                return Ok(Err(ComputeError::Execution(format!(
+                    "cuSOLVER {reason} at index {index} (one-based)"
+                ))));
+            }
+            check_tag(output, reply, b"DATA")?;
+            read_payload(output, output_len).map(Ok)
+        })?
+    }
+
+    pub(super) fn put_complex(
+        &mut self,
+        offset: usize,
+        values: &[Complex64],
+    ) -> Result<(), ComputeError> {
+        self.exchange(|input, output| {
+            write_command(
+                input,
+                b"PUT!",
+                [offset as u64, 0, 0, 2 * values.len() as u64, 0, 0, 0, 0],
+            )?;
+            write_values(input, values)?;
+            expect_tag(output, b"OKAY")
+        })
+    }
+
+    pub(super) fn get_complex(
+        &mut self,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<Complex64>, ComputeError> {
+        self.exchange(|input, output| {
+            write_command(
+                input,
+                b"GET!",
+                [offset as u64, 0, 0, 2 * len as u64, 0, 0, 0, 0],
+            )?;
+            read_values(output, len)
+        })
+    }
+
     pub(super) fn resident(capacity: usize) -> Result<Self, ComputeError> {
         let mut device = Self::native_worker(0)?;
         device.name = device.exchange(|input, output| {
@@ -278,6 +364,10 @@ fn write_command(input: &mut ChildStdin, tag: &[u8; 4], args: [u64; 8]) -> io::R
 
 fn read_values<T: Wire>(output: &mut ChildStdout, len: usize) -> io::Result<Vec<T>> {
     expect_tag(output, b"DATA")?;
+    read_payload(output, len)
+}
+
+fn read_payload<T: Wire>(output: &mut ChildStdout, len: usize) -> io::Result<Vec<T>> {
     let mut result = Vec::new();
     result.try_reserve_exact(len).map_err(io::Error::other)?;
     let mut bytes = [0; 8192];
@@ -302,6 +392,10 @@ fn ready(output: &mut ChildStdout) -> io::Result<String> {
 fn expect_tag(output: &mut ChildStdout, expected: &[u8; 4]) -> io::Result<()> {
     let mut tag = [0; 4];
     output.read_exact(&mut tag)?;
+    check_tag(output, tag, expected)
+}
+
+fn check_tag(output: &mut ChildStdout, tag: [u8; 4], expected: &[u8; 4]) -> io::Result<()> {
     if &tag == b"FAIL" {
         return Err(io::Error::other(read_text::<1024>(output)?));
     }

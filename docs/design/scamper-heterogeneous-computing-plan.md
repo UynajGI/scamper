@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-前五轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`。下表汇总 CPU 路径，表后列出截至第六轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前六轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`。下表汇总 CPU 路径，表后列出截至第七轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -132,7 +132,9 @@
 
 **原生 CUDA 与频域计算。** 第五轮新增[常驻计算进程](../../Carlo.rs/src/compute/cuda_worker.cpp)，通过 cuBLAS 执行实数及复数双精度矩阵乘，通过 cuFFT 执行一至三维批量双精度复数变换。每个计划持有独立进程、非阻塞流和固定页暂存区，单次调用在读回完成后返回。[批量 FFT 接口](../../Carlo.rs/src/compute/device_fft.rs)仅对单张张量归一化。[CMC 周期关联](../../CMC.rs/src/observables/correlation.rs)按链和分量批处理；[QMC 动量网格](../../QMC.rs/src/fermion/fft.rs)按逆序维度建立行主序计划，保留原站点编号。`research complex-dense`、`research fft` 及 Python 对应接口以实部、虚部二元数组传递复数。
 
-**驻留算子链。** [Carlo 驻留会话](../../Carlo.rs/src/compute/resident.rs)按 `f64` 元素数预留连续空间，释放后的区间可再分配。CPU 与[原生 CUDA](../../Carlo.rs/src/compute/cuda_resident.cuh)使用相同接口，支持双精度矩阵乘、逐元素乘法、向量线性组合、点积和[按样本编号生成均匀随机数](../../Carlo.rs/src/compute/cuda_random.cuh)。同一 CUDA 会话共享进程、流、显存和 cuBLAS 句柄，按命令同步。`research resident` 和 `Job.resident` 只读回指定输出。[矩阵自由 SR 算子](../../Carlo.rs/src/compute/linalg/gram.rs)常驻 `X` 和 `D`，每次执行 `Xᵀ(Xv)+Dv` 只传入和传出各一个参数向量。[CMC 自旋重叠矩阵](../../CMC.rs/src/observables/correlation.rs)只上传一份按副本排列的自旋数组，返回 `SSᵀ/N`，`N` 为站点数。复数矩阵乘和批量 FFT 仍使用独立执行器。
+**驻留算子链。** [Carlo 驻留会话](../../Carlo.rs/src/compute/resident.rs)按 `f64` 元素数预留连续空间，释放后的区间可再分配。CPU 与[原生 CUDA](../../Carlo.rs/src/compute/cuda_resident.cuh)使用相同接口，支持双精度矩阵乘、逐元素乘法、向量线性组合、点积和[按样本编号生成均匀随机数](../../Carlo.rs/src/compute/cuda_random.cuh)。同一 CUDA 会话共享进程、流、显存和 cuBLAS 句柄，按命令同步。`research resident` 和 `Job.resident` 只读回指定输出。[矩阵自由 SR 算子](../../Carlo.rs/src/compute/linalg/gram.rs)常驻 `X` 和 `D`，每次执行 `Xᵀ(Xv)+Dv` 只传入和传出各一个参数向量。[CMC 自旋重叠矩阵](../../CMC.rs/src/observables/correlation.rs)只上传一份按副本排列的自旋数组，返回 `SSᵀ/N`，`N` 为站点数。[复数驻留接口](../../Carlo.rs/src/compute/resident/complex.rs)与实数共享存储区，每个双精度复数占用两个连续且起始偏移为偶数的 `f64` 单元。批量复数矩阵乘支持原矩阵、转置与共轭转置，原生 CUDA 通过一次 cuBLAS 调用执行同形状的连续批次。批量 FFT 仍使用独立执行器。
+
+**矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理固定阶数的实数双精度方阵，提供带部分选主元的 LU、显式 QR、对称正定 Cholesky 及多右端线性求解。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor` 和 `Job.factor` 以行主序收发矩阵。复数分解、矩形 QR 的设备路径和领域求解器迁移仍待开发。
 
 **设备校准。** [实数矩阵乘校准](../../Carlo.rs/src/compute/calibration.rs)由调用方显式指定候选设备。CPU 与候选各准备一次，预热后交替测量 12 至 128 对调用，包含传输、排除准备时间。按逐项误差界核对每次输出，只有配对加速比中位数的双侧 95% 置信区间下界大于 1 才保留候选。`research calibrate-dense` 和 `Job.calibrate_dense` 返回选择依据和测量记录。选择只适用于当前常驻矩阵，跨作业性能记录及科研作业端到端校准仍待开发。
 

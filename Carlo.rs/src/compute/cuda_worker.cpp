@@ -1,4 +1,5 @@
-// CD01: fixed shape. Optional CR01: resident arena. stdout is reserved for binary replies.
+// CD01: fixed shape. Optional CR01: resident arena, CS01: dense solver.
+// stdout is reserved for binary replies.
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
 #include <cufft.h>
@@ -301,6 +302,9 @@ private:
 #ifdef CARLO_RESIDENT
 #include "cuda_resident.cuh"
 #endif
+#ifdef CARLO_SOLVER
+#include "cuda_solver.cuh"
+#endif
 
 int main() {
 #ifdef SIGPIPE
@@ -313,6 +317,13 @@ int main() {
 #ifdef CARLO_RESIDENT
         if (protocol == "CR01") {
             ResidentWorker worker;
+            worker.run();
+            return 0;
+        }
+#endif
+#ifdef CARLO_SOLVER
+        if (protocol == "CS01") {
+            SolverWorker worker;
             worker.run();
             return 0;
         }

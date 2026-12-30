@@ -46,8 +46,8 @@ Enable the `cuda` Cargo feature and build the optional native worker once on a l
 ```sh
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 mkdir -p target
-"$CUDA_HOME/bin/nvcc" -std=c++17 -O3 -x cu -DCARLO_RESIDENT src/compute/cuda_worker.cpp \
-  -lcublas -lcufft -o target/carlo-cuda-worker
+"$CUDA_HOME/bin/nvcc" -std=c++17 -O3 -x cu -DCARLO_RESIDENT -DCARLO_SOLVER \
+  src/compute/cuda_worker.cpp -lcusolver -lcublas -lcufft -o target/carlo-cuda-worker
 export CARLO_CUDA_WORKER="$PWD/target/carlo-cuda-worker"
 ```
 
@@ -57,11 +57,19 @@ Use a trusted absolute executable path and exactly one visible allocated GPU. Th
 
 For repeated real products, `let (mut matrix, report) = ctx.calibrate_dense(candidate, shape, &left, &right, 20)?;` prepares CPU and one physical candidate together. The report covers alternating pairs of warm calls including transfers, excluding preparation. A numerically valid candidate wins only if the lower bound of the two-sided median speedup interval exceeds one. The interval assumes independent timing pairs under comparable load. An unavailable or slower candidate leaves the CPU matrix active and records the reason. Use `matrix.apply(&right)?` to reuse the selected instance. No policy is persisted across jobs.
 
-### Resident f64 operations
+### Fixed-order real solvers
+
+`ctx.prepare_solver(backend, order, rhs_cols)?` prepares a plan for square `DMatrix<f64>` inputs and `order × rhs_cols` right-hand sides. Choose `compute::resident::ResidentBackend::Cpu` or `CudaNative`. Native plans require `CARLO_SOLVER` and cuSOLVER. Reuse the same plan for `lu`, `qr`, `cholesky` and `solve`. LU returns a zero-based row permutation with `A[permutation, :] = L U`. QR returns explicit Q and R. Cholesky expects symmetric positive definite input and returns L. Solve uses pivoted LU and reports the relative residual computed on the host.
+
+The `_batch` methods preserve input order, with one result per item. Native factorization requests run sequentially in a dedicated worker and reuse its workspace. A singular pivot or non-positive leading minor fails that item; a failed connection closes the worker. `workspace_bytes()` reports plan storage. Returned matrices belong to the caller.
+
+### Resident real and complex operations
 
 `ctx.resident(ResidentBackend::Cpu, capacity)?` and `ctx.resident(ResidentBackend::CudaNative, capacity)?` use the same `compute::resident` API. One native session owns one process, stream, cuBLAS handle and contiguous device allocation. The fixed-shape CD01 worker built with plain C++ still supports `dense`, `complex-dense` and `fft`. Rebuild with `CARLO_RESIDENT` above for CR01 sessions and native CUDA `shifted_gram_with_backend`.
 
 Capacity is in `f64` elements. CUDA also reserves one pinned host page of `min(capacity, 8192)` elements. The budget excludes caller-owned arrays, including downloaded results. `allocate(len)` takes a contiguous range; `release(slot)` invalidates all copies of that handle. Reused storage needs a fresh write. `upload` and `uniform` initialize inputs. `gemm`, `multiply`, `axpy` and `dot` write separate destinations; inputs may coincide. `uniform(dst, event)` increments only `event.sample`. Check `download` for numerical errors before committing a result. `stats()` counts logical upload/readback bytes on either backend, peak and live elements, and arithmetic or random operations. Counts exclude command traffic.
+
+`allocate_complex(len)` takes a complex element count and returns a typed slot. Each element occupies two `f64` words starting at an even offset. Mixing real and complex slots can leave one alignment word between them. Use `upload_complex`, `complex_gemm`, `download_complex` and `release_complex` with these slots. For `complex_gemm_batch(dst, a, b, product)`, `ComplexProduct` specifies the batch count, the output and contraction dimensions (`DenseShape`), and `MatrixOp::{Normal, Transpose, Adjoint}` for each input. Each slot holds consecutive row-major matrices, one per batch item. The native session submits the entire batch as one cuBLAS strided product. Rebuild the worker after upgrading from a real-only CR01 build.
 
 For a Jacobian of shape `M × P`, native CUDA keeps the Jacobian and diagonal resident for the lifetime of a shifted Gram operator. Each application uploads and downloads `P` doubles each; the `M` projections stay on the device. The solver still checks convergence using the host reference operator.
 

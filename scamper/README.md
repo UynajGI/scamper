@@ -77,6 +77,14 @@ Alternatively, omit `compute` in the file and pass the object once as `--compute
 
 `cuda_native` uses the native worker built as described in the Carlo README. Enable `cuda`, set `CARLO_CUDA_WORKER` to the trusted absolute executable path, and expose one allocated GPU. Neither Python nor CuPy is required by the native Rust or CLI path.
 
+`research factor -` accepts square real matrices of a common order and a fixed number of right-hand sides. Use flat row-major arrays throughout. For native CUDA, build the worker with `CARLO_SOLVER` and link cuSOLVER as in the Carlo README.
+
+```json
+{"backend":"cpu","order":2,"rhs_cols":1,"items":[{"op":"solve","matrix":[0,2,1,3],"rhs":[4,7]},{"op":"cholesky","matrix":[4,2,2,5]}]}
+```
+
+`job.factor(items, order=2, rhs_cols=1, backend="cpu")` uses the same plan for all items. The example returns `solution` `[1,2]` with `relative_residual` and the Cholesky factor `l` `[2,0,1,2]`. `lu` returns `l`, `u`, and a zero-based row `permutation`; `qr` returns `q` and `r`. Inspect each entry in `results` for `error` before consuming it. The response also includes `workspace_bytes` and `device`.
+
 `research resident -` sends an entire sequence to one CPU or native CUDA session. For CUDA, build the worker with `CARLO_RESIDENT`. For example, compute `y = 2a + b` and return only `yᵀy`:
 
 ```json

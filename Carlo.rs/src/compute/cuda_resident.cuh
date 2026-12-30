@@ -101,6 +101,31 @@ private:
             reserved(a | b | k | n | p | q);
             transfer(range(dst, m), rows, tag == "PUT!");
             if (tag == "GET!") return;
+        } else if (tag == "ZGMB") {
+            const int inner = positive_int(k), cols = positive_int(n), batch = positive_int(q);
+            if ((dst | a | b) & 1ULL || p > 15) throw std::runtime_error("invalid CR01 complex layout");
+            const auto operation = [](uint64_t op) {
+                if (op == 0) return CUBLAS_OP_N;
+                if (op == 1) return CUBLAS_OP_T;
+                if (op == 2) return CUBLAS_OP_C;
+                throw std::runtime_error("invalid CR01 complex operation");
+            };
+            const auto words = [this, batch](uint64_t stride) {
+                if (stride > static_cast<uint64_t>(elements_) / 2 / batch)
+                    throw std::runtime_error("complex batch exceeds arena");
+                return 2 * stride * batch;
+            };
+            const auto op_a = operation(p & 3), op_b = operation(p >> 2);
+            const auto written = words(m * n);
+            auto* out = reinterpret_cast<cuDoubleComplex*>(range(dst, written));
+            const auto* left = reinterpret_cast<const cuDoubleComplex*>(input(a, words(m * k), dst, written));
+            const auto* right = reinterpret_cast<const cuDoubleComplex*>(input(b, words(k * n), dst, written));
+            const cuDoubleComplex one{1.0, 0.0}, zero{0.0, 0.0};
+            // Transposing the row-major product swaps inputs and preserves each operation.
+            check(cublasZgemmStridedBatched(blas_, op_b, op_a, cols, rows, inner,
+                    &one, right, op_b == CUBLAS_OP_N ? cols : inner, k * n,
+                    left, op_a == CUBLAS_OP_N ? inner : rows, m * k,
+                    &zero, out, cols, m * n, batch), "cublasZgemmStridedBatched");
         } else if (tag == "GEMM") {
             if (p > 1 || q > 1) throw std::runtime_error("invalid CR01 transpose flag");
             // Bound all dimensions before multiplying the u64 fields.
