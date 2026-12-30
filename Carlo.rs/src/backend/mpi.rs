@@ -889,6 +889,13 @@ fn validate_persisted_assignment(
 // Generic MPI backend
 // ============================================================================
 
+#[cfg(feature = "mpi")]
+mod batch;
+#[cfg(feature = "mpi")]
+mod binding;
+#[cfg(feature = "mpi")]
+mod ordered;
+
 /// Generic task-partitioning MPI backend.
 ///
 /// Every rank must call `spawn_tasks` with the same `n_tasks` and `base_seed`.
@@ -901,6 +908,30 @@ struct MpiRuntime {
     // only one of them is inside MPI at a time. Backend methods enforce that
     // rule through this process-local lock.
     call_lock: Mutex<()>,
+}
+
+#[cfg(feature = "mpi")]
+impl MpiRuntime {
+    fn with_world<T>(
+        &self,
+        call: impl FnOnce(&SimpleCommunicator) -> Result<T, CarloError>,
+    ) -> Result<T, CarloError> {
+        // Reject recursive backend calls before trying to acquire our own mutex.
+        // Other threads still serialize on the process-wide MPI lock.
+        thread_local! {
+            static ACTIVE: std::cell::RefCell<()> = const { std::cell::RefCell::new(()) };
+        }
+        ACTIVE.with(|active| {
+            let _entry = active
+                .try_borrow_mut()
+                .map_err(|_| MpiError::InvalidTransition("recursive MPI backend call".into()))?;
+            let _guard = self
+                .call_lock
+                .lock()
+                .expect("MPI backend call lock was poisoned");
+            call(&self.universe.world())
+        })
+    }
 }
 
 #[cfg(feature = "mpi")]
@@ -1012,33 +1043,32 @@ impl super::Backend for MpiBackend {
     where
         F: Fn(usize, &mut Self::Rng) + Sync,
     {
-        let _guard = self
-            .runtime
-            .call_lock
-            .lock()
-            .expect("MPI backend call lock was poisoned");
-        let world = self.runtime.universe.world();
-        for task_id in 0..n_tasks {
-            if task_id % self.size as usize != self.rank as usize {
-                continue;
-            }
-            let mut rng: Self::Rng = RngStreamKey::new(base_seed)
-                .with_task(task_id as u64)
-                .with_replica(self.rank as u64)
-                .with_phase(RngPhase::BackendTask)
-                .seeded();
-            f(task_id, &mut rng);
-        }
-        world.barrier();
+        self.runtime
+            .with_world(|world| {
+                for task_id in 0..n_tasks {
+                    if task_id % self.size as usize != self.rank as usize {
+                        continue;
+                    }
+                    let mut rng: Self::Rng = RngStreamKey::new(base_seed)
+                        .with_task(task_id as u64)
+                        .with_replica(self.rank as u64)
+                        .with_phase(RngPhase::BackendTask)
+                        .seeded();
+                    f(task_id, &mut rng);
+                }
+                world.barrier();
+                Ok(())
+            })
+            .expect("cannot spawn nested MPI tasks");
     }
 
     fn barrier(&self) {
-        let _guard = self
-            .runtime
-            .call_lock
-            .lock()
-            .expect("MPI backend call lock was poisoned");
-        self.runtime.universe.world().barrier();
+        self.runtime
+            .with_world(|world| {
+                world.barrier();
+                Ok(())
+            })
+            .expect("cannot enter a nested MPI barrier");
     }
 }
 

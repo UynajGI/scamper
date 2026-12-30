@@ -34,6 +34,8 @@ rayon = { workspace = true }
 default = []
 hdf5 = ["carlo-rs/hdf5"]
 mpi = ["carlo-rs/mpi"]
+cuda = ["carlo-rs/cuda"]
+gpu-wgpu = ["carlo-rs/gpu-wgpu"]
 
 [lints]
 workspace = true

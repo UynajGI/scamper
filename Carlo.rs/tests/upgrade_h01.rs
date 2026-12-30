@@ -36,6 +36,46 @@ fn missing(t: &GridTask) -> Failure {
 }
 
 #[test]
+fn single_gpu_serializes_retries_without_overriding_scheduler_binding() {
+    use carlo_rs::job::slurm::preview_single_gpu;
+    let tasks = tasks();
+    let failures = [missing(&tasks[3]), missing(&tasks[0])];
+    let cmd = |i: usize, _: &GridTask, _: Action| vec!["worker".to_owned(), i.to_string()];
+    let cpu = preview(&tasks, Some(&failures), RES, 10, cmd).unwrap();
+    assert_eq!(cpu.estimated_ms, 100);
+    let cpu_script = cpu.script.unwrap();
+    assert!(!cpu_script.contains("--gres"));
+    for partition in [None, Some("a40_lab-1")] {
+        let plan = preview_single_gpu(&tasks, Some(&failures), RES, 10, partition, cmd).unwrap();
+        assert_eq!(plan.indices, [0, 3]);
+        assert_eq!(plan.estimated_ms, 200);
+        let mut directives = "#SBATCH --gres=gpu:1\n".to_owned();
+        if let Some(name) = partition {
+            directives.push_str(&format!("#SBATCH --partition={name}\n"));
+        }
+        let expected = cpu_script
+            .replace("0,3%2", "0,3%1")
+            .replace("set -eu", &format!("{directives}set -eu"));
+        assert_eq!(plan.script.unwrap(), expected);
+    }
+    for invalid in ["", "-gpu", "a,b", "a b", "a\n#SBATCH --gres=gpu:2"] {
+        assert!(preview_single_gpu(&tasks, None, RES, 1, Some(invalid), cmd).is_err());
+    }
+    assert!(preview_single_gpu(
+        &tasks,
+        None,
+        Resources {
+            parallelism: 0,
+            ..RES
+        },
+        1,
+        None,
+        cmd
+    )
+    .is_err());
+}
+
+#[test]
 fn sparse_retries_keep_original_coordinates_and_subtract_progress() {
     let tasks = tasks();
     let mut partial = missing(&tasks[3]);

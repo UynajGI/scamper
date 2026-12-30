@@ -19,10 +19,14 @@
 //! partition alone: the parallel builder leaves the sampled chain bit for bit
 //! equal to the serial one.
 
+use carlo_rs::compute::dense::DenseShape;
+use carlo_rs::compute::resident::ResidentBackend;
+use carlo_rs::{ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 use rayon::prelude::*;
 
 use crate::lattice::error::LatticeQmcError;
+use crate::lattice::sse::resident::{tile_rows, SpinDots};
 
 use super::directed_loop::ScatteringMatrix;
 use super::model::SseHeisenbergModel;
@@ -307,8 +311,32 @@ impl SseHeisenbergSampler {
 
     /// One sweep: diagonal update followed by the deterministic loop update.
     pub fn sweep(&mut self, rng: &mut impl Rng) {
+        self.sweep_impl(rng, true);
+    }
+
+    /// Sweep each sampler once with its own RNG, paired by index. Unequal
+    /// lengths are rejected before any chain or RNG advances.
+    pub fn sweep_independent<R: Rng + Send>(
+        ctx: &ComputeContext,
+        samplers: &mut [Self],
+        rngs: &mut [R],
+    ) -> Result<(), ComputeError> {
+        // Nested parallel loops inherit the private pool. A serial context
+        // has no pool, so never let those loops fall back to global Rayon.
+        let allow_parallel = ctx.threads() > 1;
+        ctx.for_each_pair_mut(samplers, rngs, |_, sampler, rng| {
+            sampler.sweep_impl(rng, allow_parallel);
+        })
+    }
+
+    fn sweep_impl(&mut self, rng: &mut impl Rng, allow_parallel: bool) {
         self.diagonal_update(rng);
-        self.loop_update(rng);
+        let root = if allow_parallel {
+            self.loop_root()
+        } else {
+            self.loop_root_serial()
+        };
+        self.loop_update(rng, &root);
     }
 
     /// Physical Heisenberg energy `-<n>/beta + J N_b/4`.
@@ -330,21 +358,153 @@ impl SseHeisenbergSampler {
         sum / (4.0 * self.spins.len() as f64)
     }
 
+    /// Equal-time correlations in request order, including duplicate and
+    /// same-site pairs. Check the entire list before dispatching any work.
+    pub fn z_correlations_with_context(
+        &self,
+        ctx: &ComputeContext,
+        pairs: &[(usize, usize)],
+    ) -> Result<Vec<f64>, ComputeError> {
+        self.validate_pairs(pairs)?;
+        Ok(ctx.map_indexed(pairs.len(), |i| {
+            let (a, b) = pairs[i];
+            self.z_correlation(a, b)
+        }))
+    }
+
+    fn validate_pairs(&self, pairs: &[(usize, usize)]) -> Result<(), ComputeError> {
+        let sites = self.model.sites();
+        if pairs.iter().any(|&(a, b)| a >= sites || b >= sites) {
+            return Err(ComputeError::InvalidInput(
+                "correlation site outside lattice",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Equal-time `S_a^z S_b^z` in request order, without a full site-by-site Gram matrix.
+    pub fn z_correlations_with_backend(
+        &self,
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        pairs: &[(usize, usize)],
+    ) -> Result<Vec<f64>, ComputeError> {
+        self.validate_pairs(pairs)?;
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slices = self.spins.len();
+        let _output = ctx.reserve::<f64>(pairs.len())?;
+        let mut dots = SpinDots::new(ctx, backend, pairs.len(), slices)?;
+        let rows = dots.rows();
+        let mut values = vec![0.0; pairs.len()];
+        for (block, sums) in pairs.chunks(rows).zip(values.chunks_mut(rows)) {
+            dots.accumulate(sums, slices, |row, slice| {
+                let (a, b) = block[row];
+                let spins = &self.spins[slice];
+                (spins[a], spins[b])
+            })?;
+            for sum in sums {
+                *sum /= 4.0 * slices as f64;
+            }
+        }
+        Ok(values)
+    }
+
     /// Static structure factor `S(q) = (1/N) <|sum_j e^{iqj} S_j^z|^2>`.
     pub fn static_structure_factor_z(&self, wave_vector: f64) -> f64 {
-        let sites = self.model.sites();
-        let mut sum = 0.0;
-        for spins in &self.spins {
-            let mut real = 0.0;
-            let mut imaginary = 0.0;
-            for (site, &spin) in spins.iter().enumerate() {
-                let phase = wave_vector * site as f64;
-                real += 0.5 * f64::from(spin) * phase.cos();
-                imaginary += 0.5 * f64::from(spin) * phase.sin();
-            }
-            sum += real * real + imaginary * imaginary;
+        self.average_structure_factor(
+            self.spins
+                .iter()
+                .map(|spins| Self::slice_structure_factor(spins, wave_vector)),
+        )
+    }
+
+    /// Evaluate the Fourier amplitudes on independent slices, retaining
+    /// both site order within a slice and slice order in the final sum.
+    pub fn static_structure_factor_z_with_context(
+        &self,
+        ctx: &ComputeContext,
+        wave_vector: f64,
+    ) -> f64 {
+        if ctx.threads() == 1 {
+            return self.static_structure_factor_z(wave_vector);
         }
-        sum / (self.spins.len() as f64 * sites as f64)
+        let values = ctx.map_indexed(self.spins.len(), |slice| {
+            Self::slice_structure_factor(&self.spins[slice], wave_vector)
+        });
+        self.average_structure_factor(values)
+    }
+
+    /// Static `S(q)` from resident Fourier projections and their squared norms.
+    pub fn static_structure_factor_z_with_backend(
+        &self,
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        wave_vector: f64,
+    ) -> Result<f64, ComputeError> {
+        let sites = self.model.sites();
+        if !wave_vector.is_finite() || !(wave_vector * (sites - 1) as f64).is_finite() {
+            return Err(ComputeError::NonFinite("structure factor phase"));
+        }
+        let rows = tile_rows(self.spins.len(), sites);
+        let basis_len = sites.checked_mul(2).ok_or(ComputeError::ShapeOverflow)?;
+        let panel_len = rows.checked_mul(sites).ok_or(ComputeError::ShapeOverflow)?;
+        let capacity = basis_len
+            .checked_add(panel_len)
+            .and_then(|n| n.checked_add(2 * rows + 1))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let mut session = ctx.resident(backend, capacity)?;
+        let packed_len = basis_len.max(panel_len);
+        let _scratch = ctx.reserve::<f64>(packed_len + 1)?;
+        let mut packed = Vec::with_capacity(packed_len);
+        // Row-major [site, cos/sin]. Keep the spin-1/2 scale in the basis.
+        for site in 0..sites {
+            let phase = wave_vector * site as f64;
+            packed.extend([0.5 * phase.cos(), 0.5 * phase.sin()]);
+        }
+        let basis = session.allocate(basis_len)?;
+        session.upload(basis, &packed)?;
+        let norm = session.allocate(1)?;
+        let mut sum = 0.0;
+        for block in self.spins.chunks(rows) {
+            packed.clear();
+            packed.extend(block.iter().flatten().copied().map(f64::from));
+            let spins = session.allocate(packed.len())?;
+            let amplitudes = session.allocate(2 * block.len())?;
+            session.upload(spins, &packed)?;
+            let shape = DenseShape {
+                rows: block.len(),
+                inner: sites,
+                cols: 2,
+            };
+            session.gemm(amplitudes, spins, basis, shape, false, false)?;
+            // Sum |A_slice|², not |sum A_slice|². Read one scalar per block.
+            session.dot(norm, amplitudes, amplitudes)?;
+            sum += session.download(norm)?[0];
+            session.release(amplitudes)?;
+            session.release(spins)?;
+        }
+        Ok(sum / (self.spins.len() as f64 * sites as f64))
+    }
+
+    fn slice_structure_factor(spins: &[i8], wave_vector: f64) -> f64 {
+        let mut real = 0.0;
+        let mut imaginary = 0.0;
+        for (site, &spin) in spins.iter().enumerate() {
+            let phase = wave_vector * site as f64;
+            real += 0.5 * f64::from(spin) * phase.cos();
+            imaginary += 0.5 * f64::from(spin) * phase.sin();
+        }
+        real * real + imaginary * imaginary
+    }
+
+    fn average_structure_factor(&self, values: impl IntoIterator<Item = f64>) -> f64 {
+        let mut sum = 0.0;
+        for value in values {
+            sum += value;
+        }
+        sum / (self.spins.len() as f64 * self.model.sites() as f64)
     }
 
     /// Slice-averaged nearest-neighbor `S_i^z S_j^z`.
@@ -605,14 +765,13 @@ impl SseHeisenbergSampler {
         sum / (slices * bonds) as f64
     }
 
-    fn loop_update(&mut self, rng: &mut impl Rng) {
+    fn loop_update(&mut self, rng: &mut impl Rng, root: &[usize]) {
         let slices = self.model.slices();
         let sites = self.model.sites();
         let nodes = slices * sites;
-        let root = self.loop_root();
         let mut flip = vec![false; nodes];
         let mut decided = vec![false; nodes];
-        for &root_node in &root {
+        for &root_node in root {
             if !decided[root_node] {
                 decided[root_node] = true;
                 flip[root_node] = rng.random::<bool>();

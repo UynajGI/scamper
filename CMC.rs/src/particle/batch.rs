@@ -3,6 +3,7 @@
 use crate::core::ensemble::ThermodynamicDelta;
 use crate::core::trial::TrialEvaluator;
 use crate::particle::{PairPotential, ParticleError, ParticleSystem, SimulationCell};
+use carlo_rs::compute::{ComputeContext, ComputeError};
 
 /// Atomically replace the positions of a distinct set of particles.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +129,37 @@ fn next_generation(current: u32, marks: &mut [u32]) -> u32 {
 }
 
 impl<const D: usize> ParticleSystem<D> {
+    /// Evaluate independent batch proposals in input order using reusable patches.
+    ///
+    /// Evaluation is read-only against the accepted state; this method never
+    /// commits a proposal. The caller must apply an accepted patch atomically
+    /// with `commit_batch`, preserving the cell-list cache update protocol.
+    pub fn evaluate_batches_parallel<P: PairPotential>(
+        &self,
+        ctx: &ComputeContext,
+        potential: &P,
+        movements: &[ParticleBatchMove<D>],
+        patches: &mut [ParticleBatchPatch],
+    ) -> Result<(), ComputeError> {
+        if movements.len() != patches.len() {
+            return Err(ComputeError::InvalidInput(
+                "particle movement and patch counts differ",
+            ));
+        }
+        if movements
+            .iter()
+            .flat_map(|m| m.particles())
+            .any(|&i| i >= self.len())
+        {
+            return Err(ComputeError::InvalidInput("particle index out of bounds"));
+        }
+        self.check_parallel_potential(potential)?;
+        ctx.for_each_mut(patches, |index, patch| {
+            let _ = self.evaluate_batch(potential, &movements[index], patch);
+        });
+        Ok(())
+    }
+
     pub(crate) fn evaluate_batch<P: PairPotential>(
         &self,
         potential: &P,

@@ -156,6 +156,7 @@ mod acceptance;
 pub mod backend;
 pub mod cli;
 mod clock;
+pub mod compute;
 mod context;
 pub mod diagnostics;
 mod error;
@@ -187,18 +188,19 @@ pub use backend::{
 };
 pub use backend::{Backend, RayonBackend};
 pub use clock::SimulationClock;
+pub use compute::{ComputeConfig, ComputeContext, ComputeError};
 #[cfg(feature = "hdf5")]
 pub use context::CheckpointLoadReport;
 pub use context::{Context, ContextCheckpoint};
 pub use error::CarloError;
 pub use estimate::{ArrayEstimate, ComplexEstimate, Estimate};
-pub use evaluable::{jackknife, Evaluator, MultiplexEvaluator};
+pub use evaluable::{jackknife, jackknife_with_compute, Evaluator, MultiplexEvaluator};
 pub use job::{parse_duration, JobInfo, TaskInfo, TaskMaker};
 pub use measurements::{Accumulator, ComplexAccumulator, ComplexValue, Measurements};
 pub use merge::{
     calc_rebin_count, calc_rebin_length, compute_decorrelated_autocorr_time,
-    compute_regular_autocorr_time, cov_of_mean, list_meas_files, AddSamplesState, MergeOptions,
-    ObservableType, ResultObservable,
+    compute_regular_autocorr_time, cov_of_mean, cov_of_mean_with_compute, list_meas_files,
+    AddSamplesState, MergeOptions, ObservableType, ResultObservable,
 };
 #[cfg(feature = "hdf5")]
 pub use merge::{

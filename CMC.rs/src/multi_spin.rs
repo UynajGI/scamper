@@ -12,6 +12,7 @@ use crate::classical_mc::{build_lattice_from_params, parse_bool, parse_param};
 use crate::lattice::interaction::Hamiltonian;
 use crate::lattice::models::IsingModel;
 use crate::lattice::state::System;
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use carlo_rs::{
     accept_log_probability, CarloError, Context, FromParams, MonteCarlo,
     ParallelTemperingCompatible, Params,
@@ -196,6 +197,42 @@ impl MultiSpinIsing {
             .sum()
     }
 
+    /// Joint energy across all replicas. Count bit differences on the selected
+    /// device and accumulate physical bond energies in the original edge order.
+    pub fn packed_total_energy_with_executor(
+        &self,
+        executor: &carlo_rs::compute::words::WordExecutor,
+    ) -> Result<f64, ComputeError> {
+        let edges = &self.system.lattice.edges;
+        let n = self.packed_spins.len();
+        let j = self.model.coupling();
+        if self.system.n_sites() != n || edges.iter().any(|e| e.source >= n || e.target >= n) {
+            return Err(ComputeError::InvalidInput("invalid packed Ising lattice"));
+        }
+        if !j.is_finite() || edges.iter().any(|e| !e.weight.is_finite()) {
+            return Err(ComputeError::NonFinite("packed Ising coupling"));
+        }
+        let energy = executor.fold_hamming_u64(
+            edges.len(),
+            |i| {
+                let edge = &edges[i];
+                (
+                    self.packed_spins[edge.source],
+                    self.packed_spins[edge.target],
+                )
+            },
+            -0.0,
+            |sum, i, anti| {
+                let signed = N_REPLICAS as f64 - 2.0 * f64::from(anti);
+                sum + (-j * edges[i].weight * signed)
+            },
+        )?;
+        if !energy.is_finite() {
+            return Err(ComputeError::NonFinite("packed Ising energy"));
+        }
+        Ok(energy)
+    }
+
     /// Rebuild the acceptance LUT (call after changing beta).
     fn rebuild_accept_lut(&mut self) {
         let beta = self.system.beta;
@@ -208,7 +245,18 @@ impl MultiSpinIsing {
     }
 }
 
-// ── MonteCarlo impl ──────────────────────────────────────────
+/// Sweep independent packed Ising systems through the bounded CPU context.
+///
+/// Each system retains its own RNG and therefore exactly the same Fisher–Yates
+/// visit order and acceptance-draw order as repeated calls to [`MultiSpinIsing::sweep`].
+/// `systems` and `rngs` are paired by index; a length mismatch is rejected.
+pub fn sweep_independent<R: Rng + Send>(
+    ctx: &ComputeContext,
+    systems: &mut [MultiSpinIsing],
+    rngs: &mut [R],
+) -> Result<(), ComputeError> {
+    ctx.for_each_pair_mut(systems, rngs, |_, system, rng| system.sweep(rng))
+}
 
 impl MonteCarlo for MultiSpinIsing {
     type Rng = rand_xoshiro::Xoshiro256PlusPlus;

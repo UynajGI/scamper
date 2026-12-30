@@ -1,11 +1,14 @@
 //! Mutable configuration and canonical-ensemble state.
 
+use crate::algorithms::{Algorithm, SimulationPhase};
 use crate::core::cache::{BatchEnergyPatch, EnergyPatch};
 use crate::core::ensemble::{CanonicalEnsemble, ThermodynamicDelta};
 use crate::core::r#move::{BatchSpinMove, SiteSpinMove};
 use crate::core::trial::TrialEvaluator;
 use crate::lattice::graph::CsrLattice;
 use crate::lattice::interaction::Hamiltonian;
+use carlo_rs::compute::{ComputeContext, ComputeError};
+use rand::Rng;
 
 /// Explicit one-site change, useful for custom update kernels.
 #[derive(Debug, Clone)]
@@ -81,9 +84,94 @@ impl System {
         self.energy - model.compute_total_energy(&self.spins, &self.lattice, self.beta)
     }
 
+    /// Evaluate independent one-site alternatives against this single snapshot.
+    ///
+    /// Patches contain physical ΔE in input order, without an acceptance decision.
+    /// Repeated sites are allowed. After any commit, re-evaluate remaining moves;
+    /// these deltas cannot be added to evaluate a joint move. Use patches only on success.
+    pub fn evaluate_site_moves_parallel<H: Hamiltonian>(
+        &self,
+        ctx: &ComputeContext,
+        model: &H,
+        movements: &[SiteSpinMove],
+        patches: &mut [EnergyPatch],
+    ) -> Result<(), ComputeError> {
+        if movements.len() != patches.len() {
+            return Err(ComputeError::InvalidInput(
+                "spin movement and patch counts differ",
+            ));
+        }
+        self.check_parallel_state(model)?;
+        for movement in movements {
+            if movement.site >= self.n_sites() || movement.spin.len() != model.spin_dim() {
+                return Err(ComputeError::InvalidInput("invalid spin site or dimension"));
+            }
+            if movement.spin.iter().any(|x| !x.is_finite()) {
+                return Err(ComputeError::NonFinite("trial spin"));
+            }
+            model
+                .validate_spin(&movement.spin)
+                .map_err(|_| ComputeError::InvalidInput("invalid trial spin"))?;
+        }
+        ctx.for_each_mut(patches, |index, patch| {
+            let movement = &movements[index];
+            patch.delta_energy =
+                model.delta_energy(&self.spins, &self.lattice, movement.site, &movement.spin);
+        });
+        if patches.iter().any(|patch| !patch.delta_energy.is_finite()) {
+            return Err(ComputeError::NonFinite("spin delta energy"));
+        }
+        Ok(())
+    }
+
+    /// Sweep independent systems with one persistent (algorithm, RNG) pair per system.
+    ///
+    /// All inputs are checked before any chain advances. Each chain runs its usual
+    /// serial sweep, preserving visit order, acceptance draws and phase adaptation.
+    /// As for a direct sweep, initialize each energy cache for `model` first.
+    pub fn sweep_independent<H, A, R>(
+        ctx: &ComputeContext,
+        systems: &mut [Self],
+        model: &H,
+        drivers: &mut [(A, R)],
+        phase: SimulationPhase,
+    ) -> Result<(), ComputeError>
+    where
+        H: Hamiltonian,
+        A: Algorithm<H>,
+        R: Rng + Send,
+    {
+        if systems.len() != drivers.len() {
+            return Err(ComputeError::InvalidInput(
+                "lattice system and driver counts differ",
+            ));
+        }
+        for system in systems.iter() {
+            system.check_parallel_state(model)?;
+        }
+        ctx.for_each_pair_mut(systems, drivers, |_, system, (algorithm, rng)| {
+            algorithm.sweep_with_phase(system, model, rng, phase);
+        })
+    }
+
+    fn check_parallel_state<H: Hamiltonian>(&self, model: &H) -> Result<(), ComputeError> {
+        if !model.coupling().is_finite() || self.spins.iter().any(|x| !x.is_finite()) {
+            return Err(ComputeError::NonFinite("lattice coupling or spin"));
+        }
+        self.validate(model)
+            .map_err(|_| ComputeError::InvalidInput("invalid lattice state"))
+    }
+
     pub fn validate<H: Hamiltonian>(&self, model: &H) -> Result<(), String> {
         self.lattice.validate()?;
-        let expected = self.n_sites() * model.spin_dim();
+        let spin_dim = model.spin_dim();
+        if spin_dim == 0 {
+            return Err("spin dimension must be positive".to_string());
+        }
+        let expected = self
+            .n_sites()
+            .checked_mul(spin_dim)
+            .ok_or_else(|| "spin buffer size overflow".to_string())?;
         if self.spins.len() != expected {
             return Err(format!(
                 "spin buffer length mismatch: expected {expected}, got {}",

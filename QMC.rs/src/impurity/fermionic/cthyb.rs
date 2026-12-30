@@ -86,6 +86,13 @@
 //! realizations, which sums to the single Green's-function diagram that both
 //! trace terms generate.
 
+use std::collections::BTreeMap;
+
+use carlo_rs::compute::resident::ResidentBackend;
+use carlo_rs::compute::solver::SolverPlan;
+use carlo_rs::compute::MemoryReservation;
+use carlo_rs::{ComputeContext, ComputeError};
+use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
 
 use crate::capabilities::determinant::{DenseMatrix, MatrixError};
@@ -93,6 +100,29 @@ use crate::impurity::ImpurityError;
 
 use super::siam::{fermi, SiamModel};
 use super::sign_stabilization::determinant_estimate;
+
+// Both real CT-HYB estimators stream one host matrix at a time. LU alone
+// has no RHS input, but Carlo requires a positive RHS capacity even for LU.
+pub(super) fn bath_solver(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    k: usize,
+    rhs: usize,
+) -> Result<(SolverPlan, MemoryReservation), ImpurityError> {
+    let elements = k
+        .checked_add(rhs)
+        .and_then(|cols| k.checked_mul(cols))
+        .ok_or_else(|| bath_error(ComputeError::ShapeOverflow))?;
+    let scratch = ctx.reserve::<f64>(elements).map_err(bath_error)?;
+    let plan = ctx
+        .prepare_solver(backend, k, rhs.max(1))
+        .map_err(bath_error)?;
+    Ok((plan, scratch))
+}
+
+pub(super) fn bath_error(error: ComputeError) -> ImpurityError {
+    ImpurityError::InvalidConfiguration(format!("CT-HYB bath solver: {error}"))
+}
 
 /// Flavor whose impurity Green's function is measured.
 const GREEN_SPIN: usize = 0;
@@ -485,6 +515,64 @@ impl CthybSampler {
 
     // ------------------------------------------------------------- observables
 
+    /// Measure independent segment configurations on a common `tau` grid.
+    ///
+    /// Results follow `samplers` order, including individual grid or inversion
+    /// errors. Each configuration uses [`Self::green_function_grid`] unchanged;
+    /// neither the connected deposits nor the insertion term are reordered.
+    pub fn green_function_grid_batch(
+        ctx: &carlo_rs::ComputeContext,
+        samplers: &[Self],
+        taus: &[f64],
+    ) -> Vec<Result<Vec<f64>, ImpurityError>> {
+        ctx.map_indexed(samplers.len(), |i| samplers[i].green_function_grid(taus))
+    }
+
+    /// Measure in input order, solving the connected term on the selected backend.
+    /// Orders below three need only the host insertion estimator. Each other
+    /// order shares one solver and identity, released before the next order.
+    /// Backend failures are reported on affected entries without CPU fallback.
+    pub fn green_function_grid_batch_with_backend(
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        samplers: &[Self],
+        taus: &[f64],
+    ) -> Vec<Result<Vec<f64>, ImpurityError>> {
+        let spacing = match Self::grid_spacing(taus) {
+            Ok(spacing) => spacing,
+            Err(error) => return vec![Err(error); samplers.len()],
+        };
+        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+        for (i, sampler) in samplers.iter().enumerate() {
+            if let Some(k) = sampler.connected_order() {
+                groups.entry(k).or_default().push(i);
+            }
+        }
+        let mut grids = vec![Ok(Vec::new()); samplers.len()];
+        for (k, indices) in groups {
+            let (mut plan, _scratch) = match bath_solver(ctx, backend, k, k) {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    for i in indices {
+                        grids[i] = Err(error.clone());
+                    }
+                    continue;
+                }
+            };
+            let identity = DMatrix::identity(k, k);
+            for i in indices {
+                grids[i] = samplers[i].solve_connected_green(&mut plan, &identity, taus, spacing);
+            }
+        }
+        ctx.for_each_mut(&mut grids, |i, result| {
+            if let Ok(green) = result {
+                green.resize(taus.len(), 0.0);
+                samplers[i].add_insertion_green(taus, green);
+            }
+        });
+        grids
+    }
+
     /// Interacting impurity Green's function of the up flavor on a uniform
     /// `tau` grid, `G(tau) = -<T d(tau) d^dag(0)>`.
     ///
@@ -493,6 +581,14 @@ impl CthybSampler {
     /// Gull Eq. (104) term; see the module documentation for the derivation
     /// and for the (disjoint) splitting of the two contributions.
     pub fn green_function_grid(&self, taus: &[f64]) -> Result<Vec<f64>, ImpurityError> {
+        let spacing = Self::grid_spacing(taus)?;
+        let mut green = vec![0.0; taus.len()];
+        self.add_connected_green(taus, spacing, &mut green)?;
+        self.add_insertion_green(taus, &mut green);
+        Ok(green)
+    }
+
+    fn grid_spacing(taus: &[f64]) -> Result<f64, ImpurityError> {
         if taus.len() < 2 {
             return Err(ImpurityError::parameter(
                 "taus",
@@ -508,17 +604,21 @@ impl CthybSampler {
         }
         for (index, &tau) in taus.iter().enumerate() {
             let expected = taus[0] + index as f64 * spacing;
-            if (tau - expected).abs() > 1e-9 * spacing.max(1.0) {
+            if !tau.is_finite() || (tau - expected).abs() > 1e-9 * spacing.max(1.0) {
                 return Err(ImpurityError::parameter(
                     "taus",
                     "grid must be uniform and increasing",
                 ));
             }
         }
-        let mut green = vec![0.0; taus.len()];
-        self.add_connected_green(taus, spacing, &mut green)?;
-        self.add_insertion_green(taus, &mut green);
-        Ok(green)
+        Ok(spacing)
+    }
+
+    fn connected_order(&self) -> Option<usize> {
+        // At k <= 2 every pair is a self pair or a cyclic neighbour,
+        // already accounted for by the insertion estimator.
+        let k = self.segments[GREEN_SPIN].len();
+        (k >= 3 && !self.full[GREEN_SPIN]).then_some(k)
     }
 
     /// Connected estimator, Gull et al. (2011) Eq. (104), restricted to the
@@ -530,15 +630,10 @@ impl CthybSampler {
         spacing: f64,
         green: &mut [f64],
     ) -> Result<(), ImpurityError> {
-        let spin = GREEN_SPIN;
-        let segments = &self.segments[spin];
-        let count = segments.len();
-        // For k <= 2 every pair is a self pair or a cyclic neighbour, so the
-        // insertion estimator already accounts for all of them.
-        if count < 3 || self.full[spin] {
+        let Some(size) = self.connected_order() else {
             return Ok(());
-        }
-        let size = count;
+        };
+        let segments = &self.segments[GREEN_SPIN];
         let mut entries = Vec::with_capacity(size * size);
         for annihilation in segments {
             for creation in segments {
@@ -550,8 +645,50 @@ impl CthybSampler {
         let inverse = matrix
             .inverse()
             .map_err(|error: MatrixError| self.matrix_error(error))?;
+        self.deposit_connected_green(taus, spacing, green, &inverse);
+        Ok(())
+    }
+
+    fn solve_connected_green(
+        &self,
+        plan: &mut SolverPlan,
+        identity: &DMatrix<f64>,
+        taus: &[f64],
+        spacing: f64,
+    ) -> Result<Vec<f64>, ImpurityError> {
+        let segments = &self.segments[GREEN_SPIN];
+        let k = segments.len();
+        let matrix = DMatrix::from_fn(k, k, |row, col| {
+            self.hybridization(segments[row].end - segments[col].start)
+        });
+        let inverse = plan.solve(&matrix, identity).map_err(bath_error)?.solution;
+        // DenseMatrix rejects pivots below 1e-14, not just exact zeros.
+        // U^-1 = A^-1 P^-1 L and |L_ij| <= 1 under partial pivoting, so
+        // 1/|U_ii| <= k * max|A^-1_ij|. Inspect pivots only if necessary.
+        const PIVOT_TOLERANCE: f64 = 1e-14;
+        let threshold = 1.0 / (k as f64 * PIVOT_TOLERANCE);
+        if inverse.iter().any(|entry| entry.abs() >= threshold) {
+            let lu = plan.lu(&matrix).map_err(bath_error)?;
+            if (0..k).any(|j| lu.u[(j, j)].abs() < PIVOT_TOLERANCE) {
+                return Err(self.matrix_error(MatrixError::Singular));
+            }
+        }
+        let mut green = vec![0.0; taus.len()];
+        self.deposit_connected_green(taus, spacing, &mut green, &inverse);
+        Ok(green)
+    }
+
+    fn deposit_connected_green(
+        &self,
+        taus: &[f64],
+        spacing: f64,
+        green: &mut [f64],
+        inverse: &impl std::ops::Index<(usize, usize), Output = f64>,
+    ) {
+        let segments = &self.segments[GREEN_SPIN];
+        let size = segments.len();
         let beta = self.model.beta();
-        let excluded = self.cyclic_successors(spin);
+        let excluded = self.cyclic_successors(GREEN_SPIN);
         for row in 0..size {
             for column in 0..size {
                 if column == row || Some(column) == excluded[row] {
@@ -563,7 +700,6 @@ impl CthybSampler {
                 deposit(green, taus, spacing, argument, weight);
             }
         }
-        Ok(())
     }
 
     /// Operator-insertion estimator: add `d^dag(0) d(tau)` to the local

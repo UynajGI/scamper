@@ -9,6 +9,7 @@
 //! implementation re-orthogonalizes on each push, which is the safest
 //! choice for the small lattice matrices used here.
 
+use carlo_rs::compute::{linalg::LinalgError, ComputeContext, ComputeError};
 use nalgebra::DMatrix;
 
 use crate::capabilities::determinant::{DenseMatrix, MatrixError};
@@ -157,6 +158,13 @@ pub struct ManyElectronPropagator {
     product: StabilizedProduct,
 }
 
+/// Equal-time Green's function and the relative residual of the shifted solve.
+#[derive(Debug)]
+pub struct GreenFunctionReport {
+    pub green: DenseMatrix,
+    pub relative_residual: f64,
+}
+
 impl ManyElectronPropagator {
     /// Start from the identity product on `sites` orbitals.
     pub fn new(sites: usize, interval: usize) -> Result<Self, MatrixError> {
@@ -221,6 +229,40 @@ impl ManyElectronPropagator {
             .solve(&transposed)
             .ok_or(MatrixError::Singular)?;
         Ok(dense_from_nalgebra(&inverse))
+    }
+
+    /// Solve `(Qᵀ + R) G = Qᵀ` for independent products, in input order.
+    /// Only staging errors affect the whole batch. A failed solve does not
+    /// discard other Green's functions or change any propagator.
+    pub fn green_function_batch(
+        ctx: &ComputeContext,
+        products: &[Self],
+    ) -> Result<Vec<Result<GreenFunctionReport, LinalgError>>, ComputeError> {
+        let elements = products.iter().try_fold(0usize, |total, p| {
+            total
+                .checked_add(p.product.q().len())
+                .ok_or(ComputeError::ShapeOverflow)
+        })?;
+        let _staging = ctx.reserve::<[f64; 2]>(elements)?;
+        let systems: Vec<_> = products
+            .iter()
+            .map(|p| {
+                let rhs = p.product.q().transpose();
+                let shifted = &rhs + p.product.r();
+                (shifted, rhs)
+            })
+            .collect();
+        let results = ctx.solve_batch(&systems);
+        drop(systems);
+        Ok(results
+            .into_iter()
+            .map(|item| {
+                item.map(|report| GreenFunctionReport {
+                    green: dense_from_nalgebra(&report.solution),
+                    relative_residual: report.relative_residual,
+                })
+            })
+            .collect())
     }
 }
 
@@ -361,6 +403,18 @@ impl LogScaleProduct {
     /// `D_small = min(D, I)`, the scaled system is
     /// `I + B = Q D_big (D_big^-1 Q^T + D_small T)`.
     pub(super) fn equal_time(self) -> Result<(DenseMatrix, f64, f64), MatrixError> {
+        let (shifted, rhs) = self.equal_time_system();
+        let lu = shifted.lu();
+        let (sign, log_abs) = self.equal_time_weight(&lu)?;
+        let green = lu.solve(&rhs).ok_or(MatrixError::Singular)?;
+        if !green.iter().all(|entry| entry.is_finite()) {
+            return Err(MatrixError::Singular);
+        }
+        Ok((dense_from_nalgebra(&green), sign, log_abs))
+    }
+
+    /// Coefficient matrix and right-hand side of the split-scale solve.
+    pub(super) fn equal_time_system(&self) -> (DMatrix<f64>, DMatrix<f64>) {
         let big_inverse: Vec<_> = self
             .log_scales
             .iter()
@@ -377,7 +431,14 @@ impl LogScaleProduct {
         let shifted = DMatrix::from_fn(self.q.nrows(), self.q.ncols(), |i, j| {
             rhs[(i, j)] + small[i] * self.t[(i, j)]
         });
-        let lu = shifted.lu();
+        (shifted, rhs)
+    }
+
+    /// Restore det(Q) and the large log scales to the shifted LU weight.
+    pub(super) fn equal_time_weight(
+        &self,
+        lu: &nalgebra::linalg::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
+    ) -> Result<(f64, f64), MatrixError> {
         let mut log_abs = self.log_scales.iter().map(|&log| log.max(0.0)).sum::<f64>();
         let mut sign = self.q.determinant().signum() * lu.p().determinant::<f64>();
         for diagonal in lu.u().diagonal().iter() {
@@ -387,11 +448,10 @@ impl LogScaleProduct {
             log_abs += diagonal.abs().ln();
             sign *= diagonal.signum();
         }
-        let green = lu.solve(&rhs).ok_or(MatrixError::Singular)?;
-        if !log_abs.is_finite() || !green.iter().all(|entry| entry.is_finite()) {
+        if !log_abs.is_finite() {
             return Err(MatrixError::Singular);
         }
-        Ok((dense_from_nalgebra(&green), sign, log_abs))
+        Ok((sign, log_abs))
     }
 }
 

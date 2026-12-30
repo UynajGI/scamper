@@ -149,9 +149,35 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
     where
         MC: FromParams<Rng = R>,
     {
+        Self::new_with_compute(
+            params,
+            task_id,
+            run_id,
+            config,
+            seed,
+            crate::ComputeContext::serial(),
+        )
+    }
+
+    /// Create a run with explicit transient compute resources.
+    ///
+    /// The compute handle is available from the sampling `Context` and is not
+    /// persisted in checkpoints. Restoring a checkpoint starts with the serial
+    /// context unless the caller installs a new handle.
+    pub fn new_with_compute(
+        params: &Params,
+        task_id: TaskId,
+        run_id: RunId,
+        config: &RunConfig,
+        seed: u64,
+        compute: crate::ComputeContext,
+    ) -> Result<Self, CarloError>
+    where
+        MC: FromParams<Rng = R>,
+    {
         let rng = R::seed_from_u64(seed);
         let mut context =
-            Context::new_with_binsize(rng, config.thermalization_sweeps, config.binsize);
+            Context::new_with_compute(rng, config.thermalization_sweeps, config.binsize, compute);
         let mut mc = MC::from_params(params, &mut context.rng)?;
         let initial_phase = if config.thermalization_sweeps == 0 {
             RunPhase::Measurement
@@ -160,7 +186,6 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
         };
         context.enter_phase(initial_phase);
         mc.on_phase_start(initial_phase, &mut context);
-
         Ok(Self {
             context,
             mc,

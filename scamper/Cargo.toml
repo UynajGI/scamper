@@ -29,6 +29,8 @@ harness = false
 default = []
 hdf5 = ["carlo-rs/hdf5", "cmc-rs/hdf5", "qmc-rs/hdf5"]
 mpi = ["carlo-rs/mpi", "cmc-rs/mpi", "qmc-rs/mpi"]
+cuda = ["carlo-rs/cuda", "cmc-rs/cuda", "qmc-rs/cuda"]
+gpu-wgpu = ["carlo-rs/gpu-wgpu", "cmc-rs/gpu-wgpu", "qmc-rs/gpu-wgpu"]
 
 [lints]
 workspace = true

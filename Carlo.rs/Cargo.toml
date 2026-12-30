@@ -18,6 +18,7 @@ rayon = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10.9"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 jiff = { workspace = true }
@@ -34,6 +35,11 @@ termcolor = { workspace = true }
 tempfile = { version = "3", optional = true }
 hdf5 = { workspace = true, optional = true }
 mpi = { workspace = true, optional = true }
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
+
+[build-dependencies]
+sha2 = "0.10.9"
 
 [dev-dependencies]
 tempfile = "3"
@@ -51,6 +57,8 @@ harness = false
 default = []
 hdf5 = ["dep:hdf5", "dep:tempfile"]
 mpi = ["dep:mpi", "mpi?/derive"]
+cuda = []
+gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 
 [lints]
 workspace = true

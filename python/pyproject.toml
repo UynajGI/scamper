@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scamper-io"
-version = "0.1.0.dev3"
+version = "0.1.0.dev4"
 requires-python = ">=3.10"
 description = "Read Scamper Monte Carlo archives and run local research jobs"
 license = {text = "Apache-2.0"}

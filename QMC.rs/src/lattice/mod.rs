@@ -16,6 +16,7 @@ pub mod directed_loop;
 pub mod error;
 pub mod gutzwiller;
 pub mod local_space;
+mod matsubara;
 pub mod mc;
 pub mod model;
 pub mod nqs;
@@ -39,6 +40,7 @@ pub use gutzwiller::{GutzwillerHubbard, GutzwillerHubbardModel, GutzwillerHubbar
 pub use local_space::{
     BasisState, LocalHilbertSpace, LocalSpaceError, ParticleStatistics, SpinSpace,
 };
+pub use matsubara::matsubara_z_with_backend;
 pub use mc::LatticeQmc;
 pub use model::{
     CustomSpinModel, CustomSpinModelBuilder, EdgeCoupling, GaugePolicy, OperatorTerm,

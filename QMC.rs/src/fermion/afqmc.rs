@@ -146,11 +146,13 @@
 
 use std::sync::Arc;
 
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use rand::{Rng, RngExt};
 
 use crate::fermion::hubbard::HubbardModel;
 
+mod compute;
 mod growth;
 mod mc;
 mod paired;
@@ -246,6 +248,87 @@ struct Walker {
     back_path: Option<BackPath<f64, i8>>,
 }
 
+/// Shared read-only inputs to an ordinary real path step.
+struct PathStep<'a> {
+    model: &'a HubbardModel,
+    trial_up: &'a DMatrix<f64>,
+    trial_down: &'a DMatrix<f64>,
+    absorbing_path: bool,
+    free_projection: bool,
+}
+
+impl PathStep<'_> {
+    /// Return whether the move was accepted. No RNG or population operations here.
+    fn advance(&self, walker: &mut Walker, fields: &[i8]) -> bool {
+        let up_slice = slice_matrix(self.model, 1.0, fields);
+        let down_slice = slice_matrix(self.model, -1.0, fields);
+        let new_up = &up_slice * &walker.up;
+        let new_down = &down_slice * &walker.down;
+        let ratio = self.accepted_ratio(walker, &new_up, &new_down);
+        let (up, down) = if self.absorbing_path && ratio.is_some() {
+            // nalgebra uses a nonnegative diagonal in R. The determinant
+            // factor is already in the overlap ratio, and Q keeps its sign.
+            (new_up.qr().q(), new_down.qr().q())
+        } else {
+            (new_up, new_down)
+        };
+        self.commit(walker, fields, ratio, up, down)
+    }
+
+    fn accepted_ratio(
+        &self,
+        walker: &Walker,
+        new_up: &DMatrix<f64>,
+        new_down: &DMatrix<f64>,
+    ) -> Option<f64> {
+        let old_overlap =
+            overlap(self.trial_up, &walker.up) * overlap(self.trial_down, &walker.down);
+        let new_overlap = overlap(self.trial_up, new_up) * overlap(self.trial_down, new_down);
+        let ratio = new_overlap / old_overlap;
+        let rejected = if self.absorbing_path {
+            !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
+        } else if self.free_projection {
+            !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0
+        } else {
+            let product = new_overlap * old_overlap;
+            !product.is_finite() || product <= 0.0
+        };
+        (!rejected).then_some(ratio)
+    }
+
+    fn commit(
+        &self,
+        walker: &mut Walker,
+        fields: &[i8],
+        ratio: Option<f64>,
+        up: DMatrix<f64>,
+        down: DMatrix<f64>,
+    ) -> bool {
+        let Some(ratio) = ratio else {
+            if self.absorbing_path {
+                walker.weight = 0.0;
+            }
+            return false;
+        };
+        walker.weight *= ratio;
+        if let Some(path) = &mut walker.back_path {
+            path.fields.push(fields.into());
+        }
+        walker.up = up;
+        walker.down = down;
+        if !self.absorbing_path {
+            renormalise(&mut walker.up, &mut walker.down);
+        }
+        true
+    }
+}
+
+fn sample_path_fields(rng: &mut impl Rng, count: usize) -> Vec<i8> {
+    (0..count)
+        .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct PhaseWalker {
     up: DMatrix<C>,
@@ -253,6 +336,27 @@ struct PhaseWalker {
     weight: f64,
     phase: C,
     back_path: Option<BackPath<C, f64>>,
+}
+
+enum PhaseUpdate {
+    Reject(Option<f64>),
+    Advance {
+        up: DMatrix<C>,
+        down: DMatrix<C>,
+        weight: f64,
+        phase: C,
+        fields: Vec<f64>,
+        cosine: Option<f64>,
+    },
+}
+
+fn norm_fields(sites: usize, rng: &mut impl Rng) -> Vec<f64> {
+    let mut fields: Vec<_> = (0..sites).map(|_| gaussian(rng)).collect();
+    let mean = fields.iter().sum::<f64>() / sites as f64;
+    for value in &mut fields {
+        *value -= mean;
+    }
+    fields
 }
 
 /// Auxiliary-field QMC sampler for the Hubbard model.
@@ -776,6 +880,34 @@ impl AfqmcSampler {
         depth: usize,
         pairs: &[(usize, usize)],
     ) -> Result<AfqmcBackPropagated, String> {
+        self.back_propagation_window(depth, pairs, |sampler| {
+            sampler.sweep(rng);
+            Ok(())
+        })
+    }
+
+    /// Parallelize the forward walkers, retaining the same ordered bra replay.
+    /// A failed step discards the temporary paths, not earlier completed sweeps.
+    pub fn sample_back_propagated_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        rng: &mut impl Rng,
+        depth: usize,
+        pairs: &[(usize, usize)],
+    ) -> Result<AfqmcBackPropagated, String> {
+        self.back_propagation_window(depth, pairs, |sampler| {
+            sampler
+                .sweep_with_context(ctx, rng)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn back_propagation_window(
+        &mut self,
+        depth: usize,
+        pairs: &[(usize, usize)],
+        mut advance: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<AfqmcBackPropagated, String> {
         let sites = self.model.site_count();
         if depth == 0 {
             return Err("back-propagation depth must be positive".into());
@@ -792,16 +924,14 @@ impl AfqmcSampler {
         for walker in &mut self.phase_walkers {
             walker.back_path = Some(BackPath::start(&walker.up, &walker.down));
         }
-        for _ in 0..depth {
-            self.sweep(rng);
-        }
-        let mixed = self.current_observables(pairs);
-        let result = self
-            .back_propagated_observables(pairs)
-            .map(|back_propagated| AfqmcBackPropagated {
+        let result = (0..depth).try_for_each(|_| advance(self)).and_then(|()| {
+            let mixed = self.current_observables(pairs);
+            let back_propagated = self.back_propagated_observables(pairs)?;
+            Ok(AfqmcBackPropagated {
                 mixed,
                 back_propagated,
-            });
+            })
+        });
         for walker in &mut self.walkers {
             walker.back_path = None;
         }
@@ -1087,6 +1217,62 @@ impl AfqmcSampler {
         }
     }
 
+    /// Advance independent walkers, then perform population control in walker
+    /// order. Workspace errors precede the first random draw and state change.
+    pub fn sweep_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        rng: &mut impl Rng,
+    ) -> Result<(), ComputeError> {
+        if self.constraint == Constraint::Phase {
+            self.propagate_phase_with_context(ctx, rng)?;
+            self.control_population_phase(rng);
+            return Ok(());
+        }
+        if self.norm_guided {
+            return self.sweep_norm_with_context(ctx, rng);
+        }
+        let sites = self.model.site_count();
+        let count = self.walkers.len();
+        let field_count = count
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let active_sites = count
+            .min(ctx.threads())
+            .checked_mul(sites)
+            .and_then(|n| n.checked_mul(sites))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        // Per active walker: two slices, two propagated determinants and
+        // room for slice construction, overlap LU or QR scratch. Population
+        // control uses weights and a CDF; the next population is sampler state.
+        let _matrices = ctx.reserve::<[f64; 8]>(active_sites)?;
+        let _weights = ctx.reserve::<[f64; 2]>(count)?;
+        let _fields = ctx.reserve::<i8>(field_count)?;
+        let _flags = ctx.reserve::<bool>(count)?;
+
+        let fields = sample_path_fields(rng, field_count);
+        let mut rejected = vec![false; count];
+        let (step, walkers) = self.path_step();
+        ctx.for_each_pair_mut(walkers, &mut rejected, |i, walker, flag| {
+            let start = i * sites;
+            *flag = !step.advance(walker, &fields[start..start + sites]);
+        })?;
+        let rejections = rejected.into_iter().filter(|&flag| flag).count();
+        self.finish_path(rejections, rng);
+        Ok(())
+    }
+
+    fn path_step(&mut self) -> (PathStep<'_>, &mut [Walker]) {
+        let step = PathStep {
+            model: &self.model,
+            trial_up: &self.trial_up,
+            trial_down: &self.trial_down,
+            absorbing_path: self.absorbing_path,
+            free_projection: self.free_projection,
+        };
+        (step, &mut self.walkers)
+    }
+
     fn sweep_path(&mut self, rng: &mut impl Rng) {
         if self.norm_guided {
             if self.advance_by_norm(1, rng).is_err() {
@@ -1095,50 +1281,20 @@ impl AfqmcSampler {
             return;
         }
         let sites = self.model.site_count();
-        for walker in &mut self.walkers {
-            let fields: Vec<i8> = (0..sites)
-                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
-                .collect();
-            let up_slice = slice_matrix(&self.model, 1.0, &fields);
-            let down_slice = slice_matrix(&self.model, -1.0, &fields);
-            let new_up = &up_slice * &walker.up;
-            let new_down = &down_slice * &walker.down;
-            let old_overlap =
-                overlap(&self.trial_up, &walker.up) * overlap(&self.trial_down, &walker.down);
-            let new_overlap =
-                overlap(&self.trial_up, &new_up) * overlap(&self.trial_down, &new_down);
-            self.path_attempts += 1;
-            let ratio = new_overlap / old_overlap;
-            let rejected = if self.absorbing_path {
-                !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
-            } else if self.free_projection {
-                !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0
-            } else {
-                let product = new_overlap * old_overlap;
-                !product.is_finite() || product <= 0.0
-            };
-            if rejected {
-                self.path_rejections += 1;
-                if self.absorbing_path {
-                    walker.weight = 0.0;
-                }
-                continue;
-            }
-            walker.weight *= ratio;
-            if let Some(path) = &mut walker.back_path {
-                path.fields.push(fields.into());
-            }
-            if self.absorbing_path {
-                // nalgebra uses a nonnegative diagonal in R. The determinant
-                // factor is already in the overlap ratio, and Q keeps its sign.
-                walker.up = new_up.qr().q();
-                walker.down = new_down.qr().q();
-            } else {
-                walker.up = new_up;
-                walker.down = new_down;
-                renormalise(&mut walker.up, &mut walker.down);
+        let (step, walkers) = self.path_step();
+        let mut rejections = 0;
+        for walker in walkers {
+            let fields = sample_path_fields(rng, sites);
+            if !step.advance(walker, &fields) {
+                rejections += 1;
             }
         }
+        self.finish_path(rejections, rng);
+    }
+
+    fn finish_path(&mut self, rejections: usize, rng: &mut impl Rng) {
+        self.path_attempts += self.walkers.len() as u64;
+        self.path_rejections += rejections as u64;
         self.record_effective(self.effective_samples());
         self.control_population(rng);
     }
@@ -1165,36 +1321,162 @@ impl AfqmcSampler {
         ess
     }
 
-    fn phase_norm_step(&mut self, index: usize, sites: usize, rng: &mut impl Rng) {
-        // Integrate the spatially uniform field as in with_released_phase.
-        // For B Q = Q' R the positive det R is the Slater norm increment.
-        // Q' retains the entire relative phase, even through a trial node.
-        let mut fields: Vec<_> = (0..sites).map(|_| gaussian(rng)).collect();
-        let mean = fields.iter().sum::<f64>() / sites as f64;
-        for value in &mut fields {
-            *value -= mean;
+    fn propagate_phase_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        rng: &mut impl Rng,
+    ) -> Result<f64, ComputeError> {
+        let sites = self.model.site_count();
+        let count = self.phase_walkers.len();
+        let _weights = ctx.reserve::<[f64; 2]>(count)?;
+        // Keep only one window of derivatives, eigensystems and proposed
+        // determinants live. Back-propagation history belongs to the sampler.
+        let square = sites
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let bytes = square
+            .checked_mul(std::mem::size_of::<[C; 12]>())
+            .and_then(|n| {
+                n.checked_add(std::mem::size_of::<(
+                    Option<PhaseMoments>,
+                    Option<PhaseSample>,
+                    Option<PhaseUpdate>,
+                )>())
+            })
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let available = ctx.memory_limit_bytes() - ctx.reserved_bytes();
+        let width = count.min(ctx.threads()).min(available / bytes).max(1);
+        let _scratch = ctx.reserve_bytes(
+            bytes
+                .checked_mul(width.min(count))
+                .ok_or(ComputeError::ShapeOverflow)?,
+        )?;
+        for start in (0..count).step_by(width) {
+            let len = width.min(count - start);
+            let updates = if self.norm_guided {
+                let mut draws: Vec<_> = self.phase_walkers[start..start + len]
+                    .iter()
+                    .map(|walker| {
+                        if walker.weight <= 0.0 {
+                            None
+                        } else {
+                            Some(norm_fields(sites, rng))
+                        }
+                    })
+                    .collect();
+                ctx.map_indexed_mut(&mut draws, |i, draw| {
+                    draw.take()
+                        .map(|fields| self.norm_update(start + i, fields))
+                })
+            } else {
+                let moments = ctx.map_indexed(len, |i| {
+                    let index = start + i;
+                    if self.phase_walkers[index].weight <= 0.0 {
+                        None
+                    } else {
+                        self.phase_moments(index)
+                    }
+                });
+                // A singular overlap consumes no Gaussian draws. Finish the
+                // moment calculation before assigning random fields in order.
+                let mut samples: Vec<_> = moments
+                    .into_iter()
+                    .map(|m| m.map(|m| self.phase_sample(&m, rng, sites)))
+                    .collect();
+                ctx.map_indexed_mut(&mut samples, |i, sample| {
+                    let index = start + i;
+                    if self.phase_walkers[index].weight <= 0.0 {
+                        return None;
+                    }
+                    Some(match sample.take() {
+                        Some(sample) => self.phase_update(index, sample),
+                        None => PhaseUpdate::Reject(None),
+                    })
+                })
+            };
+            for (i, update) in updates.into_iter().enumerate() {
+                if let Some(update) = update {
+                    self.commit_phase(start + i, update);
+                }
+            }
         }
+        let ess = self.effective_samples();
+        self.record_effective(ess);
+        Ok(ess)
+    }
+
+    fn phase_norm_step(&mut self, index: usize, sites: usize, rng: &mut impl Rng) {
+        let update = self.norm_update(index, norm_fields(sites, rng));
+        self.commit_phase(index, update);
+    }
+
+    fn norm_update(&self, index: usize, fields: Vec<f64>) -> PhaseUpdate {
         let slice = self.phase_slice(&fields);
-        let propagate = |q: &DMatrix<C>| {
-            let (next, r) = (&slice * q).qr().unpack();
+        let w = &self.phase_walkers[index];
+        self.norm_update_from_orbitals(index, fields, &slice * &w.up, &slice * &w.down)
+    }
+
+    fn norm_update_from_orbitals(
+        &self,
+        index: usize,
+        fields: Vec<f64>,
+        up: DMatrix<C>,
+        down: DMatrix<C>,
+    ) -> PhaseUpdate {
+        // The positive det R is the norm increment. Q retains the relative
+        // phase even through a trial node.
+        let factor = |orbitals: DMatrix<C>| {
+            let (next, r) = orbitals.qr().unpack();
             (next, r.diagonal().iter().map(|x| x.re).product::<f64>())
         };
         let w = &self.phase_walkers[index];
-        let (up, a) = propagate(&w.up);
-        let (down, b) = propagate(&w.down);
+        let (up, a) = factor(up);
+        let (down, b) = factor(down);
         let overlap = self.phase_overlap(&up, &down);
-        let w = &mut self.phase_walkers[index];
-        if overlap.norm() > 0.0 {
+        let (phase, cosine) = if overlap.norm() > 0.0 {
             let phase = overlap / overlap.norm();
-            self.cos_phase_sum += (phase * w.phase.conj()).re.clamp(-1.0, 1.0);
-            self.cos_phase_steps += 1;
-            w.phase = phase;
+            (phase, Some((phase * w.phase.conj()).re.clamp(-1.0, 1.0)))
+        } else {
+            (w.phase, None)
+        };
+        PhaseUpdate::Advance {
+            up,
+            down,
+            weight: w.weight * (a * b),
+            phase,
+            fields,
+            cosine,
         }
-        w.up = up;
-        w.down = down;
-        w.weight *= a * b;
-        if let Some(path) = &mut w.back_path {
-            path.fields.push(fields.into());
+    }
+
+    fn commit_phase(&mut self, index: usize, update: PhaseUpdate) {
+        let walker = &mut self.phase_walkers[index];
+        let cosine = match update {
+            PhaseUpdate::Reject(cosine) => {
+                walker.weight = 0.0;
+                cosine
+            }
+            PhaseUpdate::Advance {
+                up,
+                down,
+                weight,
+                phase,
+                fields,
+                cosine,
+            } => {
+                walker.up = up;
+                walker.down = down;
+                walker.weight = weight;
+                walker.phase = phase;
+                if let Some(path) = &mut walker.back_path {
+                    path.fields.push(fields.into());
+                }
+                cosine
+            }
+        };
+        if let Some(cosine) = cosine {
+            self.cos_phase_sum += cosine;
+            self.cos_phase_steps += 1;
         }
     }
 
@@ -1276,7 +1558,7 @@ impl AfqmcSampler {
     /// Draw `phi ~ N(mean, P^-1)` and evaluate the Gaussian factor of the
     /// importance ratio.
     fn phase_sample(
-        &mut self,
+        &self,
         moments: &PhaseMoments,
         rng: &mut impl Rng,
         sites: usize,
@@ -1321,21 +1603,33 @@ impl AfqmcSampler {
     /// the cosine is the phaseless constraint, and `dtheta` is the phase of
     /// `R` (after the gauge fixing below, that phase is the only one left).
     fn phase_apply(&mut self, index: usize, sample: PhaseSample) {
+        let update = self.phase_update(index, sample);
+        self.commit_phase(index, update);
+    }
+
+    fn phase_update(&self, index: usize, sample: PhaseSample) -> PhaseUpdate {
+        let walker = &self.phase_walkers[index];
+        let slice = self.phase_slice(&sample.fields);
+        self.phase_update_from_orbitals(index, sample, &slice * &walker.up, &slice * &walker.down)
+    }
+
+    fn phase_update_from_orbitals(
+        &self,
+        index: usize,
+        sample: PhaseSample,
+        new_up: DMatrix<C>,
+        new_down: DMatrix<C>,
+    ) -> PhaseUpdate {
         let walker = &self.phase_walkers[index];
         let old_overlap = self.phase_overlap(&walker.up, &walker.down);
-        let slice = self.phase_slice(&sample.fields);
-        let new_up = &slice * &walker.up;
-        let new_down = &slice * &walker.down;
         let new_overlap = self.phase_overlap(&new_up, &new_down);
         if !new_overlap.norm().is_finite() || new_overlap.norm() == 0.0 {
-            self.phase_walkers[index].weight = 0.0;
-            return;
+            return PhaseUpdate::Reject(None);
         }
         let ratio = new_overlap / old_overlap;
         let norm = ratio.norm();
         if !norm.is_finite() || norm == 0.0 {
-            self.phase_walkers[index].weight = 0.0;
-            return;
+            return PhaseUpdate::Reject(None);
         }
         // In a fixed-N sector the uniform field m contributes only
         // exp(i gamma (N-L) m), independent of the L-1 relative fields.
@@ -1351,12 +1645,9 @@ impl AfqmcSampler {
             ratio / norm
         };
         let cosine = rotation.re.clamp(-1.0, 1.0);
-        self.cos_phase_sum += cosine;
-        self.cos_phase_steps += 1;
         let scaled = norm * sample.log_gaussian.exp();
         if (!self.released_phase && cosine <= 0.0) || !scaled.is_finite() {
-            self.phase_walkers[index].weight = 0.0;
-            return;
+            return PhaseUpdate::Reject(Some(cosine));
         }
         // Phase fixing: re-phase both spin determinants so this walker's own
         // overlap becomes real and positive, then keep the cosine-weighted
@@ -1364,31 +1655,38 @@ impl AfqmcSampler {
         let particles = (self.occupied_up + self.occupied_down) as f64;
         let angle = -new_overlap.arg() / particles;
         let gauge = C::new(angle.cos(), angle.sin());
-        let walker = &mut self.phase_walkers[index];
-        walker.up = new_up * gauge;
-        walker.down = new_down * gauge;
-        if self.released_phase {
-            walker.phase *= rotation;
-            walker.weight *= scaled;
+        let mut up = new_up * gauge;
+        let mut down = new_down * gauge;
+        let (phase, weight) = if self.released_phase {
+            (walker.phase * rotation, walker.weight * scaled)
         } else {
-            walker.weight *= scaled * cosine;
+            (walker.phase, walker.weight * (scaled * cosine))
+        };
+        renormalise_complex(&mut up, &mut down);
+        PhaseUpdate::Advance {
+            up,
+            down,
+            weight,
+            phase,
+            fields: sample.fields,
+            cosine: Some(cosine),
         }
-        if let Some(path) = &mut walker.back_path {
-            path.fields.push(sample.fields.into());
-        }
-        renormalise_complex(&mut walker.up, &mut walker.down);
     }
 
     fn phase_overlap(&self, up: &DMatrix<C>, down: &DMatrix<C>) -> C {
         (&self.adjoint_up * up).determinant() * (&self.adjoint_down * down).determinant()
     }
 
+    fn phase_factor(&self, field: f64) -> C {
+        let angle = self.gamma * field;
+        C::new(angle.cos(), angle.sin())
+    }
+
     fn phase_slice(&self, fields: &[f64]) -> DMatrix<C> {
         let sites = self.model.site_count();
         let mut diagonal = DMatrix::<C>::zeros(sites, sites);
-        for (site, value) in fields.iter().enumerate() {
-            let angle = self.gamma * value;
-            diagonal[(site, site)] = C::new(angle.cos(), angle.sin());
+        for (site, &value) in fields.iter().enumerate() {
+            diagonal[(site, site)] = self.phase_factor(value);
         }
         &self.half_hop * diagonal * &self.half_hop
     }
@@ -2019,7 +2317,7 @@ mod tests {
             4,
         )
         .unwrap();
-        let mut sampler = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1).unwrap();
+        let sampler = AfqmcSampler::with_filling(model, 1, Constraint::Phase, 1, 1).unwrap();
         let moments = PhaseMoments {
             mean: vec![0.3, -0.4, 0.2, 0.1],
             basis: DMatrix::identity(4, 4),

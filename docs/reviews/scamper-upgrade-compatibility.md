@@ -1,10 +1,10 @@
 # Scamper 升级兼容性（J01）
 
-本文列出读取条件、迁移例程和版本边界。四种特性的独立安装、恢复及 Python 回读结果见[交付验收记录](scamper-upgrade-acceptance.md)。
+本文列出读取条件、迁移例程和版本边界。dev3 四种特性组合的独立安装、恢复及 Python 回读结果见[交付验收记录](scamper-upgrade-acceptance.md)。
 
 ## 四包旧入口与特性
 
-[工作区](../../Cargo.toml)四个生产包版本均为 `0.1.0-dev3`。下表限定到列出的公开入口，不承诺任意旧代码或二进制兼容。
+[工作区](../../Cargo.toml)四个生产包版本均为 `0.1.0-dev4`。`cuda` 和 `gpu-wgpu` 是新增的可选特性，未纳入 dev3 验收。下表限定到列出的公开入口，不承诺任意旧代码或二进制兼容。
 
 | 包 | 可继续使用的 Rust 入口 | 默认特性与转发 |
 |---|---|---|
@@ -56,7 +56,7 @@ E01 无已提交代用 `Retry`，同目标未完成用 `Resume`，完成后增�
 
 ## Python 与验证范围
 
-[scamper-io](../../python/pyproject.toml) `0.1.0.dev3` 要求 Python ≥3.10。[读取器](../../python/scamper_io/reader.py) 的 JSON 路径仅需标准库，`read_archive` 读 B02 目录，`read_analysis` 读分析版本 1。可选组 `hdf5`、`array`、`table`、`xarray` 分别引入 h5py、NumPy、NumPy+pandas、NumPy+xarray。缺依赖在调用时抛 `ImportError`，无保留样本时数组转换抛 `ReaderError`。[jobs.Job](../../python/scamper_io/jobs.py) 需另供 `research` 可执行文件、输入和输出根目录，按 `validate → run/start → status → resume → results` 核查中断恢复。状态表示已验证边界，结果路径交给 `read_archive`。
+[scamper-io](../../python/pyproject.toml) `0.1.0.dev4` 要求 Python ≥3.10。[读取器](../../python/scamper_io/reader.py) 的 JSON 路径仅需标准库，`read_archive` 读 B02 目录，`read_analysis` 读分析版本 1。可选组 `hdf5`、`array`、`table`、`xarray` 分别引入 h5py、NumPy、NumPy+pandas、NumPy+xarray。缺依赖在调用时抛 `ImportError`，无保留样本时数组转换抛 `ReaderError`。[jobs.Job](../../python/scamper_io/jobs.py) 需另供 `research` 可执行文件、输入和输出根目录，按 `validate → run/start → status → resume → results` 核查中断恢复。状态表示已验证边界，结果路径交给 `read_archive`。
 
 - [research_e2e](../../scamper/tests/research_e2e.rs) 使用源码路径。J01 另需四包同一候选的临时本地依赖源，断开源码路径后离线消费，分别记录默认、`hdf5`、`mpi`、`hdf5,mpi` 的安装和运行日志，另核查 Python 基础环境与各可选组。
 - 在独立空目录运行外部消费者的 `legacy` 和 [package](../../scamper/tests/research/package.rs) 模式。后者覆盖 I0 四站 CMC 与 SSE 构造、I3 序列 ESS 和常数拒绝、I4 经典链热化 8 扫后提交 16 次测量并续至 32，逐步比较样本、RNG、原检查点字节并拒绝变更后的 `schema`。分段损坏和格式边界另见 [upgrade_b02](../../Carlo.rs/tests/upgrade_b02.rs)，Python 例程见 [reader](../../python/tests/test_reader.py) 和 [jobs](../../python/tests/test_jobs.py)。

@@ -5,6 +5,7 @@ use crate::particle::{
     CellList, PairPotential, ParticleConfiguration, ParticleError, ParticleTranslation,
     SimulationCell,
 };
+use carlo_rs::compute::{ComputeContext, ComputeError};
 
 /// Reusable patch for one particle translation.
 #[derive(Debug, Clone, Default)]
@@ -57,7 +58,54 @@ impl<const D: usize> ParticleSystem<D> {
         })
     }
 
-    /// Accepted particle configuration.
+    /// Evaluate independent translation proposals against the same accepted state.
+    ///
+    /// Patches are returned in proposal order and remain uncommitted. A patch
+    /// is valid only for the accepted state it was evaluated against; after
+    /// committing any proposal, re-evaluate before considering another patch.
+    pub fn evaluate_translations_parallel<P: PairPotential>(
+        &self,
+        ctx: &ComputeContext,
+        potential: &P,
+        movements: &[ParticleTranslation<D>],
+        patches: &mut [ParticleEnergyPatch],
+    ) -> Result<(), ComputeError> {
+        if movements.len() != patches.len() {
+            return Err(ComputeError::InvalidInput(
+                "particle movement and patch counts differ",
+            ));
+        }
+        if movements
+            .iter()
+            .any(|m| m.particle >= self.len() || m.position.iter().any(|x| !x.is_finite()))
+        {
+            return Err(ComputeError::InvalidInput("invalid particle translation"));
+        }
+        self.check_parallel_potential(potential)?;
+        ctx.for_each_mut(patches, |index, patch| {
+            let _ = self.evaluate_translation(potential, &movements[index], patch);
+        });
+        Ok(())
+    }
+
+    pub(super) fn check_parallel_potential<P: PairPotential>(
+        &self,
+        potential: &P,
+    ) -> Result<(), ComputeError> {
+        if potential.cutoff_squared().to_bits() != self.cell_list.cutoff_squared().to_bits() {
+            return Err(ComputeError::InvalidInput("incompatible particle cutoff"));
+        }
+        if !self
+            .configuration
+            .species()
+            .iter()
+            .all(|&s| potential.supports_species(s))
+        {
+            return Err(ComputeError::InvalidInput("unsupported particle species"));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub const fn configuration(&self) -> &ParticleConfiguration<D> {
         &self.configuration
@@ -106,6 +154,67 @@ impl<const D: usize> ParticleSystem<D> {
             "accepted particle configuration has non-finite energy"
         );
         self.energy
+    }
+
+    /// Recompute the physical energy using bounded batches of independent pairs.
+    ///
+    /// Only pair evaluation is parallel. Accumulation follows the exact order of
+    /// [`compute_total_energy`], including across batch boundaries. The cache is
+    /// replaced only after a finite result has been obtained.
+    pub fn recompute_energy_parallel<P: PairPotential>(
+        &mut self,
+        ctx: &ComputeContext,
+        potential: &P,
+    ) -> Result<f64, ComputeError> {
+        type Pair = (usize, usize, f64);
+
+        self.check_parallel_potential(potential)?;
+        let configuration = &self.configuration;
+        let n = configuration.len();
+        if configuration.species().len() != n || !self.beta.is_finite() || self.beta < 0.0 {
+            return Err(ComputeError::InvalidInput("invalid particle state"));
+        }
+        let positions = configuration.positions();
+        if !self.energy.is_finite() || positions.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(ComputeError::NonFinite("particle state"));
+        }
+        if n < 2 {
+            self.energy = 0.0;
+            return Ok(self.energy);
+        }
+
+        // The triangle size is only a capacity hint; the iterator controls coverage.
+        let available = ctx
+            .memory_limit_bytes()
+            .saturating_sub(ctx.reserved_bytes());
+        let capacity = (available / std::mem::size_of::<Pair>())
+            .clamp(1, 4096)
+            .min(n.saturating_mul(n - 1) / 2);
+        let mut buffer = ctx.filled_buffer(&[capacity], Pair::default())?;
+        let mut pairs = (0..n).flat_map(|left| (left + 1..n).map(move |right| (left, right)));
+        let mut energy = 0.0;
+        loop {
+            let mut count = 0;
+            for (slot, (left, right)) in buffer.as_mut_slice().iter_mut().zip(&mut pairs) {
+                *slot = (left, right, 0.0);
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            let batch = &mut buffer.as_mut_slice()[..count];
+            ctx.for_each_mut(batch, |_, (left, right, value)| {
+                *value = pair_energy(configuration, potential, *left, *right);
+            });
+            for &(_, _, value) in batch.iter() {
+                energy += value;
+            }
+            if !energy.is_finite() {
+                return Err(ComputeError::NonFinite("particle total energy"));
+            }
+        }
+        self.energy = energy;
+        Ok(energy)
     }
 
     /// Cached-minus-exact physical energy.
@@ -250,6 +359,23 @@ impl<const D: usize> ParticleSystem<D> {
     }
 }
 
+#[inline]
+fn pair_energy<const D: usize, P: PairPotential>(
+    configuration: &ParticleConfiguration<D>,
+    potential: &P,
+    left: usize,
+    right: usize,
+) -> f64 {
+    let distance_squared = configuration
+        .cell()
+        .distance_squared(configuration.position(left), configuration.position(right));
+    potential.energy(
+        configuration.species_of(left),
+        configuration.species_of(right),
+        distance_squared,
+    )
+}
+
 /// Exact O(N²) physical pair energy of a configuration.
 pub fn compute_total_energy<const D: usize, P: PairPotential>(
     configuration: &ParticleConfiguration<D>,
@@ -258,14 +384,7 @@ pub fn compute_total_energy<const D: usize, P: PairPotential>(
     let mut energy = 0.0;
     for left in 0..configuration.len() {
         for right in left + 1..configuration.len() {
-            let distance_squared = configuration
-                .cell()
-                .distance_squared(configuration.position(left), configuration.position(right));
-            energy += potential.energy(
-                configuration.species_of(left),
-                configuration.species_of(right),
-                distance_squared,
-            );
+            energy += pair_energy(configuration, potential, left, right);
         }
     }
     energy

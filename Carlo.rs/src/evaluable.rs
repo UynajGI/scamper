@@ -15,7 +15,7 @@
 
 pub mod multistate;
 mod ratio;
-pub use ratio::{paired_ratio, PairedRatio};
+pub use ratio::{paired_ratio, paired_ratio_with_compute, PairedRatio};
 
 use crate::merge::ResultObservable;
 use crate::CarloError;
@@ -36,6 +36,82 @@ where
     F: Fn(&[ArrayD<T>]) -> ArrayD<T>,
     T: ndarray::LinalgScalar
         + std::fmt::Debug
+        + num_traits::ToPrimitive
+        + num_traits::FromPrimitive
+        + ndarray::ScalarOperand,
+{
+    let (count, evaluate) = prepare_jackknife(&func, sample_sets)?;
+    let full = evaluate(None)?;
+    if count == 1 {
+        return Ok(single_bin(full));
+    }
+    let pseudo = jackknife_pseudovalues(&full, count, (0..count).map(|k| evaluate(Some(k))))?;
+    Ok(jackknife_statistics(&pseudo, estimate_covariance))
+}
+
+pub fn jackknife_with_compute<F, T>(
+    context: &crate::compute::ComputeContext,
+    func: F,
+    sample_sets: &[ArrayD<T>],
+    estimate_covariance: bool,
+) -> Result<JackknifeResult, CarloError>
+where
+    F: Fn(&[ArrayD<T>]) -> ArrayD<T> + Sync,
+    T: ndarray::LinalgScalar
+        + std::fmt::Debug
+        + num_traits::ToPrimitive
+        + num_traits::FromPrimitive
+        + ndarray::ScalarOperand
+        + Sync
+        + Send,
+{
+    let (count, evaluate) = prepare_jackknife(&func, sample_sets)?;
+    let full = evaluate(None)?;
+    if count == 1 {
+        return Ok(single_bin(full));
+    }
+    let compute_error = |error: crate::compute::ComputeError| CarloError::InvalidConfig {
+        field: "jackknife".into(),
+        reason: error.to_string(),
+    };
+    let width = context.threads().min(count);
+    let len = full.len();
+    let reserve = |n: usize| {
+        let size = len
+            .checked_mul(n)
+            .ok_or_else(|| compute_error(crate::compute::ComputeError::ShapeOverflow))?;
+        context.reserve::<f64>(size).map_err(compute_error)
+    };
+    let _pseudo = reserve(count)?;
+    let pseudo = {
+        let _batch = reserve(width)?;
+        let deletions = (0..count).step_by(width).flat_map(|start| {
+            context.map_indexed(width.min(count - start), |i| evaluate(Some(start + i)))
+        });
+        jackknife_pseudovalues(&full, count, deletions)?
+    };
+    let (mean, error, _) = jackknife_statistics(&pseudo, false);
+    let covariance = (estimate_covariance && mean.len() > 1)
+        .then(|| crate::merge::cov_of_mean_with_compute(context, &pseudo))
+        .transpose()
+        .map_err(compute_error)?;
+    Ok((mean, error, covariance))
+}
+
+fn single_bin(full: ArrayD<f64>) -> JackknifeResult {
+    let error = ArrayD::from_elem(full.raw_dim(), f64::NAN);
+    (full, error, None)
+}
+
+type PreparedJackknife<F> = Result<(usize, F), CarloError>;
+
+fn prepare_jackknife<'a, F, T>(
+    func: &'a F,
+    sample_sets: &'a [ArrayD<T>],
+) -> PreparedJackknife<impl Fn(Option<usize>) -> Result<ArrayD<f64>, CarloError> + 'a>
+where
+    F: Fn(&[ArrayD<T>]) -> ArrayD<T>,
+    T: ndarray::LinalgScalar
         + num_traits::ToPrimitive
         + num_traits::FromPrimitive
         + ndarray::ScalarOperand,
@@ -61,7 +137,7 @@ where
         .iter()
         .map(|s| s.sum_axis(bin_axis(s)))
         .collect();
-    let evaluate = |skip: Option<usize>| {
+    let evaluate = move |skip: Option<usize>| {
         let divisor = T::from_usize(count - usize::from(skip.is_some()))
             .ok_or_else(|| invalid("bin count out of range"))?;
         let args: Vec<_> = sample_sets
@@ -85,25 +161,22 @@ where
         }
         Ok(output)
     };
-    let full = evaluate(None)?;
-    if count == 1 {
-        let error = ArrayD::from_elem(full.raw_dim(), f64::NAN);
-        return Ok((full, error, None));
-    }
-    let pseudo = jackknife_pseudovalues(&full, count, |k| evaluate(Some(k)))?;
-    Ok(jackknife_statistics(&pseudo, estimate_covariance))
+    Ok((count, evaluate))
 }
 
 fn jackknife_pseudovalues(
     full: &ArrayD<f64>,
     count: usize,
-    deletion: impl Fn(usize) -> Result<ArrayD<f64>, CarloError>,
+    mut deletions: impl Iterator<Item = Result<ArrayD<f64>, CarloError>>,
 ) -> Result<ArrayD<f64>, CarloError> {
     let mut shape = full.shape().to_vec();
     shape.push(count);
     let mut pseudo = ArrayD::zeros(shape);
-    for (k, mut column) in pseudo.axis_iter_mut(ndarray::Axis(full.ndim())).enumerate() {
-        let deleted = deletion(k)?;
+    for mut column in pseudo.axis_iter_mut(ndarray::Axis(full.ndim())) {
+        let deleted = deletions.next().ok_or_else(|| CarloError::InvalidConfig {
+            field: "jackknife".into(),
+            reason: "missing deleted estimate".into(),
+        })??;
         if deleted.shape() != full.shape() {
             return Err(CarloError::InvalidConfig {
                 field: "jackknife".into(),
@@ -264,7 +337,8 @@ fn evaluate_bins(
             .collect();
         func(&args)
     };
-    let pseudo = jackknife_pseudovalues(&evaluate(None), count, |k| Ok(evaluate(Some(k))))?;
+    let deletions = (0..count).map(|k| Ok(evaluate(Some(k))));
+    let pseudo = jackknife_pseudovalues(&evaluate(None), count, deletions)?;
     let (mean, error, covariance) = jackknife_statistics(&pseudo, covariance);
     Ok(ResultObservable {
         internal_bin_length: first.internal_bin_length,

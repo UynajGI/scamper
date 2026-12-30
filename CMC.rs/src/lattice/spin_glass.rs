@@ -8,7 +8,7 @@
 
 use crate::core::visit::{SiteOrder, VisitSchedule};
 use crate::{Algorithm, ClassicalMC, CsrLattice, HeatBathCore, IsingModel, System};
-use carlo_rs::ParallelTemperingCompatible;
+use carlo_rs::{ComputeContext, ParallelTemperingCompatible};
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -125,6 +125,33 @@ pub fn disorder_average(samples: &[ThermalEstimate]) -> Result<DisorderEstimate,
     })
 }
 
+/// Run independent disorder realizations in input order, retaining per-sample errors.
+/// Each pair supplies a fixed graph and its own thermal seed. Use independent seeds;
+/// neither the slot updates nor the exchange schedule inside [`EdwardsAnderson::run`]
+/// are split between workers.
+pub fn run_disorder_samples_with_context(
+    ctx: &ComputeContext,
+    samples: &[(&EdwardsAnderson, &TemperingConfig)],
+) -> Vec<Result<TemperingResult, String>> {
+    ctx.map_indexed(samples.len(), |i| {
+        let (sample, config) = samples[i];
+        sample.run(config)
+    })
+}
+
+/// As [`run_disorder_samples_with_context`], with the cubic geometry checks and
+/// overlap moments of [`EdwardsAnderson::run_cubic`] for each realization.
+pub fn run_cubic_disorder_samples_with_context(
+    ctx: &ComputeContext,
+    samples: &[(&EdwardsAnderson, &TemperingConfig)],
+    l: usize,
+) -> Vec<Result<(TemperingResult, Vec<CubicEstimate>), String>> {
+    ctx.map_indexed(samples.len(), |i| {
+        let (sample, config) = samples[i];
+        sample.run_cubic(config, l)
+    })
+}
+
 impl EdwardsAnderson {
     /// The graph's physical bond weights must be exactly ±1.
     pub fn new(graph: CsrLattice, j: f64) -> Result<Self, String> {
@@ -167,7 +194,20 @@ impl EdwardsAnderson {
         config: &TemperingConfig,
         l: usize,
     ) -> Result<(TemperingResult, Vec<CubicEstimate>), String> {
-        self.cubic_impl(config, l, None)
+        self.cubic_impl(config, l, None, None)
+    }
+
+    /// As [`Self::run_cubic`], parallelizing only the plane sums of each
+    /// post-exchange structure factor. The ladders keep their original RNGs.
+    /// For many realizations, [`run_cubic_disorder_samples_with_context`] instead
+    /// distributes whole runs without synchronizing workers at each measurement.
+    pub fn run_cubic_with_context(
+        &self,
+        ctx: &ComputeContext,
+        config: &TemperingConfig,
+        l: usize,
+    ) -> Result<(TemperingResult, Vec<CubicEstimate>), String> {
+        self.cubic_impl(config, l, None, Some(ctx))
     }
 
     /// As run_cubic, with post-exchange positions and completed block means.
@@ -177,7 +217,7 @@ impl EdwardsAnderson {
         l: usize,
         mut record: impl FnMut(CubicTrace<'_>) -> Result<(), String>,
     ) -> Result<(TemperingResult, Vec<CubicEstimate>), String> {
-        self.cubic_impl(config, l, Some(&mut record))
+        self.cubic_impl(config, l, Some(&mut record), None)
     }
 
     fn cubic_impl(
@@ -185,15 +225,18 @@ impl EdwardsAnderson {
         config: &TemperingConfig,
         l: usize,
         trace: Option<&mut Recorder<'_>>,
+        ctx: Option<&ComputeContext>,
     ) -> Result<(TemperingResult, Vec<CubicEstimate>), String> {
         let mut modes = CubicModes::new(&self.graph, l)?;
+        let mut slabs = CubicSlabs::for_context(ctx, l)?;
         let mut bins: Vec<(Blocks, Blocks)> = (0..config.betas.len())
             .map(|_| Default::default())
             .collect();
         let kernel = (self.j == 1.).then(|| CubicHeatBath::new(&self.graph, &config.betas));
         let run = self.run_with(config, kernel.as_ref(), trace, |i, a, b, q2, end| {
             let q4 = bins[i].0.add(q2 * q2, config.block_size, end);
-            let sk = bins[i].1.add(modes.measure(a, b), config.block_size, end);
+            let power = modes.measure(a, b, slabs.as_mut());
+            let sk = bins[i].1.add(power, config.block_size, end);
             [q4, sk]
         })?;
         let estimates = bins
@@ -342,6 +385,32 @@ fn volume(l: usize) -> Result<usize, String> {
         .ok_or_else(|| "need L >= 2 with representable L³".into())
 }
 
+// Allocate once per run, not per temperature or sweep. Each z slab owns a
+// complete set of axial plane sums so no worker writes another's x/y totals.
+struct CubicSlabs<'a> {
+    ctx: &'a ComputeContext,
+    partials: Vec<Vec<[f64; 3]>>,
+    _reservation: carlo_rs::compute::MemoryReservation,
+}
+
+impl<'a> CubicSlabs<'a> {
+    fn for_context(ctx: Option<&'a ComputeContext>, l: usize) -> Result<Option<Self>, String> {
+        let Some(ctx) = ctx.filter(|ctx| ctx.threads() > 1) else {
+            return Ok(None);
+        };
+        let count = ctx.threads().min(l);
+        // L³ has already been checked, and count <= L.
+        let reservation = ctx
+            .reserve::<[f64; 3]>(count * l)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Self {
+            ctx,
+            partials: vec![vec![[0.; 3]; l]; count],
+            _reservation: reservation,
+        }))
+    }
+}
+
 /// Reusable phases and plane sums for site index x + L(y + Lz).
 pub struct CubicModes {
     phases: Vec<(f64, f64)>,
@@ -390,27 +459,70 @@ impl CubicModes {
 
     /// S(k_min) = sum_axis |sum_i a_i b_i exp(2πi r_axis/L)|² / (3N).
     pub fn structure_factor(&mut self, a: &[f64], b: &[f64]) -> Result<f64, String> {
+        self.validate_spins(a, b)?;
+        Ok(self.measure(a, b, None))
+    }
+
+    /// As [`Self::structure_factor`], with independent z slabs and a fixed-order
+    /// Fourier sum. A serial context needs no additional plane buffers.
+    pub fn structure_factor_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        a: &[f64],
+        b: &[f64],
+    ) -> Result<f64, String> {
+        self.validate_spins(a, b)?;
+        let mut slabs = CubicSlabs::for_context(Some(ctx), self.planes.len())?;
+        Ok(self.measure(a, b, slabs.as_mut()))
+    }
+
+    fn validate_spins(&self, a: &[f64], b: &[f64]) -> Result<(), String> {
         if a.len() != self.planes.len().pow(3)
             || b.len() != a.len()
             || a.iter().chain(b).any(|s| s.abs() != 1.)
         {
             return Err("expected two L³ arrays of Ising spins".into());
         }
-        Ok(self.measure(a, b))
+        Ok(())
     }
 
-    fn measure(&mut self, a: &[f64], b: &[f64]) -> f64 {
-        let l = self.planes.len();
-        self.planes.fill([0.; 3]);
+    fn sum_planes(planes: &mut [[f64; 3]], a: &[f64], b: &[f64], first_z: usize) {
+        let l = planes.len();
+        planes.fill([0.; 3]);
         for (row, (left, right)) in a.chunks_exact(l).zip(b.chunks_exact(l)).enumerate() {
             let mut sum = 0.;
-            for (plane, (x, y)) in self.planes.iter_mut().zip(left.iter().zip(right)) {
+            for (plane, (x, y)) in planes.iter_mut().zip(left.iter().zip(right)) {
                 let q = x * y;
                 plane[0] += q;
                 sum += q;
             }
-            self.planes[row % l][1] += sum;
-            self.planes[row / l][2] += sum;
+            planes[row % l][1] += sum;
+            planes[first_z + row / l][2] += sum;
+        }
+    }
+
+    fn measure(&mut self, a: &[f64], b: &[f64], slabs: Option<&mut CubicSlabs<'_>>) -> f64 {
+        if let Some(slabs) = slabs {
+            let l = self.planes.len();
+            let count = slabs.partials.len();
+            slabs.ctx.for_each_mut(&mut slabs.partials, |i, planes| {
+                let first_z = i * l / count;
+                let end_z = (i + 1) * l / count;
+                let sites = first_z * l * l..end_z * l * l;
+                Self::sum_planes(planes, &a[sites.clone()], &b[sites], first_z);
+            });
+            // Ising overlaps are ±1: each plane sum is an exact integer of
+            // magnitude at most L². Merge before subtracting the uniform mode.
+            self.planes.fill([0.; 3]);
+            for partial in &slabs.partials {
+                for (plane, local) in self.planes.iter_mut().zip(partial) {
+                    for axis in 0..3 {
+                        plane[axis] += local[axis];
+                    }
+                }
+            }
+        } else {
+            Self::sum_planes(&mut self.planes, a, b, 0);
         }
         let mut power = 0.;
         for axis in 0..3 {

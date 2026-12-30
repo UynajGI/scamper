@@ -104,15 +104,24 @@
 //! with a split-scale solve. The sampler's sweep still uses the full-time
 //! prefix/suffix ratios described above.
 
+mod compute;
 mod thermal;
 
+#[cfg(feature = "mpi")]
+pub use compute::stabilized_configuration_batch_with_mpi_checkpoint;
+pub use compute::{
+    stabilized_configuration_batch_with_backend, stabilized_configuration_batch_with_pool,
+    stabilized_configuration_batch_with_pool_checkpoint,
+    stabilized_configuration_batch_with_pool_stats, DqmcBatchExecutor, DqmcCheckpoint,
+    DqmcCheckpointError, DqmcPoolReport, DqmcWorkspaceStats,
+};
 pub use thermal::{
     ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
 };
 
-use rand::{Rng, RngExt};
-
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use nalgebra::DMatrix;
+use rand::{Rng, RngExt};
 
 use super::stabilization::{LogScaleProduct, StabilizedProduct};
 use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
@@ -144,6 +153,9 @@ const INITIAL_ATTEMPTS: usize = 16;
 pub const DEFAULT_ANCHOR_INTERVAL: usize = 1;
 const SPIN_UP: usize = 0;
 const SPIN_DOWN: usize = 1;
+// Keep short products resolved even when the full imaginary-time interval
+// spans hundreds of orders of magnitude, on both fixed-field paths.
+const BLOCK_SLICES: usize = 4;
 
 /// A spin sector's equal-time inverse and signed logarithmic determinant.
 #[derive(Debug, Clone)]
@@ -207,9 +219,6 @@ pub fn stabilized_configuration(
     }
 
     let evaluate = |spin| {
-        // Short blocks keep the propagators well resolved even when the full
-        // imaginary-time interval spans hundreds of orders of magnitude.
-        const BLOCK_SLICES: usize = 4;
         let sites = model.site_count();
         let mut product = LogScaleProduct::new(sites);
         for first in (0..model.slices()).step_by(BLOCK_SLICES) {
@@ -230,6 +239,30 @@ pub fn stabilized_configuration(
         up: evaluate(1.0)?,
         down: evaluate(-1.0)?,
     })
+}
+
+/// Evaluate independent HS configurations in input order using the same
+/// block stabilization and spin ordering as [`stabilized_configuration`].
+/// Workspace errors affect the batch; dimension and factorization errors
+/// stay at the corresponding configuration's index.
+pub fn stabilized_configuration_batch(
+    ctx: &ComputeContext,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]> + Sync],
+) -> Result<Vec<Result<StabilizedDqmcConfiguration, MatrixError>>, ComputeError> {
+    let sites = model.site_count();
+    let elements = configurations
+        .len()
+        .min(ctx.threads())
+        .checked_mul(sites)
+        .and_then(|n| n.checked_mul(sites))
+        .ok_or(ComputeError::ShapeOverflow)?;
+    // Spins run sequentially. Allow for Q/T, block and slice products,
+    // scale/pivot vectors and the shifted LU solve per concurrent evaluation.
+    let _scratch = ctx.reserve::<[f64; 12]>(elements)?;
+    Ok(ctx.map_indexed(configurations.len(), |i| {
+        stabilized_configuration(model, configurations[i].as_ref())
+    }))
 }
 
 /// One sweep report.

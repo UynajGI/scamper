@@ -41,8 +41,11 @@ impl MonteCarlo for SseTfim {
         ctx.measure("SseOrder", self.sampler.order() as f64);
         ctx.measure("SseAcceptance", self.sampler.acceptance());
         ctx.measure("SseClusterAcceptance", self.sampler.cluster_acceptance());
-        ctx.measure("SseNearestNeighborZ", self.sampler.nearest_neighbor_z());
-        ctx.measure("SseAbsMagnetizationZ", self.sampler.abs_magnetization_z());
+        let (neighbors, magnetization) = self
+            .sampler
+            .spin_observables_with_context(ctx.compute_context());
+        ctx.measure("SseNearestNeighborZ", neighbors);
+        ctx.measure("SseAbsMagnetizationZ", magnetization);
     }
 
     fn name(&self) -> &'static str {
@@ -66,6 +69,10 @@ fn model_from_params(params: &Params) -> Result<SseTfimModel, CarloError> {
     let beta = required::<f64>(params, "beta")?;
     let coupling = required::<f64>(params, "J")?;
     let field = required::<f64>(params, "h")?;
-    let slices = params.get::<usize>("slices").unwrap_or(64);
+    let slices = if params.contains("slices") {
+        required::<usize>(params, "slices")?
+    } else {
+        64
+    };
     SseTfimModel::new(graph, coupling, field, beta, slices).map_err(to_carlo_error)
 }

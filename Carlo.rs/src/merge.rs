@@ -222,6 +222,59 @@ pub fn cov_of_mean(bins: &ArrayD<f64>) -> ArrayD<f64> {
     cov.into_shape_with_order(new_shape).unwrap()
 }
 
+pub fn cov_of_mean_with_compute(
+    context: &crate::compute::ComputeContext,
+    bins: &ArrayD<f64>,
+) -> Result<ArrayD<f64>, crate::compute::ComputeError> {
+    use crate::compute::ComputeError;
+    use ndarray::{ArrayView1, Axis};
+
+    let Some((&count, shape)) = bins.shape().split_last() else {
+        return Ok(cov_of_mean(bins));
+    };
+    let dim = shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or(ComputeError::ShapeOverflow)?;
+    let size = dim.checked_mul(dim).ok_or(ComputeError::ShapeOverflow)?;
+    let _output = context.reserve::<f64>(size)?;
+    if count < 2 || dim == 0 {
+        return Ok(cov_of_mean(bins));
+    }
+    let _scratch = context.reserve::<(ArrayView1<'_, f64>, f64, f64)>(dim)?;
+    let axis = Axis(bins.ndim() - 1);
+    let mean = bins
+        .mean_axis(axis)
+        .ok_or(ComputeError::InvalidInput("missing bins"))?;
+    let rows: Vec<_> = bins.lanes(axis).into_iter().collect();
+    let means: Vec<_> = mean.iter().copied().collect();
+    let n = count as f64;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(size)
+        .map_err(|e| ComputeError::Execution(e.to_string()))?;
+    values.resize(size, 0.0);
+    context.for_each_mut(&mut values, |index, value| {
+        let (i, j) = (index / dim, index % dim);
+        if j >= i {
+            let sum = rows[i]
+                .iter()
+                .zip(&rows[j])
+                .fold(0.0, |s, (&x, &y)| s + (x - means[i]) * (y - means[j]));
+            *value = sum / (n * (n - 1.0));
+        }
+    });
+    for i in 0..dim {
+        for j in 0..i {
+            values[i * dim + j] = values[j * dim + i];
+        }
+    }
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err(ComputeError::NonFinite("covariance of mean"));
+    }
+    ArrayD::from_shape_vec([shape, shape].concat(), values).map_err(|_| ComputeError::ShapeOverflow)
+}
+
 /// Compute decorrelated autocorrelation time using eigenvalue decomposition.
 ///
 /// Implements the whitening transform approach from Carlo.jl:

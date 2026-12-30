@@ -166,6 +166,34 @@ fn real_carlo_windows_match_public_calls() {
     }
 }
 #[test]
+fn compute_windows_preserve_bins_and_streams_across_pool_changes() {
+    use carlo_rs::ComputeContext;
+    let one = ComputeContext::cpu(1, 1 << 20).unwrap();
+    let many = ComputeContext::cpu(3, 1 << 20).unwrap();
+    for mode in ["norm", "phase", "released", "phase_norm", "guided_adaptive"] {
+        let mut serial = chain(mode);
+        let mut parallel = chain(mode);
+        for ctx in [&one, &many].into_iter().cycle() {
+            parallel.context_mut().set_compute_context(ctx.clone());
+            assert_eq!(serial.try_step().unwrap(), parallel.try_step().unwrap());
+            serial.mc().status().unwrap();
+            parallel.mc().status().unwrap();
+            assert_eq!(serial.context().rng, parallel.context().rng, "{mode}");
+            assert_eq!(ctx.reserved_bytes(), 0);
+            if serial.is_complete() {
+                break;
+            }
+        }
+        assert_eq!(
+            parallel.context().finalize_measurements()["AfqmcWindowValid"].mean,
+            1.
+        );
+        assert_same_bins(&serial, &parallel);
+    }
+    assert!(one.peak_reserved_bytes() > 0 && many.peak_reserved_bytes() > 0);
+}
+
+#[test]
 fn adaptive_ket_preserves_the_auxiliary_field_stream() {
     for fraction in [f64::NAN, -0.1, 0., 1.1] {
         assert!(AfqmcWindows::independent_phase(model(0.2), 32, 2, 1, 3, Some(fraction)).is_err());

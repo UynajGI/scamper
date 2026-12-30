@@ -16,7 +16,7 @@ use super::{
     ParticleConfiguration, ParticleDeletion, ParticleEnergyPatch, ParticleError, ParticleInsertion,
     ParticleSystem, SimulationCell, TranslateParticle, VolumeChangePatch,
 };
-use carlo_rs::accept_log_probability;
+use carlo_rs::{accept_log_probability, ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 
 // Keep the ordinary subtraction first for cancellation and replay. If it
@@ -180,6 +180,14 @@ impl<const D: usize, P: PairPotential> GibbsEnsemble<D, P> {
             transfer_accepted: self.attempt_transfer(rng),
             volume_accepted: self.attempt_volume_exchange(rng),
         }
+    }
+
+    fn local_step(&mut self, transfers: usize, trials: std::num::NonZeroUsize, rng: &mut impl Rng) {
+        self.translate(rng);
+        for _ in 0..transfers {
+            self.attempt_biased_transfer(trials, rng);
+        }
+        self.attempt_volume_exchange(rng);
     }
 
     /// Visit both boxes in index order with symmetric proposals at fixed scale.
@@ -481,12 +489,49 @@ impl<const D: usize, P: PairPotential + Clone> GibbsTempering<D, P> {
     /// only for diagnostics. Temperature round trips then test exchange alone.
     pub fn sweep(&mut self, transfers: usize, trials: std::num::NonZeroUsize, rng: &mut impl Rng) {
         for replica in &mut self.replicas {
-            replica.translate(rng);
-            for _ in 0..transfers {
-                replica.attempt_biased_transfer(trials, rng);
-            }
-            replica.attempt_volume_exchange(rng);
+            replica.local_step(transfers, trials, rng);
         }
+        self.exchange(rng);
+    }
+
+    /// Sweep independent ladders with one RNG per ladder, paired by index.
+    /// Unlike [`Self::sweep_with_context`], this reproduces the single-stream
+    /// local and exchange draws of [`Self::sweep`] on each ladder. A length
+    /// mismatch is rejected before any ladder or RNG is advanced.
+    pub fn sweep_independent<R: Rng + Send>(
+        ctx: &ComputeContext,
+        ladders: &mut [Self],
+        transfers: usize,
+        trials: std::num::NonZeroUsize,
+        rngs: &mut [R],
+    ) -> Result<(), ComputeError> {
+        ctx.for_each_pair_mut(ladders, rngs, |_, ladder, rng| {
+            ladder.sweep(transfers, trials, rng);
+        })
+    }
+
+    /// Sweep independent temperature slots, then exchange in the order of [`Self::sweep`].
+    ///
+    /// Supply one independent RNG per slot (not per walker) and a separate exchange
+    /// stream. A length mismatch fails before any updates or draws. The same streams
+    /// replay across thread counts, not the single stream used by [`Self::sweep`].
+    pub fn sweep_with_context<R: Rng + Send>(
+        &mut self,
+        ctx: &ComputeContext,
+        transfers: usize,
+        trials: std::num::NonZeroUsize,
+        slot_rngs: &mut [R],
+        exchange_rng: &mut impl Rng,
+    ) -> Result<(), ComputeError> {
+        ctx.for_each_pair_mut(&mut self.replicas, slot_rngs, |_, replica, rng| {
+            replica.local_step(transfers, trials, rng);
+        })?;
+        // All local moves must finish before any exchange reads the two energies.
+        self.exchange(exchange_rng);
+        Ok(())
+    }
+
+    fn exchange(&mut self, rng: &mut impl Rng) {
         for i in (self.first_edge..self.exchanges.len()).step_by(2) {
             let (left, right) = self.replicas.split_at_mut(i + 1);
             let cold = &mut left[i].boxes;

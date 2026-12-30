@@ -1,6 +1,6 @@
 //! Carlo adapter for consecutive finite projection windows.
 use super::{paired::Pairing, AfqmcSampler, HubbardModel};
-use carlo_rs::{Context, MonteCarlo, RunPhase};
+use carlo_rs::{ComputeContext, Context, MonteCarlo, RunPhase};
 use rand::seq::SliceRandom;
 use rand_xoshiro::Xoshiro256PlusPlus as Stream;
 
@@ -134,6 +134,9 @@ impl AfqmcWindows {
     }
 
     /// Fresh independent bra for each window, with norm-guided ket evolution.
+    /// The Carlo context's compute pool can parallelize walkers and pair
+    /// contractions, including growth, spin-biased and square windows. Both
+    /// populations still draw from the same stream in projection order.
     ///
     /// # Errors
     /// Requires a paired staggered trial and positive depth and population.
@@ -327,11 +330,20 @@ impl AfqmcWindows {
         Ok(self)
     }
 
-    fn advance_ket(&mut self, rng: &mut Stream) -> Result<(), String> {
+    fn advance_ket(
+        &mut self,
+        rng: &mut Stream,
+        compute: Option<&ComputeContext>,
+    ) -> Result<(), String> {
         use rand::RngExt;
         let s = &mut self.sampler;
         if self.ket_ess_fraction.is_some() || self.guide.is_some() || self.growth.is_some() {
-            let ess = s.propagate_phase(rng);
+            let ess = match compute {
+                Some(ctx) => s
+                    .propagate_phase_with_context(ctx, rng)
+                    .map_err(|e| e.to_string())?,
+                None => s.propagate_phase(rng),
+            };
             let n = s.phase_walkers.len() as f64;
             let total = s.phase_walkers.iter().map(|w| w.weight).sum::<f64>();
             if !total.is_finite() || total <= 0. || !ess.is_finite() {
@@ -359,6 +371,8 @@ impl AfqmcWindows {
                     w.weight = (w.weight / total) * n;
                 }
             }
+        } else if let Some(ctx) = compute {
+            s.sweep_with_context(ctx, rng).map_err(|e| e.to_string())?;
         } else {
             s.sweep(rng);
         }
@@ -384,16 +398,20 @@ impl AfqmcWindows {
         &self.sampler
     }
 
-    fn advance_paired_ket(&mut self, steps: usize, rng: &mut Stream) -> Result<(), String> {
-        let increment = match self.pairing {
-            Pairing::Square => self.sampler.advance_square_window(rng, steps)?,
-            Pairing::Cyclic(_) => self.sampler.advance_norm_window(
-                steps,
-                rng,
-                self.growth.is_some(),
-                self.spin_force_bias,
-            )?,
-        };
+    fn advance_paired_ket(
+        &mut self,
+        steps: usize,
+        rng: &mut Stream,
+        compute: Option<&ComputeContext>,
+    ) -> Result<(), String> {
+        let increment = self.pairing.advance(
+            &mut self.sampler,
+            steps,
+            rng,
+            self.growth.is_some(),
+            self.spin_force_bias,
+            compute,
+        )?;
         if let Some(growth) = &mut self.growth {
             growth.ket += increment;
             if !growth.ket.is_finite() {
@@ -403,9 +421,76 @@ impl AfqmcWindows {
         Ok(())
     }
 
+    fn advance_paired_window(
+        &mut self,
+        thermalizing: bool,
+        rng: &mut Stream,
+        compute: Option<&ComputeContext>,
+    ) -> Result<(), String> {
+        if thermalizing && self.growth.is_none() {
+            // Plain warmup already dispatches to the norm-guided sampler sweep.
+            return self.advance_ket(rng, compute);
+        }
+        if !thermalizing
+            && matches!(self.pairing, Pairing::Square)
+            && !self
+                .sampler
+                .effective_count
+                .is_multiple_of(self.sampler.model.slices() as u64)
+        {
+            return Err("square warmup must end on a resampling boundary".into());
+        }
+        let _workspace = compute
+            .map(|ctx| {
+                self.pairing
+                    .reserve_window(ctx, &self.sampler, !thermalizing)
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if thermalizing {
+            return self.advance_paired_ket(1, rng, compute);
+        }
+
+        // The two populations share one stream. Project and shuffle the fresh
+        // bra, contract against the pre-window ket, then advance that ket.
+        let mut bra = self.sampler.clone();
+        for w in &mut bra.walkers {
+            w.up.clone_from(&bra.trial_up);
+            w.down.clone_from(&bra.trial_down);
+        }
+        let bra_log = self.pairing.advance(
+            &mut bra,
+            self.depth,
+            rng,
+            self.growth.is_some(),
+            self.spin_force_bias,
+            compute,
+        )?;
+        bra.walkers.shuffle(rng);
+        let obs = match self.pairing {
+            Pairing::Square => self.sampler.join_square(&bra, compute)?,
+            Pairing::Cyclic(count) => self
+                .sampler
+                .join_paired_with_compute(&bra, count, compute)?,
+        };
+        if let Some(growth) = &mut self.growth {
+            growth.record(bra_log)?;
+            self.phase_diagnostics = Some([1., 1., obs.mean_overlap]);
+        }
+        self.advance_paired_ket(self.depth, rng, compute)?;
+        self.last = Some((
+            obs.energy * self.sampler.model.site_count() as f64,
+            obs.double_occupancy,
+        ));
+        Ok(())
+    }
+
     fn advance(&mut self, ctx: &mut Context<Stream>) -> Result<(), String> {
         self.last = None;
         let thermalizing = ctx.phase() == RunPhase::Thermalization;
+        let compute = ctx.compute_context();
+        let compute = (compute.threads() > 1 || compute.memory_limit_bytes() != usize::MAX)
+            .then(|| compute.clone());
         let rng = &mut ctx.rng;
         self.phase_diagnostics = None;
         if self.is_independent_phase() && self.bra_rng.is_none() {
@@ -416,12 +501,11 @@ impl AfqmcWindows {
         if let Some(growth) = &mut self.growth {
             growth.last = None;
         }
+        if self.independent && !self.is_independent_phase() {
+            return self.advance_paired_window(thermalizing, rng, compute.as_ref());
+        }
         if thermalizing {
-            if self.independent && !self.is_independent_phase() && self.growth.is_some() {
-                self.advance_paired_ket(1, rng)?;
-            } else {
-                self.advance_ket(rng)?;
-            }
+            self.advance_ket(rng, compute.as_ref())?;
         } else if let Some(bra) = &mut self.bra_rng {
             let mut bra_log = 0.;
             let obs = self.sampler.project_bra(
@@ -434,55 +518,22 @@ impl AfqmcWindows {
                 growth.record(bra_log)?;
             }
             for _ in 0..self.depth {
-                self.advance_ket(rng)?;
+                self.advance_ket(rng, compute.as_ref())?;
             }
             self.phase_diagnostics = Some([obs.density, obs.phase_signal, obs.mean_overlap]);
             self.last = Some((
                 obs.energy * self.sampler.model.site_count() as f64,
                 obs.double_occupancy,
             ));
-        } else if self.independent {
-            if matches!(self.pairing, Pairing::Square)
-                && !self
-                    .sampler
-                    .effective_count
-                    .is_multiple_of(self.sampler.model.slices() as u64)
-            {
-                return Err("square warmup must end on a resampling boundary".into());
-            }
-            let mut bra = self.sampler.clone();
-            for w in &mut bra.walkers {
-                w.up.clone_from(&bra.trial_up);
-                w.down.clone_from(&bra.trial_down);
-            }
-            let bra_log = match self.pairing {
-                Pairing::Square => bra.advance_square_window(rng, self.depth)?,
-                Pairing::Cyclic(_) => bra.advance_norm_window(
-                    self.depth,
-                    rng,
-                    self.growth.is_some(),
-                    self.spin_force_bias,
-                )?,
-            };
-            bra.walkers.shuffle(rng);
-            let obs = match self.pairing {
-                Pairing::Square => self.sampler.join_square(&bra)?,
-                Pairing::Cyclic(count) => self.sampler.join_paired(&bra, count)?,
-            };
-            if let Some(growth) = &mut self.growth {
-                growth.record(bra_log)?;
-                self.phase_diagnostics = Some([1., 1., obs.mean_overlap]);
-            }
-            self.advance_paired_ket(self.depth, rng)?;
-            self.last = Some((
-                obs.energy * self.sampler.model.site_count() as f64,
-                obs.double_occupancy,
-            ));
         } else {
-            let obs = self
-                .sampler
-                .sample_back_propagated(rng, self.depth, &[])?
-                .back_propagated;
+            let obs = match &compute {
+                Some(ctx) => {
+                    self.sampler
+                        .sample_back_propagated_with_context(ctx, rng, self.depth, &[])?
+                }
+                None => self.sampler.sample_back_propagated(rng, self.depth, &[])?,
+            }
+            .back_propagated;
             self.last = Some((obs.energy, obs.double_occupancy));
         }
         Ok(())

@@ -7,6 +7,7 @@
 
 pub mod mc;
 pub mod model;
+pub(super) mod resident;
 pub mod sampler;
 
 pub use mc::SseTfim;
