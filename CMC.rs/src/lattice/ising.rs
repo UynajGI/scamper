@@ -4,10 +4,12 @@ use super::graph::CsrLattice;
 use super::models::IsingModel;
 use super::state::System;
 use crate::core::cache::EnergyPatch;
-use carlo_rs::compute::resident::{ResidentBackend, ResidentSession, Slot};
+use carlo_rs::compute::resident::{
+    ResidentBackend, ResidentCsr, ResidentSession, ResidentStats, Slot,
+};
 use carlo_rs::compute::sparse::CsrView;
 use carlo_rs::compute::ComputeError::{InvalidInput, NonFinite, ShapeOverflow};
-use carlo_rs::compute::{ComputeContext, ComputeError};
+use carlo_rs::compute::{Buffer, ComputeContext, ComputeError, MemoryReservation};
 
 impl CsrLattice {
     /// Two-color each component starting with its lowest site in the first group.
@@ -55,26 +57,45 @@ impl System {
         sites: &[usize],
     ) -> Result<Vec<EnergyPatch>, ComputeError> {
         let mut batch = IsingBatch::new(ctx, backend, self, model, &[sites], false)?;
-        batch.evaluate(&self.spins, sites)
+        batch.evaluate(0, &self.spins)?;
+        Ok(batch.patches.into_vec())
     }
 }
 
-/// One session and spin slot for the entire sweep. Only the current color's
-/// rows are packed, so each incidence is processed once across a partition.
-pub(crate) struct IsingBatch<'a> {
-    ctx: &'a ComputeContext,
-    lattice: &'a CsrLattice,
-    j: f64,
-    unit: bool,
+#[derive(Debug)]
+pub(crate) struct IsingBatch {
     session: ResidentSession,
-    input: Slot,
+    colors: Vec<Color>,
+    patches: Buffer<EnergyPatch>,
+    _colors: MemoryReservation,
+    _readback: MemoryReservation,
 }
 
-impl<'a> IsingBatch<'a> {
+#[derive(Debug)]
+struct Color {
+    sites: Buffer<usize>,
+    ends: Buffer<usize>,
+    sources: Buffer<usize>,
+    mirror: Buffer<f64>,
+    valid: bool,
+    matrix: ResidentCsr,
+    input: Slot,
+    output: Slot,
+}
+
+struct Layout {
+    entries: usize,
+    weights: usize,
+    columns: usize,
+    rows: usize,
+    ends: Buffer<usize>,
+}
+
+impl IsingBatch {
     pub(crate) fn new(
-        ctx: &'a ComputeContext,
+        ctx: &ComputeContext,
         backend: ResidentBackend,
-        system: &'a System,
+        system: &System,
         model: &IsingModel,
         groups: &[&[usize]],
         full_sweep: bool,
@@ -92,18 +113,15 @@ impl<'a> IsingBatch<'a> {
         if groups.is_empty() {
             return Err(InvalidInput("empty Ising coloring"));
         }
-        let unit = lattice
-            .edges
-            .iter()
-            .all(|edge| model.j * edge.weight == 1.0);
-        let _colors = ctx.reserve::<usize>(n)?;
-        let mut colors = vec![usize::MAX; n];
-        let mut capacity = 0;
+        if groups.len() > n {
+            return Err(InvalidInput("too many Ising sublattices"));
+        }
+        let mut indices = ctx.filled_buffer(&[n], usize::MAX)?;
+        let colors = indices.as_mut_slice();
         for (color, &sites) in groups.iter().enumerate() {
             if sites.is_empty() {
                 return Err(InvalidInput("empty Ising sublattice"));
             }
-            let mut entries = 0usize;
             for &site in sites {
                 if site >= n {
                     return Err(InvalidInput("Ising site out of range"));
@@ -112,19 +130,7 @@ impl<'a> IsingBatch<'a> {
                     return Err(InvalidInput("repeated Ising site"));
                 }
                 colors[site] = color;
-                entries += lattice.degree(site);
             }
-            // Spin vector, CSR columns and values, row offsets and result.
-            // Even a split row uses at most one output per incidence (one for isolates).
-            let weights = if unit { 0 } else { entries };
-            let rows = sites.len().checked_add(weights).ok_or(ShapeOverflow)?;
-            let words = rows
-                .checked_mul(2)
-                .and_then(|v| v.checked_add(entries))
-                .and_then(|v| v.checked_add(weights))
-                .and_then(|v| v.checked_add(n + 1))
-                .ok_or(ShapeOverflow)?;
-            capacity = capacity.max(words);
         }
         if full_sweep && colors.contains(&usize::MAX) {
             return Err(InvalidInput("incomplete Ising coloring"));
@@ -141,78 +147,73 @@ impl<'a> IsingBatch<'a> {
                 return Err(NonFinite("Ising bond coupling"));
             }
         }
-        drop(colors);
-        drop(_colors);
+        // Reuse the color table first for distinct-source counts, then as
+        // a sparse map from global site to color-local column.
+        let map = indices.as_mut_slice();
+        map.fill(usize::MAX);
+        let _layouts = ctx.reserve::<Layout>(groups.len())?;
+        let mut layouts = Vec::with_capacity(groups.len());
+        let mut capacity = 0usize;
+        let mut max_sites = 0;
+        let mut max_rows = 0;
+        for (color, &sites) in groups.iter().enumerate() {
+            let layout = Layout::new(ctx, lattice, model.j, sites, color, map)?;
+            capacity = capacity.checked_add(layout.words()?).ok_or(ShapeOverflow)?;
+            max_sites = max_sites.max(sites.len());
+            max_rows = max_rows.max(layout.rows);
+            layouts.push(layout);
+        }
         let mut session = ctx.resident(backend, capacity)?;
-        let input = session.allocate(n)?;
+        let _colors = ctx.reserve::<Color>(groups.len())?;
+        let mut colors = Vec::with_capacity(groups.len());
+        map.fill(usize::MAX);
+        for (&sites, layout) in groups.iter().zip(layouts) {
+            colors.push(layout.upload(ctx, &mut session, lattice, model.j, sites, map)?);
+        }
         Ok(Self {
-            ctx,
-            lattice,
-            j: model.j,
-            unit,
             session,
-            input,
+            colors,
+            patches: ctx.filled_buffer(&[max_sites], EnergyPatch::default())?,
+            _colors,
+            _readback: ctx.reserve::<f64>(max_rows)?,
         })
+    }
+
+    pub(crate) fn stats(&self) -> ResidentStats {
+        self.session.stats()
+    }
+
+    pub(crate) fn color_count(&self) -> usize {
+        self.colors.len()
     }
 
     pub(crate) fn evaluate(
         &mut self,
+        color: usize,
         spins: &[f64],
-        sites: &[usize],
-    ) -> Result<Vec<EnergyPatch>, ComputeError> {
-        let entries: usize = sites.iter().map(|&s| self.lattice.degree(s)).sum();
-        let weights = if self.unit { 0 } else { entries };
-        let max_rows = weights + sites.len();
-        let _columns = self.ctx.reserve::<usize>(entries)?;
-        let _values = self.ctx.reserve::<f64>(weights)?;
-        let _offsets = self.ctx.reserve::<usize>(max_rows + 1)?;
-        let _ends = self.ctx.reserve::<usize>(sites.len())?;
-        let mut columns = Vec::with_capacity(entries);
-        let mut values = Vec::with_capacity(weights);
-        let mut offsets = Vec::with_capacity(max_rows + 1);
-        let mut ends = Vec::with_capacity(sites.len());
-        offsets.push(0);
-        for &site in sites {
-            if self.unit {
-                columns.extend_from_slice(self.lattice.neighbors(site));
-                offsets.push(columns.len());
-                ends.push(offsets.len() - 1);
-                continue;
-            }
-            let start = values.len();
-            for (neighbor, edge) in self.lattice.incidences(site) {
-                columns.push(neighbor);
-                values.push(self.j * self.lattice.edges[edge].weight);
-            }
-            // SpMV compensates roundoff; Hamiltonian::local_energy does not.
-            // Preserve its left fold by returning separate terms for uncertain
-            // rows. The first two terms need only a single rounded addition.
-            if !exact_row(&values[start..]) {
-                offsets.extend(start + 2..values.len());
-            }
-            offsets.push(values.len());
-            ends.push(offsets.len() - 1);
+    ) -> Result<(&[usize], &[EnergyPatch]), ComputeError> {
+        let color = &mut self.colors[color];
+        let mirror = color.mirror.as_mut_slice();
+        let mut changed = !color.valid;
+        for (value, &site) in mirror.iter_mut().zip(color.sources.as_slice()) {
+            changed |= *value != spins[site];
+            *value = spins[site];
         }
-        let rows = offsets.len() - 1;
-        let matrix = if self.unit {
-            self.session
-                .upload_neighbors(&offsets, &columns, spins.len())?
-        } else {
-            let view = CsrView::new(rows, spins.len(), &offsets, &columns, &values)?;
-            self.session.upload_csr(&view)?
-        };
-        let output = self.session.allocate(rows)?;
-        self.session.upload(self.input, spins)?;
-        self.session.spmv(output, &matrix, self.input)?;
-        let _readback = self.ctx.reserve::<f64>(rows)?;
-        let fields = self.session.download(output)?;
-        self.session.release(output)?;
-        self.session.release_csr(matrix)?;
-
-        let _patches = self.ctx.reserve::<EnergyPatch>(sites.len())?;
-        let mut patches = Vec::with_capacity(sites.len());
+        if changed {
+            // Even after a failed sweep the mirror represents the last actual
+            // upload, not the committed chain. Never trust a failed transfer.
+            color.valid = false;
+            self.session.upload(color.input, mirror)?;
+            color.valid = true;
+        }
+        self.session
+            .spmv(color.output, &color.matrix, color.input)?;
+        let fields = self.session.download(color.output)?;
+        let sites = color.sites.as_slice();
+        let patches = &mut self.patches.as_mut_slice()[..sites.len()];
         let mut start = 0;
-        for (&site, end) in sites.iter().zip(ends) {
+        let rows = sites.iter().zip(color.ends.as_slice());
+        for ((&site, &end), patch) in rows.zip(patches.iter_mut()) {
             let field = fields[start..end].iter().fold(0.0, |sum, term| sum + term);
             start = end;
             let delta_energy = if field == 0.0 {
@@ -223,21 +224,135 @@ impl<'a> IsingBatch<'a> {
             if !delta_energy.is_finite() {
                 return Err(NonFinite("Ising flip delta energy"));
             }
-            patches.push(EnergyPatch { delta_energy });
+            patch.delta_energy = delta_energy;
         }
-        Ok(patches)
+        Ok((sites, patches))
     }
 }
 
-// Sufficient (not necessary): all signed prefix sums on this binary grid
-// fit in the 53-bit significand. Covers unit and common fractional bonds.
-fn exact_row(values: &[f64]) -> bool {
-    if values.len() <= 2 {
-        return true;
+impl Layout {
+    fn new(
+        ctx: &ComputeContext,
+        lattice: &CsrLattice,
+        j: f64,
+        sites: &[usize],
+        color: usize,
+        map: &mut [usize],
+    ) -> Result<Self, ComputeError> {
+        let mut ends = ctx.filled_buffer(&[sites.len()], 0usize)?;
+        let mut entries = 0;
+        let mut columns = 0;
+        let mut rows = 0;
+        let mut unit = true;
+        for (&site, end) in sites.iter().zip(ends.as_mut_slice()) {
+            entries += lattice.degree(site);
+            for (neighbor, edge) in lattice.incidences(site) {
+                unit &= j * lattice.edges[edge].weight == 1.0;
+                if map[neighbor] != color {
+                    map[neighbor] = color;
+                    columns += 1;
+                }
+            }
+            rows += if unit { 1 } else { row_count(lattice, site, j) };
+            *end = rows;
+        }
+        Ok(Self {
+            entries,
+            weights: if unit { 0 } else { entries },
+            columns,
+            rows,
+            ends,
+        })
     }
-    let limit = ((1_u64 << 53) / values.len() as u64) as f64;
-    values.iter().all(|&value| {
-        let ticks = value * (1_u64 << 24) as f64;
+
+    fn words(&self) -> Result<usize, ComputeError> {
+        // CSR offsets, columns, optional weights, input and output.
+        self.rows
+            .checked_add(1)
+            .and_then(|v| v.checked_add(self.entries))
+            .and_then(|v| v.checked_add(self.weights))
+            .and_then(|v| v.checked_add(self.columns.max(1)))
+            .and_then(|v| v.checked_add(self.rows))
+            .ok_or(ShapeOverflow)
+    }
+
+    fn upload(
+        self,
+        ctx: &ComputeContext,
+        session: &mut ResidentSession,
+        lattice: &CsrLattice,
+        j: f64,
+        sites: &[usize],
+        map: &mut [usize],
+    ) -> Result<Color, ComputeError> {
+        let _columns = ctx.reserve::<usize>(self.entries)?;
+        let _values = ctx.reserve::<f64>(self.weights)?;
+        let _offsets = ctx.reserve::<usize>(self.rows + 1)?;
+        let mut columns = Vec::with_capacity(self.entries);
+        let mut values = Vec::with_capacity(self.weights);
+        let mut offsets = Vec::with_capacity(self.rows + 1);
+        let mut sources = ctx.filled_buffer(&[self.columns], 0usize)?;
+        let mut next = 0;
+        offsets.push(0);
+        for (&site, &end) in sites.iter().zip(self.ends.as_slice()) {
+            let start = columns.len();
+            for (neighbor, edge) in lattice.incidences(site) {
+                if map[neighbor] == usize::MAX {
+                    map[neighbor] = next;
+                    sources.as_mut_slice()[next] = neighbor;
+                    next += 1;
+                }
+                columns.push(map[neighbor]);
+                if self.weights != 0 {
+                    values.push(j * lattice.edges[edge].weight);
+                }
+            }
+            if end > offsets.len() {
+                offsets.extend(start + 2..columns.len());
+            }
+            offsets.push(columns.len());
+        }
+        for &source in sources.as_slice() {
+            map[source] = usize::MAX;
+        }
+        // Carlo requires a nonempty input even for all-isolated rows.
+        let width = self.columns.max(1);
+        let matrix = if self.weights == 0 {
+            session.upload_neighbors(&offsets, &columns, width)?
+        } else {
+            let view = CsrView::new(self.rows, width, &offsets, &columns, &values)?;
+            session.upload_csr(&view)?
+        };
+        let mut order = ctx.filled_buffer(&[sites.len()], 0usize)?;
+        order.as_mut_slice().copy_from_slice(sites);
+        Ok(Color {
+            sites: order,
+            ends: self.ends,
+            sources,
+            mirror: ctx.filled_buffer(&[width], 0.0)?,
+            valid: false,
+            matrix,
+            input: session.allocate(width)?,
+            output: session.allocate(self.rows)?,
+        })
+    }
+}
+
+// SpMV compensates roundoff, but local_energy folds left. Combine only the
+// first two terms unless every signed prefix fits on a 53-bit binary grid.
+fn row_count(lattice: &CsrLattice, site: usize, j: f64) -> usize {
+    let edges = lattice.edge_ids(site);
+    if edges.len() <= 2 {
+        return 1;
+    }
+    let limit = ((1_u64 << 53) / edges.len() as u64) as f64;
+    let exact = edges.iter().all(|&edge| {
+        let ticks = j * lattice.edges[edge].weight * (1_u64 << 24) as f64;
         ticks.abs() <= limit && ticks.fract() == 0.0
-    })
+    });
+    if exact {
+        1
+    } else {
+        edges.len() - 1
+    }
 }

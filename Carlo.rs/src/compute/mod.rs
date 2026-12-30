@@ -13,6 +13,7 @@ pub mod calibration;
 #[cfg(feature = "cuda")]
 mod cuda_dense;
 pub mod dense;
+pub mod device;
 pub mod device_fft;
 mod event;
 pub mod fft;
@@ -179,6 +180,7 @@ pub struct ComputeContext {
     plan: ExecutionPlan,
     pool: Option<Arc<ThreadPool>>,
     usage: Arc<Usage>,
+    cuda_ordinal: Option<usize>,
 }
 
 impl ComputeContext {
@@ -187,6 +189,7 @@ impl ComputeContext {
             plan,
             pool,
             usage: Arc::default(),
+            cuda_ordinal: None,
         }
     }
 
@@ -225,11 +228,14 @@ impl ComputeContext {
     }
 
     pub fn reserved_bytes(&self) -> usize {
-        self.usage.live.load(Ordering::Relaxed)
+        // A sibling with a wider budget may have exhausted this view's entire limit.
+        let live = self.usage.live.load(Ordering::Relaxed);
+        live.min(self.memory_limit_bytes())
     }
 
     pub fn peak_reserved_bytes(&self) -> usize {
-        self.usage.peak.load(Ordering::Relaxed)
+        let peak = self.usage.peak.load(Ordering::Relaxed);
+        peak.min(self.memory_limit_bytes())
     }
 
     pub fn reserve<T>(&self, len: usize) -> Result<MemoryReservation, ComputeError> {
@@ -252,7 +258,7 @@ impl ComputeContext {
             })
             .map_err(|live| ComputeError::BudgetExceeded {
                 requested: bytes,
-                available: limit - live,
+                available: limit.saturating_sub(live),
             })?;
         self.usage
             .peak

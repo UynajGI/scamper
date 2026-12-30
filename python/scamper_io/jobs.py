@@ -44,6 +44,10 @@ class Job:
         """Query model compute devices without opening the job input or output."""
         return self._devices('devices')
 
+    def compute_devices(self):
+        """List CPU and visible native CUDA devices for numerical operators."""
+        return self._devices('compute-devices')
+
     def word_devices(self):
         """List adapters that support the u32 instruction set."""
         return self._devices('word-devices')
@@ -53,51 +57,55 @@ class Job:
         request = {'backend': backend, 'left': list(left), 'right': list(right), 'ops': list(ops)}
         return self._kernel('words', request)
 
-    def dense(self, left, right, *, rows, inner, cols, backend='cpu'):
+    def dense(self, left, right, *, rows, inner, cols, backend='cpu', cuda=None):
         """Multiply flat row-major f64 arrays of shapes (rows, inner) and (inner, cols)."""
         return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
-                                      'rows': rows, 'inner': inner, 'cols': cols})
+                                      'rows': rows, 'inner': inner, 'cols': cols}, cuda)
 
-    def factor(self, items, *, order, rhs_cols=1, backend='cpu'):
+    def factor(self, items, *, order, rhs_cols=1, backend='cpu', cuda=None):
         """Share one solver plan across solve, lu, qr and cholesky items (flat row-major)."""
         return self._kernel('factor', {'backend': backend, 'order': order,
-                                       'rhs_cols': rhs_cols, 'items': list(items)})
+                                       'rhs_cols': rhs_cols, 'items': list(items)}, cuda)
 
-    def complex_factor(self, items, *, order, rhs_cols=1, backend='cpu'):
+    def complex_factor(self, items, *, order, rhs_cols=1, backend='cpu', cuda=None):
         """Like factor, with flat row-major [real, imaginary] pairs for matrices and RHS."""
         return self._kernel('complex-factor', {'backend': backend, 'order': order,
-                                               'rhs_cols': rhs_cols, 'items': list(items)})
+                                               'rhs_cols': rhs_cols, 'items': list(items)}, cuda)
 
-    def qr(self, matrices, *, rows, cols, complex_values=False, backend='cpu'):
+    def qr(self, matrices, *, rows, cols, complex_values=False, backend='cpu', cuda=None):
         """Batch reduced QR on flat row-major matrices; complex entries are [real, imaginary]."""
         return self._kernel('qr', {'backend': backend, 'rows': rows, 'cols': cols,
-                                   'complex_values': complex_values, 'matrices': list(matrices)})
+                                   'complex_values': complex_values, 'matrices': list(matrices)}, cuda)
 
-    def resident(self, buffers, ops, outputs, *, backend='cpu'):
+    def resident(self, buffers, ops, outputs, *, backend='cpu', cuda=None):
         """Run an f64 operation chain in one session and read back only the requested slots."""
         return self._kernel('resident', {'backend': backend, 'buffers': list(buffers),
-                                         'ops': list(ops), 'outputs': list(outputs)})
+                                         'ops': list(ops), 'outputs': list(outputs)}, cuda)
 
-    def complex_dense(self, left, right, *, rows, inner, cols, backend='cpu'):
+    def complex_dense(self, left, right, *, rows, inner, cols, backend='cpu', cuda=None):
         """Use [real, imaginary] pairs in row-major order."""
         return self._kernel('complex-dense', {'backend': backend, 'left': list(left),
                                               'right': list(right), 'rows': rows,
-                                              'inner': inner, 'cols': cols})
+                                              'inner': inner, 'cols': cols}, cuda)
 
     def fft(self, values, *, shape, batch=1, backend='cpu', direction='forward',
-            normalization='inverse'):
+            normalization='inverse', cuda=None):
         """Transform batches of flat, row-major [real, imaginary] pairs."""
         return self._kernel('fft', {'backend': backend, 'shape': list(shape), 'batch': batch,
                                     'values': list(values), 'direction': direction,
-                                    'normalization': normalization})
+                                    'normalization': normalization}, cuda)
 
-    def calibrate_dense(self, left, right, *, rows, inner, cols, backend, pairs=20):
+    def calibrate_dense(self, left, right, *, rows, inner, cols, backend, pairs=20, cuda=None):
         """Compare a physical backend with CPU for repeated real products."""
         return self._kernel('calibrate-dense', {'backend': backend, 'left': list(left),
                                                 'right': list(right), 'rows': rows,
-                                                'inner': inner, 'cols': cols, 'pairs': pairs})
+                                                'inner': inner, 'cols': cols, 'pairs': pairs}, cuda)
 
-    def _kernel(self, command, request):
+    def _kernel(self, command, request, cuda=None):
+        if cuda is not None:
+            if not isinstance(cuda, dict):
+                raise TypeError('cuda must be a JSON object')
+            request['cuda'] = cuda
         if self._compute is not None:
             request['compute'] = json.loads(self._compute)
         result = subprocess.run([self.binary, command, '-'], check=True, capture_output=True,

@@ -6,6 +6,8 @@
 #include "cuda_random.cuh"
 #include "cuda_sparse.cuh"
 #include "cuda_components.cuh"
+#include "cuda_kernel.cuh"
+#include "cuda_streams.cuh"
 
 namespace {
 __global__ void carlo_binary(double* out, const double* a, const double* b, int n,
@@ -38,6 +40,7 @@ public:
         release_fft();
         if (blas_) cublasDestroy(blas_);
         if (arena_) cudaFree(arena_);
+        for (auto event : copied_) if (event) cudaEventDestroy(event);
         if (host_) cudaFreeHost(host_);
         if (stream_) cudaStreamDestroy(stream_);
     }
@@ -91,20 +94,42 @@ private:
     }
 
     void transfer(double* ptr, size_t count, bool upload) {
-        for (size_t i = 0; i < count; i += page_) {
-            const size_t bytes = std::min(page_, count - i) * sizeof(double);
+        // Split only large transfers so the pinned allocation stays within the session budget.
+        const size_t chunk = count <= page_ ? page_ : page_ / 2;
+        const size_t chunks = 1 + (count - 1) / chunk;
+        const auto bytes = [&](size_t i) {
+            return std::min(chunk, count - i * chunk) * sizeof(double);
+        };
+        const auto page = [&](size_t i) { return host_ + (i % 2) * chunk; };
+        const auto wait = [&](size_t i) {
+            check(cudaEventSynchronize(copied_[i % 2]), "CR01 transfer");
+        };
+        const auto enqueue = [&](size_t i) {
+            auto& event = copied_[i % 2];
+            if (!event) check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "transfer event");
+            double* device = ptr + i * chunk;
             if (upload) {
-                read_exact(host_, bytes);
-                check(cudaMemcpyAsync(ptr + i, host_, bytes, cudaMemcpyHostToDevice, stream_), "upload");
+                check(cudaMemcpyAsync(device, page(i), bytes(i), cudaMemcpyHostToDevice, stream_), "upload");
             } else {
-                check(cudaMemcpyAsync(host_, ptr + i, bytes, cudaMemcpyDeviceToHost, stream_), "download");
+                check(cudaMemcpyAsync(page(i), device, bytes(i), cudaMemcpyDeviceToHost, stream_), "download");
             }
-            // Finish the copy before reusing the single pinned page.
-            check(cudaStreamSynchronize(stream_), "CR01 transfer");
-            if (!upload) {
-                if (i == 0) write_exact("DATA", 4);
-                write_exact(host_, bytes);
+            check(cudaEventRecord(event, stream_), "record transfer");
+        };
+        if (upload) {
+            for (size_t i = 0; i < chunks; ++i) {
+                if (i >= 2) wait(i - 2);
+                read_exact(page(i), bytes(i));
+                enqueue(i);
             }
+            wait(chunks - 1);
+            return;
+        }
+        enqueue(0);
+        for (size_t i = 0; i < chunks; ++i) {
+            if (i + 1 < chunks) enqueue(i + 1);
+            wait(i);
+            if (i == 0) write_exact("DATA", 4);
+            write_exact(page(i), bytes(i));
         }
     }
 
@@ -158,6 +183,10 @@ private:
             reserved(a | b | k | n | p | q);
             transfer(range(dst, m), rows, tag == "PUT!");
             if (tag == "GET!") return;
+        } else if (tag == "KERN") {
+            carlo_kernel(arena_, elements_, stream_, fields);
+        } else if (tag == "STRM") {
+            streams_.execute(arena_, elements_, stream_, fields);
         } else if (tag == "SPMV") {
             carlo_sparse(arena_, elements_, stream_, fields);
         } else if (tag == "ZFFT") {
@@ -293,6 +322,8 @@ private:
         write_exact("OKAY", 4);
     }
 
+    CarloStreams streams_;
+    cudaEvent_t copied_[2]{};
     int elements_ = 0;
     size_t page_ = 0;
     cudaStream_t stream_ = nullptr;

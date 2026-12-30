@@ -111,6 +111,20 @@ Each result contains flat row-major `q` and `r` arrays (here 3 × 2 and 2 × 2) 
 
 Use `forward` or `inverse` for direction and `none`, `forward`, `inverse` or `ortho` for normalization. `research calibrate-dense -` takes the real `dense` fields plus `pairs` (12–128), with `backend` naming the physical candidate. It returns the selected product, plan and `calibration` report. Python exposes `job.complex_dense`, `job.fft` and `job.calibrate_dense` with the same field names. Selection applies only to the calibrated executor; CLI invocations do not share device state.
 
+## Native device selection
+
+Run `research compute-devices` or `job.compute_devices()` to list the CPU and visible native CUDA devices. Native discovery needs the `cuda` feature and an updated `CARLO_CUDA_WORKER`. Check the worker's `resident` and `solver` flags before using the corresponding operations. Ordinals are relative to CUDA visibility in this process.
+
+For `dense`, `complex-dense`, `calibrate-dense`, `factor`, `complex-factor`, `qr`, `fft` and `resident`, add `"backend":"cuda_native", "cuda":{"ordinal":0,"memory_limit_bytes":268435456}` to the request to bind the native operator to visible device 0. The positive limit caps explicitly tracked allocations within the existing compute budget. Other backends reject this binding. Python accepts the same `cuda` object, for example:
+
+```python
+binding = {"ordinal": 0, "memory_limit_bytes": 2**28}
+result = job.dense([1, 2], [3, 4], rows=1, inner=2, cols=1,
+                   backend="cuda_native", cuda=binding)
+```
+
+This selection applies to the numerical request only. Model execution and `research devices` keep their original semantics.
+
 ## Word operations in this checkout
 
 `research devices` lists model execution devices. `research word-devices` separately identifies adapters for the integer kernels in `scamper::compute::words`. The default build provides `cpu`. Add `--features gpu-wgpu` when building `scamper` to enable `vulkan_software` and `vulkan_gpu` on compatible systems. An unavailable backend fails explicitly. Vulkan word support does not move a sampling job or its double-precision operators onto a GPU.

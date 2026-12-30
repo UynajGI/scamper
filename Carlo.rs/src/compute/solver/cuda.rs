@@ -56,9 +56,10 @@ impl<T: PlanScalar> Device<T> {
         }
         let host = context.reserve_bytes(peak)?;
         let limit = context.memory_limit_bytes() - context.reserved_bytes();
+        let ordinal = context.cuda_ordinal();
         let worker = Box::new(match nrhs {
-            Some(rhs) if !T::COMPLEX => CudaDense::solver(rows, rhs, limit)?,
-            _ => CudaDense::solver_v2(T::COMPLEX, rows, cols, nrhs.unwrap_or(1), limit)?,
+            Some(rhs) if !T::COMPLEX => CudaDense::solver(rows, rhs, limit, ordinal)?,
+            _ => CudaDense::solver_v2(T::COMPLEX, rows, cols, nrhs.unwrap_or(1), limit, ordinal)?,
         });
         // The worker already counts operands, pivots and library scratch.
         let workspace = context.reserve_bytes(worker.workspace_bytes())?;

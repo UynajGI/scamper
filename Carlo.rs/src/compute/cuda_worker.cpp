@@ -80,12 +80,78 @@ void fail(const char* message) noexcept {
     std::fflush(stdout);
 }
 
-void select_device(cudaDeviceProp& device) {
+template <typename UInt>
+void write_uint(UInt value) {
+    unsigned char bytes[sizeof(UInt)];
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        bytes[i] = static_cast<unsigned char>(value >> (8 * i));
+    }
+    write_exact(bytes, sizeof(bytes));
+}
+
+int device_count() {
     int count = 0;
-    check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
-    if (count != 1) throw std::runtime_error("expected exactly one visible CUDA device");
-    check(cudaSetDevice(0), "cudaSetDevice");
-    check(cudaGetDeviceProperties(&device, 0), "cudaGetDeviceProperties");
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == cudaErrorNoDevice) return 0;
+    check(status, "cudaGetDeviceCount");
+    return count;
+}
+
+// Property queries do not make each visible GPU current or allocate its primary context.
+void list_devices() {
+    const int count = device_count();
+    uint32_t features = 0;
+#ifdef CARLO_RESIDENT
+    features |= 1;
+#endif
+#ifdef CARLO_SOLVER
+    features |= 2;
+#endif
+    write_exact("LIST", 4);
+    write_uint<uint32_t>(count);
+    write_uint(features);
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        cudaDeviceProp device{};
+        check(cudaGetDeviceProperties(&device, ordinal), "cudaGetDeviceProperties");
+        static_assert(sizeof(device.name) == 256);
+        write_exact("PROP", 4);
+        write_exact(device.name, sizeof(device.name));
+        write_uint<uint64_t>(device.totalGlobalMem);
+        write_uint<uint32_t>(device.major);
+        write_uint<uint32_t>(device.minor);
+        write_uint<uint32_t>(device.multiProcessorCount);
+        write_uint<uint32_t>(device.maxThreadsPerBlock);
+        write_uint<uint32_t>(device.warpSize);
+    }
+    flush();
+}
+
+int bind_device(uint32_t ordinal) {
+    const int count = device_count();
+    if (ordinal >= static_cast<uint32_t>(count)) {
+        throw std::runtime_error("CUDA ordinal " + std::to_string(ordinal) + " unavailable: "
+                                 + std::to_string(count) + " visible devices");
+    }
+    check(cudaSetDevice(static_cast<int>(ordinal)), "cudaSetDevice");
+    int current = -1;
+    check(cudaGetDevice(&current), "cudaGetDevice");
+    if (current != static_cast<int>(ordinal)) throw std::runtime_error("CUDA device mismatch");
+    return current;
+}
+
+// Each process accepts at most one binding, before any CD01/CR01/CS01/CS02 session.
+int bound_ordinal = -1;
+
+void select_device(cudaDeviceProp& device) {
+    int ordinal = bound_ordinal;
+    if (ordinal < 0) {
+        if (device_count() != 1) {
+            throw std::runtime_error("expected exactly one visible CUDA device or explicit ordinal");
+        }
+        ordinal = 0;
+        check(cudaSetDevice(ordinal), "cudaSetDevice");
+    }
+    check(cudaGetDeviceProperties(&device, ordinal), "cudaGetDeviceProperties");
 }
 
 int positive_int(uint64_t value) {
@@ -204,11 +270,7 @@ public:
         }
         write_exact("RDY!", 4);
         write_exact(description, sizeof(description));
-        unsigned char bytes[8];
-        for (size_t i = 0; i < sizeof(bytes); ++i) {
-            bytes[i] = static_cast<unsigned char>(static_cast<uint64_t>(work_bytes_) >> (8 * i));
-        }
-        write_exact(bytes, sizeof(bytes));
+        write_uint<uint64_t>(work_bytes_);
         flush();
 
         char command[4];
@@ -313,20 +375,47 @@ int main() {
     try {
         char magic[4];
         if (!read_exact(magic, sizeof(magic), true)) return 0;
+        const std::string_view request(magic, sizeof(magic));
+        if (request == "CI01") {
+            list_devices();
+            return 0;
+        }
+        if (request == "CM01") {
+            const int ordinal = bind_device(read_le<uint32_t>());
+            size_t free_bytes = 0, total_bytes = 0;
+            check(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+            write_exact("MEM!", 4);
+            write_uint<uint32_t>(ordinal);
+            write_uint<uint64_t>(free_bytes);
+            write_uint<uint64_t>(total_bytes);
+            flush();
+            return 0;
+        }
+        if (request == "CB01") {
+            bound_ordinal = bind_device(read_le<uint32_t>());
+            write_exact("BND!", 4);
+            write_uint<uint32_t>(bound_ordinal);
+            flush();
+            read_exact(magic, sizeof(magic));
+        }
         const std::string_view protocol(magic, sizeof(magic));
-#ifdef CARLO_RESIDENT
         if (protocol == "CR01") {
+#ifdef CARLO_RESIDENT
             ResidentWorker worker;
             worker.run();
             return 0;
-        }
+#else
+            throw std::runtime_error("resident sessions require a CARLO_RESIDENT worker");
 #endif
-#ifdef CARLO_SOLVER
+        }
         if (protocol == "CS01" || protocol == "CS02") {
+#ifdef CARLO_SOLVER
             run_solver(protocol);
             return 0;
-        }
+#else
+            throw std::runtime_error("solver sessions require a CARLO_SOLVER worker");
 #endif
+        }
         if (protocol != "CD01") {
             throw std::runtime_error("invalid CD01 magic");
         }

@@ -5,7 +5,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::{Complex64, ComputeError};
+use super::device::{CudaCapabilities, CudaMemory, DeviceInfo};
+use super::{Complex64, ComputeError, Device};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -95,8 +96,94 @@ impl CudaDense {
         Self::spawn(Command::new(path), true, output_len)
     }
 
-    pub(super) fn solver(n: usize, nrhs: usize, limit: usize) -> Result<Self, ComputeError> {
-        Self::open_solver(b"CS01", &[n, nrhs], limit)
+    pub(super) fn devices() -> Result<Vec<DeviceInfo>, ComputeError> {
+        Self::native_worker(0)?.exchange(|input, output| {
+            input.write_all(b"CI01")?;
+            expect_tag(output, b"LIST").map_err(|e| {
+                io::Error::other(format!(
+                    "CUDA device enumeration (CI01 worker required): {e}"
+                ))
+            })?;
+            let count = read_u32(output)?;
+            if count > i32::MAX as u32 {
+                return Err(io::Error::other("invalid CUDA device count"));
+            }
+            let features = read_u32(output)?;
+            let mut devices = Vec::new();
+            for ordinal in 0..count {
+                expect_tag(output, b"PROP")?;
+                let name = read_text::<256>(output)?;
+                let total = read_u64(output)?;
+                let compute_capability = [read_u32(output)?, read_u32(output)?];
+                let multiprocessors = read_u32(output)?;
+                let max_threads_per_block = read_u32(output)?;
+                let warp_size = read_u32(output)?;
+                if name.is_empty()
+                    || total == 0
+                    || compute_capability[0] == 0
+                    || multiprocessors == 0
+                    || max_threads_per_block == 0
+                    || warp_size == 0
+                {
+                    return Err(io::Error::other("invalid CUDA device properties"));
+                }
+                let f64 = compute_capability >= [1, 3];
+                devices.push(DeviceInfo {
+                    device: Device::Gpu,
+                    ordinal: Some(ordinal as usize),
+                    name,
+                    f64,
+                    complex64: f64,
+                    max_threads: None,
+                    available_parallelism: None,
+                    total_memory_bytes: Some(total),
+                    cuda: Some(CudaCapabilities {
+                        compute_capability,
+                        multiprocessors,
+                        max_threads_per_block,
+                        warp_size,
+                        resident: features & 1 != 0,
+                        solver: features & 2 != 0,
+                    }),
+                });
+            }
+            Ok(devices)
+        })
+    }
+
+    pub(super) fn memory(ordinal: usize) -> Result<CudaMemory, ComputeError> {
+        Self::native_worker(0)?.exchange(|input, output| {
+            request_device(input, output, b"CM01", b"MEM!", ordinal)?;
+            let free_memory_bytes = read_u64(output)?;
+            let total_memory_bytes = read_u64(output)?;
+            if free_memory_bytes > total_memory_bytes || total_memory_bytes == 0 {
+                return Err(io::Error::other("invalid CUDA memory snapshot"));
+            }
+            Ok(CudaMemory {
+                ordinal,
+                free_memory_bytes,
+                total_memory_bytes,
+            })
+        })
+    }
+
+    fn session(output_len: usize, ordinal: Option<usize>) -> Result<Self, ComputeError> {
+        let mut worker = Self::native_worker(output_len)?;
+        if let Some(ordinal) = ordinal {
+            worker.exchange(|input, output| {
+                request_device(input, output, b"CB01", b"BND!", ordinal)
+            })?;
+        }
+        Ok(worker)
+    }
+
+    pub(super) fn solver(
+        n: usize,
+        nrhs: usize,
+        limit: usize,
+        ordinal: Option<usize>,
+    ) -> Result<Self, ComputeError> {
+        Self::open_solver(b"CS01", &[n, nrhs], limit, ordinal)
     }
 
     pub(super) fn solver_v2(
@@ -105,16 +192,23 @@ impl CudaDense {
         cols: usize,
         nrhs: usize,
         limit: usize,
+        ordinal: Option<usize>,
     ) -> Result<Self, ComputeError> {
-        Self::open_solver(b"CS02", &[usize::from(complex), rows, cols, nrhs], limit)
+        Self::open_solver(
+            b"CS02",
+            &[usize::from(complex), rows, cols, nrhs],
+            limit,
+            ordinal,
+        )
     }
 
     fn open_solver(
         protocol: &[u8; 4],
         dimensions: &[usize],
         limit: usize,
+        ordinal: Option<usize>,
     ) -> Result<Self, ComputeError> {
-        let mut device = Self::native_worker(0)?;
+        let mut device = Self::session(0, ordinal)?;
         let (name, bytes) = device.exchange(|input, output| {
             input.write_all(protocol)?;
             for &dim in dimensions {
@@ -122,10 +216,8 @@ impl CudaDense {
                 input.write_all(&value.to_le_bytes())?;
             }
             input.write_all(&(limit as u64).to_le_bytes())?;
-            let name = ready(output)?;
-            let mut buf = [0; 8];
-            output.read_exact(&mut buf)?;
-            let bytes = usize::try_from(u64::from_le_bytes(buf)).map_err(io::Error::other)?;
+            let name = native_name(output, ordinal)?;
+            let bytes = usize::try_from(read_u64(output)?).map_err(io::Error::other)?;
             if bytes > limit || bytes == 0 {
                 return Err(io::Error::other("invalid CUDA solver workspace size"));
             }
@@ -239,12 +331,12 @@ impl CudaDense {
         })
     }
 
-    pub(super) fn resident(capacity: usize) -> Result<Self, ComputeError> {
-        let mut device = Self::native_worker(0)?;
+    pub(super) fn resident(capacity: usize, ordinal: Option<usize>) -> Result<Self, ComputeError> {
+        let mut device = Self::session(0, ordinal)?;
         device.name = device.exchange(|input, output| {
             input.write_all(b"CR01")?;
             input.write_all(&(capacity as u64).to_le_bytes())?;
-            ready(output)
+            native_name(output, ordinal)
         })?;
         Ok(device)
     }
@@ -279,8 +371,9 @@ impl CudaDense {
         limit: usize,
         left: &[T],
         output_len: usize,
+        ordinal: Option<usize>,
     ) -> Result<Self, ComputeError> {
-        let mut device = Self::native_worker(output_len)?;
+        let mut device = Self::session(output_len, ordinal)?;
         let (name, workspace) = device.exchange(|input, output| {
             input.write_all(b"CD01")?;
             input.write_all(kind)?;
@@ -291,22 +384,26 @@ impl CudaDense {
             input.write_all(&(limit as u64).to_le_bytes())?;
             expect_tag(output, b"LOAD")?;
             write_values(input, left)?;
-            let name = ready(output)?;
-            let mut bytes = [0; 8];
-            output.read_exact(&mut bytes)?;
-            let size = usize::try_from(u64::from_le_bytes(bytes)).map_err(io::Error::other)?;
+            let name = native_name(output, Some(ordinal.unwrap_or(0)))?;
+            let size = usize::try_from(read_u64(output)?).map_err(io::Error::other)?;
             if size > limit {
                 return Err(io::Error::other("worker exceeded CUDA workspace limit"));
             }
             Ok((name, size))
         })?;
-        device.name = format!("Native CUDA process (visible 0): {name}");
+        device.name = name;
         device.workspace = workspace;
         Ok(device)
     }
 
-    pub(super) fn real(m: usize, k: usize, n: usize, left: &[f64]) -> Result<Self, ComputeError> {
-        Self::native(b"DGEM", [m, k, n, 0], 0, left, m * n)
+    pub(super) fn real(
+        m: usize,
+        k: usize,
+        n: usize,
+        left: &[f64],
+        ordinal: Option<usize>,
+    ) -> Result<Self, ComputeError> {
+        Self::native(b"DGEM", [m, k, n, 0], 0, left, m * n, ordinal)
     }
 
     pub(super) fn complex(
@@ -314,14 +411,16 @@ impl CudaDense {
         k: usize,
         n: usize,
         left: &[Complex64],
+        ordinal: Option<usize>,
     ) -> Result<Self, ComputeError> {
-        Self::native(b"ZGEM", [m, k, n, 0], 0, left, m * n)
+        Self::native(b"ZGEM", [m, k, n, 0], 0, left, m * n, ordinal)
     }
 
     pub(super) fn fft(
         shape: &[usize],
         batch: usize,
         workspace_limit: usize,
+        ordinal: Option<usize>,
     ) -> Result<Self, ComputeError> {
         let mut dims = [batch, 0, 0, 0];
         dims[1..=shape.len()].copy_from_slice(shape);
@@ -331,6 +430,7 @@ impl CudaDense {
             workspace_limit,
             &[],
             batch * shape.iter().product::<usize>(),
+            ordinal,
         )
     }
 
@@ -436,6 +536,47 @@ fn read_payload<T: Wire>(output: &mut ChildStdout, len: usize) -> io::Result<Vec
         result.extend(chunk.chunks_exact(T::WIDTH).map(T::decode));
     }
     Ok(result)
+}
+
+fn read_u32(output: &mut ChildStdout) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    output.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(output: &mut ChildStdout) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    output.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn request_device(
+    input: &mut ChildStdin,
+    output: &mut ChildStdout,
+    tag: &[u8; 4],
+    reply: &[u8; 4],
+    ordinal: usize,
+) -> io::Result<()> {
+    let index = i32::try_from(ordinal)
+        .map_err(|_| io::Error::other(format!("CUDA ordinal {ordinal} exceeds INT_MAX")))?;
+    let mut frame = [0; 8];
+    frame[..4].copy_from_slice(tag);
+    frame[4..].copy_from_slice(&index.to_le_bytes());
+    input.write_all(&frame)?;
+    expect_tag(output, reply)
+        .map_err(|e| io::Error::other(format!("CUDA visible ordinal {ordinal}: {e}")))?;
+    if read_u32(output)? as usize != ordinal {
+        return Err(io::Error::other("CUDA worker confirmed the wrong ordinal"));
+    }
+    Ok(())
+}
+
+fn native_name(output: &mut ChildStdout, ordinal: Option<usize>) -> io::Result<String> {
+    let name = ready(output)?;
+    Ok(match ordinal {
+        Some(index) => format!("Native CUDA process (visible {index}): {name}"),
+        None => name,
+    })
 }
 
 fn ready(output: &mut ChildStdout) -> io::Result<String> {

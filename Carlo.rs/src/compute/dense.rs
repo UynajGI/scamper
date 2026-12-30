@@ -138,6 +138,11 @@ impl ComputeContext {
             {
                 return Err(ComputeError::ShapeOverflow);
             }
+            DenseBackend::CudaCupy if self.cuda_ordinal().is_some() => {
+                return Err(ComputeError::Unsupported(
+                    "CUDA ordinal binding requires the native backend, not CuPy",
+                ));
+            }
             DenseBackend::CudaCupy if !cfg!(feature = "cuda") => {
                 return Err(ComputeError::Unsupported("CUDA CuPy requires cuda"));
             }
@@ -198,9 +203,17 @@ impl ComputeContext {
                     )?))
                 }
                 #[cfg(feature = "cuda")]
-                DenseBackend::CudaNative => Engine::Cuda(Box::new(
-                    super::cuda_dense::CudaDense::real(shape.rows, shape.inner, shape.cols, left)?,
-                )),
+                DenseBackend::CudaNative => {
+                    let ordinal = self.cuda_ordinal();
+                    let engine = super::cuda_dense::CudaDense::real(
+                        shape.rows,
+                        shape.inner,
+                        shape.cols,
+                        left,
+                        ordinal,
+                    )?;
+                    Engine::Cuda(Box::new(engine))
+                }
                 #[cfg(feature = "cuda")]
                 DenseBackend::CudaCupy => Engine::Cuda(Box::new(
                     super::cuda_dense::CudaDense::new(shape.rows, shape.inner, shape.cols, left)?,
@@ -272,9 +285,17 @@ impl ComputeContext {
         let engine = match backend {
             DenseBackend::Cpu => ComplexEngine::Cpu(self.clone(), left.to_vec()),
             #[cfg(feature = "cuda")]
-            DenseBackend::CudaNative => ComplexEngine::Cuda(Box::new(
-                super::cuda_dense::CudaDense::complex(shape.rows, shape.inner, shape.cols, left)?,
-            )),
+            DenseBackend::CudaNative => {
+                let ordinal = self.cuda_ordinal();
+                let engine = super::cuda_dense::CudaDense::complex(
+                    shape.rows,
+                    shape.inner,
+                    shape.cols,
+                    left,
+                    ordinal,
+                )?;
+                ComplexEngine::Cuda(Box::new(engine))
+            }
             _ => return Err(ComputeError::Unsupported("complex backend unavailable")),
         };
         Ok(ComplexDenseMatrix {

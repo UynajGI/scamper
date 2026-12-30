@@ -91,6 +91,29 @@ class JobsTest(unittest.TestCase):
         self.assertGreaterEqual(cpu['max_threads'], 1)
         self.assertFalse(self.job.root.exists())
 
+    def test_compute_devices_and_cuda_binding_are_distinct_from_model_devices(self):
+        job = Job(self.binary, self.base / 'absent.json', self.job.root)
+        cpu = job.compute_devices()[0]
+        self.assertEqual((cpu['device'], cpu['name']), ('cpu', 'carlo-cpu'))
+        self.assertIsNone(cpu['ordinal'])
+        self.assertIsNone(cpu['cuda'])
+        self.assertNotIn('ordinal', job.devices()[0])
+        binding = dict(ordinal=0, memory_limit_bytes=4096)
+        shape = dict(rows=1, inner=1, cols=1)
+        with self.assertRaises(TypeError):
+            job.dense([1], [2], **shape, cuda=0)
+        for request in [binding, dict(binding, typo=True), dict(ordinal=0),
+                        dict(binding, ordinal=-1)]:
+            with self.subTest(request=request), self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.dense([1], [2], **shape, cuda=request)
+            self.assertFalse(caught.exception.stdout)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            job.resident([dict(len=1)], [], [0], backend='cuda_native',
+                         cuda=dict(binding, memory_limit_bytes=0))
+        self.assertIn('zero CUDA memory limit', caught.exception.stderr)
+        self.assertEqual(job.dense([1], [2], **shape)['values'], [2])
+        self.assertFalse(job.root.exists())
+
     def test_dense_accepts_generators_and_files_without_starting_a_job(self):
         job = Job(self.binary, self.base / 'absent.json', self.job.root,
                   compute={'threads': 3, 'memory_limit_bytes': 8192})

@@ -1,7 +1,9 @@
-//! Single-stream real and complex operations on reusable storage. Slots are local to one session.
+//! Real and complex operations on reusable storage. Slots are local to one session.
 mod complex;
 mod components;
+pub mod kernel;
 mod sparse;
+pub mod streams;
 mod transform;
 pub use complex::{ComplexProduct, ComplexSlot};
 pub use sparse::ResidentCsr;
@@ -102,9 +104,9 @@ impl ComputeContext {
                 Arena::Cpu(values)
             }
             #[cfg(feature = "cuda")]
-            ResidentBackend::CudaNative => {
-                Arena::Cuda(Box::new(super::cuda_dense::CudaDense::resident(capacity)?))
-            }
+            ResidentBackend::CudaNative => Arena::Cuda(Box::new(
+                super::cuda_dense::CudaDense::resident(capacity, self.cuda_ordinal())?,
+            )),
             #[cfg(not(feature = "cuda"))]
             ResidentBackend::CudaNative => unreachable!(),
         };

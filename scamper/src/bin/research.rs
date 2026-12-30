@@ -139,7 +139,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -362,7 +362,28 @@ fn kernel_input<T: serde::de::DeserializeOwned>(input: &Path) -> Fallible<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CudaBinding {
+    ordinal: usize,
+    memory_limit_bytes: usize,
+}
+
+fn kernel_context(
+    compute: ComputeConfig,
+    cuda: Option<CudaBinding>,
+    native: bool,
+) -> Fallible<ComputeContext> {
+    let ctx = compute.build()?;
+    let Some(binding) = cuda else { return Ok(ctx) };
+    if !native {
+        return Err("cuda binding requires the cuda_native backend".into());
+    }
+    Ok(ctx.with_cuda_device(binding.ordinal, binding.memory_limit_bytes)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DenseInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::dense::DenseBackend,
     rows: usize,
     inner: usize,
@@ -375,6 +396,7 @@ struct DenseInput {
 
 fn dense(input: &Path) -> Fallible<Value> {
     let DenseInput {
+        cuda,
         backend,
         rows,
         inner,
@@ -383,7 +405,11 @@ fn dense(input: &Path) -> Fallible<Value> {
         right,
         compute,
     } = kernel_input(input)?;
-    let ctx = compute.build()?;
+    let ctx = kernel_context(
+        compute,
+        cuda,
+        backend == scamper::compute::dense::DenseBackend::CudaNative,
+    )?;
     let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
     ctx.plan_dense(backend, shape)?;
     if right.len() != inner * cols {
@@ -402,6 +428,7 @@ fn dense(input: &Path) -> Fallible<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FactorInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::resident::ResidentBackend,
     order: usize,
     rhs_cols: usize,
@@ -413,6 +440,7 @@ struct FactorInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QrInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::resident::ResidentBackend,
     rows: usize,
     cols: usize,
@@ -498,6 +526,7 @@ fn batch_response(device: &str, workspace_bytes: usize, results: Vec<Value>) -> 
 
 fn factor(input: &Path, complex_values: bool) -> Fallible<Value> {
     let FactorInput {
+        cuda,
         backend,
         order,
         rhs_cols,
@@ -508,7 +537,7 @@ fn factor(input: &Path, complex_values: bool) -> Fallible<Value> {
         ($entry:ty, $prepare:ident) => {{
             factor_len::<$entry>(order, order)?;
             factor_len::<$entry>(order, rhs_cols)?;
-            let ctx = compute.build()?;
+            let ctx = kernel_context(compute, cuda, backend == scamper::compute::resident::ResidentBackend::CudaNative)?;
             let mut plan = ctx.$prepare(backend, order, rhs_cols)?;
             let mut results = Vec::with_capacity(items.len());
             for item in items {
@@ -554,6 +583,7 @@ fn factor(input: &Path, complex_values: bool) -> Fallible<Value> {
 
 fn qr(input: &Path) -> Fallible<Value> {
     let QrInput {
+        cuda,
         backend,
         rows,
         cols,
@@ -564,7 +594,7 @@ fn qr(input: &Path) -> Fallible<Value> {
     macro_rules! run {
         ($entry:ty, $prepare:ident) => {{
             factor_len::<$entry>(rows, cols)?;
-            let ctx = compute.build()?;
+            let ctx = kernel_context(compute, cuda, backend == scamper::compute::resident::ResidentBackend::CudaNative)?;
             let mut plan = ctx.$prepare(backend, rows, cols)?;
             let mut results = Vec::with_capacity(matrices.len());
             for matrix in matrices {
@@ -588,6 +618,7 @@ fn qr(input: &Path) -> Fallible<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResidentInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::resident::ResidentBackend,
     buffers: Vec<ResidentBuffer>,
     ops: Vec<ResidentOp>,
@@ -681,7 +712,11 @@ fn resident(input: &Path) -> Fallible<Value> {
             .ok_or("resident capacity overflow")?;
     }
     std::alloc::Layout::array::<f64>(capacity)?;
-    let ctx = request.compute.build()?;
+    let ctx = kernel_context(
+        request.compute,
+        request.cuda,
+        request.backend == scamper::compute::resident::ResidentBackend::CudaNative,
+    )?;
     let mut session = ctx.resident(request.backend, capacity)?;
     let mut slots = Vec::with_capacity(request.buffers.len());
     for buffer in request.buffers {
@@ -760,6 +795,7 @@ fn resident(input: &Path) -> Fallible<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComplexInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::dense::DenseBackend,
     rows: usize,
     inner: usize,
@@ -773,6 +809,7 @@ struct ComplexInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FftInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::device_fft::FftBackend,
     shape: Vec<usize>,
     batch: usize,
@@ -796,6 +833,7 @@ fn components(values: Vec<scamper::compute::Complex64>) -> Vec<[f64; 2]> {
 
 fn complex_dense(input: &Path) -> Fallible<Value> {
     let ComplexInput {
+        cuda,
         backend,
         rows,
         inner,
@@ -804,7 +842,11 @@ fn complex_dense(input: &Path) -> Fallible<Value> {
         right,
         compute,
     } = kernel_input(input)?;
-    let ctx = compute.build()?;
+    let ctx = kernel_context(
+        compute,
+        cuda,
+        backend == scamper::compute::dense::DenseBackend::CudaNative,
+    )?;
     let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
     ctx.plan_complex_dense(backend, shape)?;
     if right.len() != inner * cols {
@@ -825,6 +867,7 @@ fn complex_dense(input: &Path) -> Fallible<Value> {
 
 fn fft(input: &Path) -> Fallible<Value> {
     let FftInput {
+        cuda,
         backend,
         shape,
         batch,
@@ -836,7 +879,11 @@ fn fft(input: &Path) -> Fallible<Value> {
     if shape.iter().copied().try_fold(batch, usize::checked_mul) != Some(values.len()) {
         return Err("invalid FFT batch length".into());
     }
-    let ctx = compute.build()?;
+    let ctx = kernel_context(
+        compute,
+        cuda,
+        backend == scamper::compute::device_fft::FftBackend::CudaNative,
+    )?;
     let data = complex(values);
     let start = std::time::Instant::now();
     let mut plan = ctx.prepare_fft(backend, &shape, batch)?;
@@ -854,6 +901,7 @@ fn fft(input: &Path) -> Fallible<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CalibrationInput {
+    cuda: Option<CudaBinding>,
     backend: scamper::compute::dense::DenseBackend,
     rows: usize,
     inner: usize,
@@ -867,6 +915,7 @@ struct CalibrationInput {
 
 fn calibrate_dense(input: &Path) -> Fallible<Value> {
     let CalibrationInput {
+        cuda,
         backend,
         rows,
         inner,
@@ -876,7 +925,11 @@ fn calibrate_dense(input: &Path) -> Fallible<Value> {
         pairs,
         compute,
     } = kernel_input(input)?;
-    let ctx = compute.build()?;
+    let ctx = kernel_context(
+        compute,
+        cuda,
+        backend == scamper::compute::dense::DenseBackend::CudaNative,
+    )?;
     let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
     let (mut executor, report) = ctx.calibrate_dense(backend, shape, &left, &right, pairs)?;
     let values = executor.apply(&right)?;
@@ -897,6 +950,9 @@ fn words(input: &Path) -> Fallible<Value> {
 fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
     match args {
         [command] if command == "devices" => Ok(json!([scamper::compute::Capabilities::cpu()])),
+        [command] if command == "compute-devices" => {
+            Ok(json!(scamper::compute::device::devices()?))
+        }
         [command] if command == "word-devices" => {
             Ok(json!(scamper::compute::words::word_devices()?))
         }

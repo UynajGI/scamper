@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-前十轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`、`d1e6fd1`、`0106fb2`。下表汇总 CPU 路径，表后列出截至第十一轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[CMC](../../CMC.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前十一轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`、`d1e6fd1`、`0106fb2`、`5a36997`。下表汇总 CPU 路径，表后列出截至第十二轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[CMC](../../CMC.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -137,6 +137,10 @@
 **驻留 FFT 与稀疏算子。** [原位 FFT](../../Carlo.rs/src/compute/resident/transform.rs)在复数缓冲区内完成一至三维批量变换和归一化，CUDA 路径复用相同形状及批量的 cuFFT 计划，按工作区峰值保留预算。[CSR 稀疏矩阵乘与邻域求和](../../Carlo.rs/src/compute/resident/sparse.rs)保留空行、重复条目及行内累加顺序，结构数据一次上传，后续可反复更换输入向量。
 
 **矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理实数及复数双精度方阵，提供带部分选主元的 LU、显式 QR、对称或厄米正定 Cholesky 及多右端线性求解。矩形 QR 支持宽矩阵和高矩阵，取 `r = min(m,n)`，返回 `m × r` 的 Q 和 `r × n` 的 R。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor`、`research complex-factor`、`research qr` 及 Python 对应接口以行主序收发矩阵。
+
+**设备选择。** [原生设备接口](../../Carlo.rs/src/compute/device.rs)按 CUDA 可见序号枚举设备和执行程序能力，显式查询单卡空闲显存。`with_cuda_device` 保留共享预算并限制当前上下文的可用额度。实数和复数矩阵乘、FFT、分解及驻留会话使用同一绑定；不修改进程全局可见设备。`research compute-devices` 和 `Job.compute_devices()` 查询数值算子可用设备。指定 `cuda_native` 后，可通过 `cuda` 对象传入序号和预算。
+
+**自定义算子与多流执行。** [数值算子注册表](../../Carlo.rs/src/compute/resident/kernel.rs)把双输入逐元素表达式编码为最多 128 条指令，上传后重复调用，每次 CPU 遍历一次或 CUDA 启动一次内核。[多流计划](../../Carlo.rs/src/compute/resident/streams.rs)按槽位读写关系调度乘法、线性组合、点积及复制，用 [CUDA 事件](../../Carlo.rs/src/compute/cuda_streams.cuh)处理跨流依赖，在批次结束时同步。大数组传输交替使用页锁定缓冲区的两半，使管道读写与设备复制可以重叠。`IsingColoredPlan` 复用各颜色的 CSR 和工作区，只在依赖自旋变化时重新上传对应的压缩输入。
 
 **CMC 单卡计算。** [Ising 分色更新](../../CMC.rs/src/algorithms/ising.rs)用 [CSR 邻域求和](../../CMC.rs/src/lattice/ising.rs)计算独立集内的翻转能量差，主机按给定次序决定接受，逐色推进。随机访问的原采样器保持不变。[粒子配对](../../CMC.rs/src/particle/pairs.rs)用现有邻居表分批计算最小镜像距离平方和力向量，势函数、截断及两端受力累加保留在主机。[正则重加权](../../CMC.rs/src/generalized/reweight/backend.rs)按温度或直方图与多列观测量联合归约，主机负责对数权重归一化和中心矩。
 

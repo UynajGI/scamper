@@ -62,7 +62,8 @@ impl ComputeContext {
                 let slots = elements.checked_mul(3).ok_or(ComputeError::ShapeOverflow)?;
                 let buffers = self.reserve::<Complex64>(slots)?;
                 let limit = self.memory_limit_bytes() - self.reserved_bytes();
-                let plan = super::cuda_dense::CudaDense::fft(shape, batch, limit)?;
+                let ordinal = self.cuda_ordinal();
+                let plan = super::cuda_dense::CudaDense::fft(shape, batch, limit, ordinal)?;
                 let workspace = self.reserve_bytes(plan.workspace_bytes())?;
                 let engine = Engine::Cuda {
                     plan: Box::new(plan),
