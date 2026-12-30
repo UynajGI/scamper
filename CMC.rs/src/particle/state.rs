@@ -5,6 +5,7 @@ use crate::particle::{
     CellList, PairPotential, ParticleConfiguration, ParticleError, ParticleTranslation,
     SimulationCell,
 };
+use carlo_rs::compute::{ComputeContext, ComputeError};
 
 /// Reusable patch for one particle translation.
 #[derive(Debug, Clone, Default)]
@@ -57,7 +58,54 @@ impl<const D: usize> ParticleSystem<D> {
         })
     }
 
-    /// Accepted particle configuration.
+    /// Evaluate independent translation proposals against the same accepted state.
+    ///
+    /// Patches are returned in proposal order and remain uncommitted. A patch
+    /// is valid only for the accepted state it was evaluated against; after
+    /// committing any proposal, re-evaluate before considering another patch.
+    pub fn evaluate_translations_parallel<P: PairPotential>(
+        &self,
+        ctx: &ComputeContext,
+        potential: &P,
+        movements: &[ParticleTranslation<D>],
+        patches: &mut [ParticleEnergyPatch],
+    ) -> Result<(), ComputeError> {
+        if movements.len() != patches.len() {
+            return Err(ComputeError::InvalidInput(
+                "particle movement and patch counts differ",
+            ));
+        }
+        if movements
+            .iter()
+            .any(|m| m.particle >= self.len() || m.position.iter().any(|x| !x.is_finite()))
+        {
+            return Err(ComputeError::InvalidInput("invalid particle translation"));
+        }
+        self.check_parallel_potential(potential)?;
+        ctx.for_each_mut(patches, |index, patch| {
+            let _ = self.evaluate_translation(potential, &movements[index], patch);
+        });
+        Ok(())
+    }
+
+    pub(super) fn check_parallel_potential<P: PairPotential>(
+        &self,
+        potential: &P,
+    ) -> Result<(), ComputeError> {
+        if potential.cutoff_squared().to_bits() != self.cell_list.cutoff_squared().to_bits() {
+            return Err(ComputeError::InvalidInput("incompatible particle cutoff"));
+        }
+        if !self
+            .configuration
+            .species()
+            .iter()
+            .all(|&s| potential.supports_species(s))
+        {
+            return Err(ComputeError::InvalidInput("unsupported particle species"));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub const fn configuration(&self) -> &ParticleConfiguration<D> {
         &self.configuration

@@ -211,3 +211,29 @@ pub use workspace::WorkspaceCapacityAudit;
 #[doc(hidden)]
 pub use workspace::WorkspaceWindingCapacityAudit;
 pub use workspace::{ComponentLabel, ComponentWorkspace, WindingWorkspace};
+
+/// Analyze independent static configurations concurrently with ordered results.
+///
+/// The caller supplies pre-sampled configurations: random-number generation and
+/// sample numbering remain entirely under the caller's control. Each index gets
+/// a private analyzer workspace, while component summaries and boundary-query
+/// outcomes are produced together and retain input order. Winding observables
+/// are not included; they continue to use the existing embedding-aware path.
+pub fn analyze_configurations_parallel(
+    ctx: &carlo_rs::compute::ComputeContext,
+    lattice: &crate::CsrLattice,
+    configurations: &[StaticConfiguration],
+    queries: &[BoundaryQuery],
+) -> Vec<Result<(ComponentSummary, Vec<bool>), AnalysisError>> {
+    ctx.map_indexed(configurations.len(), |index| {
+        let mut workspace = ComponentWorkspace::default();
+        analyze(
+            lattice,
+            &configurations[index],
+            &configurations[index],
+            queries,
+            &mut workspace,
+        )
+        .map(|result| (result.summary(), result.query_outcomes().to_vec()))
+    })
+}

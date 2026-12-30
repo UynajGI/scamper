@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::{ComplexEstimate, Estimate, Measurements, RunPhase, SimulationClock};
+use crate::{ComplexEstimate, ComputeContext, Estimate, Measurements, RunPhase, SimulationClock};
 
 /// Checkpoint state for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,27 +78,33 @@ pub struct Context<R: Rng + SeedableRng> {
 
     /// Physical/event time advanced by kinetic Monte Carlo kernels.
     event_time: f64,
+
+    /// Transient execution resources; deliberately excluded from checkpoints.
+    compute: ComputeContext,
 }
 
 impl<R: Rng + SeedableRng> Context<R> {
     /// Create new context.
     pub fn new(rng: R, thermalization_sweeps: u64) -> Self {
-        Self {
-            rng,
-            measurements: Measurements::new(100), // default binsize
-            measurement_namespace: None,
-            sweep_count: 0,
-            thermalization_sweeps,
-            thermalized: false,
-            phase: RunPhase::Initialization,
-            attempted_updates: 0,
-            accepted_moves: 0,
-            event_time: 0.0,
-        }
+        Self::new_with_binsize(rng, thermalization_sweeps, 100)
     }
 
     /// Create new context with custom binsize.
     pub fn new_with_binsize(rng: R, thermalization_sweeps: u64, binsize: usize) -> Self {
+        Self::new_with_compute(
+            rng,
+            thermalization_sweeps,
+            binsize,
+            ComputeContext::serial(),
+        )
+    }
+
+    pub fn new_with_compute(
+        rng: R,
+        thermalization_sweeps: u64,
+        binsize: usize,
+        compute: ComputeContext,
+    ) -> Self {
         Self {
             rng,
             measurements: Measurements::new(binsize),
@@ -110,7 +116,20 @@ impl<R: Rng + SeedableRng> Context<R> {
             attempted_updates: 0,
             accepted_moves: 0,
             event_time: 0.0,
+            compute,
         }
+    }
+
+    /// Execution resources available to model code during sampling.
+    ///
+    /// This handle is runtime-only and is not part of serialized checkpoints.
+    pub fn compute_context(&self) -> &ComputeContext {
+        &self.compute
+    }
+
+    /// Replace the transient execution context.
+    pub fn set_compute_context(&mut self, compute: ComputeContext) {
+        self.compute = compute;
     }
 
     /// Recorded accumulators keyed by fully qualified observable name.
@@ -366,6 +385,7 @@ impl<R: Rng + SeedableRng> Context<R> {
             attempted_updates: checkpoint.attempted_updates,
             accepted_moves: checkpoint.accepted_moves,
             event_time: checkpoint.event_time,
+            compute: ComputeContext::serial(),
         }
     }
 
@@ -567,6 +587,7 @@ impl<R: Rng + SeedableRng + RngCheckpointHdf5> Context<R> {
                 attempted_updates,
                 accepted_moves,
                 event_time,
+                compute: ComputeContext::serial(),
             },
             CheckpointLoadReport { legacy_defaults },
         ))

@@ -13,6 +13,14 @@ cargo test --locked -p carlo-rs --test upgrade_b01 --test upgrade_b02 --test upg
 cargo test --locked -p carlo-rs --test upgrade_e01 --test upgrade_e02 --test upgrade_f01 --test upgrade_h01 --test upgrade_h02
 ```
 
+## CPU compute in this checkout
+
+`carlo_rs::compute` ships inside Carlo. Use `ComputeContext::serial()` or `ComputeContext::cpu(threads, memory_limit_bytes)?`. Clones share the private Rayon pool and memory budget. The budget accounts for registered buffers and explicitly reserved workspace, not total process RSS, the stack, or application-owned allocations. Use `reserved_bytes()` and `peak_reserved_bytes()` to inspect it. Serial submissions complete inline; `submit` on a parallel context returns an `Event` whose `wait()` returns the operation result. Dropping the event discards the result without cancelling work.
+
+`Scheduler<RayonBackend>::try_run_parallel_with_compute` shares this pool across independent chains and returns results in task order. A model can use `ctx.compute_context()` during a sweep. Rebind the compute context when opening a checkpoint with `job::resume::Session::open_with_compute`; no thread or pool identity is persisted. `Batch::checkpoint()` stores only logical progress: save it together with the application state and any partial bins. Use `job::slurm::Resources::for_compute` to add host overhead in MiB to an explicit compute budget for each array task.
+
+`examples/quartic.rs` estimates the ratio of partition functions for a quartic perturbation of a Gaussian using a registered operator and reproducible independent bins. It uses only `carlo-rs` and the Rust standard library. From the workspace root, run `cargo run --locked -p carlo-rs --example quartic -- 4`. For a separate application copy the source into `src/main.rs` and use a path dependency on this checkout's `Carlo.rs`.
+
 ## Overview
 
 Carlo.rs is a framework for developing high-performance, distributed Monte Carlo simulations. It handles model-independent tasks:

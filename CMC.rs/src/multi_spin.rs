@@ -12,6 +12,7 @@ use crate::classical_mc::{build_lattice_from_params, parse_bool, parse_param};
 use crate::lattice::interaction::Hamiltonian;
 use crate::lattice::models::IsingModel;
 use crate::lattice::state::System;
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use carlo_rs::{
     accept_log_probability, CarloError, Context, FromParams, MonteCarlo,
     ParallelTemperingCompatible, Params,
@@ -208,7 +209,18 @@ impl MultiSpinIsing {
     }
 }
 
-// ── MonteCarlo impl ──────────────────────────────────────────
+/// Sweep independent packed Ising systems through the bounded CPU context.
+///
+/// Each system retains its own RNG and therefore exactly the same Fisher–Yates
+/// visit order and acceptance-draw order as repeated calls to [`MultiSpinIsing::sweep`].
+/// `systems` and `rngs` are paired by index; a length mismatch is rejected.
+pub fn sweep_independent<R: Rng + Send>(
+    ctx: &ComputeContext,
+    systems: &mut [MultiSpinIsing],
+    rngs: &mut [R],
+) -> Result<(), ComputeError> {
+    ctx.for_each_pair_mut(systems, rngs, |_, system, rng| system.sweep(rng))
+}
 
 impl MonteCarlo for MultiSpinIsing {
     type Rng = rand_xoshiro::Xoshiro256PlusPlus;

@@ -15,6 +15,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::compute::{ComputeContext, ExecutionPlan};
 use crate::output::archive::{self, Format, Observable, Retention, Segment, Stream};
 use crate::{
     CarloError, ContextCheckpoint, Estimate, FromParams, Params, Results, RngStreamKey, Run,
@@ -268,9 +269,13 @@ fn scan(
 
 /// Verify storage without executing the model. Reports the stored target.
 pub fn inspect(root: &Path, spec: &Spec) -> Result<Boundary, CarloError> {
+    inspect_optional(root, spec)?.ok_or_else(|| invalid("no committed checkpoint"))
+}
+
+pub fn inspect_optional(root: &Path, spec: &Spec) -> Result<Option<Boundary>, CarloError> {
     let mut head = Head::default();
     scan(root, spec, &mut head, |_, _| Ok(()))?;
-    head.last.ok_or_else(|| invalid("no committed checkpoint"))
+    Ok(head.last)
 }
 
 /// One entry per unfinished or unreadable request, in caller order.
@@ -299,6 +304,14 @@ pub fn failures(root: &Path, specs: &[Spec]) -> Vec<Failure> {
     failed
 }
 
+/// The pool is available to model operators, not to concurrent sweeps of this chain.
+pub fn execution_metadata(plan: ExecutionPlan) -> Result<Value, CarloError> {
+    let mut metadata = serde_json::to_value(plan)?;
+    metadata["sweep_order"] = "sequential".into();
+    metadata["thread_scope"] = "operator_budget".into();
+    Ok(metadata)
+}
+
 /// Keeps uncommitted observations private until publication.
 pub struct Session<M: FromParams<Rng = Xoshiro256PlusPlus>> {
     root: PathBuf,
@@ -308,6 +321,7 @@ pub struct Session<M: FromParams<Rng = Xoshiro256PlusPlus>> {
     head: Head,
     samples: Vec<f64>,
     poisoned: bool,
+    record_compute: bool,
     /// Caller-owned state at the current boundary, persisted verbatim.
     pub controller: Vec<u8>,
 }
@@ -319,6 +333,28 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         action: Action,
         observe: fn(&M) -> f64,
     ) -> Result<Self, CarloError> {
+        Self::open_inner(root, spec, action, observe, None)
+    }
+
+    /// Bind execution resources before the first phase hook and any replay.
+    /// Each invocation supplies its own budget, independent of the checkpoint.
+    pub fn open_with_compute(
+        root: &Path,
+        spec: &Spec,
+        action: Action,
+        observe: fn(&M) -> f64,
+        compute: ComputeContext,
+    ) -> Result<Self, CarloError> {
+        Self::open_inner(root, spec, action, observe, Some(compute))
+    }
+
+    fn open_inner(
+        root: &Path,
+        spec: &Spec,
+        action: Action,
+        observe: fn(&M) -> f64,
+        compute: Option<ComputeContext>,
+    ) -> Result<Self, CarloError> {
         spec.validate()?;
         M::validate_params(&spec.params)?;
         let config = RunConfig {
@@ -329,12 +365,14 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             ..RunConfig::default()
         };
         let task = usize::try_from(spec.stream.task_id).map_err(invalid)?;
-        let run = Run::new(
+        let record_compute = compute.is_some();
+        let run = Run::new_with_compute(
             &spec.params,
             TaskId::new(task),
             RunId::new(spec.stream.chain),
             &config,
             spec.seed(),
+            compute.unwrap_or_else(ComputeContext::serial),
         )?;
         let mut session = Self {
             root: root.into(),
@@ -344,6 +382,7 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             head: Head::default(),
             samples: Vec::new(),
             poisoned: false,
+            record_compute,
             controller: Vec::new(),
         };
         let mut head = Head::default();
@@ -446,7 +485,11 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         } else {
             let estimates =
                 HashMap::from([(spec.name.clone(), Estimate::from_bins(&self.samples))]);
-            let results = Results::from_measurements(&estimates);
+            let mut results = Results::from_measurements(&estimates);
+            if self.record_compute {
+                let plan = self.run.context().compute_context().plan();
+                results.set_attribute("compute_execution_plan", execution_metadata(plan)?);
+            }
             let mut s = Segment::new(spec.stream, start..boundary.sweeps, results);
             s.parameters = spec.parameters();
             s.versions.insert("solver".into(), spec.schema.clone());

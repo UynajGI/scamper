@@ -1,7 +1,12 @@
 //! Weighted real SR via conjugate gradients. Stores the centered sample
 //! Jacobian (M × P), never a P × P metric or a `BlockStats`.
 use super::{require_finite_positive, VariationalError};
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use nalgebra::DVector;
+
+fn compute_error(error: ComputeError) -> VariationalError {
+    VariationalError::invalid("CG", error.to_string())
+}
 
 /// Regularization and force conventions for an additive parameter step.
 #[derive(Clone, Copy, Debug)]
@@ -82,29 +87,30 @@ impl MatrixFreeSr {
         })
     }
 
-    fn apply(&self, x: &DVector<f64>, shift: &DVector<f64>, out: &mut DVector<f64>) {
-        out.copy_from(shift);
-        out.component_mul_assign(x);
-        for row in &self.rows {
-            // A long sequential reduction can exhaust the residual budget
-            // even for a rank-one metric. Compensate the inner product.
-            let mut dot = 0.;
-            let mut compensation = 0.;
-            for (a, b) in row.iter().zip(x.iter()) {
-                let term = a * b - compensation;
-                let next = dot + term;
-                compensation = (next - dot) - term;
-                dot = next;
-            }
-            for (y, a) in out.iter_mut().zip(row) {
-                *y += dot * a;
-            }
-        }
-    }
-
-    /// Solve to relative tolerance or report breakdown / exhausted budget.
+    /// Solve serially to relative tolerance or report breakdown / exhausted budget.
     pub fn solve(
         &self,
+        convention: SrConvention,
+        rate: f64,
+        lambda: f64,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<SrStep, VariationalError> {
+        self.solve_with_context(
+            &ComputeContext::serial(),
+            convention,
+            rate,
+            lambda,
+            tolerance,
+            max_iterations,
+        )
+    }
+
+    /// Solve with the supplied CPU budget. Parallelism is confined to
+    /// independent sample projections; all reductions retain serial order.
+    pub fn solve_with_context(
+        &self,
+        ctx: &ComputeContext,
         convention: SrConvention,
         rate: f64,
         lambda: f64,
@@ -121,6 +127,8 @@ impl MatrixFreeSr {
             ));
         }
         let n = self.force.len();
+        // Shift, RHS, x, r, p, Ap and the returned parameter step.
+        let _vectors = ctx.reserve::<[f64; 7]>(n).map_err(compute_error)?;
         let (shift, factor) = match convention {
             SrConvention::Relative => (self.diagonal.map(|d| lambda * d.max(1e-300)), -rate),
             SrConvention::NetKet => (DVector::from_element(n, lambda), -2. * rate),
@@ -140,8 +148,13 @@ impl MatrixFreeSr {
         }
         require_finite_positive("squared force", rr)?;
         let initial = rr.sqrt();
+        let mut metric = ctx
+            .shifted_gram(&self.rows, shift.as_slice())
+            .map_err(compute_error)?;
         for iterations in 1..=max_iterations {
-            self.apply(&p, &shift, &mut ap);
+            metric
+                .apply(p.as_slice(), ap.as_mut_slice())
+                .map_err(compute_error)?;
             let curvature = p.dot(&ap);
             require_finite_positive("CG curvature", curvature)?;
             let alpha = rr / curvature;
@@ -149,7 +162,9 @@ impl MatrixFreeSr {
             r.axpy(-alpha, &ap, 1.);
             let next = r.norm_squared();
             if next.sqrt() <= tolerance * initial {
-                self.apply(&x, &shift, &mut ap);
+                metric
+                    .apply(x.as_slice(), ap.as_mut_slice())
+                    .map_err(compute_error)?;
                 r.copy_from(&rhs);
                 r -= &ap;
                 let relative_residual = r.norm() / initial;

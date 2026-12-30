@@ -142,6 +142,10 @@
 //! To measure one sweep in release mode, run
 //! `cargo test -p qmc-rs --release --all-features --test suite fermion_dqmc::fft_worldline_timing -- --ignored --nocapture`.
 
+use std::sync::Arc;
+
+use carlo_rs::compute::fft::{FftDirection, FftNormalization, FftPlan, FftValue};
+use carlo_rs::compute::{Complex64, ComputeContext};
 use rand::{Rng, RngExt};
 use thiserror::Error;
 
@@ -208,6 +212,18 @@ pub enum FftError {
 
 pub use crate::analysis::weights::C64;
 
+impl FftValue for C64 {
+    #[inline]
+    fn from_complex(value: Complex64) -> Self {
+        Self::new(value.re, value.im)
+    }
+
+    #[inline]
+    fn scaled(self, factor: f64) -> Self {
+        self.scale(factor)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Momentum grid and FFT
 // ---------------------------------------------------------------------------
@@ -220,21 +236,35 @@ pub use crate::analysis::weights::C64;
 /// is `k_a = 2 pi n_a / L_a`, so the plane wave is
 /// `lang r | k rangle = e^{+i k r} / sqrt(V)`, which is the convention of
 /// Eq. (8)-(9) and the reason `What(q) = sum_r W(r) e^{+i q r}` in Eq. (11).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MomentumGrid {
     dims: Vec<usize>,
     strides: Vec<usize>,
     sites: usize,
+    plan: Arc<FftPlan>,
 }
+
+impl PartialEq for MomentumGrid {
+    fn eq(&self, other: &Self) -> bool {
+        // Strides, volume and transform layout are determined by the dimensions.
+        self.dims == other.dims
+    }
+}
+
+impl Eq for MomentumGrid {}
 
 impl MomentumGrid {
     /// Build a grid with the given axis lengths.
     pub fn new(dims: &[usize]) -> Result<Self, FftError> {
-        if dims.is_empty() || dims.contains(&0) {
-            return Err(FftError::InvalidGrid {
+        // Carlo stores the last axis contiguously. Reverse both the shape and
+        // axis list to retain axis 0 fastest and the original operation order.
+        let shape: Vec<_> = dims.iter().rev().copied().collect();
+        let axes: Vec<_> = (0..dims.len()).rev().collect();
+        let plan = FftPlan::new(&ComputeContext::serial(), &shape, &axes).map_err(|_| {
+            FftError::InvalidGrid {
                 dims: dims.to_vec(),
-            });
-        }
+            }
+        })?;
         let mut strides = vec![1usize; dims.len()];
         for axis in 1..dims.len() {
             strides[axis] = strides[axis - 1] * dims[axis - 1];
@@ -244,6 +274,7 @@ impl MomentumGrid {
             dims: dims.to_vec(),
             strides,
             sites,
+            plan: Arc::new(plan),
         })
     }
 
@@ -372,96 +403,14 @@ impl MomentumGrid {
         scratch: &mut [C64],
         line: &mut [C64],
     ) {
-        for axis in 0..self.dims.len() {
-            let length = self.dims[axis];
-            let stride = self.strides[axis];
-            let block = length * stride;
-            let mut base = 0;
-            while base + block <= data.len() {
-                for inner in 0..stride {
-                    for (offset, slot) in scratch[..length].iter_mut().enumerate() {
-                        *slot = data[base + offset * stride + inner];
-                    }
-                    dft(&mut scratch[..length], &mut line[..length], inverse);
-                    for (offset, value) in scratch[..length].iter().enumerate() {
-                        data[base + offset * stride + inner] = *value;
-                    }
-                }
-                base += block;
-            }
-        }
+        let direction = if inverse {
+            FftDirection::Inverse
+        } else {
+            FftDirection::Forward
+        };
+        self.plan
+            .transform_blocks(data, direction, FftNormalization::Inverse, scratch, line);
     }
-}
-
-/// In-place 1D DFT (sign `-1` forward, `+1` inverse with `1/n` normalization).
-fn dft(data: &mut [C64], scratch: &mut [C64], inverse: bool) {
-    let length = data.len();
-    if length <= 1 {
-        return;
-    }
-    if length.is_power_of_two() {
-        dft_radix2(data, inverse);
-    } else {
-        dft_direct(data, scratch, inverse);
-    }
-}
-
-/// Iterative radix-2 Cooley-Tukey transform.
-fn dft_radix2(data: &mut [C64], inverse: bool) {
-    let length = data.len();
-    let mut reversed = 0;
-    for index in 1..length {
-        let mut bit = length >> 1;
-        while reversed & bit != 0 {
-            reversed ^= bit;
-            bit >>= 1;
-        }
-        reversed |= bit;
-        if index < reversed {
-            data.swap(index, reversed);
-        }
-    }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut span = 2;
-    while span <= length {
-        let twiddle = C64::exp_i(sign * TAU / span as f64);
-        for start in (0..length).step_by(span) {
-            let mut factor = C64::real(1.0);
-            for offset in 0..span / 2 {
-                let even = data[start + offset];
-                let odd = data[start + offset + span / 2] * factor;
-                data[start + offset] = even + odd;
-                data[start + offset + span / 2] = even - odd;
-                factor = factor * twiddle;
-            }
-        }
-        span <<= 1;
-    }
-    if inverse {
-        let scale = 1.0 / length as f64;
-        for value in data.iter_mut() {
-            *value = value.scale(scale);
-        }
-    }
-}
-
-/// Direct `O(n^2)` DFT, used when the axis length is not a power of two.
-///
-/// The angle is reduced modulo `n` before the trigonometric call so that the
-/// phase stays accurate for long axes.
-fn dft_direct(data: &mut [C64], scratch: &mut [C64], inverse: bool) {
-    let length = data.len();
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let scale = if inverse { 1.0 / length as f64 } else { 1.0 };
-    for (quantum, slot) in scratch[..length].iter_mut().enumerate() {
-        let mut sum = C64::default();
-        for (position, value) in data.iter().enumerate() {
-            let angle = sign * TAU * ((quantum * position) % length) as f64 / length as f64;
-            sum += *value * C64::exp_i(angle);
-        }
-        *slot = sum.scale(scale);
-    }
-    data.copy_from_slice(&scratch[..length]);
 }
 
 // ---------------------------------------------------------------------------

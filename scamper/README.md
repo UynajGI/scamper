@@ -53,6 +53,18 @@ cargo run --locked -p scamper --example extensions -- sampler target/two-level
 
 To use the examples in a separate Rust 2021 project, copy `tests/research/extensions.rs` as `src/main.rs` and its six sibling modules named by `mod` into `src/`. Add `scamper` as the only direct dependency. Run `cargo run -- classical`, `cargo run -- quantum` or `cargo run -- sampler two-level` in that project.
 
+## CPU execution in this checkout
+
+`scamper::compute` re-exports `carlo_rs::compute`. The published dev3 release predates this interface. `research devices` lists available backends. Use `research preview INPUT ROOT` or `Job.preview()` to resolve a configuration without creating a run. `Job.devices()` does not require an input file. The following input assigns four independent chains to one two-thread pool with a 256 MiB compute workspace budget:
+
+```json
+{"model":"cmc","task_id":1,"seed":122901,"thermalization":2048,"target":16384,"interval":1024,"chains":4,"compute":{"device":"cpu","threads":2,"memory_limit_bytes":268435456}}
+```
+
+Each chain has its own stream and checkpoint directory. `target` counts production sweeps per chain. The chain's sweeps stay sequential. `run` requires fresh directories; multi-chain `resume` skips finished chains, verifies and continues partial ones, and starts missing ones. `status` reports each chain; `results` orders archives by chain and then generation. Preserve chain identities when analyzing the data. `--pause-after-commit` is single-chain only.
+
+Alternatively, omit `compute` in the file and pass the object once as `--compute JSON` or `Job(binary, input_file, root, compute={"device":"auto", "threads":2})`. The current backend resolves `auto` to CPU and rejects `gpu`. The default is one thread. The memory budget covers Carlo-managed workspace, not total process memory.
+
 ## Research workflow in this checkout
 
 Run the following commands from the workspace root. The integration test creates an independent project with `scamper` as its only direct dependency. It needs the locked dependencies in the Cargo cache.

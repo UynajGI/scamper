@@ -19,5 +19,6 @@
 //! The `hdf5` and `mpi` features forward to every member crate.
 
 pub use carlo_rs;
+pub use carlo_rs::compute;
 pub use cmc_rs;
 pub use qmc_rs;

@@ -38,8 +38,6 @@
 //! // let results = scheduler.run_parallel::<MyModel>(8, &params);
 //! ```
 
-use std::time::Instant;
-
 use crate::{
     AdaptiveRunControl, Backend, CarloError, Context, FromParams, Metadata, Params, Results,
     RngPhase, RngStreamKey, RunDecision, RunPhase,
@@ -134,14 +132,40 @@ impl<B: Backend> Scheduler<B> {
     ///
     /// [`CarloError::InvalidConfig`] when the model rejects `params` or reports a runtime failure.
     pub fn try_run_one<MC: FromParams>(&self, params: &Params) -> Result<Results, CarloError> {
-        let start = Instant::now();
+        self.run_chain::<MC>(params, None, 1, None)
+    }
 
-        // Initialize RNG and context
-        let rng: MC::Rng = RngStreamKey::new(self.config.base_seed)
-            .with_phase(RngPhase::Initialization)
-            .seeded();
-        let mut ctx =
-            Context::new_with_binsize(rng, self.config.thermalization_sweeps, self.config.binsize);
+    /// Run one chain with an explicit transient compute context.
+    ///
+    /// The handle is exposed to model hooks through `Context::compute_context`;
+    /// sweep steps remain sequential unless model code explicitly submits independent work.
+    pub fn try_run_one_with_compute<MC: FromParams>(
+        &self,
+        params: &Params,
+        compute: crate::ComputeContext,
+    ) -> Result<Results, CarloError> {
+        self.run_chain::<MC>(params, None, 1, Some(&compute))
+    }
+
+    fn run_chain<MC: FromParams>(
+        &self,
+        params: &Params,
+        task_id: Option<usize>,
+        n_tasks: usize,
+        compute: Option<&crate::ComputeContext>,
+    ) -> Result<Results, CarloError> {
+        let mut key = RngStreamKey::new(self.config.base_seed).with_phase(RngPhase::Initialization);
+        if let Some(id) = task_id {
+            key = key.with_task(id as u64).with_chain(id as u64);
+        }
+        let mut ctx = Context::new_with_compute(
+            key.seeded::<MC::Rng>(),
+            self.config.thermalization_sweeps,
+            self.config.binsize,
+            compute
+                .cloned()
+                .unwrap_or_else(crate::ComputeContext::serial),
+        );
 
         // Create model from params
         let mut mc = MC::from_params(params, &mut ctx.rng)?;
@@ -162,17 +186,12 @@ impl<B: Backend> Scheduler<B> {
         // before the first production sweep, including zero-warmup runs.
         ctx.enter_phase(RunPhase::Measurement);
         mc.on_phase_start(RunPhase::Measurement, &mut ctx);
-        for sweep in 0..self.config.measurement_sweeps {
+        for _ in 0..self.config.measurement_sweeps {
             mc.sweep(&mut ctx);
             mc.check_runtime()?;
             mc.measure(&mut ctx);
             mc.check_runtime()?;
             ctx.advance_sweep();
-
-            // Progress reporting (placeholder)
-            if self.config.progress_interval > 0 && sweep % self.config.progress_interval == 0 {
-                // Could emit tracing event here
-            }
         }
         mc.on_phase_end(RunPhase::Measurement, &mut ctx);
         ctx.enter_phase(RunPhase::Finished);
@@ -187,17 +206,22 @@ impl<B: Backend> Scheduler<B> {
         results.set_metadata(Metadata {
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp: jiff::Timestamp::now(),
-            base_seed: self.config.base_seed,
+            base_seed: task_id.map_or(self.config.base_seed, |_| key.seed()),
             thermalization_sweeps: self.config.thermalization_sweeps,
             measurement_sweeps: self.config.measurement_sweeps,
-            n_tasks: 1,
+            n_tasks,
             attributes: std::collections::BTreeMap::new(),
         });
         self.stamp_checkpoint_scope(&mut results);
-
-        let _duration = start.elapsed();
-        // Could log duration here
-
+        if let Some(context) = compute {
+            results.set_attribute(
+                "compute_execution_plan",
+                serde_json::to_value(context.plan())?,
+            );
+            if let Some(id) = task_id {
+                results.set_attribute("compute_task_id", serde_json::json!(id));
+            }
+        }
         Ok(results)
     }
 
@@ -449,93 +473,38 @@ impl<B: Backend> Scheduler<B> {
 
         let results: Mutex<Vec<Results>> = Mutex::new(Vec::with_capacity(n_tasks));
         let failure: Mutex<Option<CarloError>> = Mutex::new(None);
-        let record_failure = |error| {
-            failure
-                .lock()
-                .expect("failure mutex poisoned")
-                .get_or_insert(error);
-        };
-        let config = self.config.clone();
-
         self.backend
-            .spawn_tasks(n_tasks, config.base_seed, |task_id, _backend_rng| {
-                let task_seed = RngStreamKey::new(config.base_seed)
-                    .with_task(task_id as u64)
-                    .with_chain(task_id as u64)
-                    .with_phase(RngPhase::Initialization);
-                let mut ctx = Context::new_with_binsize(
-                    task_seed.seeded::<MC::Rng>(),
-                    config.thermalization_sweeps,
-                    config.binsize,
-                );
-
-                let mut mc = match MC::from_params(params, &mut ctx.rng) {
-                    Ok(mc) => mc,
+            .spawn_tasks(n_tasks, self.config.base_seed, |task_id, _| {
+                match self.run_chain::<MC>(params, Some(task_id), n_tasks, None) {
+                    Ok(result) => results.lock().expect("results mutex poisoned").push(result),
                     Err(error) => {
-                        record_failure(error);
-                        return;
+                        failure
+                            .lock()
+                            .expect("failure mutex poisoned")
+                            .get_or_insert(error);
                     }
-                };
-
-                // Thermalization. Zero-warmup tasks enter production directly.
-                if config.thermalization_sweeps > 0 {
-                    ctx.enter_phase(RunPhase::Thermalization);
-                    mc.on_phase_start(RunPhase::Thermalization, &mut ctx);
-                    for _ in 0..config.thermalization_sweeps {
-                        mc.sweep(&mut ctx);
-                        if let Err(error) = mc.check_runtime() {
-                            record_failure(error);
-                            return;
-                        }
-                        ctx.advance_sweep();
-                    }
-                    mc.on_phase_end(RunPhase::Thermalization, &mut ctx);
                 }
-
-                // Measurement
-                ctx.enter_phase(RunPhase::Measurement);
-                mc.on_phase_start(RunPhase::Measurement, &mut ctx);
-                for _ in 0..config.measurement_sweeps {
-                    mc.sweep(&mut ctx);
-                    if let Err(error) = mc.check_runtime() {
-                        record_failure(error);
-                        return;
-                    }
-                    mc.measure(&mut ctx);
-                    if let Err(error) = mc.check_runtime() {
-                        record_failure(error);
-                        return;
-                    }
-                    ctx.advance_sweep();
-                }
-                mc.on_phase_end(RunPhase::Measurement, &mut ctx);
-                ctx.enter_phase(RunPhase::Finished);
-                mc.on_phase_start(RunPhase::Finished, &mut ctx);
-                if let Err(error) = mc.check_runtime() {
-                    record_failure(error);
-                    return;
-                }
-
-                let (estimates, arrays) = ctx.finalize_measurements_split();
-                let mut result = Results::from_measurements_with_arrays(&estimates, &arrays);
-                result.set_metadata(Metadata {
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    timestamp: jiff::Timestamp::now(),
-                    base_seed: task_seed.seed(),
-                    thermalization_sweeps: config.thermalization_sweeps,
-                    measurement_sweeps: config.measurement_sweeps,
-                    n_tasks,
-                    attributes: std::collections::BTreeMap::new(),
-                });
-                self.stamp_checkpoint_scope(&mut result);
-
-                results.lock().expect("results mutex poisoned").push(result);
             });
-
         self.backend.barrier();
         if let Some(error) = failure.into_inner().expect("failure mutex poisoned") {
             return Err(error);
         }
         Ok(results.into_inner().expect("results mutex poisoned"))
+    }
+}
+
+impl Scheduler<crate::RayonBackend> {
+    pub fn try_run_parallel_with_compute<MC: FromParams>(
+        &self,
+        n_tasks: usize,
+        params: &Params,
+        compute: &crate::ComputeContext,
+    ) -> Result<Vec<Results>, CarloError> {
+        compute
+            .map_indexed(n_tasks, |id| {
+                self.run_chain::<MC>(params, Some(id), n_tasks, Some(compute))
+            })
+            .into_iter()
+            .collect()
     }
 }

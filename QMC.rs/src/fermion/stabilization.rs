@@ -9,6 +9,7 @@
 //! implementation re-orthogonalizes on each push, which is the safest
 //! choice for the small lattice matrices used here.
 
+use carlo_rs::compute::{linalg::LinalgError, ComputeContext, ComputeError};
 use nalgebra::DMatrix;
 
 use crate::capabilities::determinant::{DenseMatrix, MatrixError};
@@ -157,6 +158,13 @@ pub struct ManyElectronPropagator {
     product: StabilizedProduct,
 }
 
+/// Equal-time Green's function and the relative residual of the shifted solve.
+#[derive(Debug)]
+pub struct GreenFunctionReport {
+    pub green: DenseMatrix,
+    pub relative_residual: f64,
+}
+
 impl ManyElectronPropagator {
     /// Start from the identity product on `sites` orbitals.
     pub fn new(sites: usize, interval: usize) -> Result<Self, MatrixError> {
@@ -221,6 +229,40 @@ impl ManyElectronPropagator {
             .solve(&transposed)
             .ok_or(MatrixError::Singular)?;
         Ok(dense_from_nalgebra(&inverse))
+    }
+
+    /// Solve `(Qᵀ + R) G = Qᵀ` for independent products, in input order.
+    /// Only staging errors affect the whole batch. A failed solve does not
+    /// discard other Green's functions or change any propagator.
+    pub fn green_function_batch(
+        ctx: &ComputeContext,
+        products: &[Self],
+    ) -> Result<Vec<Result<GreenFunctionReport, LinalgError>>, ComputeError> {
+        let elements = products.iter().try_fold(0usize, |total, p| {
+            total
+                .checked_add(p.product.q().len())
+                .ok_or(ComputeError::ShapeOverflow)
+        })?;
+        let _staging = ctx.reserve::<[f64; 2]>(elements)?;
+        let systems: Vec<_> = products
+            .iter()
+            .map(|p| {
+                let rhs = p.product.q().transpose();
+                let shifted = &rhs + p.product.r();
+                (shifted, rhs)
+            })
+            .collect();
+        let results = ctx.solve_batch(&systems);
+        drop(systems);
+        Ok(results
+            .into_iter()
+            .map(|item| {
+                item.map(|report| GreenFunctionReport {
+                    green: dense_from_nalgebra(&report.solution),
+                    relative_residual: report.relative_residual,
+                })
+            })
+            .collect())
     }
 }
 

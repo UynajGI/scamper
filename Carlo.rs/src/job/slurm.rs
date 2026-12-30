@@ -15,6 +15,34 @@ pub struct Resources {
     pub parallelism: usize,
 }
 
+impl Resources {
+    pub fn for_compute(
+        config: crate::ComputeConfig,
+        host_overhead_mib: u64,
+        minutes: u32,
+        parallelism: usize,
+    ) -> Result<Self, CarloError> {
+        let plan = config.plan().map_err(|e| invalid(&e.to_string()))?;
+        if plan.memory_limit_bytes == usize::MAX {
+            return Err(invalid("Slurm requires an explicit compute memory budget"));
+        }
+        let memory_mib = u64::try_from(plan.memory_limit_bytes.div_ceil(1 << 20))
+            .ok()
+            .and_then(|compute| compute.checked_add(host_overhead_mib))
+            .ok_or_else(|| invalid("Slurm memory allocation overflow"))?;
+        let cpus = u32::try_from(plan.threads).map_err(|_| invalid("CPU count out of range"))?;
+        if minutes == 0 || parallelism == 0 {
+            return Err(invalid("minutes and parallelism must be positive"));
+        }
+        Ok(Self {
+            cpus,
+            memory_mib,
+            minutes,
+            parallelism,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Preview {
     /// Original zero-based indices, including for sparse resubmissions.

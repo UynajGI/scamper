@@ -82,6 +82,96 @@ class JobsTest(unittest.TestCase):
                 self.assertEqual(self.samples(job, name), self.samples(control, name))
                 self.assertEqual(self.input.read_bytes(), original)
 
+    def test_devices_does_not_open_input_or_create_output(self):
+        job = Job(self.binary, self.base / 'absent.json', self.job.root)
+        cpu, = job.devices()
+        self.assertEqual(cpu['device'], 'cpu')
+        self.assertTrue(cpu['f64'] and cpu['complex64'])
+        self.assertGreater(cpu['available_parallelism'], 0)
+        self.assertGreaterEqual(cpu['max_threads'], 1)
+        self.assertFalse(self.job.root.exists())
+
+    def test_compute_preview_and_committed_policy(self):
+        policy = dict(device='auto', threads=3, memory_limit_bytes=2**20)
+        for model, name in [('cmc', 'Energy'), ('sse', 'SseEnergy')]:
+            with self.subTest(model=model):
+                self.write_config(model=model)
+                original = self.input.read_bytes()
+                root = self.base / model
+                job = Job(self.binary, self.input, root, compute=policy)
+                self.assertEqual(job.validate()['compute'], policy)
+                plan = job.preview()['compute']
+                self.assertEqual(plan['requested'], 'auto')
+                self.assertEqual(plan['device'], 'cpu')
+                self.assertEqual(plan['threads'], 3)
+                self.assertEqual(plan['memory_limit_bytes'], 2**20)
+                self.assertEqual(plan['sweep_order'], 'sequential')
+                self.assertFalse(root.exists())
+                with job.start() as child:
+                    out, err = child.communicate(timeout=20)
+                    self.assertEqual(child.returncode, 0, err)
+                    self.assertEqual(json.loads(out)['compute'], plan)
+                self.assertEqual(self.input.read_bytes(), original)
+                control = Job(self.binary, self.input, self.base / (model + '-legacy'))
+                self.assertNotIn('compute', control.validate())
+                self.assertNotIn('compute', control.run())
+                self.assertEqual(self.samples(job, name), self.samples(control, name))
+                self.write_config(model=model, compute={'threads': 1})
+                changed = Job(self.binary, self.input, root)
+                self.assertEqual(changed.preview()['compute']['threads'], 1)
+                self.assertEqual(changed.status()['compute'], plan)
+
+    def test_chain_recovery_keeps_completed_history_and_archive_order(self):
+        self.write_config(compute={'threads': 1})
+        self.job.run()
+        before = {p: p.read_bytes() for p in self.job.root.rglob('*') if p.is_file()}
+        self.write_config(chains=3, compute={'threads': 2})
+        preview = self.job.preview()
+        self.assertEqual(preview['chains'], 3)
+        self.assertEqual(preview['thread_scope'], 'chains_and_operators')
+        self.assertEqual(preview['max_concurrent_chains'], 2)
+        self.assertEqual(preview['compute']['thread_scope'], 'operator_budget')
+        pending = self.job.status()
+        self.assertFalse(pending['complete'])
+        self.assertEqual([c['measurements'] for c in pending['chains']], [32, 0, 0])
+        self.assertEqual([c['generation'] for c in pending['chains']], [4, 0, 0])
+        self.check_failure(self.job.run, 'resume')
+        resumed = self.job.resume()
+        self.assertTrue(resumed['complete'])
+        self.assertEqual([c['chain'] for c in resumed['chains']], [0, 1, 2])
+        self.assertEqual([c['compute']['threads'] for c in resumed['chains']], [1, 2, 2])
+        self.assertEqual(self.job.status(), resumed)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+
+        def samples(job):
+            records = [read_archive(path)[0] for path in job.results()]
+            self.assertEqual([r['stream']['chain'] for r in records],
+                             [i for i in range(3) for _ in range(4)])
+            return [r['samples']['Energy'] for r in records]
+
+        actual = samples(self.job)
+        self.write_config(chains=3, compute={'threads': 1})
+        control = Job(self.binary, self.input, self.base / 'serial')
+        self.assertTrue(control.run()['complete'])
+        self.assertEqual(actual, samples(control))
+
+    def test_invalid_compute_never_starts_a_job(self):
+        with self.assertRaises(TypeError):
+            Job(self.binary, self.input, self.job.root, compute=[])
+        with self.assertRaises(ValueError):
+            Job(self.binary, self.input, self.job.root, compute={'threads': float('nan')})
+        for policy, message in [({'threads': 0}, 'thread'), ({'memory_limit_bytes': 0}, 'memory'),
+                                ({'device': 'gpu'}, 'GPU'), ({'typo': 1}, 'typo')]:
+            job = Job(self.binary, self.input, self.job.root, compute=policy)
+            for call in (job.preview, job.validate, job.run):
+                self.check_failure(call, message)
+        self.write_config(compute=None)
+        self.check_failure(self.job.preview, 'null')
+        self.write_config(compute={'threads': 2})
+        duplicate = Job(self.binary, self.input, self.job.root, compute={'threads': 3})
+        self.check_failure(duplicate.run, 'only once')
+        self.assertFalse(self.job.root.exists())
+
     def test_errors_and_no_overwrite(self):
         for changes, message in [({'interval': 0}, 'interval'), ({'target': 0}, 'target'),
                                  ({'model': 'unknown'}, 'unknown'), ({'typo': 1}, 'typo')]:

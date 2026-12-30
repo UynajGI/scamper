@@ -146,6 +146,7 @@
 
 use std::sync::Arc;
 
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use nalgebra::{Complex, DMatrix, SymmetricEigen};
 use rand::{Rng, RngExt};
 
@@ -244,6 +245,64 @@ struct Walker {
     down: DMatrix<f64>,
     weight: f64,
     back_path: Option<BackPath<f64, i8>>,
+}
+
+/// Shared read-only inputs to an ordinary real path step.
+struct PathStep<'a> {
+    model: &'a HubbardModel,
+    trial_up: &'a DMatrix<f64>,
+    trial_down: &'a DMatrix<f64>,
+    absorbing_path: bool,
+    free_projection: bool,
+}
+
+impl PathStep<'_> {
+    /// Return whether the move was accepted. No RNG or population operations here.
+    fn advance(&self, walker: &mut Walker, fields: &[i8]) -> bool {
+        let up_slice = slice_matrix(self.model, 1.0, fields);
+        let down_slice = slice_matrix(self.model, -1.0, fields);
+        let new_up = &up_slice * &walker.up;
+        let new_down = &down_slice * &walker.down;
+        let old_overlap =
+            overlap(self.trial_up, &walker.up) * overlap(self.trial_down, &walker.down);
+        let new_overlap = overlap(self.trial_up, &new_up) * overlap(self.trial_down, &new_down);
+        let ratio = new_overlap / old_overlap;
+        let rejected = if self.absorbing_path {
+            !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
+        } else if self.free_projection {
+            !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0
+        } else {
+            let product = new_overlap * old_overlap;
+            !product.is_finite() || product <= 0.0
+        };
+        if rejected {
+            if self.absorbing_path {
+                walker.weight = 0.0;
+            }
+            return false;
+        }
+        walker.weight *= ratio;
+        if let Some(path) = &mut walker.back_path {
+            path.fields.push(fields.into());
+        }
+        if self.absorbing_path {
+            // nalgebra uses a nonnegative diagonal in R. The determinant
+            // factor is already in the overlap ratio, and Q keeps its sign.
+            walker.up = new_up.qr().q();
+            walker.down = new_down.qr().q();
+        } else {
+            walker.up = new_up;
+            walker.down = new_down;
+            renormalise(&mut walker.up, &mut walker.down);
+        }
+        true
+    }
+}
+
+fn sample_path_fields(rng: &mut impl Rng, count: usize) -> Vec<i8> {
+    (0..count)
+        .map(|_| if rng.random::<bool>() { 1 } else { -1 })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1087,6 +1146,62 @@ impl AfqmcSampler {
         }
     }
 
+    /// Advance ordinary real path walkers independently, then apply population
+    /// control in walker order. The caller's RNG stays on the calling thread.
+    ///
+    /// Phase and norm-guided projections require [`Self::sweep`]. Unsupported
+    /// modes and workspace errors leave both the sampler and RNG untouched.
+    pub fn sweep_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        rng: &mut impl Rng,
+    ) -> Result<(), ComputeError> {
+        if self.constraint != Constraint::Path || self.norm_guided {
+            return Err(ComputeError::Unsupported(
+                "AFQMC context sweeps require a non-norm-guided real path",
+            ));
+        }
+        let sites = self.model.site_count();
+        let count = self.walkers.len();
+        let field_count = count
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let active_sites = count
+            .min(ctx.threads())
+            .checked_mul(sites)
+            .and_then(|n| n.checked_mul(sites))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        // Per active walker: two slices, two propagated determinants and
+        // room for slice construction, overlap LU or QR scratch. Population
+        // control uses weights and a CDF; the next population is sampler state.
+        let _matrices = ctx.reserve::<[f64; 8]>(active_sites)?;
+        let _weights = ctx.reserve::<[f64; 2]>(count)?;
+        let _fields = ctx.reserve::<i8>(field_count)?;
+        let _flags = ctx.reserve::<bool>(count)?;
+
+        let fields = sample_path_fields(rng, field_count);
+        let mut rejected = vec![false; count];
+        let (step, walkers) = self.path_step();
+        ctx.for_each_pair_mut(walkers, &mut rejected, |i, walker, flag| {
+            let start = i * sites;
+            *flag = !step.advance(walker, &fields[start..start + sites]);
+        })?;
+        let rejections = rejected.into_iter().filter(|&flag| flag).count();
+        self.finish_path(rejections, rng);
+        Ok(())
+    }
+
+    fn path_step(&mut self) -> (PathStep<'_>, &mut [Walker]) {
+        let step = PathStep {
+            model: &self.model,
+            trial_up: &self.trial_up,
+            trial_down: &self.trial_down,
+            absorbing_path: self.absorbing_path,
+            free_projection: self.free_projection,
+        };
+        (step, &mut self.walkers)
+    }
+
     fn sweep_path(&mut self, rng: &mut impl Rng) {
         if self.norm_guided {
             if self.advance_by_norm(1, rng).is_err() {
@@ -1095,50 +1210,20 @@ impl AfqmcSampler {
             return;
         }
         let sites = self.model.site_count();
-        for walker in &mut self.walkers {
-            let fields: Vec<i8> = (0..sites)
-                .map(|_| if rng.random::<bool>() { 1 } else { -1 })
-                .collect();
-            let up_slice = slice_matrix(&self.model, 1.0, &fields);
-            let down_slice = slice_matrix(&self.model, -1.0, &fields);
-            let new_up = &up_slice * &walker.up;
-            let new_down = &down_slice * &walker.down;
-            let old_overlap =
-                overlap(&self.trial_up, &walker.up) * overlap(&self.trial_down, &walker.down);
-            let new_overlap =
-                overlap(&self.trial_up, &new_up) * overlap(&self.trial_down, &new_down);
-            self.path_attempts += 1;
-            let ratio = new_overlap / old_overlap;
-            let rejected = if self.absorbing_path {
-                !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
-            } else if self.free_projection {
-                !new_overlap.is_finite() || new_overlap == 0.0 || old_overlap == 0.0
-            } else {
-                let product = new_overlap * old_overlap;
-                !product.is_finite() || product <= 0.0
-            };
-            if rejected {
-                self.path_rejections += 1;
-                if self.absorbing_path {
-                    walker.weight = 0.0;
-                }
-                continue;
-            }
-            walker.weight *= ratio;
-            if let Some(path) = &mut walker.back_path {
-                path.fields.push(fields.into());
-            }
-            if self.absorbing_path {
-                // nalgebra uses a nonnegative diagonal in R. The determinant
-                // factor is already in the overlap ratio, and Q keeps its sign.
-                walker.up = new_up.qr().q();
-                walker.down = new_down.qr().q();
-            } else {
-                walker.up = new_up;
-                walker.down = new_down;
-                renormalise(&mut walker.up, &mut walker.down);
+        let (step, walkers) = self.path_step();
+        let mut rejections = 0;
+        for walker in walkers {
+            let fields = sample_path_fields(rng, sites);
+            if !step.advance(walker, &fields) {
+                rejections += 1;
             }
         }
+        self.finish_path(rejections, rng);
+    }
+
+    fn finish_path(&mut self, rejections: usize, rng: &mut impl Rng) {
+        self.path_attempts += self.walkers.len() as u64;
+        self.path_rejections += rejections as u64;
         self.record_effective(self.effective_samples());
         self.control_population(rng);
     }

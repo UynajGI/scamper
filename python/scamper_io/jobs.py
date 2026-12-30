@@ -6,15 +6,26 @@ import subprocess
 
 
 class Job:
-    """One JSON input and Carlo output root. Failed calls preserve stderr and argv."""
+    """One JSON input and Carlo output root. Failed calls preserve stderr and argv.
 
-    def __init__(self, binary, input_file, root):
+    Supply the optional compute object in the input or here, never both. For
+    example, compute={'device': 'auto', 'threads': 4, 'memory_limit_bytes': 2**28}.
+    Threads are a budget for operators; single-chain sweeps stay sequential.
+    """
+
+    def __init__(self, binary, input_file, root, *, compute=None):
         self.binary = str(binary)
         self.input_file = Path(input_file)
         self.root = Path(root)
+        if compute is not None and not isinstance(compute, dict):
+            raise TypeError('compute must be a JSON object')
+        self._compute = None if compute is None else json.dumps(compute, allow_nan=False)
 
     def _command(self, action):
-        return [self.binary, action, str(self.input_file), str(self.root)]
+        args = [self.binary, action, str(self.input_file), str(self.root)]
+        if self._compute is not None:
+            args.extend(['--compute', self._compute])
+        return args
 
     def _call(self, action):
         result = subprocess.run(self._command(action), check=True, capture_output=True,
@@ -23,6 +34,16 @@ class Job:
 
     def validate(self):
         return self._call('validate')
+
+    def devices(self):
+        """Query supported compute devices without opening the job input or output."""
+        result = subprocess.run([self.binary, 'devices'], check=True, capture_output=True,
+                                encoding='utf-8', stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
+
+    def preview(self):
+        """Resolve the model and compute plan without starting workers or writing output."""
+        return self._call('preview')
 
     def start(self, *, resume=False, pause_after_commit=False):
         """Return a Popen. With pause enabled, send a newline after the first

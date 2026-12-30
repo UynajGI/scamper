@@ -1,4 +1,4 @@
-//! Single-stream research jobs using Carlo's verified checkpoint generations.
+//! Independent research chains with one checkpoint history per chain.
 
 use std::env;
 use std::error::Error;
@@ -7,8 +7,11 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use scamper::carlo_rs::job::resume::{inspect, Action, Session, Spec};
-use scamper::carlo_rs::output::archive::{Observable, Stream};
+use scamper::carlo_rs::compute::{ComputeConfig, ComputeContext};
+use scamper::carlo_rs::job::resume::{
+    execution_metadata, failures, inspect, Action, Session, Spec,
+};
+use scamper::carlo_rs::output::archive::{self, Observable, Stream};
 use scamper::carlo_rs::{FromParams, MonteCarlo, Params};
 use scamper::cmc_rs::{ClassicalMC, HeatBathCore, IsingModel};
 use scamper::qmc_rs::lattice::sse::SseTfim;
@@ -34,6 +37,21 @@ struct Config {
     thermalization: u64,
     target: u64,
     interval: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chains: Option<std::num::NonZeroUsize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "compute_config"
+    )]
+    compute: Option<ComputeConfig>,
+}
+
+// Only omission selects the legacy path; an explicit null is not a compute policy.
+fn compute_config<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ComputeConfig>, D::Error> {
+    ComputeConfig::deserialize(deserializer).map(Some)
 }
 
 impl Config {
@@ -92,10 +110,14 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
     spec: &Spec,
     action: Action,
     interval: u64,
+    compute: Option<&ComputeContext>,
     mut pause: bool,
     observe: fn(&M) -> f64,
 ) -> Fallible<()> {
-    let mut job = Session::open(root, spec, action, observe)?;
+    let mut job = match compute {
+        Some(ctx) => Session::open_with_compute(root, spec, action, observe, ctx.clone())?,
+        None => Session::open(root, spec, action, observe)?,
+    };
     while !job.run().is_complete() {
         if job.step()?.is_none() {
             continue;
@@ -115,44 +137,194 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
     Ok(())
 }
 
-fn execute(command: &str, input: &Path, root: &Path, pause: bool) -> Fallible<Value> {
-    let config: Config = serde_json::from_slice(&fs::read(input)?)?;
+const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
+                     [--compute JSON] [--pause-after-commit]";
+
+fn execute(
+    command: &str,
+    input: &Path,
+    root: &Path,
+    flags: &[std::ffi::OsString],
+) -> Fallible<Value> {
+    let mut config: Config = serde_json::from_slice(&fs::read(input)?)?;
+    let mut pause = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.to_str() {
+            Some("--compute") => {
+                if config.compute.is_some() {
+                    return Err("specify compute only once, in the input or via --compute".into());
+                }
+                let value = flags.next().and_then(|arg| arg.to_str()).ok_or(USAGE)?;
+                config.compute = Some(serde_json::from_str(value)?);
+            }
+            Some("--pause-after-commit") if !pause && matches!(command, "run" | "resume") => {
+                pause = true;
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
     let spec = config.spec()?;
+    let count = config.chains.map_or(1, std::num::NonZeroUsize::get);
+    if pause && count > 1 {
+        return Err("--pause-after-commit requires a single chain".into());
+    }
     match command {
-        "validate" => return Ok(serde_json::to_value(config)?),
-        "run" | "resume" => {
+        "validate" => {
+            if let Some(cfg) = config.compute {
+                cfg.plan()?;
+            }
+            return Ok(serde_json::to_value(config)?);
+        }
+        "preview" => {
+            let plan = config.compute.unwrap_or_default().plan()?;
+            let metadata = execution_metadata(plan)?;
+            let mut preview = json!({"model": config.model, "compute": metadata, "chains": count});
+            if count > 1 {
+                preview["thread_scope"] = json!("chains_and_operators");
+                preview["max_concurrent_chains"] = json!(count.min(plan.threads));
+            }
+            return Ok(preview);
+        }
+        "run" | "resume" | "status" | "results" => {}
+        _ => return Err(format!("unknown command {command}").into()),
+    }
+    let writing = matches!(command, "run" | "resume");
+    if count == 1 {
+        if writing {
+            let compute = config.compute.map(ComputeConfig::build).transpose()?;
             let action = if command == "run" {
                 Action::Retry
             } else {
                 Action::Resume
             };
-            match config.model {
-                Model::Cmc => {
-                    simulate::<Chain>(root, &spec, action, config.interval, pause, |mc| {
-                        mc.system.energy
-                    })?
-                }
-                Model::Sse => {
-                    simulate::<SseTfim>(root, &spec, action, config.interval, pause, |mc| {
-                        mc.sampler().energy()
-                    })?
-                }
-            }
+            config.run_chain(root, &spec, action, compute.as_ref(), pause)?;
         }
-        "status" | "results" => {}
-        _ => return Err(format!("unknown command {command}").into()),
+        return read_chain(command, root, &spec, config.model, false);
     }
 
+    let mut specs = Vec::new();
+    specs.try_reserve_exact(count)?;
+    for chain in 0..count {
+        let mut next = spec.clone();
+        next.stream.chain = chain as u64;
+        specs.push(next);
+    }
+    if writing {
+        config.run_chains(command, root, &specs)?;
+    }
+    let mut states = Vec::with_capacity(count);
+    let mut archives = Vec::new();
+    for spec in &specs {
+        let mut state = read_chain(command, root, spec, config.model, true)?;
+        state["chain"] = json!(spec.stream.chain);
+        if let Some(paths) = state.get("archives").and_then(Value::as_array) {
+            archives.extend_from_slice(paths);
+        }
+        states.push(state);
+    }
+    let complete = states.iter().all(|state| state["complete"] == true);
+    let mut report = json!({"model": config.model, "chains": states, "complete": complete,
+        "thread_scope": "chains_and_operators"});
+    if command == "results" {
+        report["archives"] = Value::Array(archives);
+    }
+    Ok(report)
+}
+
+impl Config {
+    fn run_chain(
+        &self,
+        root: &Path,
+        spec: &Spec,
+        action: Action,
+        compute: Option<&ComputeContext>,
+        pause: bool,
+    ) -> Fallible<()> {
+        match self.model {
+            Model::Cmc => {
+                simulate::<Chain>(root, spec, action, self.interval, compute, pause, |mc| {
+                    mc.system.energy
+                })
+            }
+            Model::Sse => {
+                simulate::<SseTfim>(root, spec, action, self.interval, compute, pause, |mc| {
+                    mc.sampler().energy()
+                })
+            }
+        }
+    }
+
+    fn run_chains(&self, command: &str, root: &Path, specs: &[Spec]) -> Fallible<()> {
+        let pending = failures(root, specs);
+        if command == "run" && pending.len() != specs.len() {
+            return Err("a chain already exists; use resume".into());
+        }
+        let mut tasks = Vec::with_capacity(pending.len());
+        for item in pending {
+            let chain = item.stream.chain;
+            let action = match item.action {
+                Some(Action::Retry) => Action::Retry,
+                Some(Action::Resume) if command == "resume" => Action::Resume,
+                _ => return Err(format!("chain {chain}: {}", item.reason).into()),
+            };
+            tasks.push((chain, action));
+        }
+        let ctx = self.compute.unwrap_or_default().build()?;
+        let outcomes = ctx.map_indexed(tasks.len(), |index| {
+            let (chain, action) = tasks[index];
+            self.run_chain(root, &specs[chain as usize], action, Some(&ctx), false)
+                .map_err(|error| format!("chain {chain}: {error}"))
+        });
+        for result in outcomes {
+            result?;
+        }
+        Ok(())
+    }
+}
+
+fn read_chain(
+    command: &str,
+    root: &Path,
+    spec: &Spec,
+    model: Model,
+    multi_chain: bool,
+) -> Fallible<Value> {
     // inspect verifies the full chain but permits a different target for extensions.
-    let boundary = inspect(root, &spec)?;
+    let boundary = if command == "status" && multi_chain {
+        match scamper::carlo_rs::job::resume::inspect_optional(root, spec)? {
+            Some(boundary) => boundary,
+            None => {
+                return Ok(json!({"model": model, "complete": false, "generation": 0,
+                "sweeps": 0, "measurements": 0, "target": spec.target}))
+            }
+        }
+    } else {
+        inspect(root, spec)?
+    };
     if boundary.target != spec.target {
         return Err("resume target differs from committed target".into());
     }
     let mut state = serde_json::to_value(boundary)?;
-    state["model"] = json!(config.model);
+    state["model"] = json!(model);
     state["complete"] = json!(boundary.measurements == boundary.target);
+    let directory = spec.directory(root);
+    // Report the last committed budget, never the policy in a possibly edited input.
+    // Earlier generations retain their own plans in the archive attributes.
+    if boundary.measurements > 0 {
+        let latest = directory.join(format!("{:020}", boundary.generation));
+        let segments = archive::read(&latest)?;
+        if let Some(plan) = segments.last().and_then(|segment| {
+            segment
+                .results
+                .metadata()
+                .attributes
+                .get("compute_execution_plan")
+        }) {
+            state["compute"] = plan.clone();
+        }
+    }
     if command == "results" {
-        let directory = spec.directory(root);
         let mut archives = Vec::new();
         for generation in 1..=boundary.generation {
             let path = directory.join(format!("{generation:020}"));
@@ -168,23 +340,18 @@ fn execute(command: &str, input: &Path, root: &Path, pause: bool) -> Fallible<Va
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage =
-        "usage: research <validate|run|status|resume|results> INPUT ROOT [--pause-after-commit]";
+    if matches!(args.as_slice(), [command] if command == "devices") {
+        let cpu = scamper::compute::Capabilities::cpu();
+        println!("{}", json!([cpu]));
+        return ExitCode::SUCCESS;
+    }
     let [command, input, root, flags @ ..] = args.as_slice() else {
-        eprintln!("{usage}");
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
     let input = Path::new(input);
     let command = command.to_str().unwrap_or_default();
-    let pause = match flags {
-        [] => false,
-        [flag] if flag == "--pause-after-commit" && matches!(command, "run" | "resume") => true,
-        _ => {
-            eprintln!("{}: {usage}", input.display());
-            return ExitCode::from(2);
-        }
-    };
-    match execute(command, input, Path::new(root), pause) {
+    match execute(command, input, Path::new(root), flags) {
         Ok(value) => {
             println!("{value}");
             ExitCode::SUCCESS

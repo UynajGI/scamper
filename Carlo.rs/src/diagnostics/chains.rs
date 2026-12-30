@@ -2,7 +2,8 @@
 //! Supply independent post-warmup chains for one target and observable.
 //! Thresholds and stopping decisions belong to the caller.
 
-use nalgebra::Complex;
+use crate::compute::{fft::summed_autocorrelation, ComputeContext, ComputeError};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +28,8 @@ pub enum ChainError {
     Shape,
     #[error("component {0}: {1}")]
     Component(usize, #[source] Box<ChainError>),
+    #[error("chain computation failed: {0}")]
+    Compute(#[from] ComputeError),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,17 +109,32 @@ pub fn diagnose_tagged(
 
 /// Input order is chain, draw, component. Same provenance contract as [`diagnose`].
 pub fn diagnose_vector(chains: &[Vec<Vec<f64>>]) -> Result<VectorDiagnostics, ChainError> {
+    diagnose_vector_with_context(&ComputeContext::serial(), chains)
+}
+
+/// Like [`diagnose_vector`], using the caller's CPU and memory budget.
+/// Process components in order so only one component needs scratch space;
+/// the independent chains within each component can run concurrently.
+pub fn diagnose_vector_with_context(
+    context: &ComputeContext,
+    chains: &[Vec<Vec<f64>>],
+) -> Result<VectorDiagnostics, ChainError> {
     let width = chains.first().and_then(|c| c.first()).map_or(0, Vec::len);
     if width == 0 || chains.iter().flatten().any(|row| row.len() != width) {
         return Err(ChainError::Shape);
     }
+    let n = split_length(chains).map_err(|e| ChainError::Component(0, Box::new(e)))?;
+    let _components = context.reserve::<Diagnostics>(width)?;
+    let _trends = context.reserve::<Trend>(
+        width
+            .checked_mul(chains.len())
+            .ok_or(ComputeError::ShapeOverflow)?,
+    )?;
     let mut components = Vec::with_capacity(width);
     for i in 0..width {
-        let column: Vec<Vec<_>> = chains
-            .iter()
-            .map(|chain| chain.iter().map(|row| row[i]).collect())
-            .collect();
-        components.push(diagnose(&column).map_err(|e| ChainError::Component(i, Box::new(e)))?);
+        let component = diagnose_component(context, chains, n, |row| row[i])
+            .map_err(|e| ChainError::Component(i, Box::new(e)))?;
+        components.push(component);
     }
     let worst = |score: fn(&Diagnostics) -> f64| {
         (1..width).fold(0, |a, b| {
@@ -142,38 +160,96 @@ pub fn diagnose_vector(chains: &[Vec<Vec<f64>>]) -> Result<VectorDiagnostics, Ch
 /// cannot establish either condition. Use [`diagnose_tagged`] with metadata.
 /// Keep the longest common even prefix so split boundaries agree across chains.
 pub fn diagnose(chains: &[Vec<f64>]) -> Result<Diagnostics, ChainError> {
+    diagnose_with_context(&ComputeContext::serial(), chains)
+}
+
+/// Like [`diagnose`], using the caller's CPU and memory budget for chain
+/// preparation, pooled statistics and zero-padded split autocorrelations.
+pub fn diagnose_with_context(
+    context: &ComputeContext,
+    chains: &[Vec<f64>],
+) -> Result<Diagnostics, ChainError> {
+    let n = split_length(chains)?;
+    let _trends = context.reserve::<Trend>(chains.len())?;
+    diagnose_component(context, chains, n, |&x| x)
+}
+
+fn split_length<T>(chains: &[Vec<T>]) -> Result<usize, ChainError> {
     let n = chains.iter().map(Vec::len).min().unwrap_or(0) / 2;
     if chains.len() < 2 || n < 2 {
         return Err(ChainError::Insufficient);
     }
-    let mut raw = Vec::with_capacity(chains.len() * 2 * n);
-    let mut trends = Vec::with_capacity(chains.len());
-    for (chain, values) in chains.iter().enumerate() {
-        if let Some(draw) = values.iter().position(|x| !x.is_finite()) {
-            return Err(ChainError::NonFinite { chain, draw });
+    Ok(n)
+}
+
+fn diagnose_component<T: Sync>(
+    context: &ComputeContext,
+    chains: &[Vec<T>],
+    n: usize,
+    value: impl Fn(&T) -> f64 + Sync,
+) -> Result<Diagnostics, ChainError> {
+    let len = chains
+        .len()
+        .checked_mul(2 * n)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    let _raw = context.reserve::<f64>(len)?;
+    let mut raw = vec![0.; len];
+    let prepare = |(chain, kept): (usize, &mut [f64])| {
+        let values = &chains[chain];
+        // Check discarded draws too, without materializing a vector column.
+        for (draw, x) in values.iter().map(&value).enumerate() {
+            if !x.is_finite() {
+                return Err(ChainError::NonFinite { chain, draw });
+            }
+            if draw < kept.len() {
+                kept[draw] = x;
+            }
         }
-        let kept = &values[..2 * n];
-        trends.push(Trend {
+        Ok(Trend {
             first: kept[0],
             first_half_mean: finite(mean(&kept[..n]))?,
             second_half_mean: finite(mean(&kept[n..]))?,
             discarded: values.len() - kept.len(),
+        })
+    };
+    let mut trends = Vec::with_capacity(chains.len());
+    if context.threads() == 1 {
+        for row in raw.chunks_exact_mut(2 * n).enumerate() {
+            trends.push(prepare(row)?);
+        }
+    } else {
+        // Collect before inspecting errors: the first failing chain in input
+        // order must win, regardless of when its worker finishes.
+        let _results = context.reserve::<Result<Trend, ChainError>>(chains.len())?;
+        let results: Vec<_> = context.install(|| {
+            raw.par_chunks_exact_mut(2 * n)
+                .enumerate()
+                .map(prepare)
+                .collect()
         });
-        raw.extend_from_slice(kept);
+        for result in results {
+            trends.push(result?);
+        }
     }
-    let (ranked, [low, median, high]) = normalize(&raw);
-    let bulk = Splits::new(ranked, n)?;
+    // Bulk scores, each tail indicator and folded scores live one at a time.
+    let _scores = context.reserve::<f64>(len)?;
+    let rank = |x: &[f64]| -> Result<_, ChainError> {
+        let _order = context.reserve::<usize>(x.len())?;
+        Ok(normalize(x))
+    };
+    let (ranked, [low, median, high]) = rank(&raw)?;
+    let bulk = Splits::new(context, ranked, n)?;
     let split_rhat = bulk.rhat();
-    let bulk_ess = bulk.ess()?;
+    let bulk_ess = bulk.ess(context)?;
     drop(bulk);
-    let (tail_ess, tail_error) = match tails(&raw, n, low, high)? {
+    let (tail_ess, tail_error) = match tails(context, &raw, n, low, high)? {
         Ok(ess) => (Some(ess), None),
         Err(reason) => (None, Some(reason)),
     };
     for x in &mut raw {
         *x = finite((*x - median).abs())?;
     }
-    let folded_rhat = Splits::new(normalize(&raw).0, n)?.rhat();
+    let folded_rhat = Splits::new(context, rank(&raw)?.0, n)?.rhat();
     Ok(Diagnostics {
         split_rhat,
         folded_rhat,
@@ -193,7 +269,13 @@ fn mean(x: &[f64]) -> f64 {
     x.iter().sum::<f64>() / x.len() as f64
 }
 
-fn tails(raw: &[f64], n: usize, low: f64, high: f64) -> Result<Result<f64, TailError>, ChainError> {
+fn tails(
+    context: &ComputeContext,
+    raw: &[f64],
+    n: usize,
+    low: f64,
+    high: f64,
+) -> Result<Result<f64, TailError>, ChainError> {
     if low == high {
         return Ok(Err(TailError::CoincidentQuantiles));
     }
@@ -203,8 +285,8 @@ fn tails(raw: &[f64], n: usize, low: f64, high: f64) -> Result<Result<f64, TailE
     let mut minimum = f64::INFINITY;
     for q in [low, high] {
         let indicator = raw.iter().map(|&x| (x <= q) as u8 as f64).collect();
-        match Splits::new(indicator, n) {
-            Ok(s) => minimum = minimum.min(s.ess()?),
+        match Splits::new(context, indicator, n) {
+            Ok(s) => minimum = minimum.min(s.ess(context)?),
             Err(ChainError::Degenerate) => return Ok(Err(TailError::DegenerateSplits)),
             Err(e) => return Err(e),
         }
@@ -296,7 +378,8 @@ struct Splits {
 }
 
 impl Splits {
-    fn new(mut x: Vec<f64>, n: usize) -> Result<Self, ChainError> {
+    fn new(context: &ComputeContext, mut x: Vec<f64>, n: usize) -> Result<Self, ChainError> {
+        let _means = context.reserve::<f64>(x.len() / n)?;
         let mut means = Vec::with_capacity(x.len() / n);
         for row in x.chunks_exact_mut(n) {
             let mu = if row.iter().all(|&v| v == row[0]) {
@@ -328,12 +411,12 @@ impl Splits {
         (self.pooled / self.within).sqrt()
     }
 
-    fn ess(&self) -> Result<f64, ChainError> {
+    fn ess(&self, context: &ComputeContext) -> Result<f64, ChainError> {
         let total = self.centered.len() as f64;
-        let mut products = None;
-        let mut rho = |lag: usize| {
+        let mut products = Vec::new();
+        let mut rho = |lag: usize| -> Result<f64, ChainError> {
             if lag == 0 {
-                return 1.;
+                return Ok(1.);
             }
             // Most well-mixed chains stop after a few direct dot products.
             let sum = if lag < 8 {
@@ -342,16 +425,19 @@ impl Splits {
                     .map(|row| dot(row, lag))
                     .sum::<f64>()
             } else {
-                products.get_or_insert_with(|| lag_products(&self.centered, self.n))[lag]
+                if products.is_empty() {
+                    products = lag_products_with_context(context, &self.centered, self.n)?;
+                }
+                products[lag]
             };
-            1. - (self.within - sum / total) / self.pooled
+            Ok(1. - (self.within - sum / total) / self.pooled)
         };
         // Geyer initial positive and initial monotone sequences on complete
         // pairs (0,1), (2,3), ... . Bound antithetic ESS by S log10(S).
         let mut previous = f64::INFINITY;
         let mut sum = 0.;
         for k in 0..self.n / 2 {
-            let pair = finite(rho(2 * k) + rho(2 * k + 1))?;
+            let pair = finite(rho(2 * k)? + rho(2 * k + 1)?)?;
             if pair <= 0. {
                 break;
             }
@@ -366,49 +452,28 @@ fn dot(row: &[f64], lag: usize) -> f64 {
     row.iter().zip(&row[lag..]).map(|(a, b)| a * b).sum()
 }
 
-/// Zero padding prevents wraparound. Sum power spectra before inversion so
-/// no product ever spans two splits. O(S log n) time and O(n) scratch space.
-fn lag_products(x: &[f64], n: usize) -> Vec<f64> {
-    let size = (2 * n).next_power_of_two();
-    let mut spectrum = vec![Complex::new(0., 0.); size];
-    let mut work = spectrum.clone();
-    for row in x.chunks_exact(n) {
-        work.fill(Complex::new(0., 0.));
-        for (z, &v) in work.iter_mut().zip(row) {
-            z.re = v;
-        }
-        fft(&mut work);
-        for (power, z) in spectrum.iter_mut().zip(&work) {
-            power.re += z.norm_sqr();
-        }
-    }
-    // Real, even spectrum: forward and inverse differ only by scaling.
-    fft(&mut spectrum);
-    spectrum[..n].iter().map(|z| z.re / size as f64).collect()
+/// Zero padding prevents wraparound. Sum power spectra in split order before
+/// inversion so no product ever spans two splits.
+fn lag_products_with_context(
+    context: &ComputeContext,
+    x: &[f64],
+    n: usize,
+) -> Result<Vec<f64>, ChainError> {
+    let size = (2 * n)
+        .checked_next_power_of_two()
+        .ok_or(ComputeError::ShapeOverflow)?;
+    summed_autocorrelation(context, x.len() / n, n, size, |row, i| x[row * n + i]).map_err(
+        |error| match error {
+            ComputeError::NonFinite(_) => ChainError::Numerical,
+            other => ChainError::Compute(other),
+        },
+    )
 }
 
-fn fft(x: &mut [Complex<f64>]) {
-    let bits = x.len().trailing_zeros();
-    for i in 0..x.len() {
-        let j = i.reverse_bits() >> (usize::BITS - bits);
-        if j > i {
-            x.swap(i, j);
-        }
-    }
-    for stage in 1..=bits {
-        let width = 1 << stage;
-        let step = Complex::from_polar(1., -std::f64::consts::TAU / width as f64);
-        for block in x.chunks_exact_mut(width) {
-            let (left, right) = block.split_at_mut(width / 2);
-            let mut phase = Complex::new(1., 0.);
-            for (a, b) in left.iter_mut().zip(right) {
-                let t = *b * phase;
-                *b = *a - t;
-                *a += t;
-                phase *= step;
-            }
-        }
-    }
+#[cfg(test)]
+fn lag_products(x: &[f64], n: usize) -> Vec<f64> {
+    lag_products_with_context(&ComputeContext::serial(), x, n)
+        .expect("valid serial autocorrelation")
 }
 
 #[cfg(test)]

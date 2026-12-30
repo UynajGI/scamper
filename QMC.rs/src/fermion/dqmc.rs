@@ -110,9 +110,9 @@ pub use thermal::{
     ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
 };
 
-use rand::{Rng, RngExt};
-
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use nalgebra::DMatrix;
+use rand::{Rng, RngExt};
 
 use super::stabilization::{LogScaleProduct, StabilizedProduct};
 use crate::capabilities::determinant::{DenseMatrix, DeterminantPath, InverseMatrix, MatrixError};
@@ -230,6 +230,30 @@ pub fn stabilized_configuration(
         up: evaluate(1.0)?,
         down: evaluate(-1.0)?,
     })
+}
+
+/// Evaluate independent HS configurations in input order using the same
+/// block stabilization and spin ordering as [`stabilized_configuration`].
+/// Workspace errors affect the batch; dimension and factorization errors
+/// stay at the corresponding configuration's index.
+pub fn stabilized_configuration_batch(
+    ctx: &ComputeContext,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]> + Sync],
+) -> Result<Vec<Result<StabilizedDqmcConfiguration, MatrixError>>, ComputeError> {
+    let sites = model.site_count();
+    let elements = configurations
+        .len()
+        .min(ctx.threads())
+        .checked_mul(sites)
+        .and_then(|n| n.checked_mul(sites))
+        .ok_or(ComputeError::ShapeOverflow)?;
+    // Spins run sequentially. Allow for Q/T, block and slice products,
+    // scale/pivot vectors and the shifted LU solve per concurrent evaluation.
+    let _scratch = ctx.reserve::<[f64; 12]>(elements)?;
+    Ok(ctx.map_indexed(configurations.len(), |i| {
+        stabilized_configuration(model, configurations[i].as_ref())
+    }))
 }
 
 /// One sweep report.
