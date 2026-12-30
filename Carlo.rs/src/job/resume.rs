@@ -447,6 +447,12 @@ pub fn result_report(root: &Path, spec: &Spec) -> Result<Value, CarloError> {
         row["samples"] = serde_json::to_value(samples(segment, &stored.name))?;
         row["statistics"] =
             serde_json::to_value(segment.and_then(|s| s.results.get(&stored.name)))?;
+        row["stride"] = 1.into();
+        let record = super::record::Record::from_generation(
+            &row,
+            super::record::Sampling::IndependentChain,
+        )?;
+        row["record"] = serde_json::to_value(record)?;
         generations.push(row);
         Ok(())
     })?;

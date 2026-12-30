@@ -214,6 +214,25 @@ class Job:
         """Return the full results JSON including generations and any per-chain reports."""
         return self._call('results')
 
+    def records(self):
+        report = self.result_report()
+        records = []
+        for point in report.get('points', [report]):
+            state = point.get('report', point)
+            for chain in state.get('chains', [state]):
+                for row in chain.get('generations', []):
+                    record = row.get('record')
+                    if record is None:
+                        reason = 'unknown_coordinates' if row.get('samples') else 'raw_samples_missing'
+                        record = dict(format=None, id=None, start=None, end=None,
+                                      missing_reason=reason, source={'archive': row.get('archive')},
+                                      unavailable=['merge', 'rhat', 'ess'] if row.get('samples') else
+                                      ['autocorrelation', 'rhat', 'ess', 'jackknife', 'bootstrap', 'covariance'])
+                    elif record.get('format') != 'scamper.record/1':
+                        raise ValueError('unsupported record format')
+                    records.append(record)
+        return records
+
     def results(self):
         """Return committed archive directories in order for reader.read_archive."""
         return [Path(path) for path in self.result_report()['archives']]
