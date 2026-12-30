@@ -173,6 +173,22 @@ private:
             if (scale != 1.0) {
                 check(cublasDscal(blas_, words, &scale, out, 1), "cublasDscal");
             }
+        } else if (tag == "DGMB") {
+            reserved(p);
+            const int inner = positive_int(k), cols = positive_int(n), batch = positive_int(q);
+            const auto words = [this, batch](uint64_t stride) {
+                if (stride > static_cast<uint64_t>(elements_) / batch)
+                    throw std::runtime_error("real batch exceeds arena");
+                return stride * batch;
+            };
+            const auto written = words(m * n);
+            double* out = range(dst, written);
+            const double* left = input(a, words(m * k), dst, written);
+            const double* right = input(b, words(k * n), dst, written);
+            const double one = 1.0, zero = 0.0;
+            check(cublasDgemmStridedBatched(blas_, CUBLAS_OP_N, CUBLAS_OP_N, rows, cols, inner,
+                    &one, left, rows, m * k, right, inner, k * n,
+                    &zero, out, rows, m * n, batch), "cublasDgemmStridedBatched");
         } else if (tag == "ZGMB") {
             const int inner = positive_int(k), cols = positive_int(n), batch = positive_int(q);
             if ((dst | a | b) & 1ULL || p > 15) throw std::runtime_error("invalid CR01 complex layout");

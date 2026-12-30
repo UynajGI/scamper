@@ -16,6 +16,14 @@ representations, model catalogs, update kernels, invariants, and estimators.
 The module boundary and extension rules are documented in the workspace
 `AGENTS.md`.
 
+## Explicit CPU and single-GPU execution
+
+Use `carlo_rs::compute::resident::ResidentBackend::{Cpu, CudaNative}` with a `ComputeContext`. For CUDA enable `qmc-rs/cuda`, expose one GPU and rebuild the [native Carlo worker](../Carlo.rs/README.md) with resident and solver support. The batch operations require the `DGMB` command. Existing serial and CPU-context entry points keep their original behavior.
+
+- `fermion::AfqmcSampler::sweep_with_backend(&ctx, backend, &mut rng)` propagates the real path population by spin, including free projection. Absorbing paths use thin QR with a nonnegative diagonal in R. The host evaluates overlap ratios, commits accepted walkers and controls the population in order. Use an RNG whose clone is an independent state snapshot so a failed device operation leaves the original stream untouched. For complex phase and norm-guided propagation use `sweep_with_context`.
+- `fermion::stabilized_configuration_batch_with_backend(&ctx, backend, &model, &configurations)` reuses one session and one solver plan across configurations. Each product batches the two spins. The host stabilizes blocks of up to four time slices in logarithmic scale and computes determinant signs and log magnitudes. The backend solves the scaled systems for the equal-time Green matrices. Inspect each result in input order; a malformed field length affects only its own item. Local field flips remain on the existing sampler path.
+- `variational::optimizer::matrix_free::MatrixFreeSr::solve_resident((&ctx, backend), convention, rate, lambda, tolerance, max_iterations)` returns `(SrStep, ResidentStats)`. Ordinary conjugate-gradient iterations read back only curvature and squared residual. Each convergence check downloads the candidate step for a CPU residual check. A restart uploads the corrected residual. For a nonzero right-hand side with `M` samples, `P` parameters and `K` iterations without restarts, logical transfers are `8(MP + 2P)` bytes up and `8(2K + P)` bytes down.
+
 ## Continuous-time lattice QMC
 
 `qmc_rs::lattice` is a general continuous-time interaction-expansion

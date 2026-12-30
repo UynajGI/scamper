@@ -152,6 +152,7 @@ use rand::{Rng, RngExt};
 
 use crate::fermion::hubbard::HubbardModel;
 
+mod compute;
 mod growth;
 mod mc;
 mod paired;
@@ -263,9 +264,26 @@ impl PathStep<'_> {
         let down_slice = slice_matrix(self.model, -1.0, fields);
         let new_up = &up_slice * &walker.up;
         let new_down = &down_slice * &walker.down;
+        let ratio = self.accepted_ratio(walker, &new_up, &new_down);
+        let (up, down) = if self.absorbing_path && ratio.is_some() {
+            // nalgebra uses a nonnegative diagonal in R. The determinant
+            // factor is already in the overlap ratio, and Q keeps its sign.
+            (new_up.qr().q(), new_down.qr().q())
+        } else {
+            (new_up, new_down)
+        };
+        self.commit(walker, fields, ratio, up, down)
+    }
+
+    fn accepted_ratio(
+        &self,
+        walker: &Walker,
+        new_up: &DMatrix<f64>,
+        new_down: &DMatrix<f64>,
+    ) -> Option<f64> {
         let old_overlap =
             overlap(self.trial_up, &walker.up) * overlap(self.trial_down, &walker.down);
-        let new_overlap = overlap(self.trial_up, &new_up) * overlap(self.trial_down, &new_down);
+        let new_overlap = overlap(self.trial_up, new_up) * overlap(self.trial_down, new_down);
         let ratio = new_overlap / old_overlap;
         let rejected = if self.absorbing_path {
             !ratio.is_finite() || ratio == 0.0 || (!self.free_projection && ratio < 0.0)
@@ -275,24 +293,30 @@ impl PathStep<'_> {
             let product = new_overlap * old_overlap;
             !product.is_finite() || product <= 0.0
         };
-        if rejected {
+        (!rejected).then_some(ratio)
+    }
+
+    fn commit(
+        &self,
+        walker: &mut Walker,
+        fields: &[i8],
+        ratio: Option<f64>,
+        up: DMatrix<f64>,
+        down: DMatrix<f64>,
+    ) -> bool {
+        let Some(ratio) = ratio else {
             if self.absorbing_path {
                 walker.weight = 0.0;
             }
             return false;
-        }
+        };
         walker.weight *= ratio;
         if let Some(path) = &mut walker.back_path {
             path.fields.push(fields.into());
         }
-        if self.absorbing_path {
-            // nalgebra uses a nonnegative diagonal in R. The determinant
-            // factor is already in the overlap ratio, and Q keeps its sign.
-            walker.up = new_up.qr().q();
-            walker.down = new_down.qr().q();
-        } else {
-            walker.up = new_up;
-            walker.down = new_down;
+        walker.up = up;
+        walker.down = down;
+        if !self.absorbing_path {
             renormalise(&mut walker.up, &mut walker.down);
         }
         true

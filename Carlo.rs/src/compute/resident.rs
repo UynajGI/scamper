@@ -128,6 +128,7 @@ enum Binary {
     Axpy(f64),
     Dot,
     Gemm(DenseShape, bool, bool),
+    ColumnBatch(DenseShape, usize),
 }
 
 impl Binary {
@@ -136,8 +137,16 @@ impl Binary {
             return Err(InvalidInput("resident destination aliases input"));
         }
         let valid = match self {
-            Self::Gemm(s, _, _) => {
-                let product = |x: usize, y| x.checked_mul(y).ok_or(ShapeOverflow);
+            Self::Gemm(s, _, _) | Self::ColumnBatch(s, _) => {
+                let count = match self {
+                    Self::ColumnBatch(_, batch) => batch,
+                    _ => 1,
+                };
+                let product = |x: usize, y| {
+                    x.checked_mul(y)
+                        .and_then(|v| v.checked_mul(count))
+                        .ok_or(ShapeOverflow)
+                };
                 (
                     product(s.rows, s.inner)?,
                     product(s.inner, s.cols)?,
@@ -158,6 +167,14 @@ impl Binary {
             Self::Multiply => ctx.for_each_mut(out, |i, v| *v = a[i] * b[i]),
             Self::Axpy(alpha) => ctx.for_each_mut(out, |i, v| *v = alpha.mul_add(a[i], b[i])),
             Self::Dot => out[0] = compensated(a.iter().zip(b).map(|(x, y)| x * y)),
+            Self::ColumnBatch(s, _) => ctx.for_each_mut(out, |i, v| {
+                let row = i % s.rows;
+                let col = (i / s.rows) % s.cols;
+                let batch = i / (s.rows * s.cols);
+                let left = batch * s.rows * s.inner + row;
+                let right = (batch * s.cols + col) * s.inner;
+                *v = compensated((0..s.inner).map(|k| a[left + k * s.rows] * b[right + k]));
+            }),
             Self::Gemm(s, ta, tb) => ctx.for_each_mut(out, |i, v| {
                 let row = i / s.cols;
                 let col = i % s.cols;
@@ -203,6 +220,16 @@ impl Binary {
                 b"AXPY"
             }
             Self::Dot => b"DOT!",
+            Self::ColumnBatch(s, batch) => {
+                args[3..].copy_from_slice(&[
+                    s.rows as u64,
+                    s.inner as u64,
+                    s.cols as u64,
+                    0,
+                    batch as u64,
+                ]);
+                b"DGMB"
+            }
             Self::Gemm(s, ta, tb) => {
                 args[3..].copy_from_slice(&[
                     s.rows as u64,
@@ -421,6 +448,19 @@ impl ResidentSession {
         self.binary(Binary::Dot, dst, a, b)
     }
 
+    /// Contiguous column-major matrices, matching the storage used by the QR plans.
+    pub fn gemm_batch(
+        &mut self,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
+        shape: DenseShape,
+        batch: usize,
+    ) -> Result<(), ComputeError> {
+        self.binary(Binary::ColumnBatch(shape, batch), dst, a, b)
+    }
+
+    /// One row-major product, with optional input transposes.
     pub fn gemm(
         &mut self,
         dst: Slot,

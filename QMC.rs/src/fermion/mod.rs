@@ -31,8 +31,10 @@ pub use ctint::{
     CtintLatticeObservables, CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex,
 };
 pub use dqmc::{
-    DqmcSampler, DqmcSweepReport, ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler,
-    ThermalDqmcSweepReport,
+    stabilized_configuration, stabilized_configuration_batch,
+    stabilized_configuration_batch_with_backend, DqmcSampler, DqmcSweepReport,
+    StabilizedDqmcConfiguration, StabilizedSpin, ThermalDqmcError, ThermalDqmcObservables,
+    ThermalDqmcSampler, ThermalDqmcSweepReport,
 };
 pub use fft::{
     canonical_sector_weight, FftError, FourierKernel, MessageScratch, MomentumGrid, SectorWeight,

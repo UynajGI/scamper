@@ -1,5 +1,7 @@
 //! Weighted real SR via conjugate gradients. Stores the centered sample
 //! Jacobian (M × P), never a P × P metric or a `BlockStats`.
+mod resident;
+
 use super::{require_finite_positive, VariationalError};
 use carlo_rs::compute::{dense::DenseBackend, ComputeContext, ComputeError};
 use nalgebra::DVector;
@@ -137,23 +139,11 @@ impl MatrixFreeSr {
         tolerance: f64,
         max_iterations: usize,
     ) -> Result<SrStep, VariationalError> {
-        require_finite_positive("rate", rate)?;
-        require_finite_positive("lambda", lambda)?;
-        require_finite_positive("tolerance", tolerance)?;
-        if tolerance >= 1. || max_iterations == 0 {
-            return Err(VariationalError::invalid(
-                "CG",
-                "need tolerance < 1 and a positive iteration budget",
-            ));
-        }
+        validate_solve(rate, lambda, tolerance, max_iterations)?;
         let n = self.force.len();
         // Shift, RHS, x, r, p, Ap and the returned parameter step.
         let _vectors = ctx.reserve::<[f64; 7]>(n).map_err(compute_error)?;
-        let (shift, factor) = match convention {
-            SrConvention::Relative => (self.diagonal.map(|d| lambda * d.max(1e-300)), -rate),
-            SrConvention::NetKet => (DVector::from_element(n, lambda), -2. * rate),
-        };
-        let rhs = &self.force * factor;
+        let (shift, rhs) = self.system(convention, rate, lambda);
         let mut x = DVector::zeros(n);
         let mut r = rhs.clone();
         let mut p = r.clone();
@@ -208,12 +198,46 @@ impl MatrixFreeSr {
                 rr = next;
             }
         }
-        Err(VariationalError::invalid(
-            "CG",
-            format!(
-                "no convergence after {max_iterations} iterations, relative residual {}",
-                r.norm() / initial
-            ),
-        ))
+        Err(no_convergence(max_iterations, r.norm() / initial))
     }
+
+    fn system(
+        &self,
+        convention: SrConvention,
+        rate: f64,
+        lambda: f64,
+    ) -> (DVector<f64>, DVector<f64>) {
+        let (shift, factor) = match convention {
+            SrConvention::Relative => (self.diagonal.map(|d| lambda * d.max(1e-300)), -rate),
+            SrConvention::NetKet => (DVector::from_element(self.force.len(), lambda), -2. * rate),
+        };
+        (shift, &self.force * factor)
+    }
+}
+
+fn validate_solve(
+    rate: f64,
+    lambda: f64,
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<(), VariationalError> {
+    require_finite_positive("rate", rate)?;
+    require_finite_positive("lambda", lambda)?;
+    require_finite_positive("tolerance", tolerance)?;
+    if tolerance >= 1. || max_iterations == 0 {
+        return Err(VariationalError::invalid(
+            "CG",
+            "need tolerance < 1 and a positive iteration budget",
+        ));
+    }
+    Ok(())
+}
+
+fn no_convergence(max_iterations: usize, relative_residual: f64) -> VariationalError {
+    VariationalError::invalid(
+        "CG",
+        format!(
+            "no convergence after {max_iterations} iterations, relative residual {relative_residual}"
+        ),
+    )
 }

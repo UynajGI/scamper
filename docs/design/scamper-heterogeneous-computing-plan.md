@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-前七轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`。下表汇总 CPU 路径，表后列出截至第八轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前八轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`。下表汇总 CPU 路径，表后列出截至第九轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -136,7 +136,9 @@
 
 **驻留 FFT 与稀疏算子。** [原位 FFT](../../Carlo.rs/src/compute/resident/transform.rs)在复数缓冲区内完成一至三维批量变换和归一化，CUDA 路径复用相同形状及批量的 cuFFT 计划，按工作区峰值保留预算。[CSR 稀疏矩阵乘与邻域求和](../../Carlo.rs/src/compute/resident/sparse.rs)保留空行、重复条目及行内累加顺序，结构数据一次上传，后续可反复更换输入向量。
 
-**矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理实数及复数双精度方阵，提供带部分选主元的 LU、显式 QR、对称或厄米正定 Cholesky 及多右端线性求解。矩形 QR 支持宽矩阵和高矩阵，取 `r = min(m,n)`，返回 `m × r` 的 Q 和 `r × n` 的 R。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor`、`research complex-factor`、`research qr` 及 Python 对应接口以行主序收发矩阵。后续由各领域求解器接入。
+**矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理实数及复数双精度方阵，提供带部分选主元的 LU、显式 QR、对称或厄米正定 Cholesky 及多右端线性求解。矩形 QR 支持宽矩阵和高矩阵，取 `r = min(m,n)`，返回 `m × r` 的 Q 和 `r × n` 的 R。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor`、`research complex-factor`、`research qr` 及 Python 对应接口以行主序收发矩阵。
+
+**QMC 单卡计算。** Carlo 的 `gemm_batch` 按列主序连续存放实数矩阵，与 QR 输入布局一致。[AFQMC 实数路径](../../QMC.rs/src/fermion/afqmc/compute.rs)按自旋批量传播 walker，吸收边界对接受的轨道矩阵执行 QR 并统一 R 的对角符号，主机依次处理权重和种群控制。复相位和范数引导保留 CPU 路径。[DQMC 独立构型](../../QMC.rs/src/fermion/dqmc/compute.rs)将双自旋短块乘法和等时格林函数的移位方程求解交给指定后端，主机按最多四个时间片一组做对数尺度稳定化并计算行列式符号与对数模。链内局部更新保持原实现。[矩阵自由 SR 驻留迭代](../../QMC.rs/src/variational/optimizer/matrix_free/resident.rs)在一次求解中复用中心化雅可比矩阵、对角位移及工作向量，每步读回曲率与残差平方。候选解由 CPU 重算残差，重启时再上传修正残差。
 
 **设备校准。** [实数矩阵乘校准](../../Carlo.rs/src/compute/calibration.rs)由调用方显式指定候选设备。CPU 与候选各准备一次，预热后交替测量 12 至 128 对调用，包含传输、排除准备时间。按逐项误差界核对每次输出，只有配对加速比中位数的双侧 95% 置信区间下界大于 1 才保留候选。`research calibrate-dense` 和 `Job.calibrate_dense` 返回选择依据和测量记录。选择只适用于当前常驻矩阵，跨作业性能记录及科研作业端到端校准仍待开发。
 

@@ -164,7 +164,59 @@ fn draws(ctx: &ComputeContext, backend: ResidentBackend) {
     assert_eq!(s.stats().upload_bytes, (N * 8) as u64);
 }
 
+fn column_batches(ctx: &ComputeContext, backend: ResidentBackend) {
+    use nalgebra::DMatrix;
+    let shape = DenseShape {
+        rows: 2,
+        inner: 3,
+        cols: 4,
+    };
+    let mut s = ctx.resident(backend, 78).unwrap();
+    let a = s.allocate(18).unwrap();
+    let b = s.allocate(36).unwrap();
+    let dst = s.allocate(24).unwrap();
+    let left: Vec<_> = (0..18).map(|i| f64::from(i - 7)).collect();
+    let right: Vec<_> = (0..36).map(|i| f64::from(i * i % 17 - 8)).collect();
+    s.upload(a, &left).unwrap();
+    assert!(s.gemm_batch(dst, a, b, shape, 3).is_err());
+    s.upload(b, &right).unwrap();
+    let square = DenseShape {
+        rows: 3,
+        inner: 3,
+        cols: 3,
+    };
+    assert!(s.gemm_batch(a, a, a, square, 2).is_err());
+    for count in [0, 2, 4, usize::MAX] {
+        assert!(s.gemm_batch(dst, a, b, shape, count).is_err());
+    }
+    for inner in [0, usize::MAX] {
+        assert!(s
+            .gemm_batch(dst, a, b, DenseShape { inner, ..shape }, 3)
+            .is_err());
+    }
+    assert!(s.download(dst).is_err());
+    s.gemm_batch(dst, a, b, shape, 3).unwrap();
+    assert_eq!(s.stats().operations, 1);
+    assert_eq!(s.stats().upload_bytes, 54 * 8);
+    assert_eq!(s.stats().readback_bytes, 0);
+    let output = s.download(dst).unwrap();
+    assert_eq!(output.len(), 24);
+    for (i, chunk) in output.as_chunks::<8>().0.iter().enumerate() {
+        let x = DMatrix::from_column_slice(2, 3, &left[i * 6..][..6]);
+        let y = DMatrix::from_column_slice(3, 4, &right[i * 12..][..12]);
+        assert_eq!(chunk, (x * y).as_slice());
+    }
+    s.release(a).unwrap();
+    let replacement = s.allocate(18).unwrap();
+    s.upload(replacement, &[0.; 18]).unwrap();
+    assert!(s.gemm_batch(dst, a, b, shape, 3).is_err());
+    assert_eq!(s.download(dst).unwrap(), output);
+    s.gemm_batch(dst, replacement, b, shape, 3).unwrap();
+    assert_eq!(s.download(dst).unwrap(), [0.; 24]);
+}
+
 fn exercise(ctx: ComputeContext, backend: ResidentBackend) {
+    column_batches(&ctx, backend);
     chain(&ctx, backend);
     transposes(&ctx, backend);
     draws(&ctx, backend);

@@ -104,8 +104,10 @@
 //! with a split-scale solve. The sampler's sweep still uses the full-time
 //! prefix/suffix ratios described above.
 
+mod compute;
 mod thermal;
 
+pub use compute::stabilized_configuration_batch_with_backend;
 pub use thermal::{
     ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
 };
@@ -144,6 +146,9 @@ const INITIAL_ATTEMPTS: usize = 16;
 pub const DEFAULT_ANCHOR_INTERVAL: usize = 1;
 const SPIN_UP: usize = 0;
 const SPIN_DOWN: usize = 1;
+// Keep short products resolved even when the full imaginary-time interval
+// spans hundreds of orders of magnitude, on both fixed-field paths.
+const BLOCK_SLICES: usize = 4;
 
 /// A spin sector's equal-time inverse and signed logarithmic determinant.
 #[derive(Debug, Clone)]
@@ -207,9 +212,6 @@ pub fn stabilized_configuration(
     }
 
     let evaluate = |spin| {
-        // Short blocks keep the propagators well resolved even when the full
-        // imaginary-time interval spans hundreds of orders of magnitude.
-        const BLOCK_SLICES: usize = 4;
         let sites = model.site_count();
         let mut product = LogScaleProduct::new(sites);
         for first in (0..model.slices()).step_by(BLOCK_SLICES) {
