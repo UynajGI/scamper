@@ -1,7 +1,7 @@
 use super::{scan, Fallible, Options};
 use carlo_rs::job::allocation::{Allocation, Evidence, Phase, Policy, Request};
 use carlo_rs::job::record::input_digest as fingerprint;
-use carlo_rs::job::record::{Record, Sampling};
+use carlo_rs::job::record::{Record, SampleIndex, Sampling};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,7 @@ fn evidence(point: &Value) -> Fallible<Evidence> {
     let mut sources = Vec::new();
     let mut observable = None;
     for chain in chains {
-        let mut values = Vec::new();
+        let mut index = SampleIndex::default();
         let mut current = None;
         for row in chain["generations"]
             .as_array()
@@ -50,7 +50,7 @@ fn evidence(point: &Value) -> Fallible<Evidence> {
             {
                 return Err("adaptive sampling requires independent chain streams".into());
             }
-            let key = record.id.ok_or("unknown chain")?;
+            let key = record.id.clone().ok_or("unknown chain")?;
             if key.point != id
                 || current.as_ref().is_some_and(|k| k != &key)
                 || observable
@@ -61,22 +61,31 @@ fn evidence(point: &Value) -> Fallible<Evidence> {
             }
             observable = Some(key.observable.clone());
             current = Some(key);
-            if record.start != Some(values.len() as u64) {
-                return Err("noncontiguous measurements".into());
-            }
             let samples = row["samples"].as_array().ok_or("missing raw samples")?;
-            for x in samples {
-                values.push(x.as_f64().ok_or("expected real scalar")?);
+            if samples.is_empty() && record.start == Some(0) && record.end == Some(0) {
+                continue;
             }
-            if record.end != Some(values.len() as u64) {
-                return Err("invalid measurement count".into());
-            }
+            let values = samples
+                .iter()
+                .map(|x| x.as_f64().ok_or("expected real scalar"))
+                .collect::<Result<Vec<_>, _>>()?;
+            index.insert(&record, &values)?;
             sources.push(json!({"record":row["record"],"digest":fingerprint(&row["samples"])?}));
         }
-        if !streams.insert(current.ok_or("missing chain identity")?) {
+        let key = current.ok_or("missing chain identity")?;
+        let values = index.samples(&key).ok_or("no retained measurements")?;
+        if let Some((expected, actual)) =
+            (0_u64..).zip(values.keys().copied()).find(|(e, a)| e != a)
+        {
+            return Err(format!("missing measurements for {key:?} [{expected},{actual})").into());
+        }
+        if chain["measurements"].as_u64() != Some(values.len() as u64) {
+            return Err(format!("measurement boundary mismatch for {key:?}").into());
+        }
+        if !streams.insert(key) {
             return Err("duplicate chain".into());
         }
-        draws.push(values);
+        draws.push(values.values().copied().collect());
     }
     Ok(Evidence::measure(
         id.to_owned(),
