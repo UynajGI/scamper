@@ -9,6 +9,7 @@ use super::{sample_path_fields, slice_matrix, AfqmcSampler, HubbardModel, Walker
 use carlo_rs::{ComputeContext, ComputeError};
 use nalgebra::DMatrix;
 use rand::{seq::SliceRandom, Rng, RngExt};
+use std::mem::size_of;
 
 /// A finite projection window with overlap diagnostics at the insertion.
 #[derive(Debug, Clone, Copy)]
@@ -31,12 +32,198 @@ pub(super) enum Pairing {
     Square,
 }
 
+impl Pairing {
+    /// Reserve once for both sides before drawing any fields. Independent windows
+    /// have a fixed, half-filled population and no replay ancestry. Scratch is
+    /// reused across slices, rotations and images, not multiplied by depth.
+    pub(super) fn reserve_window(
+        self,
+        ctx: &ComputeContext,
+        sampler: &AfqmcSampler,
+        measurement: bool,
+    ) -> Result<carlo_rs::compute::MemoryReservation, ComputeError> {
+        let n = sampler.walkers.len();
+        let sites = sampler.model.site_count();
+        let area = sites
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let population = n.checked_mul(area).ok_or(ComputeError::ShapeOverflow)?;
+        let active = n.min(ctx.threads());
+        let mut bytes = 0usize;
+        let mut add = |count: usize, width: usize| -> Result<(), ComputeError> {
+            bytes = count
+                .checked_mul(width)
+                .and_then(|extra| bytes.checked_add(extra))
+                .ok_or(ComputeError::ShapeOverflow)?;
+            Ok(())
+        };
+        // Per-worker slice/QR or contraction scratch. A staged population lets
+        // a failed slice stop at the same walker as the serial implementation.
+        add(area * active, size_of::<[f64; 8]>())?;
+        add(n, size_of::<Walker>())?;
+        add(population, size_of::<f64>())?;
+        add(n, size_of::<Result<(), &'static str>>())?;
+        add(n, size_of::<[f64; 2]>())?; // weights and CDF
+        match self {
+            Self::Cyclic(_) => add(n * sites, size_of::<i8>())?,
+            Self::Square => {
+                add(n * sites, size_of::<u64>())?;
+                add(area, size_of::<f64>())?; // half hop
+            }
+        }
+        if measurement {
+            // Temporary bra: two Hubbard caches, kinetic and both trials,
+            // complex half hop and adjoints (eight real matrix equivalents).
+            // Count graph edges separately: multiple bond kinds may coexist.
+            add(area, size_of::<[f64; 8]>())?;
+            add(sites, size_of::<f64>())?;
+            add(sites + 1, size_of::<usize>())?;
+            let edges = sampler.model.graph().edges().len();
+            add(edges, size_of::<crate::graph::Edge>())?;
+            add(edges, size_of::<[crate::graph::Neighbor; 2]>())?;
+            // Resampling reuses the staged population budget.
+            add(n, size_of::<Walker>())?;
+            add(population, size_of::<f64>())?;
+            add(n, size_of::<(f64, f64, f64)>())?;
+            if matches!(self, Self::Square) {
+                add(n, size_of::<[f64; 2]>())?; // endpoint corrections
+                add(n, size_of::<[DMatrix<f64>; square::IMAGES]>())?;
+                add(population / 2, size_of::<[f64; square::IMAGES]>())?;
+            }
+        }
+        ctx.reserve_bytes(bytes)
+    }
+
+    pub(super) fn advance(
+        self,
+        sampler: &mut AfqmcSampler,
+        steps: usize,
+        rng: &mut (impl Rng + Clone),
+        track: bool,
+        force: bool,
+        compute: Option<&ComputeContext>,
+    ) -> Result<f64, String> {
+        match self {
+            Self::Square => sampler.advance_square_window(rng, steps, compute),
+            Self::Cyclic(_) => match compute {
+                None => sampler.advance_norm_window(steps, rng, track, force),
+                Some(ctx) => {
+                    if force && !sampler.model.lambda().is_finite() {
+                        return Err("nonfinite spin coupling".into());
+                    }
+                    let mut growth = 0.;
+                    let mut fields = vec![0; sampler.walkers.len() * sampler.model.site_count()];
+                    for _ in 0..steps {
+                        let (step, walkers) = sampler.norm_step();
+                        step.advance_batch(ctx, walkers, &mut fields, rng, force)?;
+                        sampler.finish_norm_step(rng, track.then_some(&mut growth))?;
+                    }
+                    Ok(growth)
+                }
+            },
+        }
+    }
+}
+
+// Parallelize only independent insertions. The caller accumulates each triple
+// in the original shift/image/walker order, even for tiny overlaps.
+fn ordered_insertions(
+    compute: Option<&ComputeContext>,
+    count: usize,
+    insert: impl Fn(usize) -> (f64, f64, f64) + Sync + Send,
+    mut accumulate: impl FnMut(usize, (f64, f64, f64)),
+) {
+    if let Some(ctx) = compute {
+        for (i, values) in ctx.map_indexed(count, insert).into_iter().enumerate() {
+            accumulate(i, values);
+        }
+    } else {
+        for i in 0..count {
+            accumulate(i, insert(i));
+        }
+    }
+}
+
 struct NormStep<'a> {
     model: &'a HubbardModel,
     parity: Option<parity::Parity<'a>>,
 }
 
 impl NormStep<'_> {
+    fn sample(
+        &self,
+        walker: &mut Walker,
+        fields: &mut [i8],
+        rng: &mut impl Rng,
+        force: bool,
+    ) -> Result<(), &'static str> {
+        if force {
+            let coupling = self.model.lambda().tanh();
+            for (i, field) in fields.iter_mut().enumerate() {
+                let m = walker.up.row(i).norm_squared() - walker.down.row(i).norm_squared();
+                let bias = coupling * m;
+                let p = 0.5 * (1. + bias);
+                if !(p > 0. && p < 1.) {
+                    return Err("invalid spin field probability");
+                }
+                *field = if rng.random::<f64>() < p { 1 } else { -1 };
+                // Uniform target divided by the selected field's probability.
+                walker.weight /= 1. + f64::from(*field) * bias;
+            }
+        } else {
+            for field in fields {
+                *field = if rng.random::<bool>() { 1 } else { -1 };
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_serial(
+        &self,
+        walkers: &mut [Walker],
+        fields: &mut [i8],
+        rng: &mut impl Rng,
+        force: bool,
+    ) -> Result<(), &'static str> {
+        for walker in walkers {
+            let previous = walker.weight;
+            self.sample(walker, fields, rng, force)?;
+            self.advance(walker, fields, previous)?;
+        }
+        Ok(())
+    }
+
+    fn advance_batch(
+        &self,
+        ctx: &ComputeContext,
+        walkers: &mut [Walker],
+        fields: &mut [i8],
+        rng: &mut (impl Rng + Clone),
+        force: bool,
+    ) -> Result<(), &'static str> {
+        let sites = self.model.site_count();
+        let mut stream = rng.clone();
+        let mut next = walkers.to_vec();
+        let sampled = next
+            .iter_mut()
+            .zip(fields.chunks_exact_mut(sites))
+            .try_for_each(|(walker, row)| self.sample(walker, row, &mut stream, force));
+        if sampled.is_ok() {
+            let results = ctx.map_indexed_mut(&mut next, |i, walker| {
+                let row = &fields[i * sites..(i + 1) * sites];
+                self.advance(walker, row, walkers[i].weight)
+            });
+            if results.iter().all(Result::is_ok) {
+                walkers.swap_with_slice(&mut next);
+                *rng = stream;
+                return Ok(());
+            }
+        }
+        // A later proposal can fail before an earlier QR has even run. Replay
+        // only this failed slice to recover the exact prefix and RNG position.
+        self.advance_serial(walkers, &mut fields[..sites], rng, force)
+    }
+
     fn advance(
         &self,
         walker: &mut Walker,
@@ -248,7 +435,7 @@ impl AfqmcSampler {
         let mut ket = Self::with_paired_staggered_trial(model.clone(), walkers, field)?;
         let mut bra = Self::with_paired_staggered_trial(model, walkers, field)?;
         let advance = |s: &mut Self, steps, rng: &mut _| match pairing {
-            Pairing::Square => s.advance_square_window(rng, steps),
+            Pairing::Square => s.advance_square_window(rng, steps, None),
             Pairing::Cyclic(_) => s.advance_norm_window(steps, rng, TRACK, FORCE),
         };
         let mut elapsed = 0;
@@ -267,7 +454,7 @@ impl AfqmcSampler {
             estimates.push(output(
                 match pairing {
                     Pairing::Cyclic(rotations) => ket.join_paired(&bra, rotations)?,
-                    Pairing::Square => ket.join_square(&bra)?,
+                    Pairing::Square => ket.join_square(&bra, None)?,
                 },
                 [log_ket, log_bra],
             ));
@@ -475,28 +662,7 @@ impl AfqmcSampler {
         let mut fields = vec![0; self.model.site_count()];
         for _ in 0..steps {
             let (step, walkers) = self.norm_step();
-            for walker in walkers {
-                let previous = walker.weight;
-                if spin_force_bias {
-                    let coupling = step.model.lambda().tanh();
-                    for (i, field) in fields.iter_mut().enumerate() {
-                        let m = walker.up.row(i).norm_squared() - walker.down.row(i).norm_squared();
-                        let bias = coupling * m;
-                        let p = 0.5 * (1. + bias);
-                        if !(p > 0. && p < 1.) {
-                            return Err("invalid spin field probability".into());
-                        }
-                        *field = if rng.random::<f64>() < p { 1 } else { -1 };
-                        // Uniform target divided by the selected field's probability.
-                        walker.weight /= 1. + f64::from(*field) * bias;
-                    }
-                } else {
-                    for field in &mut fields {
-                        *field = if rng.random::<bool>() { 1 } else { -1 };
-                    }
-                }
-                step.advance(walker, &fields, previous)?;
-            }
+            step.advance_serial(walkers, &mut fields, rng, spin_force_bias)?;
             self.finish_norm_step(rng, track.then_some(&mut growth))?;
         }
         Ok(growth)
@@ -507,22 +673,37 @@ impl AfqmcSampler {
         bra: &Self,
         rotations: usize,
     ) -> Result<PairedEstimate, String> {
+        self.join_paired_with_compute(bra, rotations, None)
+    }
+
+    pub(super) fn join_paired_with_compute(
+        &self,
+        bra: &Self,
+        rotations: usize,
+        compute: Option<&ComputeContext>,
+    ) -> Result<PairedEstimate, String> {
         let (mut norm, mut kinetic, mut double) = (0.0, 0.0, 0.0);
         let (mut small, mut tail) = (0usize, 0.0);
         let n = self.walkers.len();
         for shift in 0..rotations {
             let offset = shift * (n / rotations);
-            let rotated = bra.walkers[offset..].iter().chain(&bra.walkers[..offset]);
-            for (left, right) in rotated.zip(&self.walkers) {
-                let (weight, k, d) = insertion(&left.up, &right.up, &self.kinetic);
-                norm += weight;
-                kinetic += k;
-                double += d;
-                if weight < 0.01 {
-                    small += 1;
-                    tail += d;
-                }
-            }
+            ordered_insertions(
+                compute,
+                n,
+                |i| {
+                    let left = &bra.walkers[(i + offset) % n];
+                    insertion(&left.up, &self.walkers[i].up, &self.kinetic)
+                },
+                |_, (weight, k, d)| {
+                    norm += weight;
+                    kinetic += k;
+                    double += d;
+                    if weight < 0.01 {
+                        small += 1;
+                        tail += d;
+                    }
+                },
+            );
         }
         let count = (n * rotations) as f64;
         let double_occupancy = double / norm;

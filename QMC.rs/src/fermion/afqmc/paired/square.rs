@@ -1,12 +1,15 @@
 //! Stratified paired projection on the open 4 × 4 square.
-use super::{insertion_fast, slice_matrix, AfqmcSampler, PairedEstimate};
+use super::{
+    insertion_fast, ordered_insertions, slice_matrix, AfqmcSampler, PairedEstimate, Walker,
+};
+use carlo_rs::ComputeContext;
 use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
 
 const WALKERS: usize = 512;
 const SITES: usize = 16;
 const SHIFTS: usize = 128;
-const IMAGES: usize = 4;
+pub(super) const IMAGES: usize = 4;
 
 // The low 20 bits feed Fisher–Yates. The high 44 bits locate the sample
 // within its assigned stratum, giving a 53-bit uniform variate in total.
@@ -58,6 +61,7 @@ impl AfqmcSampler {
         &mut self,
         rng: &mut impl Rng,
         steps: usize,
+        compute: Option<&ComputeContext>,
     ) -> Result<f64, String> {
         if !self.model.lambda().is_finite() {
             return Err("nonfinite spin coupling".into());
@@ -66,7 +70,6 @@ impl AfqmcSampler {
         let period = self.model.slices() as u64;
         let half = DMatrix::from_row_slice(SITES, SITES, self.model.half_hop().data());
         let mut growth = 0.;
-        let mut fields = vec![0; SITES];
         let mut samples = vec![[0_u64; WALKERS]; SITES];
         for _ in 0..steps {
             // Preserve walker-major draw order before permuting each site.
@@ -78,7 +81,8 @@ impl AfqmcSampler {
             for site in &mut samples {
                 stratify(site)?;
             }
-            for (index, walker) in self.walkers.iter_mut().enumerate() {
+            let advance = |index: usize, walker: &mut Walker| -> Result<(), &'static str> {
+                let mut fields = [0; SITES];
                 let initial = guide(&walker.up, &self.kinetic);
                 let q = (&half * &walker.up).qr().q();
                 let mut density = &q * q.transpose();
@@ -87,7 +91,7 @@ impl AfqmcSampler {
                     let bias = coupling * m;
                     let p = 0.5 * (1. + bias);
                     if !(p > 0. && p < 1.) {
-                        return Err("invalid spin field probability".into());
+                        return Err("invalid spin field probability");
                     }
                     *field = if (samples[i][index] as f64) * 2_f64.powi(-53) < p {
                         1
@@ -115,7 +119,22 @@ impl AfqmcSampler {
                 }
                 walker.weight *= (guide(&walker.up, &self.kinetic) - initial).exp();
                 if !walker.weight.is_finite() || walker.weight <= 0.0 {
-                    return Err("invalid paired Slater norm".into());
+                    return Err("invalid paired Slater norm");
+                }
+                Ok(())
+            };
+            if let Some(ctx) = compute {
+                let mut next = self.walkers.clone();
+                let results = ctx.map_indexed_mut(&mut next, advance);
+                // All draws precede propagation. Commit through the first
+                // failing walker only, just as in the serial loop.
+                for ((walker, updated), result) in self.walkers.iter_mut().zip(next).zip(results) {
+                    *walker = updated;
+                    result?;
+                }
+            } else {
+                for (index, walker) in self.walkers.iter_mut().enumerate() {
+                    advance(index, walker)?;
                 }
             }
             self.path_attempts = self
@@ -146,7 +165,11 @@ impl AfqmcSampler {
         Ok(growth)
     }
 
-    pub(in super::super) fn join_square(&self, bra: &Self) -> Result<PairedEstimate, String> {
+    pub(in super::super) fn join_square(
+        &self,
+        bra: &Self,
+        compute: Option<&ComputeContext>,
+    ) -> Result<PairedEstimate, String> {
         for pop in [self, bra] {
             if pop.walkers.iter().any(|w| w.weight != 1.) {
                 return Err("square join requires resampled walkers".into());
@@ -178,18 +201,24 @@ impl AfqmcSampler {
         for shift in 0..SHIFTS {
             let offset = shift * (WALKERS / SHIFTS);
             for image in &images {
-                for (i, right) in self.walkers.iter().enumerate() {
-                    let left = (i + offset) % WALKERS;
-                    let (weight, k, d) = insertion_fast(&image[left], &right.up, &self.kinetic);
-                    let correction = a[left] * b[i];
-                    norm += correction * weight;
-                    kinetic += correction * k;
-                    double += correction * d;
-                    if weight < 0.01 {
-                        small += 1;
-                        tail += correction * d;
-                    }
-                }
+                ordered_insertions(
+                    compute,
+                    WALKERS,
+                    |i| {
+                        let left = (i + offset) % WALKERS;
+                        insertion_fast(&image[left], &self.walkers[i].up, &self.kinetic)
+                    },
+                    |i, (weight, k, d)| {
+                        let correction = a[(i + offset) % WALKERS] * b[i];
+                        norm += correction * weight;
+                        kinetic += correction * k;
+                        double += correction * d;
+                        if weight < 0.01 {
+                            small += 1;
+                            tail += correction * d;
+                        }
+                    },
+                );
             }
         }
         let count = (WALKERS * SHIFTS * IMAGES) as f64;

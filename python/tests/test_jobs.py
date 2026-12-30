@@ -91,6 +91,49 @@ class JobsTest(unittest.TestCase):
         self.assertGreaterEqual(cpu['max_threads'], 1)
         self.assertFalse(self.job.root.exists())
 
+    def test_words_use_stdin_or_file_without_creating_a_job(self):
+        job = Job(self.binary, self.base / 'absent.json', self.job.root,
+                  compute={'threads': 2, 'memory_limit_bytes': 8192})
+        request = dict(left=[0, 2**32 - 1, 2**31], right=[1, 2, 2**31],
+                       ops=['wrapping_sub', 'xor'])
+        expected = [((x - y) & 0xffffffff) ^ y
+                    for x, y in zip(request['left'], request['right'])]
+        result = job.words(**request)
+        self.assertEqual(result['values'], expected)
+        self.assertEqual(result['plan']['backend'], 'cpu')
+        self.assertEqual(result['plan']['operations'], 2)
+        path = self.base / 'word input.json'
+        path.write_text(json.dumps(dict(request, backend='cpu')), encoding='utf-8')
+        result = subprocess.run([self.binary, 'words', str(path)], check=True,
+                                capture_output=True, encoding='utf-8')
+        self.assertEqual(json.loads(result.stdout)['values'], expected)
+        devices = {d['backend'] for d in job.word_devices()}
+        self.assertIn('cpu', devices)
+        if 'vulkan_software' in devices:
+            run = job.words(**request, backend='vulkan_software')
+            self.assertEqual(run['device']['backend'], 'vulkan_software')
+            self.assertEqual(run['values'], expected)
+        for backend in {'vulkan_software', 'vulkan_gpu'} - devices:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.words(**request, backend=backend)
+            self.assertEqual(caught.exception.returncode, 2)
+        self.assertFalse(job.root.exists())
+
+    def test_words_enforce_host_budget_and_reject_invalid_programs(self):
+        tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 3})
+        for job, x, y, ops in [(tiny, [1], [1], ['and']),
+                               (self.job, [0], [], ['or']),
+                               (self.job, [1], [2], []),
+                               (self.job, [1], [2], ['xor'] * 65),
+                               (self.job, [-1], [1], ['and']),
+                               (self.job, [2**32], [1], ['or'])]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.words(x, y, ops)
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertTrue(caught.exception.stderr)
+            self.assertFalse(caught.exception.stdout)
+        self.assertFalse(self.job.root.exists())
+
     def test_compute_preview_and_committed_policy(self):
         policy = dict(device='auto', threads=3, memory_limit_bytes=2**20)
         for model, name in [('cmc', 'Energy'), ('sse', 'SseEnergy')]:

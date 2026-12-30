@@ -9,6 +9,7 @@
 //! site operators on the cluster boundary. Both site operator types carry the
 //! same weight `h`, so the cluster flip is weight-neutral.
 
+use carlo_rs::{ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 
 use crate::lattice::error::LatticeQmcError;
@@ -101,6 +102,16 @@ impl SseTfimSampler {
         self.cluster_update(rng);
     }
 
+    /// Sweep each sampler once with its own RNG, paired by index. Unequal
+    /// lengths are rejected before any chain or RNG advances.
+    pub fn sweep_independent<R: Rng + Send>(
+        ctx: &ComputeContext,
+        samplers: &mut [Self],
+        rngs: &mut [R],
+    ) -> Result<(), ComputeError> {
+        ctx.for_each_pair_mut(samplers, rngs, |_, sampler, rng| sampler.sweep(rng))
+    }
+
     /// Physical ferromagnetic TFIM energy
     /// `-<n>/beta + (J N_b + h N)`; spin correlations are in the
     /// positive-weight (rotated) basis.
@@ -110,24 +121,67 @@ impl SseTfimSampler {
 
     /// Slice-averaged nearest-neighbor `sigma_z sigma_z`.
     pub fn nearest_neighbor_z(&self) -> f64 {
-        let sum = self.sum_over_slices(|spins| {
-            let mut total = 0.0;
-            for edge in self.model.graph().edges() {
-                total += (spins[edge.source] * spins[edge.target]) as f64;
-            }
-            total
-        });
+        let sum = self.sum_over_slices(|spins| self.neighbor_sum(spins));
         sum / (self.spins.len() * self.model.bonds()) as f64
+    }
+
+    fn neighbor_sum(&self, spins: &[i8]) -> f64 {
+        let mut total = 0.0;
+        for edge in self.model.graph().edges() {
+            total += (spins[edge.source] * spins[edge.target]) as f64;
+        }
+        total
     }
 
     /// Slice-averaged absolute uniform magnetization.
     pub fn abs_magnetization_z(&self) -> f64 {
-        let sites = self.model.sites();
-        let sum = self.sum_over_slices(|spins| {
-            let total: i32 = spins.iter().map(|&spin| spin as i32).sum();
-            (total as f64 / sites as f64).abs()
-        });
+        let sum = self.sum_over_slices(|spins| self.abs_magnetization(spins));
         sum / self.spins.len() as f64
+    }
+
+    fn abs_magnetization(&self, spins: &[i8]) -> f64 {
+        let total: i32 = spins.iter().map(|&spin| spin as i32).sum();
+        (total as f64 / self.model.sites() as f64).abs()
+    }
+
+    /// Measure `(nearest_neighbor_z, abs_magnetization_z)` on independent
+    /// runs of identical slices. The last operator closes the trace and
+    /// does not introduce another measured row.
+    pub fn spin_observables_with_context(&self, ctx: &ComputeContext) -> (f64, f64) {
+        if ctx.threads() == 1 {
+            return (self.nearest_neighbor_z(), self.abs_magnetization_z());
+        }
+        let slices = self.spins.len();
+        let mut starts = vec![0];
+        for (slot, operator) in self.operators[..slices - 1].iter().enumerate() {
+            if matches!(
+                operator,
+                Operator::Site {
+                    diagonal: false,
+                    ..
+                }
+            ) {
+                starts.push(slot + 1);
+            }
+        }
+        let values = ctx.map_indexed(starts.len(), |i| {
+            let spins = &self.spins[starts[i]];
+            (self.neighbor_sum(spins), self.abs_magnetization(spins))
+        });
+        starts.push(slices);
+        let mut neighbors = 0.0;
+        let mut magnetization = 0.0;
+        for (range, (z, m)) in starts.windows(2).zip(values) {
+            // Multiplication by the run length would change rounding.
+            for _ in range[0]..range[1] {
+                neighbors += z;
+                magnetization += m;
+            }
+        }
+        (
+            neighbors / (slices * self.model.bonds()) as f64,
+            magnetization / slices as f64,
+        )
     }
 
     // Only off-diagonal site operators change the next row. Keep one

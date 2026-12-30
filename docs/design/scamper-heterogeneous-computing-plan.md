@@ -112,21 +112,23 @@
 | F2 | 数据视图与资源管理 | F1 | 类型、布局、所有权、异步生命周期、内存预算与缓冲区复用规则可独立使用 |
 | F1 | Carlo 公共接口与兼容基线 | 无 | 冻结 dev3 行为、现有求解器清单和输入集，确定公开类型、特性转发、支持矩阵、精度界限及实机资源 |
 
-## 6.1 CPU 开发记录（2026-12-30）
+## 6.1 开发记录（2026-12-30）
 
-首轮实现提交为 `cf22585`。下表汇总该提交和第二轮 CPU 源码改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+首轮提交为 `cf22585`，第二轮为 `f026426`。下表汇总前三轮已接入的源码，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
-| F1–F3 | [公共模块](../../Carlo.rs/src/compute/mod.rs)、串行与私有线程池、计算配置、设备能力、数据视图、显式内存预留、提交和事件 | 设备后端、设备分配器、驱动及硬件记录。工作区预算只统计已登记的分配 |
-| A1–A3 | 数组、补偿归约、分段与重采样、[基二及 Bluestein FFT](../../Carlo.rs/src/compute/fft.rs)、卷积、CSR、稠密矩阵与分解求解、[算子注册与工作区复用](../../Carlo.rs/src/compute/operator.rs) | 设备实现、跨后端选择与传输估算。非二次幂轴的卷积工作区长度由计划给出 |
+| F1–F3 | [公共模块](../../Carlo.rs/src/compute/mod.rs)、串行与私有线程池、计算配置、设备能力、数据视图、显式内存预留、[主机缓冲池](../../Carlo.rs/src/compute/pool.rs)、提交和事件 | 通用设备分配器、数值后端及硬件记录。工作区预算只统计已登记的分配 |
+| A1–A3 | 数组、补偿归约、分段与重采样、[基二及 Bluestein FFT](../../Carlo.rs/src/compute/fft.rs)、卷积、CSR、稠密矩阵与分解求解、[算子注册与工作区复用](../../Carlo.rs/src/compute/operator.rs)、[依赖图调度及节点计时](../../Carlo.rs/src/compute/graph.rs) | 浮点设备实现与跨后端选择。非二次幂轴的卷积工作区长度由计划给出 |
 | P1–P2 | 可寻址随机事件、[按剩余任务、线程及可用预算规划工作区数量](../../Carlo.rs/src/compute/batch.rs)、有序批次、连续前缀恢复、链控制边界、独立链调度、逐链检查点重放 | 自定义批次游标需与模型、分箱和控制器状态一同保存；跨设备一致提交另行开发 |
 | U1 | 多链及向量诊断、线性自相关、协方差、分箱 Jackknife、[配对比值删一估计](../../Carlo.rs/src/evaluable/ratio.rs)、[复数观测量结算](../../Carlo.rs/src/measurements.rs) | 同一复数观测量的实虚部共同结算。单线程或暂存预算不足时串行归并 |
-| U2 | 周期空间关联、多副本自旋组、粒子平移及联合提案评估、独立静态渗流构型、[结构因子与无序样本](../../CMC.rs/src/lattice/spin_glass.rs)、[Gibbs 温度交换](../../CMC.rs/src/particle/gibbs.rs)、[多逆温度重加权](../../CMC.rs/src/generalized/reweight.rs) | 同一状态上的粒子候选在提交后需重新评估。Gibbs 可并行多组独立模拟；并行温度槽需要各槽独立随机流和单独的交换流 |
-| U3 | 世界线傅里叶变换、矩阵自由 SR、批量格林函数、[AFQMC 实数与复相位、范数引导传播及反向传播窗口](../../QMC.rs/src/fermion/afqmc.rs)、独立 DQMC 构型稳定化、[CT-HYB](../../QMC.rs/src/impurity/fermionic/cthyb.rs) 与[矩阵 CT-HYB](../../QMC.rs/src/impurity/fermionic/matrix_cthyb.rs) 独立构型测量 | AFQMC 并行推进独立 walker，反向重放保持原顺序；独立配对投影专用窗口、SSE 及其余关联测量另行迁移 |
+| U2 | 周期空间关联、多副本自旋组、[粒子总能量重算](../../CMC.rs/src/particle/state.rs)、粒子平移及联合提案评估、[独立格点系统推进及候选评估](../../CMC.rs/src/lattice/state.rs)、独立静态渗流构型、[结构因子与无序样本](../../CMC.rs/src/lattice/spin_glass.rs)、[Gibbs 温度交换](../../CMC.rs/src/particle/gibbs.rs)、[多逆温度重加权](../../CMC.rs/src/generalized/reweight.rs) | 同一状态上的粒子与格点候选在提交后需重新评估。Gibbs 可并行多组独立模拟；并行温度槽需要各槽独立随机流和单独的交换流 |
+| U3 | 世界线傅里叶变换、矩阵自由 SR、批量格林函数、[AFQMC 实数与复相位、范数引导传播及反向传播窗口](../../QMC.rs/src/fermion/afqmc.rs)、[独立配对投影窗口](../../QMC.rs/src/fermion/afqmc/paired.rs)、独立 DQMC 构型稳定化、[CT-HYB](../../QMC.rs/src/impurity/fermionic/cthyb.rs) 与[矩阵 CT-HYB](../../QMC.rs/src/impurity/fermionic/matrix_cthyb.rs) 独立构型测量、[横场 Ising](../../QMC.rs/src/lattice/sse/sampler.rs) 与[海森堡](../../QMC.rs/src/lattice/sse_heisenberg/sampler.rs) SSE 独立多链及关联测量 | AFQMC 的 Cyclic、Square 窗口并行传播和收缩，抽样与种群控制保持顺序；独立复相位配对及单独调用的 `paired_projection_*` 保留串行。SSE 链内算符串顺序不变 |
 | U4–U5 | [仅依赖 Carlo 的应用源码](../../Carlo.rs/examples/quartic.rs)、统一重导出、命令行与 Python 设备查询、预览、独立链并行与恢复、Slurm 单任务资源换算 | 实际集群调度、跨设备恢复和离线交付 |
 
-P3、V1 及 R1–R3 按原依赖执行。当前 `auto` 选择 CPU，显式 `gpu` 请求返回不支持。没有对应设备实测时不登记硬件加速比。
+**整数算子。** 四包转发可选特性 `gpu-wgpu`。Carlo 的[字运算接口](../../Carlo.rs/src/compute/words.rs)支持 CPU、Vulkan 软件适配器和集成或独立 GPU，复用一份指令序列。每个元素可依次执行位与、位或、异或、模加、模减及汉明距离。[Vulkan 后端](../../Carlo.rs/src/compute/vulkan.rs)复用管线，在一次[内核调用](../../Carlo.rs/src/compute/words.wgsl)内完成一个分片的全部指令。执行计划给出输出、工作区、分片及逻辑传输量。`research word-devices` 和 `Job.word_devices()` 枚举这类设备；`research words` 和 `Job.words()` 返回设备、计划、耗时和结果。[CMC 多副本 Ising](../../CMC.rs/src/multi_spin.rs) 按同一接口计算每条边的 64 副本反向自旋数，按边序累计双精度联合能量。单链翻转和随机访问顺序保持原实现。
+
+P3、V1 及 R1–R3 按原依赖执行。模型作业的 `auto` 选择 CPU，显式 `gpu` 请求返回不支持。整数算子单独显式选择后端；不将软件适配器计入实体 GPU 支持或加速比。
 
 ## 7. 验收与发布
 

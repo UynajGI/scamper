@@ -138,7 +138,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | words <INPUT|->";
 
 fn execute(
     command: &str,
@@ -338,26 +338,57 @@ fn read_chain(
     Ok(state)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordInput {
+    backend: scamper::compute::words::WordBackend,
+    left: Vec<u32>,
+    right: Vec<u32>,
+    ops: Vec<scamper::compute::words::WordOp>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn words(input: &Path) -> Fallible<Value> {
+    let request: WordInput = if input == Path::new("-") {
+        serde_json::from_reader(io::stdin().lock())?
+    } else {
+        serde_json::from_reader(io::BufReader::new(fs::File::open(input)?))?
+    };
+    let ctx = request.compute.build()?;
+    let executor = ctx.words(request.backend)?;
+    let run = executor.run_profiled(&request.left, &request.right, &request.ops)?;
+    Ok(json!({"device": executor.info(), "plan": run.plan,
+        "elapsed_ns": run.elapsed_ns, "values": run.values}))
+}
+
+fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
+    match args {
+        [command] if command == "devices" => Ok(json!([scamper::compute::Capabilities::cpu()])),
+        [command] if command == "word-devices" => {
+            Ok(json!(scamper::compute::words::word_devices()?))
+        }
+        [command, input] if command == "words" => words(Path::new(input)),
+        [command, input, root, flags @ ..] => {
+            let command = command.to_str().unwrap_or_default();
+            execute(command, Path::new(input), Path::new(root), flags)
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if matches!(args.as_slice(), [command] if command == "devices") {
-        let cpu = scamper::compute::Capabilities::cpu();
-        println!("{}", json!([cpu]));
-        return ExitCode::SUCCESS;
-    }
-    let [command, input, root, flags @ ..] = args.as_slice() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let input = Path::new(input);
-    let command = command.to_str().unwrap_or_default();
-    match execute(command, input, Path::new(root), flags) {
+    match dispatch(&args) {
         Ok(value) => {
             println!("{value}");
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{}: {error}", input.display());
+            if let Some(input) = args.get(1) {
+                eprint!("{}: ", Path::new(input).display());
+            }
+            eprintln!("{error}");
             ExitCode::from(2)
         }
     }

@@ -59,11 +59,10 @@ impl MonteCarlo for SseHeisenberg {
             "SseHeisenbergAbsMagnetizationZ",
             self.sampler.abs_magnetization_z(),
         );
-        ctx.measure(
-            "SseHeisenbergStructureFactorZ",
-            self.sampler
-                .static_structure_factor_z(self.structure_factor_q),
-        );
+        let structure_factor = self
+            .sampler
+            .static_structure_factor_z_with_context(ctx.compute_context(), self.structure_factor_q);
+        ctx.measure("SseHeisenbergStructureFactorZ", structure_factor);
         let order = self.sampler.order() as f64;
         ctx.measure("SseHeisenbergOrderSquared", order * order);
         let model = self.sampler.model();
@@ -80,30 +79,42 @@ impl MonteCarlo for SseHeisenberg {
 
 impl FromParams for SseHeisenberg {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
-        let model = model_from_params(params)?;
+        let (model, structure_factor_q) = heisenberg_inputs(params)?;
         let mut solver = Self::new(model, rng).map_err(to_carlo_error)?;
-        if let Some(q) = params.get::<f64>("structure_factor_q") {
-            if !q.is_finite() {
-                return Err(CarloError::InvalidConfig {
-                    field: "structure_factor_q".into(),
-                    reason: "must be finite".into(),
-                });
-            }
-            solver.structure_factor_q = q;
-        }
+        solver.structure_factor_q = structure_factor_q;
         Ok(solver)
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
-        model_from_params(params).map(|_| ())
+        heisenberg_inputs(params).map(|_| ())
     }
+}
+
+fn heisenberg_inputs(params: &Params) -> Result<(SseHeisenbergModel, f64), CarloError> {
+    let model = model_from_params(params)?;
+    let q = if params.contains("structure_factor_q") {
+        required::<f64>(params, "structure_factor_q")?
+    } else {
+        std::f64::consts::PI
+    };
+    if !q.is_finite() {
+        return Err(CarloError::InvalidConfig {
+            field: "structure_factor_q".into(),
+            reason: "must be finite".into(),
+        });
+    }
+    Ok((model, q))
 }
 
 fn model_from_params(params: &Params) -> Result<SseHeisenbergModel, CarloError> {
     let graph = graph_from_params(params).map_err(to_carlo_error)?;
     let beta = required::<f64>(params, "beta")?;
     let coupling = required::<f64>(params, "J")?;
-    let slices = params.get::<usize>("slices").unwrap_or(64);
+    let slices = if params.contains("slices") {
+        required::<usize>(params, "slices")?
+    } else {
+        64
+    };
     SseHeisenbergModel::new(graph, coupling, beta, slices).map_err(to_carlo_error)
 }
 

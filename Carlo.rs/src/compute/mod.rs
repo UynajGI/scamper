@@ -11,10 +11,15 @@ pub mod batch;
 pub mod buffer;
 mod event;
 pub mod fft;
+pub mod graph;
 pub mod linalg;
 pub mod operator;
+pub mod pool;
 pub mod random;
 pub mod sparse;
+#[cfg(feature = "gpu-wgpu")]
+mod vulkan;
+pub mod words;
 
 pub use batch::{Batch, BatchCheckpoint, ChainBoundaries, WorkerPlan};
 pub use buffer::{Buffer, BufferView, BufferViewMut};

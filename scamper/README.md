@@ -65,6 +65,20 @@ Each chain has its own stream and checkpoint directory. `target` counts producti
 
 Alternatively, omit `compute` in the file and pass the object once as `--compute JSON` or `Job(binary, input_file, root, compute={"device":"auto", "threads":2})`. The current backend resolves `auto` to CPU and rejects `gpu`. The default is one thread. The memory budget covers Carlo-managed workspace, not total process memory.
 
+## Word operations in this checkout
+
+`research devices` lists model execution devices. `research word-devices` separately identifies adapters for the integer kernels in `scamper::compute::words`. The default build provides `cpu`. Add `--features gpu-wgpu` when building `scamper` to enable `vulkan_software` and `vulkan_gpu` on compatible systems. An unavailable backend fails explicitly. Vulkan word support does not move a sampling job or its double-precision operators onto a GPU.
+
+`research words INPUT` reads a JSON file; `research words -` reads the same JSON from standard input. Example:
+
+```json
+{"backend":"cpu","compute":{"threads":2,"memory_limit_bytes":1048576},"left":[0,7,4294967295],"right":[1,4,0],"ops":["hamming_distance"]}
+```
+
+The output contains `values` (`[1,2,32]` here), the selected `device`, the chunk `plan` and `elapsed_ns` from planning through readback. `compute` is optional and sets the host budget. Each instruction combines the current value with the original right operand. Use 1–64 of `and`, `or`, `xor`, `wrapping_add`, `wrapping_sub`, `hamming_distance` on equal-length u32 arrays.
+
+Python exposes `job.word_devices()` and `job.words(left, right, ops, backend="cpu")`. These calls do not open a chain or modify its checkpoint. `Job(..., compute=...)` supplies the optional host budget for word operations; the model input file is not read.
+
 ## Research workflow in this checkout
 
 Run the following commands from the workspace root. The integration test creates an independent project with `scamper` as its only direct dependency. It needs the locked dependencies in the Cargo cache.

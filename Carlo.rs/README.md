@@ -25,6 +25,16 @@ For repeated calls, `ComputeContext::prepare_operator` and `OperatorRegistry::pr
 
 `examples/quartic.rs` estimates the ratio of partition functions for a quartic perturbation of a Gaussian using a registered operator, reusable workspaces and reproducible independent bins. It uses only `carlo-rs` and the Rust standard library. From the workspace root, run `cargo run --locked -p carlo-rs --example quartic -- 4`. For a separate application copy the source into `src/main.rs` and use a path dependency on this checkout's `Carlo.rs`.
 
+`compute::pool::BufferPool::new(&ctx, max_cached_bytes)` caches host buffers by exact shape. `acquire(&shape, value)` initializes a lease, and dropping the lease returns eligible storage. Idle buffers still count toward the context budget. Inspect `stats()` or release idle storage with `trim()` before reserving unrelated workspaces.
+
+`compute::graph::ComputeGraph::<T>::new()` accepts named operations through `add_node(name, dependencies, operation)`. Refer to earlier nodes by the IDs returned from `add_node`. Each closure receives `(&ComputeContext, &[&T])` with inputs in dependency order. `execute(&ctx)` consumes the graph, runs one dependency level at a time and returns results in submission order. Failures block dependent nodes only. Serialize `report.stats` independently of the values. `total_wall_ns` measures the whole graph; concurrent node times overlap.
+
+## Integer kernels in this checkout
+
+`compute::words::word_devices()` lists the CPU and, with `gpu-wgpu`, Vulkan adapters for 32-bit word operations. Choose `ctx.words(WordBackend::Cpu)`, `VulkanSoftware` (CPU adapter) or `VulkanGpu` (integrated/discrete adapter). Opening a requested backend never substitutes another class. Reuse the executor across calls. `info()` reports the selected adapter. Vulkan support here is specific to integer kernels; `ComputeConfig` still describes host resources.
+
+`executor.run(&left, &right, &ops)` starts with `left[i]` and applies 1–64 instructions against the same `right[i]`: `And`, `Or`, `Xor`, `WrappingAdd`, `WrappingSub` or `HammingDistance`. The last computes `popcount(accumulator ^ right[i])`. `plan(len, &ops)` sizes the full output and a bounded working chunk, and `run_profiled` includes all chunks and readback in its wall time. For `n` words and `k` instructions in one Vulkan chunk, the planned workspace is `24n + 8k` bytes, excluding the final output, caller inputs and driver-private memory. The logical upload is `8n + 4k` bytes and the readback is `4n` bytes. Transfer fields sum the payload across chunks; they are zero on the CPU backend. The returned vector belongs to the caller. `fold_hamming_u64` accepts indexed pairs of packed 64-bit words and runs a reducer in original order, without materializing every pair at once. CMC uses this to sum physical bond energies over 64 replicas.
+
 ## Overview
 
 Carlo.rs is a framework for developing high-performance, distributed Monte Carlo simulations. It handles model-independent tasks:

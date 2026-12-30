@@ -197,6 +197,42 @@ impl MultiSpinIsing {
             .sum()
     }
 
+    /// Joint energy across all replicas. Count bit differences on the selected
+    /// device and accumulate physical bond energies in the original edge order.
+    pub fn packed_total_energy_with_executor(
+        &self,
+        executor: &carlo_rs::compute::words::WordExecutor,
+    ) -> Result<f64, ComputeError> {
+        let edges = &self.system.lattice.edges;
+        let n = self.packed_spins.len();
+        let j = self.model.coupling();
+        if self.system.n_sites() != n || edges.iter().any(|e| e.source >= n || e.target >= n) {
+            return Err(ComputeError::InvalidInput("invalid packed Ising lattice"));
+        }
+        if !j.is_finite() || edges.iter().any(|e| !e.weight.is_finite()) {
+            return Err(ComputeError::NonFinite("packed Ising coupling"));
+        }
+        let energy = executor.fold_hamming_u64(
+            edges.len(),
+            |i| {
+                let edge = &edges[i];
+                (
+                    self.packed_spins[edge.source],
+                    self.packed_spins[edge.target],
+                )
+            },
+            -0.0,
+            |sum, i, anti| {
+                let signed = N_REPLICAS as f64 - 2.0 * f64::from(anti);
+                sum + (-j * edges[i].weight * signed)
+            },
+        )?;
+        if !energy.is_finite() {
+            return Err(ComputeError::NonFinite("packed Ising energy"));
+        }
+        Ok(energy)
+    }
+
     /// Rebuild the acceptance LUT (call after changing beta).
     fn rebuild_accept_lut(&mut self) {
         let beta = self.system.beta;

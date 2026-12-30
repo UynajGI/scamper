@@ -35,10 +35,26 @@ class Job:
     def validate(self):
         return self._call('validate')
 
-    def devices(self):
-        """Query supported compute devices without opening the job input or output."""
-        result = subprocess.run([self.binary, 'devices'], check=True, capture_output=True,
+    def _devices(self, command):
+        result = subprocess.run([self.binary, command], check=True, capture_output=True,
                                 encoding='utf-8', stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
+
+    def devices(self):
+        """Query model compute devices without opening the job input or output."""
+        return self._devices('devices')
+
+    def word_devices(self):
+        """List adapters that support the u32 instruction set."""
+        return self._devices('word-devices')
+
+    def words(self, left, right, ops, *, backend='cpu'):
+        """Execute an independent u32 operation using this job's host budget."""
+        request = {'backend': backend, 'left': list(left), 'right': list(right), 'ops': list(ops)}
+        if self._compute is not None:
+            request['compute'] = json.loads(self._compute)
+        result = subprocess.run([self.binary, 'words', '-'], check=True, capture_output=True,
+                                encoding='utf-8', input=json.dumps(request, allow_nan=False))
         return json.loads(result.stdout)
 
     def preview(self):
