@@ -12,6 +12,7 @@ mod mc;
 mod mixture;
 mod molecule;
 mod movement;
+mod pairs;
 mod potential;
 mod state;
 mod volume;
@@ -33,7 +34,10 @@ pub use molecule::{
     RigidMoleculeRotation, RigidMoleculeTranslation, TorsionDefinition, TorsionRotation,
 };
 pub use movement::{ParticleTranslation, TranslateParticle};
-pub use potential::{CutoffTreatment, LennardJones, LennardJonesSpecies, PairPotential};
+pub use pairs::{ParticlePairForces, ParticlePairWorkspace};
+pub use potential::{
+    CutoffTreatment, DifferentiablePairPotential, LennardJones, LennardJonesSpecies, PairPotential,
+};
 pub use state::{compute_total_energy, ParticleEnergyPatch, ParticleSystem};
 pub use volume::{
     IsotropicVolumeChange, LogVolumeScale, ParticleNptMetropolisCore, VolumeChangePatch,

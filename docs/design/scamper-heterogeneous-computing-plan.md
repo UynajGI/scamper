@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-前九轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`、`d1e6fd1`。下表汇总 CPU 路径，表后列出截至第十轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前十轮提交依次为 `cf22585`、`f026426`、`8bff98d`、`47ff086`、`48b298b`、`5c479fb`、`903c5c0`、`49a532a`、`d1e6fd1`、`0106fb2`。下表汇总 CPU 路径，表后列出截至第十一轮的设备算子与调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md)、[CMC](../../CMC.rs/README.md)、[QMC](../../QMC.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -137,6 +137,10 @@
 **驻留 FFT 与稀疏算子。** [原位 FFT](../../Carlo.rs/src/compute/resident/transform.rs)在复数缓冲区内完成一至三维批量变换和归一化，CUDA 路径复用相同形状及批量的 cuFFT 计划，按工作区峰值保留预算。[CSR 稀疏矩阵乘与邻域求和](../../Carlo.rs/src/compute/resident/sparse.rs)保留空行、重复条目及行内累加顺序，结构数据一次上传，后续可反复更换输入向量。
 
 **矩阵分解与求解。** [求解计划](../../Carlo.rs/src/compute/solver.rs)处理实数及复数双精度方阵，提供带部分选主元的 LU、显式 QR、对称或厄米正定 Cholesky 及多右端线性求解。矩形 QR 支持宽矩阵和高矩阵，取 `r = min(m,n)`，返回 `m × r` 的 Q 和 `r × n` 的 R。CPU 独立计算求解残差。每个[原生 cuSOLVER 进程](../../Carlo.rs/src/compute/cuda_solver.cuh)按各操作所需的最大工作区分配一次，按输入顺序逐项执行，数值错误单独返回。`research factor`、`research complex-factor`、`research qr` 及 Python 对应接口以行主序收发矩阵。
+
+**CMC 单卡计算。** [Ising 分色更新](../../CMC.rs/src/algorithms/ising.rs)用 [CSR 邻域求和](../../CMC.rs/src/lattice/ising.rs)计算独立集内的翻转能量差，主机按给定次序决定接受，逐色推进。随机访问的原采样器保持不变。[粒子配对](../../CMC.rs/src/particle/pairs.rs)用现有邻居表分批计算最小镜像距离平方和力向量，势函数、截断及两端受力累加保留在主机。[正则重加权](../../CMC.rs/src/generalized/reweight/backend.rs)按温度或直方图与多列观测量联合归约，主机负责对数权重归一化和中心矩。
+
+**周期关联与渗流。** [周期自旋观测量](../../CMC.rs/src/observables/periodic.rs)在 Carlo 驻留 FFT 之间用 `power_spectrum` 计算复数模平方，同一功率谱可用于结构因子和实空间关联。[无向图连通分量](../../Carlo.rs/src/compute/resident/components.rs)对共享边表的多个点、边掩码返回最小顶点编号，[CUDA 并查集](../../Carlo.rs/src/compute/cuda_components.cuh)按编号单向连接根节点。[渗流分析](../../CMC.rs/src/percolation/analyzer/backend.rs)在主机对标签进行团簇统计与边界查询。点、键扫描按批重算激活前缀，增量扫描和绕行判定仍有各自的专用入口。副本交换、种群控制及无序样本的调度沿用原实现。
 
 **QMC 单卡计算。** Carlo 的 `gemm_batch` 按列主序连续存放实数矩阵，与 QR 输入布局一致。[AFQMC 实数路径](../../QMC.rs/src/fermion/afqmc/compute.rs)按自旋批量传播 walker，吸收边界对接受的轨道矩阵执行 QR 并统一 R 的对角符号，主机依次处理权重和种群控制。[复数传播](../../QMC.rs/src/fermion/afqmc/compute/phase.rs)合并两个自旋扇区，用两次复数批量矩阵乘完成约束相位、释放相位和复数范数引导的轨道传播。范数引导的 QR、相位修正与种群控制在主机完成，实数配对范数引导仍沿用原入口。[DQMC 独立构型](../../QMC.rs/src/fermion/dqmc/compute.rs)将双自旋短块乘法和等时格林函数的移位方程求解交给指定后端，主机按最多四个时间片一组做对数尺度稳定化并计算行列式符号与对数模。链内局部更新保持原实现。[矩阵自由 SR 驻留迭代](../../QMC.rs/src/variational/optimizer/matrix_free/resident.rs)在一次求解中复用中心化雅可比矩阵、对角位移及工作向量，每步读回曲率与残差平方。候选解由 CPU 重算残差，重启时再上传修正残差。
 

@@ -3,8 +3,11 @@ use std::collections::TryReserveError;
 #[cfg(feature = "allocation-probe")]
 use std::mem::size_of;
 
+use carlo_rs::compute::resident::ResidentBackend;
+use carlo_rs::compute::{ComputeContext, ComputeError};
 use rand::{Rng, RngExt};
 
+use crate::percolation::analyzer::analyze_rows;
 use crate::UndirectedGraphView;
 
 /// Occupation family of one Newman-Ziff scan.
@@ -371,6 +374,88 @@ where
         vertex_count,
         &order[..edge_count],
         &points[..edge_count + 1],
+    ))
+}
+
+/// Evaluate the same permutation and occupation points as [`scan_site`] by
+/// batching independent prefixes on `backend`. This repeats connectivity work
+/// per prefix rather than performing incremental unions. A backend error after
+/// shuffling consumes the permutation; retries within a scan never redraw it.
+pub fn scan_site_with_backend<'a, G: UndirectedGraphView, R: Rng + ?Sized>(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    graph: &G,
+    workspace: &'a mut NewmanZiffWorkspace,
+    rng: &mut R,
+) -> Result<ScanCurve<'a>, ComputeError> {
+    scan_with_backend(ctx, backend, graph, workspace, rng, ScanMode::Site)
+}
+
+/// Like [`scan_site_with_backend`], but shuffle physical edges as in [`scan_bond`].
+/// All vertices are active at every prefix, including occupation zero.
+pub fn scan_bond_with_backend<'a, G: UndirectedGraphView, R: Rng + ?Sized>(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    graph: &G,
+    workspace: &'a mut NewmanZiffWorkspace,
+    rng: &mut R,
+) -> Result<ScanCurve<'a>, ComputeError> {
+    scan_with_backend(ctx, backend, graph, workspace, rng, ScanMode::Bond)
+}
+
+fn scan_with_backend<'a, G: UndirectedGraphView, R: Rng + ?Sized>(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    graph: &G,
+    workspace: &'a mut NewmanZiffWorkspace,
+    rng: &mut R,
+    mode: ScanMode,
+) -> Result<ScanCurve<'a>, ComputeError> {
+    let trials = match mode {
+        ScanMode::Site => graph.vertex_count(),
+        ScanMode::Bond => graph.edge_count(),
+    };
+    let rows = trials.checked_add(1).ok_or(ComputeError::ShapeOverflow)?;
+    let _order = ctx.reserve::<usize>(trials)?;
+    let _points = ctx.reserve::<ScanPoint>(rows)?;
+    let NewmanZiffWorkspace { order, points, .. } = workspace;
+    reserve_len(order, trials)
+        .and_then(|()| reserve_len(points, rows))
+        .map_err(|error| ComputeError::Execution(error.to_string()))?;
+    order.resize(trials, 0);
+    points.resize(rows, ScanPoint::EMPTY);
+    fill_and_shuffle(order, rng);
+    analyze_rows(
+        ctx,
+        backend,
+        graph,
+        rows,
+        |occupation, sites, bonds| {
+            let (subset, all) = match mode {
+                ScanMode::Site => (sites, bonds),
+                ScanMode::Bond => (bonds, sites),
+            };
+            all.fill(true);
+            for &index in &order[..occupation] {
+                subset[index] = true;
+            }
+        },
+        |occupation, summary, _| {
+            points[occupation] = ScanPoint {
+                occupation,
+                active_edge_count: summary.active_edge_count,
+                component_count: summary.component_count,
+                largest_component_size: summary.largest_component_size,
+                raw_second_moment: summary.raw_second_moment,
+            };
+        },
+    )?;
+    Ok(ScanCurve::from_parts(
+        mode,
+        trials,
+        graph.vertex_count(),
+        order,
+        points,
     ))
 }
 

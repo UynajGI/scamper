@@ -5,6 +5,7 @@
 #include <cstring>
 #include "cuda_random.cuh"
 #include "cuda_sparse.cuh"
+#include "cuda_components.cuh"
 
 namespace {
 __global__ void carlo_binary(double* out, const double* a, const double* b, int n,
@@ -16,6 +17,14 @@ __global__ void carlo_binary(double* out, const double* a, const double* b, int 
 __global__ void carlo_scale_complex(double* out, const double* src, const double* factors, int words) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < static_cast<unsigned>(words)) out[i] = src[i] * factors[i / 2];
+}
+
+__global__ void carlo_power(double* out, const double* src, int count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<unsigned>(count)) return;
+    const double x = src[2 * i], y = src[2 * i + 1];
+    out[2 * i] = fma(x, x, __dmul_rn(y, y));
+    out[2 * i + 1] = 0.0;
 }
 
 class ResidentWorker {
@@ -178,6 +187,21 @@ private:
             if (scale != 1.0) {
                 check(cublasDscal(blas_, words, &scale, out, 1), "cublasDscal");
             }
+        } else if (tag == "CCMP") {
+            reserved(b | p | q);
+            const int batch = positive_int(n);
+            if (k > static_cast<uint64_t>(elements_)) throw std::runtime_error("invalid edge count");
+            const uint64_t size = m * n;
+            double* out = range(dst, 2 * size);
+            const double* packed = input(a, size + (n + 2) * k, dst, 2 * size);
+            carlo_components(out, packed, rows, static_cast<int>(k), batch, stream_);
+        } else if (tag == "ZPWR") {
+            reserved(b | k | n | p | q);
+            if ((dst | a | m) & 1ULL) throw std::runtime_error("invalid CR01 power layout");
+            double* out = range(dst, m);
+            const double* src = input(a, m, dst, m);
+            carlo_power<<<(rows / 2 + 255u) / 256u, 256, 0, stream_>>>(out, src, rows / 2);
+            check(cudaGetLastError(), "carlo_power");
         } else if (tag == "ZSCM") {
             reserved(k | n | p | q);
             if ((dst | a | m) & 1ULL) throw std::runtime_error("invalid CR01 complex scale layout");

@@ -16,6 +16,13 @@ pub trait PairPotential: Send + Sync {
     }
 }
 
+/// Pair potential with an analytic radial derivative inside the cutoff.
+pub trait DifferentiablePairPotential: PairPotential {
+    /// Return dU/dr (not dU/d(r²)) at the supplied squared distance.
+    /// Pair batches only call this for supported species and 0 < r² < cutoff².
+    fn radial_derivative(&self, species_i: u16, species_j: u16, distance_squared: f64) -> f64;
+}
+
 /// Lennard-Jones parameters for one species.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LennardJonesSpecies {
@@ -228,6 +235,28 @@ impl PairPotential for LennardJones {
     #[inline]
     fn supports_species(&self, species: u16) -> bool {
         usize::from(species) < self.species.len()
+    }
+}
+
+impl DifferentiablePairPotential for LennardJones {
+    #[inline]
+    fn radial_derivative(&self, species_i: u16, species_j: u16, distance_squared: f64) -> f64 {
+        if !distance_squared.is_finite() || distance_squared <= 0.0 {
+            return f64::NAN;
+        }
+        if distance_squared >= self.cutoff_squared {
+            return 0.0;
+        }
+        let pair = self.pair(species_i, species_j);
+        let reduced_squared = pair.sigma_squared / distance_squared;
+        let reduced_sixth = reduced_squared * reduced_squared * reduced_squared;
+        let reduced_twelfth = reduced_sixth * reduced_sixth;
+        let raw = 6.0 * pair.four_epsilon * (reduced_sixth - 2.0 * reduced_twelfth)
+            / distance_squared.sqrt();
+        match self.treatment {
+            CutoffTreatment::Truncated | CutoffTreatment::ShiftedPotential => raw,
+            CutoffTreatment::ShiftedForce => raw - pair.derivative_at_cutoff,
+        }
     }
 }
 

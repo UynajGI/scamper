@@ -1,5 +1,6 @@
 //! Single-stream real and complex operations on reusable storage. Slots are local to one session.
 mod complex;
+mod components;
 mod sparse;
 mod transform;
 pub use complex::{ComplexProduct, ComplexSlot};
@@ -126,6 +127,7 @@ impl ComputeContext {
 enum Binary {
     Multiply,
     ScaleComplex,
+    PowerSpectrum,
     Axpy(f64),
     Dot,
     Gemm(DenseShape, bool, bool),
@@ -167,6 +169,13 @@ impl Binary {
     fn cpu(self, ctx: &ComputeContext, out: &mut [f64], a: &[f64], b: &[f64]) {
         match self {
             Self::Multiply => ctx.for_each_mut(out, |i, v| *v = a[i] * b[i]),
+            Self::PowerSpectrum => ctx.for_each_mut(out, |i, v| {
+                *v = if i.is_multiple_of(2) {
+                    a[i].mul_add(a[i], a[i + 1] * a[i + 1])
+                } else {
+                    0.0
+                };
+            }),
             Self::ScaleComplex => ctx.for_each_mut(out, |i, v| *v = a[i] * b[i / 2]),
             Self::Axpy(alpha) => ctx.for_each_mut(out, |i, v| *v = alpha.mul_add(a[i], b[i])),
             Self::Dot => out[0] = compensated(a.iter().zip(b).map(|(x, y)| x * y)),
@@ -219,6 +228,10 @@ impl Binary {
         let tag = match self {
             Self::Multiply => b"MUL!",
             Self::ScaleComplex => b"ZSCM",
+            Self::PowerSpectrum => {
+                args[2] = 0;
+                b"ZPWR"
+            }
             Self::Axpy(alpha) => {
                 args[6] = alpha.to_bits();
                 b"AXPY"
@@ -449,6 +462,15 @@ impl ResidentSession {
         factors: Slot,
     ) -> Result<(), ComputeError> {
         self.binary(Binary::ScaleComplex, dst.0, src.0, factors)
+    }
+
+    /// Write |z|² + 0i to a distinct slot without transforming or normalizing the input.
+    pub fn power_spectrum(
+        &mut self,
+        dst: ComplexSlot,
+        src: ComplexSlot,
+    ) -> Result<(), ComputeError> {
+        self.binary(Binary::PowerSpectrum, dst.0, src.0, src.0)
     }
 
     pub fn axpy(&mut self, dst: Slot, a: Slot, b: Slot, alpha: f64) -> Result<(), ComputeError> {

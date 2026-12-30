@@ -14,7 +14,8 @@ mod reweight;
 #[doc(hidden)]
 pub use newman_ziff::WorkspaceScanCapacityAudit;
 pub use newman_ziff::{
-    scan_bond, scan_site, NewmanZiffWorkspace, ScanCurve, ScanError, ScanMode, ScanPoint,
+    scan_bond, scan_bond_with_backend, scan_site, scan_site_with_backend, NewmanZiffWorkspace,
+    ScanCurve, ScanError, ScanMode, ScanPoint,
 };
 #[cfg(feature = "allocation-probe")]
 #[doc(hidden)]

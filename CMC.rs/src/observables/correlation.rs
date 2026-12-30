@@ -1,5 +1,10 @@
 //! Post-hoc correlation functions.
 
+pub use super::periodic::{
+    spin_correlation_with_backend, spin_structure_factor_with_backend, PeriodicSpinPlan,
+    PeriodicSpinSpectrum,
+};
+
 use carlo_rs::compute::dense::DenseShape;
 use carlo_rs::compute::device_fft::BatchedFft;
 use carlo_rs::compute::fft::{summed_autocorrelation, FftDirection, FftNormalization};

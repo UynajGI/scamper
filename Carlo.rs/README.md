@@ -81,6 +81,10 @@ Capacity is in `f64` elements. CUDA also reserves one pinned host page of `min(c
 
 `session.upload_csr(&view)?` stores a validated `sparse::CsrView`. For unweighted adjacency use `session.upload_neighbors(&offsets, &indices, cols)?`. Both require positive dimensions, allow empty rows and retain repeated entries. The packed matrix uses `rows + 1 + nnz` words plus `nnz` more words for weights when supplied. Packing temporarily reserves that many host words as well. `session.spmv(dst, &matrix, x)?` writes a distinct destination and keeps the input and matrix resident. Call `session.release_csr(matrix)?` to reuse its range. Rebuild the CR01 worker for these operations.
 
+`session.power_spectrum(dst, src)?` writes `|z|² + 0i` elementwise into a separate, equally sized complex slot. It applies no FFT or normalization. A forward FFT, power spectrum and inverse FFT can run without a host round trip.
+
+`ctx.connected_components(backend, vertices, &edges, &sites, &bonds)?` labels an undirected graph under independent masks. Supply zero-based edge pairs and configuration-major Boolean masks of lengths `batch * vertices` and `batch * edges.len()`. Only active edges with two active endpoints connect sites. Each active site's label is its component's smallest vertex; inactive sites get `vertices`. Graphs with positive vertex count accept isolated sites, repeated edges, self-loops and empty batches. CUDA uses a shared endpoint list, the two masks and two words per vertex per configuration for parents and output. Rebuild the CR01 worker for `ZPWR` and `CCMP`.
+
 For a Jacobian of shape `M × P`, native CUDA keeps the Jacobian and diagonal resident for the lifetime of a shifted Gram operator. Each application uploads and downloads `P` doubles each; the `M` projections stay on the device. The solver still checks convergence using the host reference operator.
 
 ## Integer kernels in this checkout

@@ -70,8 +70,9 @@ mod workspace;
 
 pub use activity::{EdgeActivity, VertexActivity};
 pub use analyzer::{
-    analyze, analyze_winding, analyze_with_labels, AnalysisError, AnalysisResult, ComponentWinding,
-    WindingError, WindingResult, WindingSummary,
+    analyze, analyze_configurations_with_backend, analyze_winding, analyze_with_labels,
+    AnalysisError, AnalysisResult, ComponentWinding, ConfigurationAnalysis, WindingError,
+    WindingResult, WindingSummary,
 };
 pub use bonds::{
     analyze_bonds, analyze_bonds_with_labels, BondConfigurationError, BondSample,
@@ -182,9 +183,10 @@ pub use query::{BoundaryQuery, BoundaryQueryError};
 pub use random_cluster::{ClusterQ, RandomClusterError, RandomClusterMC};
 pub use scan::{
     reweight, reweight_heterogeneous, reweight_heterogeneous_with, reweight_with, scan_bond,
-    scan_site, HetReweightResult, HetReweightWorkspace, NewmanZiffWorkspace, ReweightError,
-    ReweightWorkspace, ReweightedEstimate, ScanCurve, ScanError, ScanEstimator, ScanMode,
-    ScanObservable, ScanObservableSpec, ScanPoint,
+    scan_bond_with_backend, scan_site, scan_site_with_backend, HetReweightResult,
+    HetReweightWorkspace, NewmanZiffWorkspace, ReweightError, ReweightWorkspace,
+    ReweightedEstimate, ScanCurve, ScanError, ScanEstimator, ScanMode, ScanObservable,
+    ScanObservableSpec, ScanPoint,
 };
 #[cfg(feature = "allocation-probe")]
 #[doc(hidden)]

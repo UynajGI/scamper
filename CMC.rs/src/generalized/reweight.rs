@@ -3,6 +3,12 @@
 use crate::generalized::{GeneralizedError, LogDensityOfStates, MacrostateAxis};
 use carlo_rs::ComputeContext;
 
+mod backend;
+pub use backend::{
+    canonical_reweight_many_with_backend, canonical_reweight_observables_with_backend,
+    histogram_observables_with_backend, ObservableMeans, ReweightedObservables,
+};
+
 /// Canonical thermodynamic estimate reconstructed from `ln g(E)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalReweighting {
@@ -47,22 +53,27 @@ impl CanonicalReweighting {
 
     /// Reweight a scalar observable tabulated in the same bins as the DOS.
     pub fn mean_observable(&self, values: &[f64]) -> Result<f64, GeneralizedError> {
-        if values.len() != self.probabilities.len() {
-            return Err(GeneralizedError::new(
-                "observable and reweighting buffers have different lengths",
-            ));
-        }
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(GeneralizedError::new(
-                "observable buffer contains a non-finite value",
-            ));
-        }
+        validate_observable(values, self.probabilities.len())?;
         Ok(values
             .iter()
             .zip(&self.probabilities)
             .map(|(&value, &probability)| value * probability)
             .sum())
     }
+}
+
+fn validate_observable(values: &[f64], bins: usize) -> Result<(), GeneralizedError> {
+    if values.len() != bins {
+        return Err(GeneralizedError::new(
+            "observable and reweighting buffers have different lengths",
+        ));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(GeneralizedError::new(
+            "observable buffer contains a non-finite value",
+        ));
+    }
+    Ok(())
 }
 
 /// Apply [`canonical_reweight`] independently in input order, including repeated betas.
@@ -97,6 +108,29 @@ pub fn canonical_reweight<A: MacrostateAxis>(
     log_density: &LogDensityOfStates,
     beta: f64,
 ) -> Result<CanonicalReweighting, GeneralizedError> {
+    let weights = canonical_weights(axis, log_density, beta)?;
+    let relative_mean = weights
+        .probabilities
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, p)| p > 0.0)
+        .map(|(bin, p)| p * (axis.center(bin) - weights.reference))
+        .sum();
+    finish_reweighting(axis, beta, weights, relative_mean)
+}
+
+struct CanonicalWeights {
+    reference: f64,
+    log_partition_function: f64,
+    probabilities: Vec<f64>,
+}
+
+fn canonical_weights<A: MacrostateAxis>(
+    axis: &A,
+    log_density: &LogDensityOfStates,
+    beta: f64,
+) -> Result<CanonicalWeights, GeneralizedError> {
     if !beta.is_finite() || beta < 0.0 {
         return Err(GeneralizedError::new(
             "reweighting beta must be finite and non-negative",
@@ -145,16 +179,31 @@ pub fn canonical_reweight<A: MacrostateAxis>(
         }
     }
 
+    Ok(CanonicalWeights {
+        reference,
+        log_partition_function: ((-beta).mul_add(reference, gauge) + maximum) + normalization.ln(),
+        probabilities,
+    })
+}
+
+fn finish_reweighting<A: MacrostateAxis>(
+    axis: &A,
+    beta: f64,
+    weights: CanonicalWeights,
+    relative_mean: f64,
+) -> Result<CanonicalReweighting, GeneralizedError> {
+    let CanonicalWeights {
+        reference,
+        log_partition_function,
+        probabilities,
+    } = weights;
     // Center in relative coordinates before restoring the raw moments.
+    let relative_energy = |bin| axis.center(bin) - reference;
     let occupied = probabilities
         .iter()
         .copied()
         .enumerate()
         .filter(|&(_, p)| p > 0.0);
-    let relative_mean: f64 = occupied
-        .clone()
-        .map(|(bin, p)| p * relative_energy(bin))
-        .sum();
     let mut variance = 0.0;
     let mut heat_capacity = 0.0;
     for (bin, p) in occupied {
@@ -164,7 +213,6 @@ pub fn canonical_reweight<A: MacrostateAxis>(
     }
     let mean_energy = reference + relative_mean;
     let mean_energy_squared = mean_energy.mul_add(mean_energy, variance);
-    let log_partition_function = ((-beta).mul_add(reference, gauge) + maximum) + normalization.ln();
     if !log_partition_function.is_finite()
         || !mean_energy_squared.is_finite()
         || !heat_capacity.is_finite()

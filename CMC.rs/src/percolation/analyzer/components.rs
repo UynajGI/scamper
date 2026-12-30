@@ -146,19 +146,12 @@ where
         if workspace.parent[index] != index {
             continue;
         }
-        let size = workspace.size[index];
-        let identity = workspace.canonical[index];
-        summary.component_count += 1;
-        summary.raw_second_moment += (size as u128) * (size as u128);
-        if size > summary.largest_component_size
-            || (size == summary.largest_component_size
-                && summary
-                    .largest_component
-                    .is_none_or(|current| identity < current.index()))
-        {
-            summary.largest_component_size = size;
-            summary.largest_component = graph.vertex_id(identity);
-        }
+        record_component(
+            graph,
+            &mut summary,
+            workspace.canonical[index],
+            workspace.size[index],
+        );
     }
 
     evaluate_queries(queries, workspace);
@@ -184,7 +177,26 @@ where
     })
 }
 
-fn validate_domains<V: VertexActivity, E: EdgeActivity>(
+pub(super) fn record_component<G: UndirectedGraphView>(
+    graph: &G,
+    summary: &mut ComponentSummary,
+    identity: usize,
+    size: usize,
+) {
+    summary.component_count += 1;
+    summary.raw_second_moment += (size as u128) * (size as u128);
+    if size > summary.largest_component_size
+        || (size == summary.largest_component_size
+            && summary
+                .largest_component
+                .is_none_or(|current| identity < current.index()))
+    {
+        summary.largest_component_size = size;
+        summary.largest_component = graph.vertex_id(identity);
+    }
+}
+
+pub(super) fn validate_domains<V: VertexActivity, E: EdgeActivity>(
     vertex_count: usize,
     edge_count: usize,
     vertex_activity: &V,
@@ -248,22 +260,29 @@ fn union(workspace: &mut ComponentWorkspace, left: usize, right: usize) {
 fn evaluate_queries(queries: &[BoundaryQuery], workspace: &mut ComponentWorkspace) {
     for (query_index, query) in queries.iter().enumerate() {
         let stamp = workspace.next_stamp();
-        for &vertex in query.from() {
-            let index = vertex.index();
-            if workspace.parent[index] != usize::MAX {
-                let root = find(&mut workspace.parent, index);
-                workspace.query_root_stamps[root] = stamp;
-            }
-        }
-        workspace.query_outcomes[query_index] = query.to().iter().any(|&vertex| {
-            let index = vertex.index();
-            if workspace.parent[index] == usize::MAX {
-                return false;
-            }
-            let root = find(&mut workspace.parent, index);
-            workspace.query_root_stamps[root] == stamp
-        });
+        let parent = &mut workspace.parent;
+        workspace.query_outcomes[query_index] =
+            crosses(query, &mut workspace.query_root_stamps, stamp, |index| {
+                (parent[index] != usize::MAX).then(|| find(parent, index))
+            });
     }
+}
+
+pub(super) fn crosses(
+    query: &BoundaryQuery,
+    stamps: &mut [u64],
+    stamp: u64,
+    mut root: impl FnMut(usize) -> Option<usize>,
+) -> bool {
+    for &vertex in query.from() {
+        if let Some(index) = root(vertex.index()) {
+            stamps[index] = stamp;
+        }
+    }
+    query
+        .to()
+        .iter()
+        .any(|vertex| root(vertex.index()).is_some_and(|index| stamps[index] == stamp))
 }
 
 #[derive(Debug)]

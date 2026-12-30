@@ -106,6 +106,20 @@ impl<const D: usize> CellList<D> {
         }
     }
 
+    /// Each particle belongs to one bucket and periodic neighbor cells are deduplicated.
+    pub(super) fn candidate_pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.particle_cell
+            .iter()
+            .enumerate()
+            .flat_map(move |(i, &cell)| {
+                self.neighbor_cells[cell]
+                    .iter()
+                    .flat_map(move |&neighbor| self.buckets[neighbor].iter().copied())
+                    .filter(move |&j| i < j)
+                    .map(move |j| (i, j))
+            })
+    }
+
     /// Rebuild all packed memberships from the accepted configuration.
     pub(crate) fn rebuild(&mut self, configuration: &ParticleConfiguration<D>) {
         for bucket in &mut self.buckets {

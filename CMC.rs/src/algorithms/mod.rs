@@ -1,5 +1,6 @@
 pub mod heat_bath;
 pub mod hybrid;
+pub mod ising;
 pub mod metropolis;
 pub mod microcanonical;
 pub mod swendsen_wang;
@@ -11,6 +12,7 @@ mod common;
 pub use common::{checked_probability, Algorithm, CanonicalLatticeKernel, SimulationPhase};
 pub use heat_bath::{ContinuousHeatBathCore, HeatBathCore};
 pub use hybrid::HybridCore;
+pub use ising::{ising_colored_sweep_with_backend, ising_sublattice_with_backend};
 pub use metropolis::MetropolisCore;
 pub use microcanonical::MicrocanonicalCore;
 pub use swendsen_wang::SWCore;

@@ -21,7 +21,9 @@ pub use macrostate::{
 };
 pub use multicanonical::EnergyBiasCore;
 pub use reweight::{
-    canonical_reweight, canonical_reweight_many_with_context, CanonicalReweighting,
+    canonical_reweight, canonical_reweight_many_with_backend, canonical_reweight_many_with_context,
+    canonical_reweight_observables_with_backend, histogram_observables_with_backend,
+    CanonicalReweighting, ObservableMeans, ReweightedObservables,
 };
 pub use wang_landau::{
     IsingWangLandau, WangLandauConfig, WangLandauCore, WangLandauPhase, WangLandauRefinement,
