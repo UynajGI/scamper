@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 
 pub const FORMAT: &str = "scamper.record/1";
 
+pub fn input_digest(value: &Value) -> Result<String, CarloError> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sampling {

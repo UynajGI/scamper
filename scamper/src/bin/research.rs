@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: research <validate|preview|run|status|resume|results|calibrate|slurm-preview|slurm-submit> INPUT ROOT \
+const USAGE: &str = "usage: research <analyze|fit|validate|preview|run|status|resume|results|calibrate|slurm-preview|slurm-submit> INPUT ROOT \
                      [--compute JSON] [--pause-after-commit] [--strict] [--append-from CHAIN] [--slurm JSON] [--json-errors]\n       research slurm-status JOB_ID\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 use scamper::research::{self, Options};
@@ -760,6 +760,18 @@ fn words(input: &Path) -> Fallible<Value> {
 
 fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
     match args {
+        [command, input] | [command, input, _] if command == "analyze" || command == "fit" => {
+            let data: Value = kernel_input(Path::new(input))?;
+            let digest = scamper::carlo_rs::job::record::input_digest(&data)?;
+            let mut result = if command == "fit" {
+                scamper::carlo_rs::diagnostics::analysis::fit_json(data)?
+            } else {
+                scamper::carlo_rs::diagnostics::analysis::analyze(data)?
+            };
+            result["input_digest"] = digest.into();
+            result["analysis_version"] = env!("CARGO_PKG_VERSION").into();
+            Ok(result)
+        }
         [command, id] if command == "slurm-status" => {
             research::scheduler_status(id.to_str().ok_or(USAGE)?)
         }
