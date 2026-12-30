@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 
+pub mod adaptive;
 pub mod array;
 pub mod batch;
 pub mod buffer;
@@ -17,6 +18,7 @@ pub mod device;
 pub mod device_fft;
 mod event;
 pub mod fft;
+pub mod fleet;
 pub mod graph;
 pub mod hybrid;
 pub mod linalg;
@@ -154,6 +156,36 @@ impl ComputeConfig {
 struct Usage {
     live: AtomicUsize,
     peak: AtomicUsize,
+    parent: Option<(Arc<Usage>, usize)>,
+}
+
+impl Usage {
+    fn reserve(&self, bytes: usize, limit: usize) -> Result<(), ComputeError> {
+        let previous = self
+            .live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                live.checked_add(bytes).filter(|&total| total <= limit)
+            })
+            .map_err(|live| ComputeError::BudgetExceeded {
+                requested: bytes,
+                available: limit.saturating_sub(live),
+            })?;
+        if let Some((parent, cap)) = &self.parent {
+            if let Err(error) = parent.reserve(bytes, *cap) {
+                self.live.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        self.peak.fetch_max(previous + bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize) {
+        self.live.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some((parent, _)) = &self.parent {
+            parent.release(bytes);
+        }
+    }
 }
 
 #[must_use = "hold the reservation for the lifetime of the allocation"]
@@ -171,7 +203,7 @@ impl MemoryReservation {
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
-        self.usage.live.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.usage.release(self.bytes);
     }
 }
 
@@ -249,20 +281,7 @@ impl ComputeContext {
         if bytes > isize::MAX as usize {
             return Err(ComputeError::ShapeOverflow);
         }
-        let limit = self.memory_limit_bytes();
-        let previous = self
-            .usage
-            .live
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-                live.checked_add(bytes).filter(|&total| total <= limit)
-            })
-            .map_err(|live| ComputeError::BudgetExceeded {
-                requested: bytes,
-                available: limit.saturating_sub(live),
-            })?;
-        self.usage
-            .peak
-            .fetch_max(previous + bytes, Ordering::Relaxed);
+        self.usage.reserve(bytes, self.memory_limit_bytes())?;
         Ok(MemoryReservation {
             usage: Arc::clone(&self.usage),
             bytes,

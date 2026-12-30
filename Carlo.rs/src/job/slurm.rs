@@ -180,9 +180,125 @@ pub fn preview_single_gpu(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RankBinding {
+    Cpu,
+    // The launcher isolates one GPU per task; CUDA renumbers it to zero.
+    PerTaskGpu,
+    // GPU ranks see the same ordered device list, including on mixed CPU/GPU nodes.
+    SharedGpus { gpus_per_node: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MpiResources {
+    pub nodes: u32,
+    pub ranks_per_node: u32,
+    pub binding: RankBinding,
+}
+
+impl MpiResources {
+    pub fn world_size(self) -> Result<u32, CarloError> {
+        let ranks = self
+            .nodes
+            .checked_mul(self.ranks_per_node)
+            .filter(|&n| n > 0 && n <= i32::MAX as u32)
+            .ok_or_else(|| invalid("invalid MPI node or rank count"))?;
+        if let RankBinding::SharedGpus { gpus_per_node } = self.binding {
+            if gpus_per_node == 0 || gpus_per_node > self.ranks_per_node {
+                return Err(invalid(
+                    "shared GPUs per node must be in 1..=ranks_per_node",
+                ));
+            }
+        }
+        Ok(ranks)
+    }
+
+    // In a shared allocation the first G local ranks take GPUs, the rest run on CPU.
+    pub fn rank_binding(self, local_rank: i32, local_size: i32) -> Result<RankBinding, CarloError> {
+        self.world_size()?;
+        if local_size != self.ranks_per_node as i32 || !(0..local_size).contains(&local_rank) {
+            return Err(invalid("MPI node layout differs from Slurm request"));
+        }
+        match self.binding {
+            RankBinding::SharedGpus { gpus_per_node } if local_rank as u32 >= gpus_per_node => {
+                Ok(RankBinding::Cpu)
+            }
+            binding => Ok(binding),
+        }
+    }
+
+    fn launch(
+        self,
+        resources: &mut Resources,
+        directives: &mut String,
+    ) -> Result<String, CarloError> {
+        let ranks = self.world_size()?;
+        let Self {
+            nodes,
+            ranks_per_node,
+            binding,
+        } = self;
+        // Resources is per rank here. Slurm --mem, unlike --cpus-per-task, is per node.
+        resources.parallelism = 1;
+        resources.memory_mib = resources
+            .memory_mib
+            .checked_mul(u64::from(ranks_per_node))
+            .ok_or_else(|| invalid("MPI node memory overflow"))?;
+        let cpus = resources.cpus;
+        cpus.checked_mul(ranks_per_node)
+            .ok_or_else(|| invalid("MPI node CPU count overflow"))?;
+        writeln!(directives, "#SBATCH --nodes={nodes}").unwrap();
+        writeln!(directives, "#SBATCH --ntasks={ranks}").unwrap();
+        writeln!(directives, "#SBATCH --ntasks-per-node={ranks_per_node}").unwrap();
+        let mut launch = format!(
+            " srun --kill-on-bad-exit=1 --nodes={nodes} --ntasks={ranks} \
+             --ntasks-per-node={ranks_per_node} --cpus-per-task={cpus}"
+        );
+        match binding {
+            RankBinding::Cpu => {}
+            RankBinding::PerTaskGpu => {
+                directives.push_str("#SBATCH --gpus-per-task=1\n");
+                launch.push_str(" --gpus-per-task=1 --gpu-bind=single:1");
+            }
+            RankBinding::SharedGpus { gpus_per_node } => {
+                writeln!(directives, "#SBATCH --gpus-per-node={gpus_per_node}").unwrap();
+                write!(launch, " --gpus-per-node={gpus_per_node} --gpu-bind=none").unwrap();
+            }
+        }
+        Ok(launch)
+    }
+}
+
+// One MPI world per array element, with per-rank CPU and host memory budgets.
+// Serialize worlds so array parallelism cannot multiply the requested node/GPU footprint.
+pub fn preview_mpi(
+    tasks: &[GridTask],
+    failures: Option<&[Failure]>,
+    resources: Resources,
+    ms_per_sweep: u64,
+    layout: MpiResources,
+    partition: Option<&str>,
+    argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
+) -> Result<Preview, CarloError> {
+    render(
+        tasks,
+        failures,
+        resources,
+        ms_per_sweep,
+        Allocation::Mpi { layout, partition },
+        argv,
+    )
+}
+
 enum Allocation<'a> {
     Cpu,
-    SingleGpu { partition: Option<&'a str> },
+    SingleGpu {
+        partition: Option<&'a str>,
+    },
+    Mpi {
+        layout: MpiResources,
+        partition: Option<&'a str>,
+    },
 }
 
 fn render(
@@ -195,20 +311,27 @@ fn render(
 ) -> Result<Preview, CarloError> {
     check_resources(resources, ms_per_sweep)?;
     let mut directives = String::new();
-    if let Allocation::SingleGpu { partition } = allocation {
-        resources.parallelism = 1;
-        directives.push_str("#SBATCH --gres=gpu:1\n");
-        if let Some(name) = partition {
-            let mut bytes = name.bytes();
-            if !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-                || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
-                return Err(invalid("invalid Slurm partition name"));
-            }
-            directives.push_str("#SBATCH --partition=");
-            directives.push_str(name);
-            directives.push('\n');
+    let mut launch = String::new();
+    let partition = match allocation {
+        Allocation::Cpu => None,
+        Allocation::SingleGpu { partition } => {
+            resources.parallelism = 1;
+            directives.push_str("#SBATCH --gres=gpu:1\n");
+            partition
         }
+        Allocation::Mpi { layout, partition } => {
+            launch = layout.launch(&mut resources, &mut directives)?;
+            partition
+        }
+    };
+    if let Some(name) = partition {
+        let mut bytes = name.bytes();
+        if !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(invalid("invalid Slurm partition name"));
+        }
+        writeln!(directives, "#SBATCH --partition={name}").unwrap();
     }
     let pending = index_failures(tasks, failures.unwrap_or_default())?;
     let Resources {
@@ -249,7 +372,7 @@ fn render(
             elapsed = elapsed.checked_add(group).ok_or_else(overflow)?;
             group = 0;
         }
-        write!(body, "  {i}) exec").unwrap();
+        write!(body, "  {i}) exec{launch}").unwrap();
         command(&mut body, argv(i, task, action))?;
     }
     let estimated_ms = elapsed

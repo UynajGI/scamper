@@ -111,6 +111,16 @@ Each result contains flat row-major `q` and `r` arrays (here 3 × 2 and 2 × 2) 
 
 Use `forward` or `inverse` for direction and `none`, `forward`, `inverse` or `ortho` for normalization. `research calibrate-dense -` takes the real `dense` fields plus `pairs` (12–128), with `backend` naming the physical candidate. It returns the selected product, plan and `calibration` report. Python exposes `job.complex_dense`, `job.fft` and `job.calibrate_dense` with the same field names. Selection applies only to the calibrated executor; CLI invocations do not share device state.
 
+## Ordered batch products
+
+`research batch-dense -` reads pairs of flat row-major matrices. For example, the following CPU-only request computes two dot products and returns `values: [[17.0],[53.0]]` in input order:
+
+```json
+{"rows":1,"inner":2,"cols":1,"left":[[1,2],[3,4]],"right":[[5,6],[7,8]],"devices":[{"backend":"cpu","capacity":2,"memory_limit_bytes":1048576}],"policy":"fail_fast"}
+```
+
+For two visible native GPUs, set `compute.threads` to at least two and pass two devices with `backend: "cuda_native"`, distinct `ordinal` values, `capacity` and `memory_limit_bytes`. A CPU entry can share the batch. The equivalent Python call is `job.batch_dense(left, right, rows=m, inner=k, cols=n, devices=devices, policy='fail_fast')`. Set `policy` to `reassign` to retry execution failures on surviving devices. Each active lane retains a resident arena sized for its maximum shard, capped by the input count. `report.slots` and `peak_reserved_bytes` follow device order. This command runs independent matrix products, not model trajectories.
+
 ## Native device selection
 
 Run `research compute-devices` or `job.compute_devices()` to list the CPU and visible native CUDA devices. Native discovery needs the `cuda` feature and an updated `CARLO_CUDA_WORKER`. Check the worker's `resident` and `solver` flags before using the corresponding operations. Ordinals are relative to CUDA visibility in this process.

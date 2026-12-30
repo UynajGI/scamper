@@ -1,4 +1,6 @@
+use carlo_rs::compute::adaptive::{AdaptiveReport, RetryPolicy};
 use carlo_rs::compute::dense::DenseShape;
+use carlo_rs::compute::fleet::DevicePool;
 use carlo_rs::compute::linalg::LinalgError;
 use carlo_rs::compute::resident::{ResidentBackend, ResidentSession, Slot};
 use carlo_rs::compute::solver::SolverPlan;
@@ -12,6 +14,19 @@ use crate::fermion::stabilization::{dense_from_nalgebra, nalgebra_from_dense, Lo
 use crate::fermion::HubbardModel;
 
 const SPINS: usize = 2;
+
+type ConfigurationResult = Result<StabilizedDqmcConfiguration, MatrixError>;
+
+pub fn stabilized_configuration_batch_with_pool(
+    pool: &DevicePool,
+    policy: RetryPolicy,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]> + Sync],
+) -> Result<(Vec<ConfigurationResult>, AdaptiveReport), ComputeError> {
+    pool.map(configurations.len(), policy, |ctx, backend, range| {
+        stabilized_configuration_batch_with_backend(ctx, backend, model, &configurations[range])
+    })
+}
 
 /// Evaluate fixed HS fields in input order on an explicit CPU or native CUDA backend.
 /// Both spins share resident short-block GEMMs; pivoting and logarithmic scales

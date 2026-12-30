@@ -107,7 +107,9 @@
 mod compute;
 mod thermal;
 
-pub use compute::stabilized_configuration_batch_with_backend;
+pub use compute::{
+    stabilized_configuration_batch_with_backend, stabilized_configuration_batch_with_pool,
+};
 pub use thermal::{
     ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
 };

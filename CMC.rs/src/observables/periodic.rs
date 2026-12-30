@@ -1,6 +1,8 @@
 //! Full periodic spin grids, in the site order of `build_hypercubic`.
 
+use carlo_rs::compute::adaptive::{AdaptiveReport, RetryPolicy};
 use carlo_rs::compute::fft::{FftDirection, FftNormalization};
+use carlo_rs::compute::fleet::DevicePool;
 use carlo_rs::compute::resident::{ComplexSlot, ResidentBackend, ResidentSession, ResidentStats};
 use carlo_rs::compute::{Complex64, ComputeContext, ComputeError};
 use ComputeError::{InvalidInput, ShapeOverflow};
@@ -27,6 +29,35 @@ pub fn spin_structure_factor_with_backend(
 ) -> Result<Vec<f64>, ComputeError> {
     let mut plan = plan_for_spins(ctx, backend, spins, spin_dim, dims)?;
     plan.spectrum(spins)?.structure_factor()
+}
+
+// Same grid and normalization as spin_structure_factor_with_backend. Split only
+// the configuration axis: each output row is a complete periodic S(k) in input
+// order, not a spatial tile, disorder average or connected structure factor.
+pub fn spin_structure_factor_with_pool(
+    pool: &DevicePool,
+    policy: RetryPolicy,
+    spins: &[f64],
+    spin_dim: usize,
+    dims: &[usize],
+) -> Result<(Vec<Vec<f64>>, AdaptiveReport), ComputeError> {
+    let len = checked_spin_batch(spins, spin_dim, dims)?;
+    let sites = len / spin_dim;
+    pool.map(spins.len() / len, policy, |ctx, backend, range| {
+        let shard = &spins[range.start * len..range.end * len];
+        let mut plan = PeriodicSpinPlan::new(
+            ctx,
+            backend,
+            range.len(),
+            spin_dim,
+            dims,
+            ctx.memory_limit_bytes(),
+        )?;
+        let values = plan.spectrum(shard)?.structure_factor()?;
+        drop(plan);
+        let _staging = ctx.reserve::<f64>(values.len())?;
+        Ok(values.chunks_exact(sites).map(<[f64]>::to_vec).collect())
+    })
 }
 
 /// Full periodic real-space spin correlations, with the same input, indexing,
@@ -57,13 +88,11 @@ fn configuration_len(spin_dim: usize, dims: &[usize]) -> Result<usize, ComputeEr
     })
 }
 
-fn plan_for_spins(
-    ctx: &ComputeContext,
-    backend: ResidentBackend,
+fn checked_spin_batch(
     spins: &[f64],
     spin_dim: usize,
     dims: &[usize],
-) -> Result<PeriodicSpinPlan, ComputeError> {
+) -> Result<usize, ComputeError> {
     let len = configuration_len(spin_dim, dims)?;
     if spins.is_empty() || !spins.len().is_multiple_of(len) {
         return Err(InvalidInput(
@@ -73,6 +102,17 @@ fn plan_for_spins(
     if spins.iter().any(|s| !s.is_finite()) {
         return Err(ComputeError::NonFinite("spins"));
     }
+    Ok(len)
+}
+
+fn plan_for_spins(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    spins: &[f64],
+    spin_dim: usize,
+    dims: &[usize],
+) -> Result<PeriodicSpinPlan, ComputeError> {
+    let len = checked_spin_batch(spins, spin_dim, dims)?;
     PeriodicSpinPlan::new(
         ctx,
         backend,

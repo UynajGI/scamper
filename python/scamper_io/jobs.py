@@ -62,6 +62,13 @@ class Job:
         return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
                                       'rows': rows, 'inner': inner, 'cols': cols}, cuda)
 
+    def batch_dense(self, left, right, *, rows, inner, cols, devices, policy='fail_fast'):
+        """Multiply paired flat row-major matrices, preserving input order across devices."""
+        return self._kernel('batch-dense', {'devices': list(devices), 'policy': policy,
+                                            'left': [list(a) for a in left],
+                                            'right': [list(b) for b in right],
+                                            'rows': rows, 'inner': inner, 'cols': cols})
+
     def factor(self, items, *, order, rhs_cols=1, backend='cpu', cuda=None):
         """Share one solver plan across solve, lu, qr and cholesky items (flat row-major)."""
         return self._kernel('factor', {'backend': backend, 'order': order,

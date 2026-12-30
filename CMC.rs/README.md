@@ -78,6 +78,12 @@ Optional features include `io` for network formats, `temporal` for temporal
 networks and contact processes, `cache-audit` for automatic cache checks and
 `allocation-probe` for allocation benchmarks. `hdf5` and `mpi` forward to Carlo.rs.
 
+## Independent chains and configurations on multiple devices
+
+Use [Carlo's device pool](../Carlo.rs/README.md#adaptive-cpu-and-multi-gpu-batches) with `algorithms::ising_colored_sweeps_with_pool(pool, policy, systems, models, groups, rngs, sweeps)`. Each input chain has its own model, lattice weights and RNG. The coloring must be valid for every chain. Compatible systems in a shard reuse a colored plan. Each chain advances sequentially, with local fields computed by its assigned device and acceptance decisions on the host. No replica exchange occurs. RNG clones must be independent snapshots. Systems and streams are updated only after all shards succeed. The result pairs ordered `IsingChainReport`s with the scheduler report.
+
+`observables::spin_structure_factor_with_pool(pool, policy, spins, spin_dim, dims)` distributes whole configurations and returns one periodic spectrum per input plus the scheduler report. Concatenate configurations in the same site/component order as the single-device routine.
+
 ## Explicit CPU and single-GPU computation
 
 Pass a `carlo_rs::ComputeContext` and `carlo_rs::compute::resident::ResidentBackend::{Cpu, CudaNative}` to the following interfaces. Native CUDA requires `cmc-rs/cuda` and a [rebuilt Carlo resident worker](../Carlo.rs/README.md) with `CCMP` and `ZPWR`. The default build uses no CUDA toolchain. A failed device request returns an error without switching backends.

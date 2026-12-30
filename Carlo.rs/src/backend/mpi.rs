@@ -889,6 +889,11 @@ fn validate_persisted_assignment(
 // Generic MPI backend
 // ============================================================================
 
+#[cfg(feature = "mpi")]
+mod binding;
+#[cfg(feature = "mpi")]
+mod ordered;
+
 /// Generic task-partitioning MPI backend.
 ///
 /// Every rank must call `spawn_tasks` with the same `n_tasks` and `base_seed`.

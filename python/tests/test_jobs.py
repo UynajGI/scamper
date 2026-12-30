@@ -26,6 +26,30 @@ class JobsTest(unittest.TestCase):
         self.write_config()
         self.job = Job(self.binary, self.input, self.base / 'output')
 
+    def test_batch_dense_device_order_limits_and_invalid_suffix(self):
+        shape = dict(rows=2, inner=3, cols=2)
+        lanes = [dict(backend='cpu', capacity=n, memory_limit_bytes=4096) for n in (2, 3)]
+        left = [[i, 2, -1, 0, i, 1] for i in range(19)]
+        right = [[1, -1, i, 2, 3, i] for i in range(19)]
+        expected = [[3*i-3, 4-2*i, i*i+3, 3*i] for i in range(19)]
+        job = Job(self.binary, self.input, self.job.root,
+                  compute=dict(device='cpu', threads=2, memory_limit_bytes=16384))
+        result = job.batch_dense(iter(left), iter(right), devices=lanes, policy='reassign', **shape)
+        self.assertEqual(result['values'], expected)
+        self.assertEqual(result['devices'], lanes)
+        report = result['report']
+        self.assertEqual((report['committed'], report['retries']), (19, 0))
+        self.assertEqual(sum(s['committed'] for s in report['slots']), 19)
+        self.assertTrue(all(s['committed'] > 0 for s in report['slots']))
+        self.assertTrue(all(0 < peak <= 4096 for peak in result['peak_reserved_bytes']))
+        for devices, arrays in [([], right), (lanes, right[:-1]), (lanes, right[:-1]+[[1]]),
+                                ([dict(lanes[0], memory_limit_bytes=1)], right),
+                                ([dict(lanes[0], capacity=0)], right)]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.batch_dense(left, arrays, devices=devices, **shape)
+            self.assertFalse(caught.exception.stdout)
+        self.assertFalse(self.job.root.exists())
+
     def write_config(self, **changes):
         self.input.write_text(json.dumps({**self.config, **changes}), encoding='utf-8')
 

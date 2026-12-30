@@ -51,7 +51,7 @@ mkdir -p target
 export CARLO_CUDA_WORKER="$PWD/target/carlo-cuda-worker"
 ```
 
-Use a trusted absolute executable path and exactly one visible allocated GPU. The child inherits the scheduler's device mask. `DenseBackend::CudaNative` uses cuBLAS with a persistent left operand; `prepare_complex_dense` accepts `Complex64` and supports CPU and native CUDA, without conjugation. Native execution needs neither Python nor CuPy. Each prepared CUDA object owns a separate process and stream. Transfers are asynchronous on the stream; the public call returns after readback. Driver, library-private allocations and process overhead are outside the explicit workspace budget.
+Use a trusted absolute executable path. Without explicit binding, expose exactly one allocated GPU. With multiple visible devices, bind a context or specify a device pool. The child inherits the scheduler's device mask. `DenseBackend::CudaNative` uses cuBLAS with a persistent left operand; `prepare_complex_dense` accepts `Complex64` and supports CPU and native CUDA, without conjugation. Native execution needs neither Python nor CuPy. Each prepared CUDA object owns a separate process and stream. Transfers are asynchronous on the stream; the public call returns after readback. Driver, library-private allocations and process overhead are outside the explicit workspace budget.
 
 `ctx.prepare_fft(FftBackend::CudaNative, &[3, 5], 4)?` prepares four row-major 3×5 transforms. Pass `FftBackend::Cpu` to use the same interface on a CPU. `plan.transform(&data, direction, normalization)?` returns a new array. The last axis varies fastest; normalization uses 15, not 60. CUDA reserves one device array, staging, one output and the work area reported by cuFFT. Plans support one to three axes. CPU `FftPlan` remains available for partial-axis transforms.
 
@@ -64,6 +64,22 @@ For repeated real products, `let (mut matrix, report) = ctx.calibrate_dense(cand
 `ctx.prepare_complex_solver(backend, order, rhs_cols)?` offers the same operations on `DMatrix<Complex64>`. Complex Cholesky requires Hermitian positive definite input and returns L such that `A = L Lᴴ`. For a rectangular matrix, call `ctx.prepare_qr(backend, rows, cols)?` or `ctx.prepare_complex_qr(backend, rows, cols)?`, then `plan.qr(&matrix)?`. For `r = min(rows, cols)`, Q has shape `rows × r` and R has shape `r × cols`. Native complex and rectangular plans require the updated CS02 worker.
 
 The `_batch` methods preserve input order, with one result per item. Native factorization requests run sequentially in a dedicated worker and reuse its workspace. A singular pivot or non-positive leading minor fails that item; a failed connection closes the worker. `workspace_bytes()` reports plan storage. Returned matrices belong to the caller.
+
+### Adaptive CPU and multi-GPU batches
+
+Build `compute::fleet::DevicePool::new(&host, &specs)` from `DeviceSpec::Cpu { capacity, memory_limit_bytes }` and/or `DeviceSpec::CudaNative { ordinal, capacity, memory_limit_bytes }`. Each CUDA ordinal must be visible and unique. `capacity` is the maximum number of samples per dispatch. Use at least as many host threads as lanes for concurrent dispatch. A one-thread context serializes their work. CPU-only pools do not query CUDA.
+
+Managed allocations charge both the lane and the parent context. Clones of a lane share its limit; sibling allocations count toward the parent limit only. Set the parent budget high enough for simultaneous workspaces and staged results. These limits exclude driver allocations, arbitrary application heap payloads and the returned collection. Read `pool.lanes()` in specification order for context counters.
+
+`pool.map(len, policy, |ctx, backend, range| ...)` collects one result per ID. `pool.run(&mut batch, policy, init, evaluate, commit)` retains one worker per lane for the run. `Batch::run_adaptive` also accepts user-owned `HybridSlot`s directly. Measured samples per unit time adjust subsequent shard sizes within the capacity limits. `AdaptiveReport` records per-slot assignments, evaluations, commits and elapsed time, retries and failed slots. This is per-run feedback, not a persistent performance profile.
+
+Use `compute::adaptive::RetryPolicy::FailFast` to propagate a dispatch failure. `Reassign` retires a lane on `ComputeError::Execution` from the evaluator and redistributes missing IDs among the remaining lanes. Invalid inputs, numerical errors, budget refusals, setup and commit errors propagate. Evaluation must be replayable, with random streams indexed by logical ID. Publish effects only in `commit`, atomically on success. `Break` accepts that ID and discards subsequent results. Save `batch.checkpoint()` together with the application state; `Batch::resume` can continue under a different device layout. `map` and `batch_dense` return in-memory results; use `run` for application checkpoints.
+
+### MPI rank placement and Slurm
+
+Use `job::slurm::preview_mpi` with `MpiResources { nodes, ranks_per_node, binding }` and per-rank CPU and memory limits. The generated array runs one MPI world at a time. Use an MPI-aware executable. All ranks call `MpiBackend::bind_slurm_context` with the same layout. For manual launches use `bind_compute_context`. With `RankBinding::PerTaskGpu` each process must have a single GPU isolated by the launcher. With `SharedGpus { gpus_per_node: g }` the first g local ranks take distinct ordinals from the common visible list; remaining ranks use CPU.
+
+Call `map_logical_range` collectively with identical bounds. Each nonempty rank evaluates one contiguous interval without re-entering MPI. Rank zero receives the ordered host vector; other ranks receive `None`. Limit each window to the MPI count range and available root memory. All participating ranks must remain alive throughout the collective.
 
 ### Explicit native device selection
 

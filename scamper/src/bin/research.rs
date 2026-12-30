@@ -139,7 +139,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -392,6 +392,42 @@ struct DenseInput {
     right: Vec<f64>,
     #[serde(default)]
     compute: ComputeConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchDenseInput {
+    devices: Vec<scamper::compute::fleet::DeviceSpec>,
+    policy: scamper::compute::adaptive::RetryPolicy,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: Vec<Vec<f64>>,
+    right: Vec<Vec<f64>>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn batch_dense(input: &Path) -> Fallible<Value> {
+    let BatchDenseInput {
+        devices,
+        policy,
+        rows,
+        inner,
+        cols,
+        left,
+        right,
+        compute,
+    } = kernel_input(input)?;
+    let host = compute.build()?;
+    let pool = scamper::compute::fleet::DevicePool::new(&host, &devices)?;
+    let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+    let (values, report) = pool.batch_dense(shape, &left, &right, policy)?;
+    let peaks: Vec<_> = pool
+        .lanes()
+        .map(|(_, ctx)| ctx.peak_reserved_bytes())
+        .collect();
+    Ok(json!({"devices":devices,"values":values,"report":report,"peak_reserved_bytes":peaks}))
 }
 
 fn dense(input: &Path) -> Fallible<Value> {
@@ -958,6 +994,7 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         }
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
+        [command, input] if command == "batch-dense" => batch_dense(Path::new(input)),
         [command, input] if command == "factor" => factor(Path::new(input), false),
         [command, input] if command == "complex-factor" => factor(Path::new(input), true),
         [command, input] if command == "qr" => qr(Path::new(input)),

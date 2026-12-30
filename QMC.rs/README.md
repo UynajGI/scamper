@@ -16,6 +16,10 @@ representations, model catalogs, update kernels, invariants, and estimators.
 The module boundary and extension rules are documented in the workspace
 `AGENTS.md`.
 
+## CPU and multi-GPU batches
+
+Use [Carlo's device pool](../Carlo.rs/README.md#adaptive-cpu-and-multi-gpu-batches) for `fermion::stabilized_configuration_batch_with_pool(pool, policy, model, configurations)` or `AfqmcSampler::sweep_with_pool(pool, policy, rng)`. DQMC partitions whole configurations and preserves per-configuration errors in input order. AFQMC distributes walker proposals within a sweep, with fields drawn from a private RNG snapshot and population control performed once on the host. The sampler and RNG advance together only after successful evaluation. Supply an RNG whose clone has independent state. Both paths return an `AdaptiveReport` with per-device statistics. Use the single-device numerical tolerances when comparing trajectories across backends.
+
 ## Explicit CPU and single-GPU execution
 
 Use `carlo_rs::compute::resident::ResidentBackend::{Cpu, CudaNative}` with a `ComputeContext`. For CUDA enable `qmc-rs/cuda`, expose one GPU and rebuild the [native Carlo worker](../Carlo.rs/README.md) with resident and solver support. Real batch products use `DGMB`; scaling complex amplitudes by a real diagonal uses `ZSCM`. Existing serial and CPU-context entry points keep their original behavior.

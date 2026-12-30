@@ -108,7 +108,9 @@ impl IsingBatch {
         {
             // CsrLattice::validate counts incidences and both endpoints per edge.
             let _counts = ctx.reserve::<[usize; 3]>(lattice.edges.len())?;
-            system.validate(model).map_err(ComputeError::Execution)?;
+            system
+                .validate(model)
+                .map_err(|_| InvalidInput("invalid Ising system"))?;
         }
         if groups.is_empty() {
             return Err(InvalidInput("empty Ising coloring"));

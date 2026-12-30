@@ -1,8 +1,8 @@
 //! Post-hoc correlation functions.
 
 pub use super::periodic::{
-    spin_correlation_with_backend, spin_structure_factor_with_backend, PeriodicSpinPlan,
-    PeriodicSpinSpectrum,
+    spin_correlation_with_backend, spin_structure_factor_with_backend,
+    spin_structure_factor_with_pool, PeriodicSpinPlan, PeriodicSpinSpectrum,
 };
 
 use carlo_rs::compute::dense::DenseShape;

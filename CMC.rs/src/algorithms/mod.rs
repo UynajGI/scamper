@@ -13,7 +13,8 @@ pub use common::{checked_probability, Algorithm, CanonicalLatticeKernel, Simulat
 pub use heat_bath::{ContinuousHeatBathCore, HeatBathCore};
 pub use hybrid::HybridCore;
 pub use ising::{
-    ising_colored_sweep_with_backend, ising_sublattice_with_backend, IsingColoredPlan,
+    ising_colored_sweep_with_backend, ising_colored_sweeps_with_pool,
+    ising_sublattice_with_backend, IsingChainReport, IsingColoredPlan,
 };
 pub use metropolis::MetropolisCore;
 pub use microcanonical::MicrocanonicalCore;
