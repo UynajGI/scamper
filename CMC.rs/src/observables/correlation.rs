@@ -67,8 +67,8 @@ pub fn compute_correlation_1d_with_context(
     if expected != spins.len() {
         return Err(ComputeError::InvalidInput("spin buffer length mismatch"));
     }
-    // Avoid a quadratic non-radix DFT: split a circular lag into its two
-    // complementary linear sums when the circumference is not a power of two.
+    // For a non-radix circumference, zero padding and folding complementary
+    // lags use one radix-2 transform pair without a Bluestein workspace.
     let periodic = n_sites.is_power_of_two();
     let fft_len = if periodic {
         n_sites

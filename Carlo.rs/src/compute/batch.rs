@@ -1,6 +1,7 @@
 //! Ordered CPU delivery. Physical windows are disposable; only the first
 //! uncommitted logical ID and its job identity belong in the progress record.
 
+use std::mem::size_of;
 use std::ops::{ControlFlow, Range};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,14 @@ pub struct BatchCheckpoint {
     pub range: Range<u64>,
     /// All IDs in `range.start..next` have been committed exactly once.
     pub next: u64,
+}
+
+/// Byte totals for a full window of independent, equally sized workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WorkerPlan {
+    pub workers: usize,
+    pub workspace_bytes: usize,
+    pub staging_bytes: usize,
 }
 
 /// Validated progress for an independent interval or one sequential chain.
@@ -74,6 +83,43 @@ impl Batch {
         &self.0
     }
 
+    /// Preview before preparing the workers. Include any nested operator scratch
+    /// in `bytes_per_worker`; the result slots are counted separately. Other
+    /// users of this context may change the available budget before execution.
+    pub fn plan_workers<T>(
+        &self,
+        ctx: &ComputeContext,
+        bytes_per_worker: usize,
+    ) -> Result<WorkerPlan, ComputeError> {
+        let remaining = self.0.range.end - self.0.next;
+        let limit = remaining.min(ctx.threads() as u64) as usize;
+        if limit == 0 {
+            return Ok(WorkerPlan {
+                workers: 0,
+                workspace_bytes: 0,
+                staging_bytes: 0,
+            });
+        }
+        let slot = size_of::<Result<T, ComputeError>>();
+        let bytes = bytes_per_worker
+            .checked_add(slot)
+            .filter(|_| bytes_per_worker <= isize::MAX as usize)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let available = ctx.memory_limit_bytes() - ctx.reserved_bytes();
+        let workers = limit.min(available / bytes).min(isize::MAX as usize / slot);
+        if workers == 0 {
+            return Err(ComputeError::BudgetExceeded {
+                requested: bytes,
+                available,
+            });
+        }
+        Ok(WorkerPlan {
+            workers,
+            workspace_bytes: workers * bytes_per_worker,
+            staging_bytes: workers * slot,
+        })
+    }
+
     /// Evaluate at most `window` IDs at a time, then deliver in ascending order.
     /// `evaluate` is speculative: it must not mutate shared model or measurement
     /// state. Only `commit` may publish effects, and it must leave state intact
@@ -84,6 +130,46 @@ impl Batch {
         ctx: &ComputeContext,
         window: usize,
         evaluate: impl Fn(u64) -> Result<T, ComputeError> + Sync + Send,
+        commit: impl FnMut(u64, T) -> Result<ControlFlow<()>, ComputeError>,
+    ) -> Result<(), ComputeError> {
+        self.run_windows(
+            ctx,
+            window,
+            |start, len| ctx.map_indexed(len, |i| evaluate(start + i as u64)),
+            commit,
+        )
+    }
+
+    /// Use one reusable workspace per slot, with the same ordered commit and
+    /// retry rules as `run_independent`. Slots can be reassigned on resume;
+    /// their state must not determine sample values or random stream identity.
+    pub fn run_with_workers<W: Send, T: Send>(
+        &mut self,
+        ctx: &ComputeContext,
+        workers: &mut [W],
+        evaluate: impl Fn(u64, &mut W) -> Result<T, ComputeError> + Sync + Send,
+        commit: impl FnMut(u64, T) -> Result<ControlFlow<()>, ComputeError>,
+    ) -> Result<(), ComputeError> {
+        if self.0.next == self.0.range.end {
+            return Ok(());
+        }
+        self.run_windows(
+            ctx,
+            workers.len(),
+            |start, len| {
+                ctx.map_indexed_mut(&mut workers[..len], |i, worker| {
+                    evaluate(start + i as u64, worker)
+                })
+            },
+            commit,
+        )
+    }
+
+    fn run_windows<T>(
+        &mut self,
+        ctx: &ComputeContext,
+        window: usize,
+        mut evaluate: impl FnMut(u64, usize) -> Vec<Result<T, ComputeError>>,
         mut commit: impl FnMut(u64, T) -> Result<ControlFlow<()>, ComputeError>,
     ) -> Result<(), ComputeError> {
         if window == 0 {
@@ -93,7 +179,7 @@ impl Batch {
             let start = self.0.next;
             let len = (self.0.range.end - start).min(window as u64) as usize;
             let _reservation = ctx.reserve::<Result<T, ComputeError>>(len)?;
-            let results = ctx.map_indexed(len, |i| evaluate(start + i as u64));
+            let results = evaluate(start, len);
             for result in results {
                 let decision = commit(self.0.next, result?)?;
                 self.0.next += 1;

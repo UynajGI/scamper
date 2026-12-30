@@ -53,7 +53,7 @@
 //! # What is implemented and validated here
 //!
 //! 1. [`MomentumGrid`]: 1D chain and 2D square momentum grids (separable DFT
-//!    per axis, radix-2 with a direct `O(L^2)` fallback), the dispersion
+//!    per axis, radix-2 or Bluestein convolution), the dispersion
 //!    `eps_k`, index differences, and the phase factors used by local field
 //!    updates.
 //! 2. [`FourierKernel`]: `What_{l,sigma}`, `D(k)`, kernel elements and
@@ -103,7 +103,7 @@
 //!
 //! Only the convolution steps have FFT operation counts. Whole-sweep cost
 //! also includes field proposals, cycle updates, and closure moves. The
-//! direct DFT fallback for non-radix-2 lengths and direct sums used to resolve
+//! Bluestein convolutions on non-radix-2 axes and direct sums used to resolve
 //! near-zero FFT outputs add work beyond the ordinary radix-2 path. The
 //! interacting 32x32 figure conditions and their spin observables are outside
 //! this validation.
@@ -303,9 +303,10 @@ impl MomentumGrid {
         self.strides[axis]
     }
 
-    /// Longest axis, i.e. the scratch length every transform needs.
+    /// Common width for both workspaces, including any Bluestein convolution.
     pub fn scratch_width(&self) -> usize {
-        self.dims.iter().copied().max().unwrap_or(1)
+        let (_, temp) = self.plan.scratch_lengths();
+        self.dims.iter().copied().max().unwrap_or(1).max(temp)
     }
 
     /// Site index of a set of coordinates (axis `0` fastest).
@@ -387,15 +388,16 @@ impl MomentumGrid {
 
     /// Transform in either direction, allocating the scratch lines.
     pub fn transform_with(&self, data: &mut [C64], inverse: bool) {
-        let width = self.scratch_width();
-        let mut scratch = vec![C64::default(); width];
-        let mut line = vec![C64::default(); width];
+        let (gather, temp) = self.plan.scratch_lengths();
+        let mut scratch = vec![C64::default(); gather];
+        let mut line = vec![C64::default(); temp];
         self.transform_into(data, inverse, &mut scratch, &mut line);
     }
 
     /// Transform in either direction reusing caller-owned scratch buffers.
     ///
-    /// Both buffers must hold at least [`Self::scratch_width`] entries.
+    /// Use [`Self::scratch_width`] for both buffers to avoid allocations.
+    /// Older callers with longest-axis buffers get a temporary convolution line.
     pub fn transform_into(
         &self,
         data: &mut [C64],
@@ -407,6 +409,14 @@ impl MomentumGrid {
             FftDirection::Inverse
         } else {
             FftDirection::Forward
+        };
+        let (_, temp) = self.plan.scratch_lengths();
+        let mut legacy;
+        let line = if line.len() < temp {
+            legacy = vec![C64::default(); temp];
+            &mut legacy[..]
+        } else {
+            line
         };
         self.plan
             .transform_blocks(data, direction, FftNormalization::Inverse, scratch, line);
@@ -522,7 +532,7 @@ impl FourierKernel {
                 (-0.5 * delta_tau * grid.dispersion(momentum, hopping, chemical_potential)).exp()
             })
             .collect();
-        let width = grid.scratch_width();
+        let (gather, temp) = grid.plan.scratch_lengths();
         let mut kernel = Self {
             grid,
             hopping,
@@ -537,8 +547,8 @@ impl FourierKernel {
             what: vec![C64::default(); SPINS * slices * sites],
             support: None,
             modulus_spectrum: vec![0.0; SPINS * slices * sites],
-            scratch: vec![C64::default(); width],
-            line: vec![C64::default(); width],
+            scratch: vec![C64::default(); gather],
+            line: vec![C64::default(); temp],
             gamma: vec![C64::default(); sites],
             counters: ConvolutionCounters::default(),
         };

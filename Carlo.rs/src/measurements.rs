@@ -32,7 +32,7 @@
 
 use crate::estimate::variance_ratio_autocorr;
 use crate::estimate::ComplexEstimate;
-use crate::{ArrayEstimate, Estimate};
+use crate::{ArrayEstimate, ComputeContext, Estimate};
 use ndarray::{Array1, ArrayD};
 use std::collections::HashMap;
 
@@ -621,6 +621,41 @@ impl Measurements {
             .iter()
             .map(|(name, acc)| (name.clone(), acc.finalize()))
             .collect()
+    }
+
+    /// Finalize independent complex observables on `context`. Each worker keeps
+    /// both components together, including the shared partial-bin filling.
+    pub fn finalize_complex_with_compute(
+        &self,
+        context: &ComputeContext,
+    ) -> HashMap<String, ComplexEstimate> {
+        let count = self.complex_observables.len();
+        if context.threads() == 1 || count < 2 {
+            return self.finalize_complex();
+        }
+
+        // Budget the borrowed index and the ordered estimates, not copies of bins.
+        type Slot<'a> = (&'a String, &'a ComplexAccumulator, ComplexEstimate);
+        let available = context.memory_limit_bytes() - context.reserved_bytes();
+        let width = count.min(available / size_of::<Slot<'_>>());
+        if width < 2 {
+            return self.finalize_complex();
+        }
+        let Ok(_scratch) = context.reserve::<Slot<'_>>(width) else {
+            return self.finalize_complex();
+        };
+
+        let mut entries = self.complex_observables.iter();
+        let mut batch = Vec::with_capacity(width);
+        let mut results = HashMap::with_capacity(count);
+        while entries.len() > 0 {
+            batch.extend(entries.by_ref().take(width));
+            let estimates = context.map_indexed(batch.len(), |i| batch[i].1.finalize());
+            for ((name, _), estimate) in batch.drain(..).zip(estimates) {
+                results.insert(name.clone(), estimate);
+            }
+        }
+        results
     }
 
     pub(crate) fn uniform_bin_capacity(&self, sweeps: u64) -> Option<usize> {

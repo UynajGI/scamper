@@ -373,6 +373,18 @@ impl MatrixCthyb {
         Ok((trace, weight))
     }
 
+    /// Measure independent configurations in parallel, in `samplers` order.
+    ///
+    /// Each result retains the signed numerators and denominator together as
+    /// in [`Self::measure`]. A runtime failure stays local to that sampler and
+    /// does not suppress measurements from other chains.
+    pub fn measure_batch(
+        ctx: &carlo_rs::ComputeContext,
+        samplers: &[Self],
+    ) -> Vec<Result<MatrixMeasurement, ImpurityError>> {
+        ctx.map_indexed(samplers.len(), |i| samplers[i].measure())
+    }
+
     /// Record once per fixed number of proposals, including rejected moves.
     pub fn measure(&self) -> Result<MatrixMeasurement, ImpurityError> {
         self.check_state()?;

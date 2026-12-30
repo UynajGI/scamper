@@ -1,4 +1,4 @@
-use crate::CarloError;
+use crate::{CarloError, ComputeContext};
 
 /// Complex ratio of means with joint delete-one-bin uncertainty.
 #[derive(Debug, Clone, Copy)]
@@ -18,6 +18,25 @@ pub struct PairedRatio {
 /// applies to the magnitude of every denominator mean, including deletions.
 /// Compare denominator magnitude with its error separately for significance.
 pub fn paired_ratio(bins: &[[f64; 4]], floor: f64) -> Result<PairedRatio, CarloError> {
+    paired_ratio_impl(None, bins, floor)
+}
+
+/// As [`paired_ratio`], evaluating independent paired deletions on `context`.
+/// Errors and covariance updates are consumed in the original bin order.
+/// Falls back to streaming deletions if parallel scratch space is unavailable.
+pub fn paired_ratio_with_compute(
+    context: &ComputeContext,
+    bins: &[[f64; 4]],
+    floor: f64,
+) -> Result<PairedRatio, CarloError> {
+    paired_ratio_impl(Some(context), bins, floor)
+}
+
+fn paired_ratio_impl(
+    context: Option<&ComputeContext>,
+    bins: &[[f64; 4]],
+    floor: f64,
+) -> Result<PairedRatio, CarloError> {
     let error = |reason: &str| CarloError::InvalidConfig {
         field: "paired_ratio".into(),
         reason: reason.into(),
@@ -36,19 +55,20 @@ pub fn paired_ratio(bins: &[[f64; 4]], floor: f64) -> Result<PairedRatio, CarloE
     let divide = |[a, b, c, d]: [f64; 4], count: f64| {
         let scale = c.hypot(d);
         if !scale.is_finite() || scale / count <= floor {
-            return Err(error("unresolved full or leave-one-out denominator"));
+            return Err("unresolved full or leave-one-out denominator");
         }
         let (u, v) = (c / scale, d / scale);
         Ok([(a * u + b * v) / scale, (b * u - a * v) / scale])
     };
-    let mean = divide(sum, n)?;
+    let mean = divide(sum, n).map_err(error)?;
     let denominator = [sum[2] / n, sum[3] / n];
+    let deletion = |k: usize| divide(std::array::from_fn(|i| sum[i] - bins[k][i]), n - 1.);
     let mut variance = 0.;
     let mut center = [0.; 2];
     let mut covariance = [[0.; 2]; 2];
-    for (k, bin) in bins.iter().enumerate() {
+    let mut accumulate = |k: usize, q: [f64; 2]| {
+        let bin = &bins[k];
         variance += (bin[2] - denominator[0]).powi(2) + (bin[3] - denominator[1]).powi(2);
-        let q = divide(std::array::from_fn(|i| sum[i] - bin[i]), n - 1.)?;
         let delta = [q[0] - center[0], q[1] - center[1]];
         let count = (k + 1) as f64;
         for i in 0..2 {
@@ -56,6 +76,30 @@ pub fn paired_ratio(bins: &[[f64; 4]], floor: f64) -> Result<PairedRatio, CarloE
             for j in 0..2 {
                 covariance[i][j] += delta[i] * delta[j] * (count - 1.) / count;
             }
+        }
+    };
+    // Bound scratch space independently of the chain length. If the shared
+    // budget is busy, stream the same deletions without a temporary buffer.
+    type Deletion = Result<[f64; 2], &'static str>;
+    let parallel = context.and_then(|context| {
+        let available = context.memory_limit_bytes() - context.reserved_bytes();
+        let width = bins.len().min(4096).min(available / size_of::<Deletion>());
+        if context.threads() == 1 || width < 2 {
+            return None;
+        }
+        let scratch = context.reserve::<Deletion>(width).ok()?;
+        Some((context, width, scratch))
+    });
+    if let Some((context, width, _scratch)) = parallel {
+        for start in (0..bins.len()).step_by(width) {
+            let batch = context.map_indexed(width.min(bins.len() - start), |i| deletion(start + i));
+            for (i, q) in batch.into_iter().enumerate() {
+                accumulate(start + i, q.map_err(error)?);
+            }
+        }
+    } else {
+        for k in 0..bins.len() {
+            accumulate(k, deletion(k).map_err(error)?);
         }
     }
     for x in covariance.iter_mut().flatten() {

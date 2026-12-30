@@ -161,9 +161,10 @@ impl<R: Rng + SeedableRng> Context<R> {
         self.measurements.finalize_split()
     }
 
-    /// Finalize complex measurements and return estimates.
+    /// Finalize independent complex observables on this context's compute pool.
     pub fn finalize_complex_measurements(&self) -> HashMap<String, ComplexEstimate> {
-        self.measurements.finalize_complex()
+        self.measurements
+            .finalize_complex_with_compute(&self.compute)
     }
 
     fn qualified_measurement_name<'a>(&self, name: &'a str) -> Cow<'a, str> {

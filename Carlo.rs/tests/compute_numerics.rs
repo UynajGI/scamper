@@ -175,6 +175,87 @@ fn convolution_and_chain_correlations_distinguish_padding_from_wraparound() {
 }
 
 #[test]
+fn arbitrary_length_strided_fft_matches_direct_sums_and_replays() {
+    for n in [1, 6, 17, 31, 65, 257] {
+        let input: Vec<_> = (0..6 * n)
+            .map(|j| C::new((j as f64).cos(), (j % 5) as f64))
+            .collect();
+        let reference: Vec<_> = (0..input.len())
+            .map(|i| {
+                let base = i / (2 * n) * (2 * n) + i % 2;
+                let k = i / 2 % n;
+                (0..n)
+                    .map(|j| {
+                        let angle = -TAU * ((j * k) % n) as f64 / n as f64;
+                        input[base + 2 * j] * C::from_polar(1., angle)
+                    })
+                    .sum::<C>()
+                    / n as f64
+            })
+            .collect();
+        let mut serial = None;
+        for ctx in contexts() {
+            let plan = FftPlan::new(&ctx, &[n, 2], &[0]).unwrap();
+            let mut actual = input.clone();
+            plan.transform(
+                &mut actual,
+                FftDirection::Forward,
+                FftNormalization::Forward,
+            )
+            .unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .zip(&reference)
+                    .all(|(x, y)| (x - y).norm() < EPS),
+                "n={n}"
+            );
+            assert_eq!(&actual, serial.get_or_insert_with(|| actual.clone()));
+            plan.transform(
+                &mut actual,
+                FftDirection::Inverse,
+                FftNormalization::Forward,
+            )
+            .unwrap();
+            assert!(
+                actual.iter().zip(&input).all(|(x, y)| (x - y).norm() < EPS),
+                "n={n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_radix_fft_uses_one_workspace_when_memory_is_tight() {
+    let ctx = ComputeContext::cpu(4, 1 << 16).unwrap();
+    let plan = FftPlan::new(&ctx, &[17], &[0]).unwrap();
+    let (line, temp) = plan.scratch_lengths();
+    let width = (line + temp) * std::mem::size_of::<C>();
+    let available = ctx.memory_limit_bytes() - ctx.reserved_bytes();
+    let hold = ctx.reserve_bytes(available - width).unwrap();
+    let extra = ctx.reserve_bytes(1).unwrap();
+    let mut values = [C::from(1.); 68];
+    assert!(matches!(
+        plan.transform(&mut values, FftDirection::Forward, FftNormalization::None),
+        Err(ComputeError::BudgetExceeded { .. })
+    ));
+    assert_eq!(values, [C::from(1.); 68]);
+    drop(extra);
+    plan.transform(&mut values, FftDirection::Forward, FftNormalization::None)
+        .unwrap();
+    for (i, value) in values.iter().enumerate() {
+        let expected = if i % 17 == 0 { 17. } else { 0. };
+        assert!((*value - C::from(expected)).norm() < EPS);
+    }
+    drop((plan, hold));
+    assert_eq!(ctx.reserved_bytes(), 0);
+    assert!(matches!(
+        FftPlan::new(&ctx, &[usize::MAX], &[0]),
+        Err(ComputeError::ShapeOverflow)
+    ));
+}
+
+#[test]
 fn complex_strided_products_distinguish_adjoint_and_transpose() {
     let parent = DMatrix::from_row_slice(
         3,

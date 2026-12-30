@@ -20,7 +20,9 @@ pub use macrostate::{
     EnergyMacrostate, Macrostate, MagnetizationMacrostate, ParticleNumberMacrostate,
 };
 pub use multicanonical::EnergyBiasCore;
-pub use reweight::{canonical_reweight, CanonicalReweighting};
+pub use reweight::{
+    canonical_reweight, canonical_reweight_many_with_context, CanonicalReweighting,
+};
 pub use wang_landau::{
     IsingWangLandau, WangLandauConfig, WangLandauCore, WangLandauPhase, WangLandauRefinement,
     WangLandauRunControl, WangLandauState, WangLandauTermination,

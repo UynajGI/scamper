@@ -56,14 +56,122 @@ fn path_walkers_preserve_serial_population_control_and_rng() {
             assert_eq!(cpu.reserved_bytes(), 0);
         }
     }
-    let mut phase = AfqmcSampler::with_constraint(chain(), 8, Constraint::Phase).unwrap();
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
-    let before = rng.clone();
-    assert!(matches!(
-        phase.sweep_with_context(&cpu, &mut rng),
-        Err(ComputeError::Unsupported(_))
-    ));
-    assert_eq!(rng, before);
+}
+
+#[test]
+fn phase_and_norm_walkers_keep_draw_order_across_window_sizes() {
+    let pairs = [(0, 3), (1, 2)];
+    let cpu = ComputeContext::cpu(4, 1 << 20).unwrap();
+    let narrow = ComputeContext::cpu(1, 1 << 20).unwrap();
+    let tiny = ComputeContext::cpu(2, 1).unwrap();
+    for mut serial in [
+        AfqmcSampler::with_constraint(chain(), 11, Constraint::Phase).unwrap(),
+        AfqmcSampler::with_released_phase(chain(), 11, 2, 1).unwrap(),
+        AfqmcSampler::with_phase_norm_guide(chain(), 11, 2, 1).unwrap(),
+        AfqmcSampler::with_paired_norm_guide(chain(), 11, 0.5).unwrap(),
+    ] {
+        let mut parallel = serial.clone();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
+        let mut control = rng.clone();
+        assert!(matches!(
+            parallel.sweep_with_context(&tiny, &mut rng),
+            Err(ComputeError::BudgetExceeded { .. })
+        ));
+        assert!(parallel
+            .sample_back_propagated_with_context(&tiny, &mut rng, 2, &pairs)
+            .is_err());
+        assert_eq!(tiny.reserved_bytes(), 0);
+        assert_eq!(rng, control);
+        for ctx in [&cpu, &narrow, &cpu] {
+            serial.sweep(&mut control);
+            parallel.sweep_with_context(ctx, &mut rng).unwrap();
+            assert_eq!(rng, control);
+            let a = serial
+                .sample_back_propagated(&mut control, 2, &pairs)
+                .unwrap();
+            let b = parallel
+                .sample_back_propagated_with_context(ctx, &mut rng, 2, &pairs)
+                .unwrap();
+            assert_eq!(rng, control);
+            let (a_phase, a_count) = serial.phase_totals();
+            let (b_phase, b_count) = parallel.phase_totals();
+            assert_eq!((a_phase.to_bits(), a_count), (b_phase.to_bits(), b_count));
+            assert_eq!(
+                serial.released_phase_signal(),
+                parallel.released_phase_signal()
+            );
+            for (x, y) in [(a.mixed, b.mixed), (a.back_propagated, b.back_propagated)] {
+                assert_eq!(x.energy, y.energy);
+                assert_eq!(x.density, y.density);
+                assert_eq!(x.double_occupancy, y.double_occupancy);
+                assert_eq!(x.effective_samples, y.effective_samples);
+                assert_eq!(x.cos_phase.to_bits(), y.cos_phase.to_bits());
+                assert_eq!(x.correlations, y.correlations);
+            }
+            assert_eq!(ctx.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn segment_grid_batch_preserves_configurations_and_refuses_invalid_grids() {
+    use qmc_rs::impurity::{BathLevel, CthybSampler, SiamModel};
+    let cpu = ComputeContext::cpu(3, 1 << 20).unwrap();
+    let samplers = [0, 3, 7, 12].map(|steps| {
+        let model = SiamModel::new(-0.8, 2., 2., vec![BathLevel::new(0.3, 0.7).unwrap()]).unwrap();
+        let mut s = CthybSampler::new(model, 16).unwrap();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(82 + steps);
+        for _ in 0..steps {
+            s.sweep(&mut rng);
+        }
+        s
+    });
+    let grid = [0.25, 0.75, 1.25, 1.75];
+    let batch = CthybSampler::green_function_grid_batch(&cpu, &samplers, &grid);
+    assert_eq!(batch.len(), samplers.len());
+    for (s, result) in samplers.iter().zip(batch) {
+        let values = result.unwrap();
+        assert_eq!(values, s.green_function_grid(&grid).unwrap());
+        assert!(values.iter().all(|x| x.is_finite()));
+    }
+    for invalid in [&[0.25][..], &[0.25, 0.75, 1.4], &[0.25, 0.75, f64::NAN]] {
+        let results = CthybSampler::green_function_grid_batch(&cpu, &samplers, invalid);
+        assert_eq!(results.len(), samplers.len());
+        assert!(results.iter().all(Result::is_err), "grid: {invalid:?}");
+    }
+}
+
+#[test]
+fn matrix_cthyb_keeps_signed_measurements_together() {
+    use qmc_rs::impurity::fermionic::{BathLevel, KanamoriInteraction, MatrixCthyb};
+    let cpu = ComputeContext::cpu(3, 1 << 20).unwrap();
+    let samplers = [0, 11, 22, 33].map(|steps| {
+        let mut s = MatrixCthyb::kanamori(
+            2.,
+            &[-0.65; 2],
+            KanamoriInteraction::new(3., 2., 0.5, 0.5).unwrap(),
+            vec![vec![BathLevel::new(0.38, 0.52).unwrap()]; 2],
+            4,
+        )
+        .unwrap();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(71 + steps);
+        for _ in 0..steps {
+            s.step(&mut rng).unwrap();
+        }
+        s
+    });
+    let batch = MatrixCthyb::measure_batch(&cpu, &samplers);
+    assert_eq!(batch.len(), samplers.len());
+    for (s, result) in samplers.iter().zip(batch) {
+        let x = result.unwrap();
+        let y = s.measure().unwrap();
+        assert_eq!(
+            (x.order, x.sign, x.denominator),
+            (y.order, y.sign, y.denominator)
+        );
+        assert_eq!(x.occupations, y.occupations);
+        assert_eq!(x.green, y.green);
+    }
 }
 
 #[test]
@@ -108,6 +216,14 @@ fn rectangular_momentum_transform_matches_plane_waves() {
     let mut line = scratch.clone();
     let mut data = input.clone();
     grid.transform_into(&mut data, false, &mut scratch, &mut line);
+    let mut legacy = input.clone();
+    grid.transform_into(
+        &mut legacy,
+        false,
+        &mut [C64::default(); 5],
+        &mut [C64::default(); 5],
+    );
+    assert_eq!(legacy, data);
     for (k, &actual) in data.iter().enumerate() {
         let exact = input
             .iter()

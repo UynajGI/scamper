@@ -67,35 +67,125 @@ impl FftValue for Complex64 {
 struct Axis {
     length: usize,
     stride: usize,
-    // One forward step per radix-2 stage, or all reduced roots for direct DFT.
+    // Radix-2 stage roots (or Bluestein convolution stage roots).
     roots: Vec<Complex64>,
+    chirp: Vec<Complex64>,
+    kernel_spectrum: Vec<Complex64>,
 }
 
 impl Axis {
-    fn root_count(length: usize) -> usize {
+    fn convolution_len(length: usize) -> Result<usize, ComputeError> {
+        let doubled = length
+            .checked_mul(2)
+            .and_then(|value| value.checked_sub(1))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        doubled
+            .checked_next_power_of_two()
+            .ok_or(ComputeError::ShapeOverflow)
+    }
+
+    fn root_count(length: usize) -> Result<usize, ComputeError> {
         if length.is_power_of_two() {
-            length.trailing_zeros() as usize
+            Ok(length.trailing_zeros() as usize)
         } else {
-            length
+            Ok(Self::convolution_len(length)?.trailing_zeros() as usize)
         }
     }
 
-    fn new(length: usize, stride: usize) -> Self {
-        let roots = (0..Self::root_count(length))
-            .map(|index| {
-                let angle = if length.is_power_of_two() {
-                    -TAU / (1usize << (index + 1)) as f64
-                } else {
-                    -TAU * index as f64 / length as f64
-                };
-                Complex64::new(angle.cos(), angle.sin())
-            })
-            .collect();
-        Self {
+    fn roots_for(length: usize) -> Result<Vec<Complex64>, ComputeError> {
+        let count = length.trailing_zeros() as usize;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(count)
+            .map_err(|e| ComputeError::Execution(e.to_string()))?;
+        for stage in 0..count {
+            let angle = -TAU / (1usize << (stage + 1)) as f64;
+            roots.push(Complex64::new(angle.cos(), angle.sin()));
+        }
+        Ok(roots)
+    }
+
+    fn radix<T: FftValue>(
+        data: &mut [T],
+        roots: &[Complex64],
+        direction: FftDirection,
+        scale: f64,
+    ) {
+        let length = data.len();
+        let bits = length.trailing_zeros();
+        for i in 1..length {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if j > i {
+                data.swap(i, j);
+            }
+        }
+        for (stage, &stored) in roots.iter().enumerate() {
+            let step = T::from_complex(match direction {
+                FftDirection::Forward => stored,
+                FftDirection::Inverse => stored.conj(),
+            });
+            let width = 2usize << stage;
+            for block in data.chunks_exact_mut(width) {
+                let (left, right) = block.split_at_mut(width / 2);
+                let mut phase = T::from_complex(Complex64::new(1., 0.));
+                for (a, b) in left.iter_mut().zip(right) {
+                    let odd = *b * phase;
+                    *b = *a - odd;
+                    *a = *a + odd;
+                    phase = phase * step;
+                }
+            }
+        }
+        if scale != 1.0 {
+            for value in data {
+                *value = value.scaled(scale);
+            }
+        }
+    }
+
+    fn new(length: usize, stride: usize) -> Result<Self, ComputeError> {
+        if length.is_power_of_two() {
+            return Ok(Self {
+                length,
+                stride,
+                roots: Self::roots_for(length)?,
+                chirp: Vec::new(),
+                kernel_spectrum: Vec::new(),
+            });
+        }
+        let convolution_len = Self::convolution_len(length)?;
+        if convolution_len > isize::MAX as usize / size_of::<Complex64>() {
+            return Err(ComputeError::ShapeOverflow);
+        }
+        let roots = Self::roots_for(convolution_len)?;
+        let mut chirp = Vec::new();
+        chirp
+            .try_reserve_exact(length)
+            .map_err(|e| ComputeError::Execution(e.to_string()))?;
+        let mut kernel_spectrum = Vec::new();
+        kernel_spectrum
+            .try_reserve_exact(convolution_len)
+            .map_err(|e| ComputeError::Execution(e.to_string()))?;
+        kernel_spectrum.resize(convolution_len, Complex64::default());
+        for index in 0..length {
+            let square = ((index as u128 * index as u128) % (2 * length as u128)) as f64;
+            let angle = std::f64::consts::PI * square / length as f64;
+            let chirp_value = Complex64::new(angle.cos(), -angle.sin());
+            chirp.push(chirp_value);
+            let kernel = chirp_value.conj();
+            kernel_spectrum[index] = kernel;
+            if index != 0 {
+                kernel_spectrum[convolution_len - index] = kernel;
+            }
+        }
+        Self::radix(&mut kernel_spectrum, &roots, FftDirection::Forward, 1.0);
+        Ok(Self {
             length,
             stride,
             roots,
-        }
+            chirp,
+            kernel_spectrum,
+        })
     }
 
     fn transform_line<T: FftValue>(
@@ -105,57 +195,43 @@ impl Axis {
         direction: FftDirection,
         scale: f64,
     ) {
-        let root = |index: usize| {
-            let z = self.roots[index];
-            T::from_complex(match direction {
-                FftDirection::Forward => z,
-                FftDirection::Inverse => z.conj(),
-            })
-        };
         if self.length.is_power_of_two() {
-            let bits = self.length.trailing_zeros();
-            for i in 1..self.length {
-                let j = i.reverse_bits() >> (usize::BITS - bits);
-                if j > i {
-                    data.swap(i, j);
-                }
-            }
-            for stage in 0..bits {
-                let width = 2usize << stage;
-                let step = root(stage as usize);
-                for block in data.chunks_exact_mut(width) {
-                    let (left, right) = block.split_at_mut(width / 2);
-                    let mut phase = T::from_complex(Complex64::new(1., 0.));
-                    for (a, b) in left.iter_mut().zip(right) {
-                        let odd = *b * phase;
-                        *b = *a - odd;
-                        *a = *a + odd;
-                        phase = phase * step;
-                    }
-                }
-            }
-            if scale != 1.0 {
-                for z in data {
-                    *z = z.scaled(scale);
-                }
-            }
+            Self::radix(data, &self.roots, direction, scale);
         } else {
-            // Direct DFT for arbitrary lengths. Increment the reduced phase
-            // instead of multiplying two potentially large indices.
-            let output = &mut temp[..self.length];
-            for (k, slot) in output.iter_mut().enumerate() {
-                let mut sum = T::from_complex(Complex64::default());
-                let mut phase = 0;
-                for &z in data.iter() {
-                    sum = sum + z * root(phase);
-                    phase += k;
-                    if phase >= self.length {
-                        phase -= self.length;
-                    }
-                }
-                *slot = sum.scaled(scale);
+            let convolution_len = self.kernel_spectrum.len();
+            let work = &mut temp[..convolution_len];
+            work.fill(T::from_complex(Complex64::default()));
+            for index in 0..self.length {
+                let chirp = if direction == FftDirection::Forward {
+                    self.chirp[index]
+                } else {
+                    self.chirp[index].conj()
+                };
+                work[index] = data[index] * T::from_complex(chirp);
             }
-            data.copy_from_slice(output);
+            Self::radix(work, &self.roots, FftDirection::Forward, 1.0);
+            for (value, &kernel) in work.iter_mut().zip(&self.kernel_spectrum) {
+                let kernel = if direction == FftDirection::Forward {
+                    kernel
+                } else {
+                    kernel.conj()
+                };
+                *value = *value * T::from_complex(kernel);
+            }
+            Self::radix(
+                work,
+                &self.roots,
+                FftDirection::Inverse,
+                1.0 / convolution_len as f64,
+            );
+            for index in 0..self.length {
+                let chirp = if direction == FftDirection::Forward {
+                    self.chirp[index]
+                } else {
+                    self.chirp[index].conj()
+                };
+                data[index] = (work[index] * T::from_complex(chirp)).scaled(scale);
+            }
         }
     }
 
@@ -187,9 +263,9 @@ impl Axis {
     }
 }
 
-/// Reusable, immutable plan. Twiddles are budgeted for its lifetime; concurrent
-/// calls reserve independent scratch from the same context. Power-of-two axes
-/// use radix-2, other axes use a direct quadratic DFT without implicit padding.
+/// Reusable, immutable plan. Twiddles and Bluestein kernel spectra are budgeted
+/// for its lifetime; concurrent calls reserve independent scratch from the same
+/// context. Power-of-two axes use radix-2 and other axes use Bluestein.
 #[derive(Debug)]
 pub struct FftPlan {
     context: ComputeContext,
@@ -221,25 +297,48 @@ impl FftPlan {
             if axis >= shape.len() || axes[..i].contains(&axis) {
                 return Err(ComputeError::InvalidInput("invalid or repeated FFT axis"));
             }
-            let roots = Axis::root_count(shape[axis]) * size_of::<Complex64>();
+            let length = shape[axis];
+            let convolution_len = if length.is_power_of_two() {
+                length
+            } else {
+                Axis::convolution_len(length)?
+            };
+            let roots = Axis::root_count(length)?
+                .checked_mul(size_of::<Complex64>())
+                .ok_or(ComputeError::ShapeOverflow)?;
+            let extra = if length.is_power_of_two() {
+                0
+            } else {
+                length
+                    .checked_add(convolution_len)
+                    .and_then(|count| count.checked_mul(size_of::<Complex64>()))
+                    .ok_or(ComputeError::ShapeOverflow)?
+            };
             bytes = bytes
-                .checked_add(size_of::<Axis>() + roots)
+                .checked_add(size_of::<Axis>())
+                .and_then(|value| value.checked_add(roots))
+                .and_then(|value| value.checked_add(extra))
                 .ok_or(ComputeError::ShapeOverflow)?;
         }
         let storage = context.reserve_bytes(bytes)?;
         let mut line_len = 0;
         let mut temp_len = 0;
-        let mut planned = Vec::with_capacity(axes.len());
+        let mut planned = Vec::new();
+        planned
+            .try_reserve_exact(axes.len())
+            .map_err(|e| ComputeError::Execution(e.to_string()))?;
         for &axis in axes {
             let length = shape[axis];
-            let stride = shape[axis + 1..].iter().product();
+            let stride = shape[axis + 1..].iter().try_fold(1usize, |n, &item| {
+                n.checked_mul(item).ok_or(ComputeError::ShapeOverflow)
+            })?;
             if stride != 1 {
                 line_len = line_len.max(length);
             }
             if !length.is_power_of_two() {
-                temp_len = temp_len.max(length);
+                temp_len = temp_len.max(Axis::convolution_len(length)?);
             }
-            planned.push(Axis::new(length, stride));
+            planned.push(Axis::new(length, stride)?);
         }
         Ok(Self {
             context: context.clone(),
@@ -251,7 +350,7 @@ impl FftPlan {
         })
     }
 
-    /// Required lengths of the gather line and direct-DFT scratch respectively.
+    /// Required lengths of the gather line and transform workspace respectively.
     pub fn scratch_lengths(&self) -> (usize, usize) {
         (self.line_len, self.temp_len)
     }
@@ -304,7 +403,10 @@ impl FftPlan {
     ) -> Result<(), ComputeError> {
         self.check_len(data.len())?;
         check_finite(data)?;
-        let width = self.line_len + self.temp_len;
+        let width = self
+            .line_len
+            .checked_add(self.temp_len)
+            .ok_or(ComputeError::ShapeOverflow)?;
         // In row-major layout the largest selected block is a multiple of
         // every smaller block. Leading unselected axes are batches as well.
         let block = self
@@ -318,7 +420,11 @@ impl FftPlan {
             .checked_mul(workers)
             .ok_or(ComputeError::ShapeOverflow)?;
         let _scratch = self.context.reserve::<Complex64>(scratch_len)?;
-        let mut scratch = vec![Complex64::default(); scratch_len];
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(scratch_len)
+            .map_err(|e| ComputeError::Execution(e.to_string()))?;
+        scratch.resize(scratch_len, Complex64::default());
         if workers == 1 {
             let (line, temp) = scratch.split_at_mut(self.line_len);
             self.transform_blocks(data, direction, normalization, line, temp);

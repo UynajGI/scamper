@@ -5,7 +5,8 @@ mod spin_growth;
 mod square;
 #[cfg(test)]
 mod tests;
-use super::{slice_matrix, AfqmcSampler, HubbardModel};
+use super::{sample_path_fields, slice_matrix, AfqmcSampler, HubbardModel, Walker};
+use carlo_rs::{ComputeContext, ComputeError};
 use nalgebra::DMatrix;
 use rand::{seq::SliceRandom, Rng, RngExt};
 
@@ -28,6 +29,44 @@ pub struct PairedEstimate {
 pub(super) enum Pairing {
     Cyclic(usize),
     Square,
+}
+
+struct NormStep<'a> {
+    model: &'a HubbardModel,
+    parity: Option<parity::Parity<'a>>,
+}
+
+impl NormStep<'_> {
+    fn advance(
+        &self,
+        walker: &mut Walker,
+        fields: &[i8],
+        previous: f64,
+    ) -> Result<(), &'static str> {
+        // QR signs are orbital gauges. Pairing fixes the physical
+        // orientation of the two-spin Slater state at the join.
+        if let Some(parity) = &self.parity {
+            for norm in parity.step(fields, &mut walker.up, &mut walker.down) {
+                walker.weight *= norm;
+            }
+        } else {
+            for (spin, orbitals) in [(1.0, &mut walker.up), (-1.0, &mut walker.down)] {
+                let (q, r) = (slice_matrix(self.model, spin, fields) * &*orbitals)
+                    .qr()
+                    .unpack();
+                walker.weight *= r.diagonal().product().abs();
+                *orbitals = q;
+            }
+        }
+        if !walker.weight.is_finite() || walker.weight <= 0.0 {
+            return Err("invalid paired Slater norm");
+        }
+        if let Some(path) = &mut walker.back_path {
+            path.log_norm += (walker.weight / previous).ln();
+            path.fields.push(fields.into());
+        }
+        Ok(())
+    }
 }
 
 impl AfqmcSampler {
@@ -345,6 +384,83 @@ impl AfqmcSampler {
             .map(|_| ())
     }
 
+    fn norm_step(&mut self) -> (NormStep<'_>, &mut [Walker]) {
+        let step = NormStep {
+            model: &self.model,
+            parity: parity::Parity::new(
+                &self.model,
+                self.staggered_field,
+                [&self.trial_up, &self.trial_down],
+            ),
+        };
+        (step, &mut self.walkers)
+    }
+
+    /// One norm-guided slice with uniform HS proposals. Only walker propagation
+    /// runs in parallel; draws and population control retain their serial order.
+    pub(super) fn sweep_norm_with_context(
+        &mut self,
+        ctx: &ComputeContext,
+        rng: &mut impl Rng,
+    ) -> Result<(), ComputeError> {
+        let sites = self.model.site_count();
+        let count = self.walkers.len();
+        let field_count = count
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let active_sites = count
+            .min(ctx.threads())
+            .checked_mul(sites)
+            .and_then(|n| n.checked_mul(sites))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        // Budget the general slice and QR scratch even for the parity fast path.
+        // Weights and CDF are temporary; ancestry and offspring are sampler state.
+        let _matrices = ctx.reserve::<[f64; 8]>(active_sites)?;
+        let _weights = ctx.reserve::<[f64; 2]>(count)?;
+        let _fields = ctx.reserve::<i8>(field_count)?;
+        let _results = ctx.reserve::<Result<(), &'static str>>(count)?;
+
+        let fields = sample_path_fields(rng, field_count);
+        let (step, walkers) = self.norm_step();
+        let results = ctx.map_indexed_mut(walkers, |i, walker| {
+            let start = i * sites;
+            let previous = walker.weight;
+            step.advance(walker, &fields[start..start + sites], previous)
+        });
+        results
+            .into_iter()
+            .try_for_each(|result| result)
+            .and_then(|()| self.finish_norm_step(rng, None))
+            .map_err(|message| {
+                self.walkers.clear();
+                ComputeError::Execution(message.into())
+            })
+    }
+
+    fn finish_norm_step(
+        &mut self,
+        rng: &mut impl Rng,
+        growth: Option<&mut f64>,
+    ) -> Result<(), &'static str> {
+        self.path_attempts += self.walkers.len() as u64;
+        self.record_effective(self.effective_samples());
+        if let Some(growth) = growth {
+            if self.walkers.len() != self.population_target {
+                return Err("paired growth requires a fixed population");
+            }
+            let total = self.walkers.iter().map(|w| w.weight).sum::<f64>();
+            *growth += (total / self.population_target as f64).ln();
+            if !growth.is_finite() {
+                return Err("nonfinite paired log growth");
+            }
+        }
+        self.control_population(rng);
+        if self.walkers.is_empty() {
+            return Err("lost paired population");
+        }
+        Ok(())
+    }
+
     pub(super) fn advance_norm_window(
         &mut self,
         steps: usize,
@@ -358,15 +474,11 @@ impl AfqmcSampler {
         let mut growth = 0.;
         let mut fields = vec![0; self.model.site_count()];
         for _ in 0..steps {
-            let parity = parity::Parity::new(
-                &self.model,
-                self.staggered_field,
-                [&self.trial_up, &self.trial_down],
-            );
-            for walker in &mut self.walkers {
+            let (step, walkers) = self.norm_step();
+            for walker in walkers {
                 let previous = walker.weight;
                 if spin_force_bias {
-                    let coupling = self.model.lambda().tanh();
+                    let coupling = step.model.lambda().tanh();
                     for (i, field) in fields.iter_mut().enumerate() {
                         let m = walker.up.row(i).norm_squared() - walker.down.row(i).norm_squared();
                         let bias = coupling * m;
@@ -383,48 +495,9 @@ impl AfqmcSampler {
                         *field = if rng.random::<bool>() { 1 } else { -1 };
                     }
                 }
-                // QR signs are orbital gauges. Pairing fixes the physical
-                // orientation of the two-spin Slater state at the join.
-                if let Some(norms) = parity
-                    .as_ref()
-                    .map(|p| p.step(&fields, &mut walker.up, &mut walker.down))
-                {
-                    for norm in norms {
-                        walker.weight *= norm;
-                    }
-                } else {
-                    for (spin, orbitals) in [(1.0, &mut walker.up), (-1.0, &mut walker.down)] {
-                        let (q, r) = (slice_matrix(&self.model, spin, &fields) * &*orbitals)
-                            .qr()
-                            .unpack();
-                        walker.weight *= r.diagonal().product().abs();
-                        *orbitals = q;
-                    }
-                }
-                if !walker.weight.is_finite() || walker.weight <= 0.0 {
-                    return Err("invalid paired Slater norm".into());
-                }
-                if let Some(path) = &mut walker.back_path {
-                    path.log_norm += (walker.weight / previous).ln();
-                    path.fields.push(fields.clone().into());
-                }
+                step.advance(walker, &fields, previous)?;
             }
-            self.path_attempts += self.walkers.len() as u64;
-            self.record_effective(self.effective_samples());
-            if track {
-                if self.walkers.len() != self.population_target {
-                    return Err("paired growth requires a fixed population".into());
-                }
-                let total = self.walkers.iter().map(|w| w.weight).sum::<f64>();
-                growth += (total / self.population_target as f64).ln();
-                if !growth.is_finite() {
-                    return Err("nonfinite paired log growth".into());
-                }
-            }
-            self.control_population(rng);
-            if self.walkers.is_empty() {
-                return Err("lost paired population".into());
-            }
+            self.finish_norm_step(rng, track.then_some(&mut growth))?;
         }
         Ok(growth)
     }

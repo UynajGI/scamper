@@ -15,7 +15,7 @@
 
 pub mod multistate;
 mod ratio;
-pub use ratio::{paired_ratio, PairedRatio};
+pub use ratio::{paired_ratio, paired_ratio_with_compute, PairedRatio};
 
 use crate::merge::ResultObservable;
 use crate::CarloError;

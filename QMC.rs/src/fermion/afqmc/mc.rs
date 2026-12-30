@@ -1,6 +1,6 @@
 //! Carlo adapter for consecutive finite projection windows.
 use super::{paired::Pairing, AfqmcSampler, HubbardModel};
-use carlo_rs::{Context, MonteCarlo, RunPhase};
+use carlo_rs::{ComputeContext, Context, MonteCarlo, RunPhase};
 use rand::seq::SliceRandom;
 use rand_xoshiro::Xoshiro256PlusPlus as Stream;
 
@@ -327,11 +327,20 @@ impl AfqmcWindows {
         Ok(self)
     }
 
-    fn advance_ket(&mut self, rng: &mut Stream) -> Result<(), String> {
+    fn advance_ket(
+        &mut self,
+        rng: &mut Stream,
+        compute: Option<&ComputeContext>,
+    ) -> Result<(), String> {
         use rand::RngExt;
         let s = &mut self.sampler;
         if self.ket_ess_fraction.is_some() || self.guide.is_some() || self.growth.is_some() {
-            let ess = s.propagate_phase(rng);
+            let ess = match compute {
+                Some(ctx) => s
+                    .propagate_phase_with_context(ctx, rng)
+                    .map_err(|e| e.to_string())?,
+                None => s.propagate_phase(rng),
+            };
             let n = s.phase_walkers.len() as f64;
             let total = s.phase_walkers.iter().map(|w| w.weight).sum::<f64>();
             if !total.is_finite() || total <= 0. || !ess.is_finite() {
@@ -359,6 +368,8 @@ impl AfqmcWindows {
                     w.weight = (w.weight / total) * n;
                 }
             }
+        } else if let Some(ctx) = compute {
+            s.sweep_with_context(ctx, rng).map_err(|e| e.to_string())?;
         } else {
             s.sweep(rng);
         }
@@ -406,6 +417,9 @@ impl AfqmcWindows {
     fn advance(&mut self, ctx: &mut Context<Stream>) -> Result<(), String> {
         self.last = None;
         let thermalizing = ctx.phase() == RunPhase::Thermalization;
+        let compute = ctx.compute_context();
+        let compute = (compute.threads() > 1 || compute.memory_limit_bytes() != usize::MAX)
+            .then(|| compute.clone());
         let rng = &mut ctx.rng;
         self.phase_diagnostics = None;
         if self.is_independent_phase() && self.bra_rng.is_none() {
@@ -420,7 +434,7 @@ impl AfqmcWindows {
             if self.independent && !self.is_independent_phase() && self.growth.is_some() {
                 self.advance_paired_ket(1, rng)?;
             } else {
-                self.advance_ket(rng)?;
+                self.advance_ket(rng, compute.as_ref())?;
             }
         } else if let Some(bra) = &mut self.bra_rng {
             let mut bra_log = 0.;
@@ -434,7 +448,7 @@ impl AfqmcWindows {
                 growth.record(bra_log)?;
             }
             for _ in 0..self.depth {
-                self.advance_ket(rng)?;
+                self.advance_ket(rng, compute.as_ref())?;
             }
             self.phase_diagnostics = Some([obs.density, obs.phase_signal, obs.mean_overlap]);
             self.last = Some((
@@ -479,10 +493,14 @@ impl AfqmcWindows {
                 obs.double_occupancy,
             ));
         } else {
-            let obs = self
-                .sampler
-                .sample_back_propagated(rng, self.depth, &[])?
-                .back_propagated;
+            let obs = match &compute {
+                Some(ctx) => {
+                    self.sampler
+                        .sample_back_propagated_with_context(ctx, rng, self.depth, &[])?
+                }
+                None => self.sampler.sample_back_propagated(rng, self.depth, &[])?,
+            }
+            .back_propagated;
             self.last = Some((obs.energy, obs.double_occupancy));
         }
         Ok(())

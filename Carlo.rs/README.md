@@ -19,7 +19,11 @@ cargo test --locked -p carlo-rs --test upgrade_e01 --test upgrade_e02 --test upg
 
 `Scheduler<RayonBackend>::try_run_parallel_with_compute` shares this pool across independent chains and returns results in task order. A model can use `ctx.compute_context()` during a sweep. Rebind the compute context when opening a checkpoint with `job::resume::Session::open_with_compute`; no thread or pool identity is persisted. `Batch::checkpoint()` stores only logical progress: save it together with the application state and any partial bins. Use `job::slurm::Resources::for_compute` to add host overhead in MiB to an explicit compute budget for each array task.
 
-`examples/quartic.rs` estimates the ratio of partition functions for a quartic perturbation of a Gaussian using a registered operator and reproducible independent bins. It uses only `carlo-rs` and the Rust standard library. From the workspace root, run `cargo run --locked -p carlo-rs --example quartic -- 4`. For a separate application copy the source into `src/main.rs` and use a path dependency on this checkout's `Carlo.rs`.
+For repeated calls, `ComputeContext::prepare_operator` and `OperatorRegistry::prepare` reserve one scratch allocation sized by a prototype. Each `PreparedOperator::execute` initializes the requested slice afresh and rejects inputs above capacity. The reservation ends when the prepared operator is dropped. `Batch::plan_workers::<T>` estimates how many workspaces and `Result<T, ComputeError>` slots fit before allocation. Include nested scratch in the per-worker estimate. `Batch::run_with_workers` reuses those workspaces and commits results by sample ID. Only the committed prefix survives an interruption; workspace indices must never determine the random stream.
+
+`compute::fft::FftPlan` uses radix-2 for power-of-two axes and Bluestein convolution otherwise. Query `scratch_lengths()` for the gather and convolution buffers when using `transform_blocks`. The higher-level `transform` manages its own scratch budget.
+
+`examples/quartic.rs` estimates the ratio of partition functions for a quartic perturbation of a Gaussian using a registered operator, reusable workspaces and reproducible independent bins. It uses only `carlo-rs` and the Rust standard library. From the workspace root, run `cargo run --locked -p carlo-rs --example quartic -- 4`. For a separate application copy the source into `src/main.rs` and use a path dependency on this checkout's `Carlo.rs`.
 
 ## Overview
 

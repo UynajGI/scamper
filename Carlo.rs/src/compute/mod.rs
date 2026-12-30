@@ -16,10 +16,10 @@ pub mod operator;
 pub mod random;
 pub mod sparse;
 
-pub use batch::{Batch, BatchCheckpoint, ChainBoundaries};
+pub use batch::{Batch, BatchCheckpoint, ChainBoundaries, WorkerPlan};
 pub use buffer::{Buffer, BufferView, BufferViewMut};
 pub use event::Event;
-pub use operator::{Operator, OperatorPlan, OperatorRegistry};
+pub use operator::{Operator, OperatorPlan, OperatorRegistry, PreparedOperator};
 pub use random::RngEvent;
 pub type Complex64 = nalgebra::Complex<f64>;
 
@@ -292,6 +292,27 @@ impl ComputeContext {
             }
         }
         Ok(())
+    }
+
+    pub fn map_indexed_mut<T: Send, U: Send>(
+        &self,
+        items: &mut [T],
+        f: impl Fn(usize, &mut T) -> U + Sync + Send,
+    ) -> Vec<U> {
+        match &self.pool {
+            Some(pool) => pool.install(|| {
+                items
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(i, item)| f(i, item))
+                    .collect()
+            }),
+            None => items
+                .iter_mut()
+                .enumerate()
+                .map(|(i, item)| f(i, item))
+                .collect(),
+        }
     }
 
     pub fn map_indexed<T: Send>(&self, len: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {

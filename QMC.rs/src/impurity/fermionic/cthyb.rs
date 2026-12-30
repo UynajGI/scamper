@@ -485,6 +485,19 @@ impl CthybSampler {
 
     // ------------------------------------------------------------- observables
 
+    /// Measure independent segment configurations on a common `tau` grid.
+    ///
+    /// Results follow `samplers` order, including individual grid or inversion
+    /// errors. Each configuration uses [`Self::green_function_grid`] unchanged;
+    /// neither the connected deposits nor the insertion term are reordered.
+    pub fn green_function_grid_batch(
+        ctx: &carlo_rs::ComputeContext,
+        samplers: &[Self],
+        taus: &[f64],
+    ) -> Vec<Result<Vec<f64>, ImpurityError>> {
+        ctx.map_indexed(samplers.len(), |i| samplers[i].green_function_grid(taus))
+    }
+
     /// Interacting impurity Green's function of the up flavor on a uniform
     /// `tau` grid, `G(tau) = -<T d(tau) d^dag(0)>`.
     ///
@@ -508,7 +521,7 @@ impl CthybSampler {
         }
         for (index, &tau) in taus.iter().enumerate() {
             let expected = taus[0] + index as f64 * spacing;
-            if (tau - expected).abs() > 1e-9 * spacing.max(1.0) {
+            if !tau.is_finite() || (tau - expected).abs() > 1e-9 * spacing.max(1.0) {
                 return Err(ImpurityError::parameter(
                     "taus",
                     "grid must be uniform and increasing",

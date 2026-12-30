@@ -1,6 +1,7 @@
 //! Stable canonical reweighting from a logarithmic density of states.
 
 use crate::generalized::{GeneralizedError, LogDensityOfStates, MacrostateAxis};
+use carlo_rs::ComputeContext;
 
 /// Canonical thermodynamic estimate reconstructed from `ln g(E)`.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,32 @@ impl CanonicalReweighting {
             .map(|(&value, &probability)| value * probability)
             .sum())
     }
+}
+
+/// Apply [`canonical_reweight`] independently in input order, including repeated betas.
+/// An empty batch returns no estimates. For multiple failures, report the first
+/// failing beta index in input order, regardless of worker completion order.
+pub fn canonical_reweight_many_with_context<A: MacrostateAxis>(
+    ctx: &ComputeContext,
+    axis: &A,
+    log_density: &LogDensityOfStates,
+    betas: &[f64],
+) -> Result<Vec<CanonicalReweighting>, GeneralizedError> {
+    // One probability vector per result plus a log-weight buffer per active worker.
+    let elements = betas
+        .len()
+        .checked_add(betas.len().min(ctx.threads()))
+        .and_then(|vectors| vectors.checked_mul(log_density.bins()))
+        .ok_or_else(|| GeneralizedError::new("reweighting batch size overflow"))?;
+    let _buffers = ctx
+        .reserve::<f64>(elements)
+        .map_err(|error| GeneralizedError::new(error.to_string()))?;
+    ctx.map_indexed(betas.len(), |i| {
+        canonical_reweight(axis, log_density, betas[i])
+            .map_err(|error| GeneralizedError::new(format!("beta[{i}]: {error}")))
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Canonically reweight a one-dimensional energy DOS at inverse temperature `beta`.

@@ -57,22 +57,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     let mut batch = Batch::new("quartic/v1/0.25/1024/4701", 0..128)?;
-    let sample = |sample| {
-        let event = RngEvent {
-            key: RngStreamKey::new(4701),
-            step: 0,
-            sample,
-            purpose: 1,
-            draw: 0,
-        };
-        registry.execute("quartic", &ctx, &event)
+    let event = RngEvent {
+        key: RngStreamKey::new(4701),
+        step: 0,
+        sample: 0,
+        purpose: 1,
+        draw: 0,
     };
+    let scratch = registry.plan("quartic", &ctx, &event)?.scratch_bytes;
+    let plan = batch.plan_workers::<f64>(&ctx, scratch)?;
+    let mut workers = (0..plan.workers)
+        .map(|_| registry.prepare("quartic", &ctx, &event))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut bins = Vec::new();
-    let mut commit = |_: u64, value| {
-        bins.push(value);
-        Ok(ControlFlow::Continue(()))
-    };
-    batch.run_independent(&ctx, 32, sample, &mut commit)?;
+    batch.run_with_workers(
+        &ctx,
+        &mut workers,
+        |sample, worker| worker.execute(&RngEvent { sample, ..event }),
+        |_, value| {
+            bins.push(value);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     let estimate = carlo_rs::Estimate::from_bins(&bins);
     println!("Z(0.25)/Z(0) = {estimate:?}");
     Ok(())
