@@ -172,7 +172,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "carlo-rs"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "clap",
  "hdf5",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "qmc-rs"
-version = "0.1.0-dev2"
+version = "0.1.0-dev3"
 dependencies = [
  "argmin",
  "argmin-math",

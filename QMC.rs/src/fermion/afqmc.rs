@@ -165,18 +165,7 @@ pub use phase_projection::{PhaseProjection, PhaseProjectionError};
 /// Complex scalar of the phase-mode walkers.
 type C = Complex<f64>;
 
-/// Constraint applied to the auxiliary-field projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Constraint {
-    /// Hirsch spin channel with real fields; sign-changing moves are rejected.
-    ///
-    /// Frozen: reproduces the pre-CPMC arithmetic bit for bit.
-    #[default]
-    Path,
-    /// Charge channel with complex fields and the phaseless `cos(dtheta)`
-    /// constraint, i.e. constrained-phase Monte Carlo.
-    Phase,
-}
+pub use crate::analysis::weights::Constraint;
 
 /// Population-control scheme applied at the end of every sweep.
 ///

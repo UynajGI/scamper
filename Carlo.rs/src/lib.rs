@@ -157,6 +157,7 @@ pub mod backend;
 pub mod cli;
 mod clock;
 mod context;
+pub mod diagnostics;
 mod error;
 mod estimate;
 pub mod evaluable;

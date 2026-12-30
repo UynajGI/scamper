@@ -3,6 +3,10 @@
 > Created 2026-07-22. Branch: `dev`.
 > Baseline: `../MATURITY_ASSESSMENT.md`.
 
+## Research workflow checks
+
+The `upgrade_*` integration tests cover grid expansion, archive compatibility, paired estimates, chain diagnostics, deterministic replay, precision decisions, BAR/MBAR and job arrays. `cargo test --locked --release -p carlo-rs --test upgrade_b01 --test upgrade_c01 -- --ignored --nocapture` runs the large grid and stationary AR(1) calibration. From the workspace root, `python3 -B .github/scripts/test-research-mpi.py` starts each recovery scenario separately with MPI and MPI plus HDF5. It requires a shared filesystem and checks the test count on every rank.
+
 ## Current status
 
 **Framework core: stable. HDF5 checkpoint, MPI backend, PT exchange: production-ready.**

@@ -1,6 +1,6 @@
 # Nightly Physics Validation — long-running statistical correctness checks.
 #
-# Runs daily at 18:00 UTC plus on-demand via workflow_dispatch.
+# Runs daily at 18:37 UTC plus on-demand via workflow_dispatch.
 # Uses `--release` for Monte Carlo performance and `-- --ignored` to pick up
 # tests that are too slow for every-PR CI.
 
@@ -15,6 +15,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  production-release:
+    name: Release regression (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [carlo-rs, cmc-rs, qmc-rs, scamper]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-release-${{ matrix.crate }}
+      - name: Native tests and doctests
+        run: python3 -B .github/scripts/test-parallel.py --locked --release --all-features --no-fail-fast -p ${{ matrix.crate }}
+      - name: Autocorrelation calibration and streaming grid memory
+        if: matrix.crate == 'carlo-rs'
+        timeout-minutes: 15
+        run: cargo test --locked --release --all-features -p carlo-rs --test upgrade_b01 --test upgrade_c01 -- --ignored --nocapture
+      - name: Independent Ising ring calibration
+        if: matrix.crate == 'scamper'
+        timeout-minutes: 30
+        run: cargo test --locked --release --all-features -p scamper --test research_e2e -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timings-${{ matrix.crate }}
+          path: target/timings/tests.jsonl
+          if-no-files-found: warn
+
   # ── CMC.rs long-running physics tests ──────────────────────────────────
   cmc-physics:
     name: cmc-rs physics
@@ -140,6 +174,8 @@ jobs:
       - name: MPI distributed backend (np 1, degenerate single-rank path)
         run: |
           mpirun --oversubscribe -np 1 cargo test --release -p carlo-rs --features mpi,hdf5 --test suite -- --ignored --nocapture --exact mpi_backend_distributed::mpi_backend_distributed_suite
+      - name: Research restart matrix (MPI with and without HDF5)
+        run: python3 -B .github/scripts/test-research-mpi.py
       - name: MPI tests (np 2 and np 4)
         run: |
           for np in 2 4; do

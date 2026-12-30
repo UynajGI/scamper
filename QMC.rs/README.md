@@ -1,5 +1,13 @@
 # QMC.rs
 
+## Research analysis in this checkout
+
+`analysis::weights` retains the raw complex sums, reports denominator strength and distinguishes walkers from independent ancestors. Check the normalization status before reading an estimate. `analysis::extrapolation` provides a covariance-aware imaginary-time fit and residuals, SSE order reweighting with an overlap threshold, and a separate finite-slice extrapolation. Use the latter only for a discretized imaginary-time calculation.
+
+```bash
+cargo test --locked -p qmc-rs --test upgrade_f03
+```
+
 QMC.rs is the physics layer of the Scamper Monte Carlo workspace. Carlo.rs
 provides scheduling, deterministic RNG setup, thermalization/measurement
 phases, accumulation, parallel backends, and result analysis. QMC.rs provides

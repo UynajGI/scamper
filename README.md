@@ -19,17 +19,44 @@ guarantees.
 ## Quick Start
 
 ```bash
-cargo add scamper@0.1.0-dev2
+cargo add scamper@0.1.0-dev3
 ```
+
+The [Rust examples](scamper/README.md#extending-scamper-from-rust) cover a constrained classical model, a quantum bond estimator and a custom Carlo sampler. The [research workflow](scamper/README.md#research-workflow-in-this-checkout) uses the `research` executable and an optional Python reader.
+
+To create a portable project from this checkout, run `python3 -B .github/scripts/bundle_research.py` with Python 3.11+, Git, Cargo, uv and cached dependencies. The resulting archive under `target/scamper-upgrade/dist/` contains editable Rust sources, the four local crates, vendored dependencies, a lockfile, the command-line program source and a Python wheel.
 
 ## Development
 
 ```bash
 just hooks     # install git hooks (requires lefthook: brew install lefthook / go install ...)
-just check     # fmt + clippy + test (all crates)
+just test-plan          # preview targets selected from the diff against HEAD
+just check-changed      # type-check the selection without linking tests
+just test-incremental   # check and test changes since the last successful run
+just test-changed QMC.rs/tests/r2b_matrix.rs  # restrict selection to a file
+just test-bg fast       # run a workspace snapshot in a separate build directory
+just test-bg release    # all features for carlo-rs, cmc-rs, qmc-rs and scamper
+just test-status        # show progress and the log path, optionally by run ID
+just test-wait          # wait for the latest run, fail on errors or changed sources
+just test-system        # exercise the test runners with offline Cargo fixtures
+just check              # fmt + clippy + test (all crates)
 just deny      # cargo deny (advisories + licenses) — requires cargo-deny
 just typos     # spelling check — requires typos
 ```
+
+The runners require Python 3.11+ and Git. `just test`, `just test-changed`
+and `just test-incremental` submit background jobs and return a run ID when
+there is work. Use `just test-status ID` to inspect a run or `just test-wait ID`
+when its exit status is required. Selected tests and full regressions have
+separate build directories and Unix file locks. Linux workers share a budget
+of at most 12 logical CPUs and run at reduced priority.
+
+The first incremental run compares against `HEAD`. Subsequent runs compare file
+contents against the last successful selection. `just test-changed-sync` and
+`just test-fast` run in the foreground. `just test-nextest` requires cargo-nextest
+and runs native tests only. Set `TEST_JOBS` to limit parallel binaries. Local
+overrides in `.env/test` are optional and untracked. The nightly workflow runs
+all-feature release tests and doctests for the four production packages.
 
 Git hooks (via [lefthook](https://github.com/evilmartians/lefthook)) enforce
 `cargo fmt` + clippy + typos on commit, Conventional Commits on `commit-msg`,

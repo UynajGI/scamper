@@ -239,13 +239,9 @@ impl<W: WaveFunctionParams<Config = Positions>> PigsKernel<W> {
             let mut proposed = Vec::with_capacity(n);
             if left {
                 proposed.push(new_end);
-                for index in 0..n - 1 {
-                    proposed.push(self.beads[index].clone());
-                }
+                proposed.extend_from_slice(&self.beads[..n - 1]);
             } else {
-                for index in 1..n {
-                    proposed.push(self.beads[index].clone());
-                }
+                proposed.extend_from_slice(&self.beads[1..n]);
                 proposed.push(new_end);
             }
             self.beads = proposed;

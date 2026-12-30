@@ -6,12 +6,12 @@ single package while retaining access to each layer.
 
 ## Status
 
-`0.1.0-dev2` is a prerelease. It has no API or behavioral stability guarantee.
+`0.1.0-dev3` is a prerelease. It has no API or behavioral stability guarantee.
 
 ## Install
 
 ```bash
-cargo add scamper@0.1.0-dev2
+cargo add scamper@0.1.0-dev3
 ```
 
 The facade re-exports these crates:
@@ -32,10 +32,62 @@ layer.
 forwards MPI support and requires a usable native MPI installation.
 
 ```bash
-cargo add scamper@0.1.0-dev2 --features hdf5,mpi
+cargo add scamper@0.1.0-dev3 --features hdf5,mpi
 ```
 
 `statmc-rs` remains repository-only while it is under development.
+
+## Extending Scamper from Rust
+
+Run these examples from the workspace root. The `sampler` command creates a new directory under an existing parent. Choose a different path for each run.
+
+```bash
+cargo run --locked -p scamper --example extensions -- classical
+cargo run --locked -p scamper --example extensions -- quantum
+cargo run --locked -p scamper --example extensions -- sampler target/two-level
+```
+
+- `classical` implements nonuniform bonds, local fields and a domain wall observable. `SpinTrial` evaluates the energy and magnetization changes for the same move. `FixedMagnetization` rejects any change of sector. The example also implements a particle pair potential.
+- `quantum` constructs the open three-site XY model and measures the difference between adjacent bond correlations. It samples the full trace over all four sectors. A request for fixed up-spin count fails before sampling.
+- `sampler` implements a two-level Metropolis chain with Carlo's `MonteCarlo` and `FromParams`. It writes 4,096 paired occupation and spin measurements to `custom-sampler-raw/` and a block jackknife analysis to `custom-sampler-analysis.json` under the specified directory. The output includes the two paths. This sampler rejects checkpoint requests.
+
+To use the examples in a separate Rust 2021 project, copy `tests/research/extensions.rs` as `src/main.rs` and its six sibling modules named by `mod` into `src/`. Add `scamper` as the only direct dependency. Run `cargo run -- classical`, `cargo run -- quantum` or `cargo run -- sampler two-level` in that project.
+
+## Research workflow in this checkout
+
+Run the following commands from the workspace root. The integration test creates an independent project with `scamper` as its only direct dependency. It needs the locked dependencies in the Cargo cache.
+
+```bash
+cargo test --locked -p scamper --test research_e2e -- --nocapture
+cargo test --locked --release -p scamper --test research_e2e -- --ignored --nocapture
+cargo build --locked -p scamper --bin research
+```
+
+For a persistent single-chain run, save this JSON as `ring.json`. Use a new output directory for each independent task. The reference system is a periodic four-site Ising ring with J = 1, beta = 0.5 and zero field. Both `cmc` and `sse` report total energy.
+
+```json
+{"model":"cmc","task_id":1,"seed":122901,"thermalization":2048,"target":16384,"interval":1024}
+```
+
+```bash
+target/debug/research validate ring.json target/ring
+target/debug/research run ring.json target/ring
+target/debug/research status ring.json target/ring
+target/debug/research results ring.json target/ring
+```
+
+`interval` counts production sweeps between commits. If interrupted after a commit, replace `run` with `resume` and use the original input, binary and directory. Recovery replays the committed prefix, verifies the RNG and measurements, then advances the chain. If no generation was committed, retry `run`. Preserve the original directory on validation failure. A completed chain rejects another run or resume.
+
+From the checkout, install `./python` for the standard-library reader and process wrapper. The `hdf5`, `array`, `table` and `xarray` extras are optional. After the run above, the following reads the committed segments in order.
+
+```python
+from scamper_io import read_archive
+from scamper_io.jobs import Job
+
+job = Job('target/debug/research', 'ring.json', 'target/ring')
+segments = [segment for path in job.results() for segment in read_archive(path)]
+assert sum(len(s['samples']['Energy']) for s in segments) == 16384
+```
 
 ## License
 

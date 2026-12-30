@@ -13,7 +13,9 @@ use std::fmt;
 
 pub mod continuation;
 pub mod deac;
+pub mod extrapolation;
 pub mod resummation;
+pub mod weights;
 
 pub use continuation::{maximum_entropy, maximum_entropy_svd, MaxEntInput, MaxEntSolution};
 pub use resummation::{

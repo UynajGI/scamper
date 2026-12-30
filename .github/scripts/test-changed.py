@@ -78,6 +78,10 @@ def test_index(root):
         # Cargo also discovers this helper as an empty executable.
         if path.name != 'zscore_seeds.rs':
             visit(path, path.stem, set(), False)
+    # The external consumer copies these sources into a separate Cargo workspace.
+    if root.name == 'scamper' and (root / 'tests/research_e2e.rs').is_file():
+        for path in (root / 'tests/research').glob('*.rs'):
+            owners[path]['research_e2e'] = set(), False
     return owners
 
 
@@ -192,7 +196,7 @@ def snapshot():
     return state
 
 
-def main():
+def prepare(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', action='store_true', help='print commands without executing them')
     parser.add_argument('--check-only', action='store_true')
@@ -200,7 +204,8 @@ def main():
     baseline.add_argument('--base', default='HEAD', help='compare working tree to REF (default HEAD)')
     baseline.add_argument('--incremental', action='store_true', help='compare to last successful selection')
     parser.add_argument('paths', nargs='*', help='explicit files override Git discovery')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    cache = before = None
     if args.incremental and args.paths:
         parser.error('--incremental requires automatic selection')
     if args.incremental:
@@ -219,7 +224,7 @@ def main():
     selections = plan(paths)
     if not selections:
         print('No relevant workspace changes.', file=sys.stderr)
-        return
+        return [], None
     commands = []
     for flags, check, release in selections:
         commands.append(['cargo', 'check', '--locked', *(['--release'] if release else []), *flags, *check])
@@ -227,17 +232,34 @@ def main():
         for flags, _, release in selections:
             profile = ['--release'] if release else ['--profile', 'test-fast']
             commands.append(['python3', '.github/scripts/test-parallel.py', *profile, '--locked', *flags])
+    if args.plan:
+        for command in commands:
+            print(shlex.join(command), flush=True)
+        return [], None
+    baseline = (str(cache.resolve()), before) if args.incremental and not args.check_only else None
+    return commands, baseline
+
+
+def advance(baseline):
+    filename, before = baseline
+    if before != snapshot():
+        print('Sources changed during verification. Baseline unchanged.', file=sys.stderr)
+        return False
+    cache = Path(filename)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(before, sort_keys=True))
+    tmp.replace(cache)
+    return True
+
+
+def main():
+    commands, baseline = prepare(sys.argv[1:])
     for command in commands:
         print(shlex.join(command), flush=True)
-        if not args.plan:
-            subprocess.run(command, check=True)
-    if args.incremental and not args.plan and not args.check_only:
-        if before != snapshot():
-            sys.exit('Sources changed during verification. Baseline unchanged.')
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_suffix(f'.{os.getpid()}.tmp')
-        tmp.write_text(json.dumps(before, sort_keys=True))
-        tmp.replace(cache)
+        subprocess.run(command, check=True)
+    if baseline and not advance(baseline):
+        sys.exit(1)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,9 @@
 # QMC.rs — Physics Validation Task Tracker
 
+## Scamper 科研流程验证
+
+`cargo test --locked -p qmc-rs --test upgrade_f03` 分别检查虚时间残差、SSE 重加权和有限时间片外推。`cargo test --locked -p scamper --test research_e2e independent_diagnostics_preserve_sampling_levels` 检查近零分母、权重和祖先归属。F3-W1、F3-W3 的物理判据及历史复验记录保留。
+
 <a id="accept-0800"></a>
 ## 2026-12-28 · R2c 双初态与分支复验
 

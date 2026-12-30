@@ -10,8 +10,10 @@
 //! HDF5 is recommended for large simulations with many observables,
 //! while JSON is suitable for smaller simulations or human-readable output.
 
+pub mod archive;
 pub mod hdf5;
 pub mod json;
+pub mod reanalyze;
 pub mod resulttools;
 
 pub use hdf5::save_hdf5;

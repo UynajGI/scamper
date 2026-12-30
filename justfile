@@ -1,4 +1,5 @@
 set dotenv-path := ".env/test"
+set dotenv-required := false
 
 tool_bin := env('SCAMPER_TOOL_BIN', '')
 export PATH := if tool_bin == '' { env('PATH') } else { tool_bin + ':' + env('PATH') }
@@ -37,9 +38,8 @@ build:
 build-mpi:
     cargo build --release --features mpi
 
-# Test all quick (non-ignored) workspace tests. Long #[ignore] physics tests
-# are CI-only by default; run them locally with `just test-long`.
-test: test-fast
+# Submit the default-feature workspace suite and return the run ID.
+test: test-bg
 
 # Optimized native tests with debug assertions. TEST_JOBS limits parallel binaries.
 [positional-arguments]
@@ -61,15 +61,20 @@ test-plan *args:
 check-changed *args:
     @python3 -B .github/scripts/test-changed.py --check-only "$@"
 
-# Check first, then run the selected tests. Use test-fast for full coverage.
+# Submit checks and related tests without waiting for compilation.
 [positional-arguments]
 test-changed *args:
-    @python3 -B .github/scripts/test-changed.py "$@"
+    @python3 -B .github/scripts/test-background.py changed "$@"
 
-# Compare with the last successful incremental run. The first run compares with HEAD.
+# Submit changes since the last successful incremental run, initially against HEAD.
 [positional-arguments]
 test-incremental *args:
-    @python3 -B .github/scripts/test-changed.py --incremental "$@"
+    @python3 -B .github/scripts/test-background.py changed --incremental "$@"
+
+# Explicit foreground selection for callers requiring a synchronous exit code.
+[positional-arguments]
+test-changed-sync *args:
+    @python3 -B .github/scripts/test-changed.py "$@"
 
 # Optional per-test process isolation. Native tests only. Use test-fast for doctests.
 [positional-arguments]
@@ -85,6 +90,15 @@ test-bg mode="fast" *args:
 [positional-arguments]
 test-status *args:
     @python3 -B .github/scripts/test-background.py status "$@"
+
+# Wait for a regression and reject failed, interrupted or outdated results.
+[positional-arguments]
+test-wait *args:
+    @python3 -B .github/scripts/test-background.py wait "$@"
+
+# Exercise the test infrastructure with offline Cargo fixtures.
+test-system:
+    @python3 -B -m unittest discover -s .github/tests -v
 
 # Long #[ignore] physics tests (release, all features). CI runs these in
 # nightly.yml; locally they need libhdf5/libopenmpi (`just install-deps`).

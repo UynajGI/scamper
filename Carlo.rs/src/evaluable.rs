@@ -13,6 +13,7 @@
 //! computes the derived observable on each, and estimates error from
 //! the variance of these jackknife estimates.
 
+pub mod multistate;
 mod ratio;
 pub use ratio::{paired_ratio, PairedRatio};
 

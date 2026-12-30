@@ -2,6 +2,17 @@
 
 A Rust implementation of the [Carlo.jl](https://github.com/lukas-weber/Carlo.jl) Monte Carlo simulation framework with **100% core feature parity**.
 
+## Research runs in this checkout
+
+`job::grid::TaskGrid` assigns logical streams independently of execution order. `output::archive` stores summaries, bins or series. Use `output::reanalyze` for paired resampling and `diagnostics::{series, chains, precision}` for correlation, convergence and stopping decisions. `evaluable::multistate` accepts positive frequencies and reports free-energy differences only within connected components.
+
+`job::resume::Session` supports deterministic single-stream replay with Xoshiro256++ and one scalar per production sweep. A restart must reproduce the committed prefix. `job::slurm` generates a preview. Submission remains with the caller.
+
+```bash
+cargo test --locked -p carlo-rs --test upgrade_b01 --test upgrade_b02 --test upgrade_c01 --test upgrade_c02 --test upgrade_c03
+cargo test --locked -p carlo-rs --test upgrade_e01 --test upgrade_e02 --test upgrade_f01 --test upgrade_h01 --test upgrade_h02
+```
+
 ## Overview
 
 Carlo.rs is a framework for developing high-performance, distributed Monte Carlo simulations. It handles model-independent tasks:
@@ -20,7 +31,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-carlo-rs = "0.1.0-dev2"
+carlo-rs = "0.1.0-dev3"
 rand_xoshiro = "0.8"
 ```
 

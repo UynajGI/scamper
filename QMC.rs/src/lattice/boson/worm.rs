@@ -1694,8 +1694,8 @@ impl BoseWormSampler {
             return None;
         }
         let mut total = 0.0;
-        for axis in 0..axes.lengths.len() {
-            let length = axes.lengths[axis] as f64;
+        for (axis, &length) in axes.lengths.iter().enumerate() {
+            let length = length as f64;
             let winding = self.winding(axis)? as f64;
             total += length * length * winding * winding;
         }
