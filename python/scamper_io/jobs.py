@@ -286,7 +286,16 @@ class Job:
                        parameters=parameters)
 
     def records(self):
+        """Return generation records or fixed-batch configuration intervals.
+
+        For standalone archives or legacy results use scamper_io.read_records.
+        """
         report = self.result_report()
+        if 'records' in report:
+            records = report['records']
+            if any(row.get('format') != 'scamper.record/1' for row in records):
+                raise ValueError('unsupported record format')
+            return records
         records = []
         for point in report.get('points', [report]):
             state = point.get('report', point)

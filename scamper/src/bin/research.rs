@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
 const USAGE: &str = "usage: research <analyze|fit|validate|preview|run|status|resume|results|calibrate|slurm-preview|slurm-submit> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit] [--strict] [--append-from CHAIN] [--slurm JSON] [--json-errors]\n       research slurm-status JOB_ID\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit] [--strict] [--append-from CHAIN] [--slurm JSON] [--json-errors]\n       research records ARCHIVE_DIR|LEGACY_FILE [--json-errors]\n       research slurm-status JOB_ID\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 use scamper::research::{self, Options};
 fn execute(
@@ -771,6 +771,10 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
             result["input_digest"] = digest.into();
             result["analysis_version"] = env!("CARGO_PKG_VERSION").into();
             Ok(result)
+        }
+        [command, path] if command == "records" => {
+            let records = scamper::carlo_rs::job::stored::read_records(Path::new(path))?;
+            Ok(serde_json::to_value(records)?)
         }
         [command, id] if command == "slurm-status" => {
             research::scheduler_status(id.to_str().ok_or(USAGE)?)

@@ -647,6 +647,10 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             metadata.measurement_sweeps = boundary.sweeps - start;
             metadata.set_attribute("compute_execution_plan", plan.clone());
             metadata.set_attribute("derived_seed", spec.seed());
+            // Session records one observation per post-warmup sweep. The
+            // checkpoint interval is not the measurement stride.
+            metadata.set_attribute("stride", 1_u64);
+            metadata.set_attribute("sampling", "independent_chain");
             results.set_metadata(metadata);
             let mut s = Segment::new(spec.stream, start..boundary.sweeps, results);
             s.parameters = spec.parameters();

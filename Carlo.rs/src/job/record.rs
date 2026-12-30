@@ -17,6 +17,8 @@ pub enum Sampling {
     Correlated,
     FixedBatch,
     Summary,
+    /// Retained data without a declared sampling design.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -73,15 +75,21 @@ impl Record {
             stream["chain"].as_u64(),
             stream["replica"].as_u64(),
             row["name"].as_str(),
-            stream["base_seed"].as_u64(),
-        ) {
-            (Some(point), Some(chain), Some(replica), Some(name), Some(seed)) => Some(SeriesId {
-                experiment: format!("{}:{seed}", row["model"].as_str().unwrap_or("legacy")),
-                point: point.to_string(),
-                chain,
-                replica,
-                observable: name.into(),
+            row["experiment"].as_str().map(str::to_owned).or_else(|| {
+                let model = row["model"].as_str()?;
+                let seed = stream["base_seed"].as_u64()?;
+                Some(format!("{model}:{seed}"))
             }),
+        ) {
+            (Some(point), Some(chain), Some(replica), Some(name), Some(experiment)) => {
+                Some(SeriesId {
+                    experiment,
+                    point: point.to_string(),
+                    chain,
+                    replica,
+                    observable: name.into(),
+                })
+            }
             _ => None,
         };
         let count = row["samples"].as_array().map_or(0, Vec::len) as u64;

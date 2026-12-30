@@ -35,6 +35,7 @@ pub mod record;
 pub mod resume;
 pub mod scan;
 pub mod slurm;
+pub mod stored;
 mod taskinfo;
 mod taskmaker;
 

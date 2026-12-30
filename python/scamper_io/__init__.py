@@ -11,8 +11,10 @@ from .reader import (
     to_pandas,
     to_xarray,
 )
+from .stored import read_records
 
 __all__ = [
+    "read_records",
     "Job",
     "Selection",
     "Analysis",

@@ -680,6 +680,75 @@ pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
         output["results"] = Value::Array(state.rows);
         output["checkpoint"] = json!(path);
         output["archives"] = json!([]);
+        if matches!(job, Job::DqmcBatch { .. }) {
+            output["sampling"] = json!(carlo_rs::job::record::Sampling::FixedBatch);
+            output["records"] = fixed_records(&output)?;
+        } else {
+            output["sampling"] = json!(carlo_rs::job::record::Sampling::IndependentChain);
+        }
     }
     Ok(output)
+}
+
+// Configuration indices address `results`, including failed items. They are
+// neither Markov time nor chain IDs. Keep the large fields in the report once.
+fn fixed_records(report: &Value) -> Result<Value> {
+    use carlo_rs::job::record::{Record, Sampling, FORMAT};
+
+    let mut parameters = report["parameters"].clone();
+    parameters
+        .as_object_mut()
+        .ok_or("missing batch parameters")?
+        .remove("configurations");
+    let observables = report["observables"]
+        .as_object()
+        .ok_or("missing batch observables")?;
+    let executions = report["executions"]
+        .as_array()
+        .ok_or("missing batch executions")?;
+    let results = report["results"]
+        .as_array()
+        .ok_or("missing batch results")?;
+    let mut records = Vec::new();
+    for execution in executions {
+        let start = execution["start"].as_u64().ok_or("missing batch start")?;
+        let end = execution["end"].as_u64().ok_or("missing batch end")?;
+        let rows = &results[start as usize..end as usize]; // checked by Committed::check
+        let failures: Vec<_> = rows
+            .iter()
+            .filter(|row| row.get("error").is_some())
+            .map(|row| &row["id"])
+            .collect();
+        let mut versions = json!({"solver":report["solver"]});
+        if let Some(version) = execution.get("scamper_version") {
+            versions["scamper"] = version.clone();
+        }
+        for (name, description) in observables {
+            records.push(Record {
+                format: FORMAT.into(),
+                id: None,
+                sampling: Sampling::FixedBatch,
+                start: Some(start),
+                end: Some(end),
+                stride: None,
+                cumulative: false,
+                parameters: parameters.clone(),
+                units: Default::default(),
+                unit: description["unit"].as_str().map(str::to_owned),
+                stream: Value::Null,
+                derived_seed: None,
+                thermalization: None,
+                versions: versions.clone(),
+                environment: execution["compute"].clone(),
+                source: json!({"checkpoint":report["checkpoint"],"generation":report["generation"],
+                    "observable":name,"normalization":description["normalization"],
+                    "item_unit":"configuration","failed_ids":failures,
+                    "retained_rows":rows.len() - failures.len()}),
+                analysis_version: None,
+                missing_reason: Some("fixed_configuration_batch".into()),
+                unavailable: vec!["autocorrelation".into(), "rhat".into(), "ess".into()],
+            });
+        }
+    }
+    Ok(serde_json::to_value(records)?)
 }
