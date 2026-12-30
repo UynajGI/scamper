@@ -1,5 +1,6 @@
 //! Independently budgeted CPU and native CUDA lanes sharing one host pool.
 mod products;
+pub(super) use products::DenseWorkers;
 
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};

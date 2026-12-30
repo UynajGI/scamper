@@ -26,6 +26,7 @@ pub mod operator;
 pub mod pool;
 pub mod random;
 pub mod resident;
+pub mod selection;
 pub mod solver;
 pub mod sparse;
 #[cfg(feature = "gpu-wgpu")]
@@ -34,7 +35,7 @@ mod vulkan;
 mod vulkan_dense;
 pub mod words;
 
-pub use batch::{Batch, BatchCheckpoint, ChainBoundaries, WorkerPlan};
+pub use batch::{Batch, BatchCheckpoint, ChainBoundaries, CheckpointMode, WorkerPlan};
 pub use buffer::{Buffer, BufferView, BufferViewMut};
 pub use event::Event;
 pub use nalgebra::DMatrix;

@@ -107,8 +107,13 @@
 mod compute;
 mod thermal;
 
+#[cfg(feature = "mpi")]
+pub use compute::stabilized_configuration_batch_with_mpi_checkpoint;
 pub use compute::{
     stabilized_configuration_batch_with_backend, stabilized_configuration_batch_with_pool,
+    stabilized_configuration_batch_with_pool_checkpoint,
+    stabilized_configuration_batch_with_pool_stats, DqmcBatchExecutor, DqmcCheckpoint,
+    DqmcCheckpointError, DqmcPoolReport, DqmcWorkspaceStats,
 };
 pub use thermal::{
     ThermalDqmcError, ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,

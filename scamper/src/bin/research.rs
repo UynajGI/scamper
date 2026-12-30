@@ -139,7 +139,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -428,6 +428,64 @@ fn batch_dense(input: &Path) -> Fallible<Value> {
         .map(|(_, ctx)| ctx.peak_reserved_bytes())
         .collect();
     Ok(json!({"devices":devices,"values":values,"report":report,"peak_reserved_bytes":peaks}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionInput {
+    candidates: Vec<Vec<scamper::compute::fleet::DeviceSpec>>,
+    profile: std::path::PathBuf,
+    pairs: Option<usize>,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: Vec<Vec<f64>>,
+    right: Vec<Vec<f64>>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn selected_products(input: &Path, calibrate: bool) -> Fallible<Value> {
+    use scamper::compute::selection::{calibrate_batch_dense, SelectionTable, Workload};
+    let SelectionInput {
+        candidates,
+        profile,
+        pairs,
+        rows,
+        inner,
+        cols,
+        left,
+        right,
+        compute,
+    } = kernel_input(input)?;
+    let host = compute.build()?;
+    let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+    if calibrate {
+        let mut table = SelectionTable::load(&profile)?.unwrap_or_default();
+        let pairs = pairs.ok_or("calibration requires pairs")?;
+        let workload = Workload::batch_dense(shape, left.len());
+        let measurements = calibrate_batch_dense(&host, shape, &left, &right, &candidates, pairs)?;
+        let recorded = table.record(&host, &workload, &measurements)?;
+        if recorded != 0 {
+            table.save(&profile)?;
+        }
+        let selection = table.select(&host, &workload, &candidates);
+        return Ok(
+            json!({"workload": workload, "measurements": measurements, "selection": selection, "recorded": recorded}),
+        );
+    }
+    if pairs.is_some() {
+        return Err("automatic execution does not take calibration pairs".into());
+    }
+    let run = SelectionTable::auto_batch_dense_from_path(
+        &profile,
+        &host,
+        shape,
+        &left,
+        &right,
+        &candidates,
+    )?;
+    Ok(serde_json::to_value(run)?)
 }
 
 fn dense(input: &Path) -> Fallible<Value> {
@@ -995,6 +1053,12 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
         [command, input] if command == "batch-dense" => batch_dense(Path::new(input)),
+        [command, input] if command == "calibrate-batch-dense" => {
+            selected_products(Path::new(input), true)
+        }
+        [command, input] if command == "auto-batch-dense" => {
+            selected_products(Path::new(input), false)
+        }
         [command, input] if command == "factor" => factor(Path::new(input), false),
         [command, input] if command == "complex-factor" => factor(Path::new(input), true),
         [command, input] if command == "qr" => qr(Path::new(input)),

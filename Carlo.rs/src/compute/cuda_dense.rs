@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::device::{CudaCapabilities, CudaMemory, DeviceInfo};
+use super::device::{CudaCapabilities, CudaIdentity, CudaMemory, DeviceInfo};
 use super::{Complex64, ComputeError, Device};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -148,6 +148,36 @@ impl CudaDense {
                 });
             }
             Ok(devices)
+        })
+    }
+
+    pub(super) fn identity(ordinal: usize) -> Result<CudaIdentity, ComputeError> {
+        Self::native_worker(0)?.exchange(|input, output| {
+            request_device(input, output, b"CE01", b"ENV!", ordinal).map_err(|e| {
+                io::Error::other(format!("CUDA calibration requires a CE01 worker: {e}"))
+            })?;
+            let mut uuid = [0; 16];
+            output.read_exact(&mut uuid)?;
+            let identity = CudaIdentity {
+                ordinal,
+                uuid,
+                name: read_text::<256>(output)?,
+                driver_version: read_u32(output)?,
+                runtime_version: read_u32(output)?,
+                worker_version: read_u32(output)?,
+                toolkit_version: read_u32(output)?,
+                worker_features: read_u32(output)?,
+            };
+            if identity.uuid == [0; 16]
+                || identity.name.trim().is_empty()
+                || identity.driver_version == 0
+                || identity.runtime_version == 0
+                || identity.worker_version == 0
+                || identity.toolkit_version == 0
+            {
+                return Err(io::Error::other("invalid CE01 CUDA device identity"));
+            }
+            Ok(identity)
         })
     }
 

@@ -30,11 +30,16 @@ pub use ctaux::{
 pub use ctint::{
     CtintLatticeObservables, CtintLatticeSampler, CtintLatticeSweepReport, CtintLatticeVertex,
 };
+#[cfg(feature = "mpi")]
+pub use dqmc::stabilized_configuration_batch_with_mpi_checkpoint;
 pub use dqmc::{
     stabilized_configuration, stabilized_configuration_batch,
     stabilized_configuration_batch_with_backend, stabilized_configuration_batch_with_pool,
-    DqmcSampler, DqmcSweepReport, StabilizedDqmcConfiguration, StabilizedSpin, ThermalDqmcError,
-    ThermalDqmcObservables, ThermalDqmcSampler, ThermalDqmcSweepReport,
+    stabilized_configuration_batch_with_pool_checkpoint,
+    stabilized_configuration_batch_with_pool_stats, DqmcBatchExecutor, DqmcCheckpoint,
+    DqmcCheckpointError, DqmcPoolReport, DqmcSampler, DqmcSweepReport, DqmcWorkspaceStats,
+    StabilizedDqmcConfiguration, StabilizedSpin, ThermalDqmcError, ThermalDqmcObservables,
+    ThermalDqmcSampler, ThermalDqmcSweepReport,
 };
 pub use fft::{
     canonical_sector_weight, FftError, FourierKernel, MessageScratch, MomentumGrid, SectorWeight,

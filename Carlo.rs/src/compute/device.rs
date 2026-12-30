@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 use super::cuda_dense::CudaDense;
@@ -32,6 +32,31 @@ pub struct CudaMemory {
     pub ordinal: usize,
     pub free_memory_bytes: u64,
     pub total_memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CudaIdentity {
+    pub ordinal: usize,
+    pub uuid: [u8; 16],
+    pub name: String,
+    pub driver_version: u32,
+    pub runtime_version: u32,
+    pub worker_version: u32,
+    pub toolkit_version: u32,
+    pub worker_features: u32,
+}
+
+pub(super) fn cuda_identity(ordinal: usize) -> Result<CudaIdentity, ComputeError> {
+    #[cfg(feature = "cuda")]
+    {
+        CudaDense::identity(ordinal)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ordinal;
+        Err(ComputeError::Unsupported("native CUDA requires cuda"))
+    }
 }
 
 pub fn devices() -> Result<Vec<DeviceInfo>, ComputeError> {

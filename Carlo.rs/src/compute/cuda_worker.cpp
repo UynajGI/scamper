@@ -97,9 +97,7 @@ int device_count() {
     return count;
 }
 
-// Property queries do not make each visible GPU current or allocate its primary context.
-void list_devices() {
-    const int count = device_count();
+uint32_t worker_features() {
     uint32_t features = 0;
 #ifdef CARLO_RESIDENT
     features |= 1;
@@ -107,9 +105,15 @@ void list_devices() {
 #ifdef CARLO_SOLVER
     features |= 2;
 #endif
+    return features;
+}
+
+// Property queries do not make each visible GPU current or allocate its primary context.
+void list_devices() {
+    const int count = device_count();
     write_exact("LIST", 4);
     write_uint<uint32_t>(count);
-    write_uint(features);
+    write_uint(worker_features());
     for (int ordinal = 0; ordinal < count; ++ordinal) {
         cudaDeviceProp device{};
         check(cudaGetDeviceProperties(&device, ordinal), "cudaGetDeviceProperties");
@@ -123,6 +127,28 @@ void list_devices() {
         write_uint<uint32_t>(device.maxThreadsPerBlock);
         write_uint<uint32_t>(device.warpSize);
     }
+    flush();
+}
+
+void device_identity(uint32_t ordinal) {
+    // Bump for calibration-affecting worker changes, independently of the CE01 wire format.
+    constexpr uint32_t worker_version = 1;
+    if (ordinal > INT_MAX) throw std::runtime_error("invalid CUDA ordinal");
+    cudaDeviceProp device{};
+    check(cudaGetDeviceProperties(&device, static_cast<int>(ordinal)), "cudaGetDeviceProperties");
+    static_assert(sizeof(device.uuid.bytes) == 16);
+    int driver = 0, runtime = 0;
+    check(cudaDriverGetVersion(&driver), "cudaDriverGetVersion");
+    check(cudaRuntimeGetVersion(&runtime), "cudaRuntimeGetVersion");
+    write_exact("ENV!", 4);
+    write_uint(ordinal);
+    write_exact(device.uuid.bytes, sizeof(device.uuid.bytes));
+    write_exact(device.name, sizeof(device.name));
+    write_uint<uint32_t>(driver);
+    write_uint<uint32_t>(runtime);
+    write_uint(worker_version);
+    write_uint<uint32_t>(CUDART_VERSION);
+    write_uint(worker_features());
     flush();
 }
 
@@ -378,6 +404,10 @@ int main() {
         const std::string_view request(magic, sizeof(magic));
         if (request == "CI01") {
             list_devices();
+            return 0;
+        }
+        if (request == "CE01") {
+            device_identity(read_le<uint32_t>());
             return 0;
         }
         if (request == "CM01") {

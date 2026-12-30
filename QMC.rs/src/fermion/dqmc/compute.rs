@@ -4,14 +4,22 @@ use carlo_rs::compute::fleet::DevicePool;
 use carlo_rs::compute::linalg::LinalgError;
 use carlo_rs::compute::resident::{ResidentBackend, ResidentSession, Slot};
 use carlo_rs::compute::solver::SolverPlan;
-use carlo_rs::compute::{ComputeContext, ComputeError};
+use carlo_rs::compute::{Batch, ComputeContext, ComputeError, MemoryReservation};
 use nalgebra::DMatrix;
+use std::ops::ControlFlow;
 use thiserror::Error;
 
 use super::{StabilizedDqmcConfiguration, StabilizedSpin, BLOCK_SLICES};
 use crate::capabilities::determinant::MatrixError;
 use crate::fermion::stabilization::{dense_from_nalgebra, nalgebra_from_dense, LogScaleProduct};
 use crate::fermion::HubbardModel;
+
+mod checkpoint;
+#[cfg(feature = "mpi")]
+pub use checkpoint::stabilized_configuration_batch_with_mpi_checkpoint;
+pub use checkpoint::{
+    stabilized_configuration_batch_with_pool_checkpoint, DqmcCheckpoint, DqmcCheckpointError,
+};
 
 const SPINS: usize = 2;
 
@@ -23,9 +31,81 @@ pub fn stabilized_configuration_batch_with_pool(
     model: &HubbardModel,
     configurations: &[impl AsRef<[i8]> + Sync],
 ) -> Result<(Vec<ConfigurationResult>, AdaptiveReport), ComputeError> {
-    pool.map(configurations.len(), policy, |ctx, backend, range| {
-        stabilized_configuration_batch_with_backend(ctx, backend, model, &configurations[range])
-    })
+    let (values, report) =
+        stabilized_configuration_batch_with_pool_stats(pool, policy, model, configurations)?;
+    Ok((values, report.schedule))
+}
+
+#[derive(Debug, Clone)]
+pub struct DqmcPoolReport {
+    pub schedule: AdaptiveReport,
+    pub lanes: Vec<DqmcWorkspaceStats>,
+}
+
+pub fn stabilized_configuration_batch_with_pool_stats(
+    pool: &DevicePool,
+    policy: RetryPolicy,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]> + Sync],
+) -> Result<(Vec<ConfigurationResult>, DqmcPoolReport), ComputeError> {
+    let mut batch = Batch::new("dqmc-stabilized", 0..configurations.len() as u64)?;
+    let mut values = Vec::new();
+    let report = run_pool(
+        pool,
+        policy,
+        model,
+        configurations,
+        &mut batch,
+        &mut values,
+        u64::MAX,
+    )?;
+    Ok((values, report))
+}
+
+fn run_pool(
+    pool: &DevicePool,
+    policy: RetryPolicy,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]> + Sync],
+    batch: &mut Batch,
+    values: &mut Vec<ConfigurationResult>,
+    max_new: u64,
+) -> Result<DqmcPoolReport, ComputeError> {
+    let stop = batch.checkpoint().next.saturating_add(max_new);
+    values
+        .try_reserve_exact(configurations.len() - values.len())
+        .map_err(|_| ComputeError::ShapeOverflow)?;
+    let mut lanes = vec![DqmcWorkspaceStats::default(); pool.lanes().len()];
+    let mut stats = lanes.iter_mut();
+    let schedule = pool.run(
+        batch,
+        policy,
+        |spec, ctx| {
+            let lane = stats
+                .next()
+                .ok_or(ComputeError::InvalidInput("missing DQMC lane"))?;
+            Ok((DqmcBatchExecutor::new(ctx, spec.backend(), model), lane))
+        },
+        |(executor, lane), range| {
+            let ids = range.start as usize..range.end as usize;
+            let result = executor.evaluate_batch(&configurations[ids]);
+            // Retain physical work even when the pool retires this lane and replays its IDs.
+            **lane = executor.stats();
+            result
+        },
+        |id, value| {
+            if id != values.len() as u64 {
+                return Err(ComputeError::InvalidInput("noncontiguous DQMC result"));
+            }
+            values.push(value);
+            Ok(if id + 1 == stop && id + 1 < configurations.len() as u64 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
+    Ok(DqmcPoolReport { schedule, lanes })
 }
 
 /// Evaluate fixed HS fields in input order on an explicit CPU or native CUDA backend.
@@ -39,36 +119,140 @@ pub fn stabilized_configuration_batch_with_backend(
     model: &HubbardModel,
     configurations: &[impl AsRef<[i8]> + Sync],
 ) -> Result<Vec<Result<StabilizedDqmcConfiguration, MatrixError>>, ComputeError> {
-    if configurations.is_empty() {
-        return Ok(Vec::new());
+    DqmcBatchExecutor::new(ctx, backend, model).evaluate_batch(configurations)
+}
+
+// Cumulative physical work. One nonempty batch is one shard in the pooled path.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DqmcWorkspaceStats {
+    pub preparations: u64,
+    pub batches: u64,
+    pub half_hop_uploads: u64,
+    // Resident GEMMs and explicit transfers only, not the solver's internal traffic.
+    pub operations: u64,
+    pub upload_bytes: u64,
+    pub readback_bytes: u64,
+}
+
+pub struct DqmcBatchExecutor<'m> {
+    ctx: ComputeContext,
+    backend: ResidentBackend,
+    model: &'m HubbardModel,
+    workspace: Option<Workspace>,
+    stats: DqmcWorkspaceStats,
+}
+
+impl<'m> DqmcBatchExecutor<'m> {
+    pub fn new(ctx: &ComputeContext, backend: ResidentBackend, model: &'m HubbardModel) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            backend,
+            model,
+            workspace: None,
+            stats: DqmcWorkspaceStats::default(),
+        }
     }
-    let sites = model.site_count();
-    let elements = sites
-        .checked_mul(sites)
-        .ok_or(ComputeError::ShapeOverflow)?;
-    // Both Q/D/T products, packed half hops, readback, pivoted QR and shifted
-    // LU scratch. The resident arena and solver account for their own storage.
-    let _scratch = ctx.reserve::<[f64; 18]>(elements)?;
-    let mut blocks = SpinBlocks::new(ctx, backend, model, elements)?;
-    let mut solver = ctx.prepare_solver(backend, sites, sites)?;
-    let mut results = Vec::with_capacity(configurations.len());
-    for configuration in configurations {
-        let result = match blocks.evaluate(model, configuration.as_ref(), &mut solver) {
-            Ok(value) => Ok(value),
-            Err(EvaluationError::Matrix(error)) => Err(error),
-            Err(EvaluationError::Compute(ComputeError::NonFinite(_))) => Err(MatrixError::Singular),
-            // SolverPlan reports zero pivots as execution errors on both engines.
-            Err(EvaluationError::Compute(ComputeError::Execution(message)))
-                if message == LinalgError::Singular.to_string()
-                    || message.starts_with("cuSOLVER singular pivot at index ") =>
-            {
-                Err(MatrixError::Singular)
+
+    pub fn stats(&self) -> DqmcWorkspaceStats {
+        self.stats
+    }
+
+    pub fn set_model(&mut self, model: &'m HubbardModel) {
+        // Both references are live and immutable; dimensions alone cannot identify H.
+        if !std::ptr::eq(self.model, model) {
+            self.workspace = None;
+            self.model = model;
+        }
+    }
+
+    pub fn evaluate_batch(
+        &mut self,
+        configurations: &[impl AsRef<[i8]>],
+    ) -> Result<Vec<ConfigurationResult>, ComputeError> {
+        if configurations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workspace = match &mut self.workspace {
+            Some(workspace) => workspace,
+            None => {
+                let workspace = Workspace::new(&self.ctx, self.backend, self.model)?;
+                self.stats.preparations += 1;
+                self.workspace.insert(workspace)
             }
-            Err(EvaluationError::Compute(error)) => return Err(error),
         };
-        results.push(result);
+        let before = workspace.blocks.session.stats();
+        let uploaded = workspace.blocks.uploaded;
+        let result = workspace.evaluate_batch(self.model, configurations);
+        let after = workspace.blocks.session.stats();
+        self.stats.batches += 1;
+        self.stats.half_hop_uploads += u64::from(!uploaded && workspace.blocks.uploaded);
+        self.stats.operations += after.operations - before.operations;
+        self.stats.upload_bytes += after.upload_bytes - before.upload_bytes;
+        self.stats.readback_bytes += after.readback_bytes - before.readback_bytes;
+        if result.is_err() {
+            self.workspace = None;
+        }
+        result
     }
-    Ok(results)
+}
+
+struct Workspace {
+    blocks: SpinBlocks,
+    solver: SolverPlan,
+    _scratch: MemoryReservation,
+}
+
+impl Workspace {
+    fn new(
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        model: &HubbardModel,
+    ) -> Result<Self, ComputeError> {
+        let sites = model.site_count();
+        let elements = sites
+            .checked_mul(sites)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        // Both Q/D/T products, packed half hops, readback, pivoted QR and shifted
+        // LU scratch. The resident arena and solver account for their own storage.
+        let _scratch = ctx.reserve::<[f64; 18]>(elements)?;
+        let blocks = SpinBlocks::new(ctx, backend, model, elements)?;
+        let solver = ctx.prepare_solver(backend, sites, sites)?;
+        Ok(Self {
+            blocks,
+            solver,
+            _scratch,
+        })
+    }
+
+    fn evaluate_batch(
+        &mut self,
+        model: &HubbardModel,
+        configurations: &[impl AsRef<[i8]>],
+    ) -> Result<Vec<ConfigurationResult>, ComputeError> {
+        let mut results = Vec::with_capacity(configurations.len());
+        for configuration in configurations {
+            let evaluation = self
+                .blocks
+                .evaluate(model, configuration.as_ref(), &mut self.solver);
+            let result = match evaluation {
+                Ok(value) => Ok(value),
+                Err(EvaluationError::Matrix(error)) => Err(error),
+                Err(EvaluationError::Compute(ComputeError::NonFinite(_))) => {
+                    Err(MatrixError::Singular)
+                }
+                // SolverPlan reports zero pivots as execution errors on both engines.
+                Err(EvaluationError::Compute(ComputeError::Execution(message)))
+                    if message == LinalgError::Singular.to_string()
+                        || message.starts_with("cuSOLVER singular pivot at index ") =>
+                {
+                    Err(MatrixError::Singular)
+                }
+                Err(EvaluationError::Compute(error)) => return Err(error),
+            };
+            results.push(result);
+        }
+        Ok(results)
+    }
 }
 
 #[derive(Debug, Error)]

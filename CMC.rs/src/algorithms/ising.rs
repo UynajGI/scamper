@@ -12,8 +12,18 @@ use carlo_rs::accept_log_probability;
 use carlo_rs::compute::adaptive::{AdaptiveReport, RetryPolicy};
 use carlo_rs::compute::fleet::DevicePool;
 use carlo_rs::compute::resident::{ResidentBackend, ResidentStats};
-use carlo_rs::compute::{Buffer, ComputeContext, ComputeError, MemoryReservation};
+use carlo_rs::compute::{Batch, Buffer, ComputeContext, ComputeError, MemoryReservation};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
+
+mod checkpoint;
+#[cfg(feature = "mpi")]
+mod mpi;
+
+pub use checkpoint::{ising_colored_sweeps_with_pool_checkpoint, IsingCheckpoint};
+#[cfg(feature = "mpi")]
+pub use mpi::{ising_colored_sweeps_with_mpi_checkpoint, IsingMpiReport};
 
 #[derive(Debug)]
 pub struct IsingColoredPlan {
@@ -111,14 +121,24 @@ impl IsingColoredPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct IsingChainReport {
     pub attempted: usize,
     pub accepted: usize,
     pub reused_plan: bool,
     // Occupancy of the plan, but operations and transfers for this chain only.
     // The first user of a plan accounts for the CSR upload.
+    #[serde(with = "checkpoint::ResidentSnapshot")]
     pub resident: ResidentStats,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChainResult<R> {
+    id: usize,
+    spins: Vec<f64>,
+    energy: f64,
+    rng: R,
+    summary: IsingChainReport,
 }
 
 // Whole independent chains only: no domain splitting or replica exchanges.
@@ -135,94 +155,175 @@ pub fn ising_colored_sweeps_with_pool<R: Rng + Clone + Send + Sync>(
     rngs: &mut [R],
     sweeps: usize,
 ) -> Result<(Vec<IsingChainReport>, AdaptiveReport), ComputeError> {
+    validate_batch(systems, models, rngs, sweeps)?;
+    let mut batch = Batch::new("ising-colored", 0..systems.len() as u64)?;
+    run_chains(
+        pool,
+        policy,
+        systems,
+        models,
+        groups,
+        rngs,
+        sweeps,
+        &mut batch,
+        Vec::new(),
+        |_| Ok(()),
+    )
+}
+
+fn validate_batch<R>(
+    systems: &[System],
+    models: &[IsingModel],
+    rngs: &[R],
+    sweeps: usize,
+) -> Result<(), ComputeError> {
     if systems.is_empty() || sweeps == 0 {
         return Err(ComputeError::InvalidInput("empty Ising batch or no sweeps"));
     }
     if systems.len() != models.len() || systems.len() != rngs.len() {
         return Err(ComputeError::InvalidInput("Ising chain counts differ"));
     }
+    Ok(())
+}
 
-    let (staged, report) = pool.map(systems.len(), policy, |ctx, backend, range| {
-        let mut results = Vec::with_capacity(range.len());
-        let mut cached: Option<IsingColoredPlan> = None;
-        for i in range {
-            let system = &systems[i];
-            let model = &models[i];
-            let attempted = system
-                .n_sites()
-                .checked_mul(sweeps)
-                .ok_or(ComputeError::ShapeOverflow)?;
-            let (mut plan, previous) = match cached {
-                Some(mut plan)
-                    if plan.j.to_bits() == model.j.to_bits()
-                        && plan.matches_lattice(&system.lattice) =>
-                {
-                    plan.load_state(system, model)?;
-                    let stats = plan.stats();
-                    (plan, Some(stats))
-                }
-                old => {
-                    // Release the previous disorder realization before reserving another.
-                    drop(old);
-                    (
-                        IsingColoredPlan::new(ctx, backend, system, model, groups)?,
-                        None,
-                    )
-                }
-            };
-            let _staging = ctx.reserve::<f64>(system.n_sites())?;
-            let mut spins = plan.spins.as_slice().to_vec();
-            let mut energy = system.energy;
-            let mut rng = rngs[i].clone();
-            let ensemble = system.canonical_ensemble();
-            let mut accepted = 0;
-            for _ in 0..sweeps {
-                energy = visit_colors(
-                    &mut plan.batch,
-                    &mut spins,
-                    energy,
-                    ensemble,
-                    &mut rng,
-                    |t| {
-                        accepted += usize::from(t.accepted);
-                    },
-                )?;
+#[allow(clippy::too_many_arguments)]
+fn run_chains<R: Rng + Clone + Send + Sync>(
+    pool: &DevicePool,
+    policy: RetryPolicy,
+    systems: &mut [System],
+    models: &[IsingModel],
+    groups: &[impl AsRef<[usize]> + Sync],
+    rngs: &mut [R],
+    sweeps: usize,
+    batch: &mut Batch,
+    mut staged: Vec<ChainResult<R>>,
+    mut save: impl FnMut(&[ChainResult<R>]) -> Result<(), ComputeError>,
+) -> Result<(Vec<IsingChainReport>, AdaptiveReport), ComputeError> {
+    staged
+        .try_reserve_exact(systems.len() - staged.len())
+        .map_err(|_| ComputeError::ShapeOverflow)?;
+    let report = pool.run(
+        batch,
+        policy,
+        |spec, ctx| Ok((ctx.clone(), spec.backend(), None::<IsingColoredPlan>)),
+        |(ctx, backend, cached), range| {
+            let range = range.start as usize..range.end as usize;
+            let mut results = Vec::with_capacity(range.len());
+            for i in range {
+                results.push(run_chain(
+                    ctx,
+                    *backend,
+                    cached,
+                    i,
+                    &systems[i],
+                    &models[i],
+                    groups,
+                    rngs[i].clone(),
+                    sweeps,
+                )?);
             }
-            let mut resident = plan.stats();
-            if let Some(before) = previous {
-                resident.operations -= before.operations;
-                resident.upload_bytes -= before.upload_bytes;
-                resident.readback_bytes -= before.readback_bytes;
+            Ok(results)
+        },
+        |id, value| {
+            if value.id != staged.len() || id != value.id as u64 {
+                return Err(ComputeError::InvalidInput("out-of-order Ising chain"));
             }
-            let summary = IsingChainReport {
-                attempted,
-                accepted,
-                reused_plan: previous.is_some(),
-                resident,
-            };
-            results.push((spins, energy, rng, summary));
-            cached = Some(plan);
-        }
-        Ok(results)
-    })?;
+            staged.push(value);
+            save(&staged)?;
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
 
     // No externally visible writes until every shard (including retries) succeeded.
     let mut summaries = Vec::with_capacity(staged.len());
-    for (i, (spins, energy, rng, summary)) in staged.into_iter().enumerate() {
-        systems[i].spins = spins;
-        systems[i].energy = energy;
-        rngs[i] = rng;
-        summaries.push(summary);
+    for (i, result) in staged.into_iter().enumerate() {
+        systems[i].spins = result.spins;
+        systems[i].energy = result.energy;
+        rngs[i] = result.rng;
+        summaries.push(result.summary);
     }
     Ok((summaries, report))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_chain<R: Rng>(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    cached: &mut Option<IsingColoredPlan>,
+    id: usize,
+    system: &System,
+    model: &IsingModel,
+    groups: &[impl AsRef<[usize]>],
+    mut rng: R,
+    sweeps: usize,
+) -> Result<ChainResult<R>, ComputeError> {
+    let attempted = system
+        .n_sites()
+        .checked_mul(sweeps)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    // The coloring is fixed for the run, but disorder can change at any ID.
+    let (plan, previous) = match cached {
+        Some(plan)
+            if plan.j.to_bits() == model.j.to_bits() && plan.matches_lattice(&system.lattice) =>
+        {
+            plan.load_state(system, model)?;
+            let stats = plan.stats();
+            (plan, Some(stats))
+        }
+        _ => {
+            *cached = None;
+            let plan = IsingColoredPlan::new(ctx, backend, system, model, groups)?;
+            (cached.insert(plan), None)
+        }
+    };
+    let _staging = ctx.reserve::<f64>(system.n_sites())?;
+    let mut spins = plan.spins.as_slice().to_vec();
+    let mut energy = system.energy;
+    let ensemble = system.canonical_ensemble();
+    let mut accepted = 0;
+    for _ in 0..sweeps {
+        energy = visit_colors(
+            &mut plan.batch,
+            &mut spins,
+            energy,
+            ensemble,
+            &mut rng,
+            |t| {
+                accepted += usize::from(t.accepted);
+            },
+        )?;
+    }
+    let mut resident = plan.stats();
+    if let Some(before) = previous {
+        resident.operations -= before.operations;
+        resident.upload_bytes -= before.upload_bytes;
+        resident.readback_bytes -= before.readback_bytes;
+    }
+    let summary = IsingChainReport {
+        attempted,
+        accepted,
+        reused_plan: previous.is_some(),
+        resident,
+    };
+    Ok(ChainResult {
+        id,
+        spins,
+        energy,
+        rng,
+        summary,
+    })
+}
+
 fn check_energy(system: &System, model: &IsingModel) -> Result<(), ComputeError> {
     let exact = model.compute_total_energy(&system.spins, &system.lattice, system.beta);
-    if !exact.is_finite() || !system.energy.is_finite() {
+    check_cached_energy(system.energy, exact)
+}
+
+fn check_cached_energy(energy: f64, exact: f64) -> Result<(), ComputeError> {
+    if !exact.is_finite() || !energy.is_finite() {
         return Err(ComputeError::NonFinite("Ising energy"));
     }
-    if (system.energy - exact).abs() > 1e-10 * (1.0 + exact.abs()) {
+    if (energy - exact).abs() > 1e-10 * (1.0 + exact.abs()) {
         return Err(ComputeError::InvalidInput("stale Ising energy cache"));
     }
     Ok(())

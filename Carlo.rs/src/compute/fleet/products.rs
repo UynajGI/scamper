@@ -1,5 +1,6 @@
 use super::{
-    AdaptiveReport, Batch, ComputeContext, ComputeError, DevicePool, DeviceSpec, RetryPolicy,
+    AdaptiveReport, Batch, ComputeContext, ComputeError, DevicePool, DeviceSpec, HybridSlot,
+    RetryPolicy,
 };
 use crate::compute::dense::DenseShape;
 use crate::compute::resident::ResidentSession;
@@ -72,8 +73,79 @@ impl DevicePool {
         right: &[Vec<f64>],
         policy: RetryPolicy,
     ) -> Result<(Vec<Vec<f64>>, AdaptiveReport), ComputeError> {
+        self.dense_workers(shape, left.len())?
+            .execute(left, right, policy)
+    }
+
+    pub(in crate::compute) fn dense_workers(
+        &self,
+        shape: DenseShape,
+        len: usize,
+    ) -> Result<DenseWorkers, ComputeError> {
+        let slots = self
+            .lanes()
+            .map(|(spec, ctx)| {
+                HybridSlot::new(
+                    spec.capacity(),
+                    Products {
+                        spec,
+                        context: ctx.clone(),
+                        session: None,
+                    },
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(DenseWorkers {
+            host: self.host.clone(),
+            shape,
+            len,
+            slots,
+        })
+    }
+}
+
+/// Keep lane contexts and their arenas, not inputs, results or scheduling statistics.
+pub(in crate::compute) struct DenseWorkers {
+    host: ComputeContext,
+    shape: DenseShape,
+    len: usize,
+    slots: Vec<HybridSlot<Products>>,
+}
+
+impl DenseWorkers {
+    pub(in crate::compute) fn initialized(&self) -> bool {
+        self.slots.iter().all(|slot| slot.worker.session.is_some())
+    }
+
+    pub(in crate::compute) fn matches(
+        &self,
+        shape: DenseShape,
+        len: usize,
+        devices: &[DeviceSpec],
+    ) -> bool {
+        self.shape == shape
+            && self.len == len
+            && self
+                .slots
+                .iter()
+                .map(|s| s.worker.spec)
+                .eq(devices.iter().copied())
+    }
+
+    pub(in crate::compute) fn execute(
+        &mut self,
+        left: &[Vec<f64>],
+        right: &[Vec<f64>],
+        policy: RetryPolicy,
+    ) -> Result<(Vec<Vec<f64>>, AdaptiveReport), ComputeError> {
+        let shape = self.shape;
         let DenseShape { rows, inner, cols } = shape;
-        if rows == 0 || inner == 0 || cols == 0 || left.len() != right.len() {
+        if rows == 0
+            || inner == 0
+            || cols == 0
+            || left.len() != right.len()
+            || left.len() != self.len
+        {
             return Err(InvalidInput("invalid batch dimensions"));
         }
         rows.checked_mul(cols).ok_or(ShapeOverflow)?;
@@ -91,19 +163,18 @@ impl DevicePool {
         }
         let mut batch = Batch::new("fleet-dense", 0..left.len() as u64)?;
         let mut values = Vec::with_capacity(left.len());
-        let report = self.run(
-            &mut batch,
+        let report = batch.run_adaptive(
+            &self.host,
+            &mut self.slots,
             policy,
-            |spec, ctx| {
-                Ok(Products {
-                    spec,
-                    context: ctx.clone(),
-                    session: None,
-                })
-            },
-            |worker, range| {
-                let ids = range.start as usize..range.end as usize;
-                worker.execute(shape, &left[ids.clone()], &right[ids], left.len())
+            |shard, worker| {
+                let ids = shard.range.start as usize..shard.range.end as usize;
+                let result = worker.execute(shape, &left[ids.clone()], &right[ids], left.len());
+                if result.is_err() {
+                    // Drop partial allocations before a retry needs the shared budget.
+                    worker.session = None;
+                }
+                result
             },
             |_, value| {
                 values.push(value);

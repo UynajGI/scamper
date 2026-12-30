@@ -3,11 +3,15 @@
 
 use std::mem::size_of;
 use std::ops::{ControlFlow, Range};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::random::RngEvent;
 use super::{ComputeContext, ComputeError};
+use crate::job::resume::checksum;
+use crate::CarloError;
 
 /// Save atomically with the application state, including partial measurement
 /// bins, pending controls and any continuous RNG state. Not a device snapshot.
@@ -30,13 +34,158 @@ pub struct WorkerPlan {
     pub staging_bytes: usize,
 }
 
+/// How to open a logical batch and its application snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Reject any existing directory entry.
+    New,
+    /// Restore an existing snapshot; start fresh only if absent.
+    Auto,
+    /// Require a valid, matching snapshot.
+    Required,
+}
+
 /// Validated progress for an independent interval or one sequential chain.
 /// Deserialized records must pass through [`Batch::resume`] before execution.
 #[derive(Debug)]
-pub struct Batch(BatchCheckpoint);
+pub struct Batch(BatchCheckpoint, Option<FirstSave>);
+
+#[derive(Debug)]
+struct FirstSave {
+    path: PathBuf,
+    pending: AtomicBool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot<P, S> {
+    generation: u64,
+    progress: P,
+    state: S,
+}
 
 impl Batch {
     const VERSION: u32 = 1;
+
+    /// Return `None` for a fresh batch. Its first save to this same path
+    /// publishes without replacement, even if another writer wins the race.
+    /// Subsequent saves retain the single-writer contract.
+    pub fn open_checkpoint<S: DeserializeOwned>(
+        path: &Path,
+        fingerprint: &str,
+        range: Range<u64>,
+        generation: u64,
+        mode: CheckpointMode,
+    ) -> Result<(Self, Option<S>), CarloError> {
+        use std::io::{Error, ErrorKind};
+
+        let io_error = |source| CarloError::IoError {
+            path: path.to_owned(),
+            source,
+        };
+        // Do not interpret a dangling symlink or a failed read as absence.
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && mode != CheckpointMode::Required => {
+                let mut batch =
+                    Self::new(fingerprint, range).map_err(|e| CarloError::InvalidConfig {
+                        field: "batch".into(),
+                        reason: e.to_string(),
+                    })?;
+                batch.1 = Some(FirstSave {
+                    path: path.to_owned(),
+                    pending: AtomicBool::new(true),
+                });
+                Ok((batch, None))
+            }
+            Err(e) => Err(io_error(e)),
+            Ok(_) if mode == CheckpointMode::New => Err(io_error(ErrorKind::AlreadyExists.into())),
+            Ok(metadata) => {
+                let metadata = if metadata.is_symlink() {
+                    std::fs::metadata(path).map_err(io_error)?
+                } else {
+                    metadata
+                };
+                if !metadata.is_file() {
+                    return Err(io_error(Error::new(
+                        ErrorKind::InvalidInput,
+                        "expected a file",
+                    )));
+                }
+                let (batch, state) = Self::load_checkpoint(path, fingerprint, range, generation)?;
+                Ok((batch, Some(state)))
+            }
+        }
+    }
+
+    /// Atomically replace a single-writer checkpoint after execution returns.
+    /// Supply JSON-roundtrippable state for exactly `range.start..next`:
+    /// committed aggregates for independent work; for a chain include model,
+    /// continuous RNG, partial bins and pending controls. Exclude staged work.
+    /// Use a distinct generation even for state changes at the same cursor.
+    /// A directory sync error can occur after publication.
+    pub fn save_checkpoint<S: Serialize + ?Sized>(
+        &self,
+        path: &Path,
+        generation: u64,
+        state: &S,
+    ) -> Result<(), CarloError> {
+        let mut bytes = serde_json::to_vec(&Snapshot {
+            generation,
+            progress: self.checkpoint(),
+            state,
+        })?;
+        // Cover the exact serialized pair, independent of map iteration order.
+        let digest = checksum(&bytes);
+        bytes.extend_from_slice(&digest.to_le_bytes());
+        let first = self
+            .1
+            .as_ref()
+            .filter(|save| save.path == path && save.pending.load(Ordering::Relaxed));
+        super::selection::write_atomic(path, &bytes, first.is_some()).map_err(|source| {
+            CarloError::IoError {
+                path: path.to_owned(),
+                source,
+            }
+        })?;
+        if let Some(save) = first {
+            save.pending.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Restore both parts or neither. Supply the expected generation from
+    /// outside the file. The checksum detects accidental damage, not forgery.
+    /// Validate application-specific invariants before installing the returned
+    /// state; this method never mutates live state.
+    pub fn load_checkpoint<S: DeserializeOwned>(
+        path: &Path,
+        fingerprint: &str,
+        range: Range<u64>,
+        generation: u64,
+    ) -> Result<(Self, S), CarloError> {
+        let bytes = std::fs::read(path).map_err(|source| CarloError::IoError {
+            path: path.to_owned(),
+            source,
+        })?;
+        let (payload, digest) = bytes.split_at(bytes.len().saturating_sub(8));
+        if digest != checksum(payload).to_le_bytes() {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: "batch checkpoint checksum mismatch".into(),
+            });
+        }
+        let saved: Snapshot<BatchCheckpoint, S> = serde_json::from_slice(payload)?;
+        if saved.generation != generation {
+            return Err(CarloError::CheckpointCorrupted {
+                detail: "batch checkpoint generation mismatch".into(),
+            });
+        }
+        let batch = Self::resume(fingerprint, range, saved.progress).map_err(|error| {
+            CarloError::CheckpointCorrupted {
+                detail: error.to_string(),
+            }
+        })?;
+        Ok((batch, saved.state))
+    }
 
     /// `fingerprint` must identify the logical job (model, parameters, stream
     /// key, algorithm and observation schema), not the worker or window size.
@@ -47,13 +196,16 @@ impl Batch {
                 "invalid batch fingerprint or range",
             ));
         }
-        Ok(Self(BatchCheckpoint {
-            version: Self::VERSION,
-            rng_version: RngEvent::VERSION,
-            fingerprint,
-            next: range.start,
-            range,
-        }))
+        Ok(Self(
+            BatchCheckpoint {
+                version: Self::VERSION,
+                rng_version: RngEvent::VERSION,
+                fingerprint,
+                next: range.start,
+                range,
+            },
+            None,
+        ))
     }
 
     /// Compare with the *requested* job, not just the record's own bounds.
@@ -75,7 +227,7 @@ impl Batch {
                 "invalid batch checkpoint cursor",
             ));
         }
-        Ok(Self(saved))
+        Ok(Self(saved, None))
     }
 
     /// Available after any return, including failure or an early stop.

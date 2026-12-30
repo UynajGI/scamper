@@ -69,6 +69,22 @@ class Job:
                                             'right': [list(b) for b in right],
                                             'rows': rows, 'inner': inner, 'cols': cols})
 
+    def calibrate_batch_dense(self, left, right, *, rows, inner, cols, candidates, profile, pairs=12):
+        """Measure allowed layouts against CPU and update a local selection table."""
+        return self._kernel('calibrate-batch-dense', {
+            'left': [list(a) for a in left], 'right': [list(b) for b in right],
+            'rows': rows, 'inner': inner, 'cols': cols, 'pairs': pairs,
+            'candidates': [list(layout) for layout in candidates], 'profile': str(profile),
+        })
+
+    def auto_batch_dense(self, left, right, *, rows, inner, cols, candidates, profile):
+        """Each subprocess uses cold_start evidence; see selection.timing_basis and reason."""
+        return self._kernel('auto-batch-dense', {
+            'left': [list(a) for a in left], 'right': [list(b) for b in right],
+            'rows': rows, 'inner': inner, 'cols': cols,
+            'candidates': [list(layout) for layout in candidates], 'profile': str(profile),
+        })
+
     def factor(self, items, *, order, rhs_cols=1, backend='cpu', cuda=None):
         """Share one solver plan across solve, lu, qr and cholesky items (flat row-major)."""
         return self._kernel('factor', {'backend': backend, 'order': order,

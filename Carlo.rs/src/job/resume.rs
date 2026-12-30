@@ -132,7 +132,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CarloError + '_ {
 }
 
 // Same accidental-corruption check as B03, over the exact bytes on disk.
-fn checksum(bytes: &[u8]) -> u64 {
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })

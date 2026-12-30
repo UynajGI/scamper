@@ -41,13 +41,12 @@ impl Placement {
 impl MpiBackend {
     // Collective on the world, like both binding methods below. Call before spawn_tasks.
     pub fn local_rank_size(&self) -> (i32, i32) {
-        let _guard = self
-            .runtime
-            .call_lock
-            .lock()
-            .expect("MPI backend call lock was poisoned");
-        let node = self.runtime.universe.world().split_shared(self.rank());
-        (node.rank(), node.size())
+        self.runtime
+            .with_world(|world| {
+                let node = world.split_shared(self.rank());
+                Ok((node.rank(), node.size()))
+            })
+            .expect("cannot query MPI topology recursively")
     }
 
     // Each rank chooses a role. CPU ranks participate but take no CUDA slot.
@@ -76,31 +75,27 @@ impl MpiBackend {
         cuda_memory_limit_bytes: usize,
         placement: Placement,
     ) -> Result<ComputeContext, CarloError> {
-        let _guard = self
-            .runtime
-            .call_lock
-            .lock()
-            .expect("MPI backend call lock was poisoned");
-        let world = self.runtime.universe.world();
-        let node = world.split_shared(world.rank());
-        let binding = agree_result(&world, placement.resolve(&world, &node))?;
-        let color = if binding == RankBinding::Cpu {
-            Color::undefined()
-        } else {
-            Color::with_value(0)
-        };
-        let gpu = node.split_by_color_with_key(color, node.rank());
-        let result = match gpu {
-            Some(ref ranks) => bind_gpu(ranks, binding, host, cuda_memory_limit_bytes),
-            None if binding != RankBinding::Cpu => {
-                Err(MpiError::InvalidTopology("missing GPU communicator".into()).into())
-            }
-            None if host.cuda_ordinal().is_some() => {
-                Err(MpiError::InvalidTopology("CPU rank has a CUDA-bound host".into()).into())
-            }
-            None => Ok(host.clone()),
-        };
-        agree_result(&world, result)
+        self.runtime.with_world(|world| {
+            let node = world.split_shared(world.rank());
+            let binding = agree_result(world, placement.resolve(world, &node))?;
+            let color = if binding == RankBinding::Cpu {
+                Color::undefined()
+            } else {
+                Color::with_value(0)
+            };
+            let gpu = node.split_by_color_with_key(color, node.rank());
+            let result = match gpu {
+                Some(ref ranks) => bind_gpu(ranks, binding, host, cuda_memory_limit_bytes),
+                None if binding != RankBinding::Cpu => {
+                    Err(MpiError::InvalidTopology("missing GPU communicator".into()).into())
+                }
+                None if host.cuda_ordinal().is_some() => {
+                    Err(MpiError::InvalidTopology("CPU rank has a CUDA-bound host".into()).into())
+                }
+                None => Ok(host.clone()),
+            };
+            agree_result(world, result)
+        })
     }
 }
 

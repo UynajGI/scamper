@@ -92,14 +92,14 @@ struct Layout {
 }
 
 impl IsingBatch {
-    pub(crate) fn new(
+    /// Validate on the host and return the color table for reuse during setup.
+    pub(crate) fn validate_inputs(
         ctx: &ComputeContext,
-        backend: ResidentBackend,
         system: &System,
         model: &IsingModel,
         groups: &[&[usize]],
         full_sweep: bool,
-    ) -> Result<Self, ComputeError> {
+    ) -> Result<Buffer<usize>, ComputeError> {
         if !model.j.is_finite() {
             return Err(NonFinite("Ising coupling"));
         }
@@ -149,6 +149,19 @@ impl IsingBatch {
                 return Err(NonFinite("Ising bond coupling"));
             }
         }
+        Ok(indices)
+    }
+
+    pub(crate) fn new(
+        ctx: &ComputeContext,
+        backend: ResidentBackend,
+        system: &System,
+        model: &IsingModel,
+        groups: &[&[usize]],
+        full_sweep: bool,
+    ) -> Result<Self, ComputeError> {
+        let mut indices = Self::validate_inputs(ctx, system, model, groups, full_sweep)?;
+        let lattice = &system.lattice;
         // Reuse the color table first for distinct-source counts, then as
         // a sparse map from global site to color-local column.
         let map = indices.as_mut_slice();

@@ -26,6 +26,43 @@ class JobsTest(unittest.TestCase):
         self.write_config()
         self.job = Job(self.binary, self.input, self.base / 'output')
 
+    def test_batch_dense_profile_selection_and_read_only_fallback(self):
+        profile = self.base / 'selection table.json'
+        left = [[i, -2] for i in range(13)]
+        right = [[3, 1] for _ in left]
+        shape = dict(rows=1, inner=2, cols=1)
+        layouts = [[dict(backend='cpu', capacity=3, memory_limit_bytes=4096)]]
+        params = dict(**shape, candidates=layouts, profile=profile)
+
+        def auto(**overrides):
+            run = self.job.auto_batch_dense(left, right, **{**params, **overrides})
+            self.assertEqual(run['values'], [[3*i-2] for i in range(13)])
+            self.assertEqual(run['report']['committed'], len(left))
+            return run['selection']
+
+        self.assertEqual(auto()['reason'], 'profile_missing')
+        self.assertFalse(profile.exists())
+        for pairs in (11, 129):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.job.calibrate_batch_dense(left, right, pairs=pairs, **params)
+            self.assertFalse(profile.exists())
+        report = self.job.calibrate_batch_dense(iter(left), iter(right), **params)
+        self.assertEqual(report['recorded'], 1)
+        measurement, = report['measurements']
+        self.assertTrue(measurement['validated'])
+        self.assertEqual(len(measurement['pairs']), 12)
+        self.assertEqual(auto(), report['selection'])
+        self.assertEqual(auto(candidates=[])['reason'], 'no_matching_measurement')
+        saved = json.loads(profile.read_bytes())
+        self.assertEqual(saved['entries'][0]['measurement'], measurement)
+        for data in (b'{', json.dumps(dict(saved, schema=0)).encode(), b' '*(1 << 20)+b'{}'):
+            profile.write_bytes(data)
+            choice = auto()
+            self.assertEqual(choice['reason'], 'profile_unreadable')
+            self.assertIsNone(choice['median_ns'])
+            self.assertEqual(profile.read_bytes(), data)
+        self.assertFalse(self.job.root.exists())
+
     def test_batch_dense_device_order_limits_and_invalid_suffix(self):
         shape = dict(rows=2, inner=3, cols=2)
         lanes = [dict(backend='cpu', capacity=n, memory_limit_bytes=4096) for n in (2, 3)]

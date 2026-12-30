@@ -19,6 +19,57 @@ fn event(sample: u64) -> RngEvent {
 }
 
 #[test]
+fn first_publication_never_replaces_another_writer() {
+    use carlo_rs::compute::CheckpointMode::{Auto, New, Required};
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("state");
+    let open = |mode| Batch::open_checkpoint::<u64>(&file, "orders", 0..11, 1, mode);
+    assert!(open(Required).is_err());
+    let (first, _) = open(New).unwrap();
+    let (second, _) = open(Auto).unwrap();
+    first.save_checkpoint(&file, 1, &42u64).unwrap();
+    assert!(second.save_checkpoint(&file, 1, &31u64).is_err());
+    assert!(open(New).is_err());
+    assert_eq!(open(Required).unwrap().1, Some(42));
+    assert_eq!(open(Auto).unwrap().1, Some(42));
+    std::fs::write(&file, b"truncated").unwrap();
+    assert!(open(Auto).is_err());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn checkpoint_binds_generation_cursor_and_state_across_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("batch.data");
+    let mut batch = Batch::new("chain", 7..21).unwrap();
+    batch.save_checkpoint(&file, 1, &[0u64]).unwrap();
+    let mut values = vec![];
+    batch
+        .advance_chain(5, &ChainBoundaries::default(), |id| {
+            values.push(event(id).u64());
+            Ok(Continue(()))
+        })
+        .unwrap();
+    batch.save_checkpoint(&file, 2, &values).unwrap();
+    let load = |generation| Batch::load_checkpoint::<Vec<u64>>(&file, "chain", 7..21, generation);
+    let (restored, state) = load(2).unwrap();
+    assert_eq!(state, values);
+    assert_eq!(restored.checkpoint().next, 12);
+    assert!(load(1).is_err());
+    assert!(Batch::load_checkpoint::<Vec<u64>>(&file, "other", 7..21, 2).is_err());
+    assert!(Batch::load_checkpoint::<Vec<u64>>(&file, "chain", 7..22, 2).is_err());
+    let mut raw = std::fs::read(&file).unwrap();
+    let i = raw.iter().rposition(u8::is_ascii_digit).unwrap();
+    raw[i] ^= 1;
+    std::fs::write(&file, &raw).unwrap();
+    assert!(load(2).is_err());
+    std::fs::write(&file, &raw[..5]).unwrap();
+    assert!(load(2).is_err());
+    assert!(batch.save_checkpoint(directory.path(), 3, &values).is_err());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn event_streams_replay_when_worker_and_partition_change() {
     let cpu = ComputeContext::cpu(3, 4096).unwrap();
     let serial = ComputeContext::serial();

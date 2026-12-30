@@ -38,18 +38,32 @@ impl DenseCalibration {
     }
 }
 
+pub(super) fn check_pair_count(pairs: usize) -> Result<(), ComputeError> {
+    if !(12..=128).contains(&pairs) {
+        return Err(ComputeError::InvalidInput(
+            "dense calibration needs 12..=128 pairs",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0
+}
+
 // For X ~ Bin(n, 1/2), take the largest k with P(X < k) <= 1/40.
 // The one-based ranks [k, n+1-k] cover the median with probability >= 0.95
 // for independent pairs from a common distribution. Pascal's triangle avoids
 // intermediate products; each coefficient fits u128 even for n = 128.
-fn speedup_stats(pairs: &[DenseTimingPair]) -> (f64, [f64; 2]) {
+pub(super) fn speedup_stats(pairs: &[DenseTimingPair]) -> (f64, [f64; 2]) {
     let mut ratios: Vec<_> = pairs
         .iter()
         .map(|p| p.cpu_ns as f64 / p.candidate_ns as f64)
         .collect();
     ratios.sort_unstable_by(f64::total_cmp);
     let n = ratios.len();
-    let median = (ratios[(n - 1) / 2] + ratios[n / 2]) / 2.0;
+    let median = median(&ratios);
     let mut counts = vec![0u128; n / 2 + 1];
     counts[0] = 1;
     for row in 1..=n {
@@ -74,7 +88,7 @@ fn speedup_stats(pairs: &[DenseTimingPair]) -> (f64, [f64; 2]) {
 // Use the absolute dot-product scale, not the (possibly cancelled) result.
 // Both executors can round products and sums. Dense preparation bounds inner
 // by u32::MAX, so inner * epsilon is small even for the largest valid shape.
-fn tolerances(shape: DenseShape, left: &[f64], right: &[f64]) -> Vec<f64> {
+pub(super) fn tolerances(shape: DenseShape, left: &[f64], right: &[f64]) -> Vec<f64> {
     let DenseShape { rows, inner, cols } = shape;
     let factor = 4.0 * inner as f64 * f64::EPSILON;
     let mut bounds = Vec::with_capacity(rows * cols);
@@ -91,8 +105,10 @@ fn tolerances(shape: DenseShape, left: &[f64], right: &[f64]) -> Vec<f64> {
     bounds
 }
 
-fn mismatch(cpu: &[f64], candidate: &[f64], bounds: &[f64]) -> Option<usize> {
-    // DenseMatrix::apply enforces the exact output length for both backends.
+pub(super) fn mismatch(cpu: &[f64], candidate: &[f64], bounds: &[f64]) -> Option<usize> {
+    if cpu.len() != bounds.len() || candidate.len() != bounds.len() {
+        return Some(cpu.len().min(candidate.len()).min(bounds.len()));
+    }
     cpu.iter()
         .zip(candidate)
         .zip(bounds)
@@ -120,11 +136,7 @@ impl ComputeContext {
         ) {
             return Err(ComputeError::InvalidInput("expected a physical dense GPU"));
         }
-        if !(12..=128).contains(&pairs) {
-            return Err(ComputeError::InvalidInput(
-                "dense calibration needs 12..=128 pairs",
-            ));
-        }
+        check_pair_count(pairs)?;
 
         let mut cpu = self.prepare_dense(DenseBackend::Cpu, shape, left)?;
         let reference = cpu.apply(right)?;
