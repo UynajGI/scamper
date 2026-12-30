@@ -32,6 +32,7 @@ pub mod grid;
 mod jobinfo;
 pub mod record;
 pub mod resume;
+pub mod scan;
 pub mod slurm;
 mod taskinfo;
 mod taskmaker;

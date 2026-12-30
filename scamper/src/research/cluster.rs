@@ -48,6 +48,26 @@ pub(super) fn chains(
     specs: &[Spec],
     plan: &[Recovery],
 ) -> Fallible<Value> {
+    chain_script(
+        command,
+        config,
+        root,
+        opts,
+        specs,
+        plan,
+        serde_json::to_value(config)?,
+    )
+}
+
+pub(super) fn chain_script(
+    command: &str,
+    config: &Config,
+    root: &Path,
+    opts: &Options,
+    specs: &[Spec],
+    plan: &[Recovery],
+    snapshot: Value,
+) -> Fallible<Value> {
     let defaults = SlurmOptions::default();
     let settings = opts.slurm.as_ref().unwrap_or(&defaults);
     let compute = config.compute.unwrap_or_default();
@@ -110,14 +130,7 @@ pub(super) fn chains(
     )?;
     let mut report = json!({"recovery":plan,"compute":compute.plan()?,"remaining_sweeps":preview.remaining_sweeps,
         "estimated_ms":settings.ms_per_sweep.map(|_|preview.estimated_ms)});
-    finish(
-        command,
-        settings,
-        resources,
-        preview,
-        serde_json::to_value(config)?,
-        &mut report,
-    )
+    finish(command, settings, resources, preview, snapshot, &mut report)
 }
 
 pub(super) fn batch(command: &str, input: Value, root: &Path, opts: &Options) -> Fallible<Value> {
@@ -266,18 +279,38 @@ fn valid_id(id: &str) -> Fallible<&str> {
 }
 
 fn submit(script: &str) -> Fallible<String> {
-    let mut child = Command::new("sbatch")
+    submit_reserved(script, || Ok(()))
+}
+
+// A failed spawn or explicit rejection allows another attempt. On an ambiguous
+// response (lost pipe, invalid ID, interrupted wait), keep the reservation.
+pub(super) fn submit_reserved(
+    script: &str,
+    rejected: impl FnOnce() -> Fallible<()>,
+) -> Fallible<String> {
+    let child = Command::new("sbatch")
         .arg("--parsable")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            rejected()?;
+            return Err(error.into());
+        }
+    };
     let written = child
         .stdin
         .take()
         .ok_or("missing sbatch stdin")?
         .write_all(script.as_bytes());
-    let response = output("sbatch", child.wait_with_output()?)?;
+    let result = child.wait_with_output()?;
+    if result.status.code().is_some_and(|code| code != 0) && result.stdout.is_empty() {
+        rejected()?;
+    }
+    let response = output("sbatch", result)?;
     written?;
     Ok(valid_id(response.trim().split(';').next().unwrap_or_default())?.to_owned())
 }

@@ -13,6 +13,7 @@ use std::error::Error;
 use std::io;
 use std::path::Path;
 mod cluster;
+mod scan;
 pub use cluster::{scheduler_status, SlurmOptions};
 pub type Fallible<T> = Result<T, Box<dyn Error>>;
 type Chain = ClassicalMC<IsingModel, HeatBathCore>;
@@ -28,6 +29,8 @@ enum Model {
 #[serde(deny_unknown_fields)]
 struct Config {
     model: Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parameters: Option<ModelParameters>,
     task_id: u64,
     seed: u64,
     thermalization: u64,
@@ -41,6 +44,21 @@ struct Config {
         deserialize_with = "compute_config"
     )]
     compute: Option<ComputeConfig>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModelParameters {
+    #[serde(rename = "L", skip_serializing_if = "Option::is_none")]
+    length: Option<usize>,
+    #[serde(rename = "J", skip_serializing_if = "Option::is_none")]
+    coupling: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beta: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slices: Option<usize>,
 }
 
 fn compute_config<'de, D: serde::Deserializer<'de>>(
@@ -59,12 +77,16 @@ impl Config {
         }
         usize::try_from(self.task_id).map_err(|_| "task_id exceeds platform limit")?;
 
-        // Both reference kernels measure total energy on the same four-site ring.
+        let defaults = ModelParameters::default();
+        let point = self.parameters.as_ref().unwrap_or(&defaults);
+        if matches!(self.model, Model::Cmc) && (point.h.is_some() || point.slices.is_some()) {
+            return Err("h and slices require the SSE model".into());
+        }
         let mut params = Params::new();
-        params.set("L", 4_usize);
+        params.set("L", point.length.unwrap_or(4));
         params.set("pbc", true);
-        params.set("J", 1.0);
-        params.set("beta", 0.5);
+        params.set("J", point.coupling.unwrap_or(1.0));
+        params.set("beta", point.beta.unwrap_or(0.5));
         let (schema, name) = match self.model {
             Model::Cmc => {
                 params.set("lattice_type", "chain");
@@ -74,8 +96,8 @@ impl Config {
             }
             Model::Sse => {
                 params.set("topology", "chain");
-                params.set("h", 0.0);
-                params.set("slices", 64_usize);
+                params.set("h", point.h.unwrap_or(0.0));
+                params.set("slices", point.slices.unwrap_or(64));
                 SseTfim::validate_params(&params)?;
                 ("tfim-ring/sse/v1", "SseEnergy")
             }
@@ -257,6 +279,9 @@ impl Config {
 }
 
 pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> Fallible<Value> {
+    if input.get("experiment").is_some() {
+        return scan::execute(command, input, root, options);
+    }
     let cluster = matches!(command, "slurm-preview" | "slurm-submit");
     let writing = matches!(command, "run" | "resume");
     if !cluster
