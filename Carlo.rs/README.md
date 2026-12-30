@@ -41,14 +41,13 @@ For repeated calls, `ComputeContext::prepare_operator` and `OperatorRegistry::pr
 
 ### Native CUDA and batched transforms
 
-Enable the `cuda` Cargo feature and build the optional native worker once on a little-endian CUDA host. From the `carlo-rs` package directory with the CUDA development toolkit available:
+Enable the `cuda` Cargo feature and build the optional native worker once on a little-endian CUDA host. From the `carlo-rs` package directory, use the CUDA toolkit to build both fixed-shape operations and resident sessions:
 
 ```sh
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 mkdir -p target
-c++ -std=c++17 -O3 -I"$CUDA_HOME/include" src/compute/cuda_worker.cpp \
-  -L"$CUDA_HOME/lib64" -Wl,-rpath,"$CUDA_HOME/lib64" \
-  -lcudart -lcublas -lcufft -o target/carlo-cuda-worker
+"$CUDA_HOME/bin/nvcc" -std=c++17 -O3 -x cu -DCARLO_RESIDENT src/compute/cuda_worker.cpp \
+  -lcublas -lcufft -o target/carlo-cuda-worker
 export CARLO_CUDA_WORKER="$PWD/target/carlo-cuda-worker"
 ```
 
@@ -57,6 +56,14 @@ Use a trusted absolute executable path and exactly one visible allocated GPU. Th
 `ctx.prepare_fft(FftBackend::CudaNative, &[3, 5], 4)?` prepares four row-major 3×5 transforms. Pass `FftBackend::Cpu` to use the same interface on a CPU. `plan.transform(&data, direction, normalization)?` returns a new array. The last axis varies fastest; normalization uses 15, not 60. CUDA reserves one device array, staging, one output and the work area reported by cuFFT. Plans support one to three axes. CPU `FftPlan` remains available for partial-axis transforms.
 
 For repeated real products, `let (mut matrix, report) = ctx.calibrate_dense(candidate, shape, &left, &right, 20)?;` prepares CPU and one physical candidate together. The report covers alternating pairs of warm calls including transfers, excluding preparation. A numerically valid candidate wins only if the lower bound of the two-sided median speedup interval exceeds one. The interval assumes independent timing pairs under comparable load. An unavailable or slower candidate leaves the CPU matrix active and records the reason. Use `matrix.apply(&right)?` to reuse the selected instance. No policy is persisted across jobs.
+
+### Resident f64 operations
+
+`ctx.resident(ResidentBackend::Cpu, capacity)?` and `ctx.resident(ResidentBackend::CudaNative, capacity)?` use the same `compute::resident` API. One native session owns one process, stream, cuBLAS handle and contiguous device allocation. The fixed-shape CD01 worker built with plain C++ still supports `dense`, `complex-dense` and `fft`. Rebuild with `CARLO_RESIDENT` above for CR01 sessions and native CUDA `shifted_gram_with_backend`.
+
+Capacity is in `f64` elements. CUDA also reserves one pinned host page of `min(capacity, 8192)` elements. The budget excludes caller-owned arrays, including downloaded results. `allocate(len)` takes a contiguous range; `release(slot)` invalidates all copies of that handle. Reused storage needs a fresh write. `upload` and `uniform` initialize inputs. `gemm`, `multiply`, `axpy` and `dot` write separate destinations; inputs may coincide. `uniform(dst, event)` increments only `event.sample`. Check `download` for numerical errors before committing a result. `stats()` counts logical upload/readback bytes on either backend, peak and live elements, and arithmetic or random operations. Counts exclude command traffic.
+
+For a Jacobian of shape `M × P`, native CUDA keeps the Jacobian and diagonal resident for the lifetime of a shifted Gram operator. Each application uploads and downloads `P` doubles each; the `M` projections stay on the device. The solver still checks convergence using the host reference operator.
 
 ## Integer kernels in this checkout
 

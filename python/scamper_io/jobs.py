@@ -58,6 +58,11 @@ class Job:
         return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
                                       'rows': rows, 'inner': inner, 'cols': cols})
 
+    def resident(self, buffers, ops, outputs, *, backend='cpu'):
+        """Run an f64 operation chain in one session and read back only the requested slots."""
+        return self._kernel('resident', {'backend': backend, 'buffers': list(buffers),
+                                         'ops': list(ops), 'outputs': list(outputs)})
+
     def complex_dense(self, left, right, *, rows, inner, cols, backend='cpu'):
         """Use [real, imaginary] pairs in row-major order."""
         return self._kernel('complex-dense', {'backend': backend, 'left': list(left),

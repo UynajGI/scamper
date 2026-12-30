@@ -116,6 +116,42 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(run['plan']['upload_bytes'], 48)
         self.assertFalse(job.root.exists())
 
+    def test_resident_chain_reads_only_requested_outputs(self):
+        buffers = [dict(len=4, values=[1, 2, 3, 4]), dict(len=4), dict(len=4),
+                   dict(len=4), dict(len=1)]
+        ops = [dict(op='gemm', dst=1, a=0, b=0, rows=2, inner=2, cols=2, transpose_b=True),
+               dict(op='multiply', dst=2, a=0, b=0),
+               dict(op='axpy', dst=3, a=2, b=1, alpha=-1),
+               dict(op='dot', dst=4, a=3, b=0)]
+        result = self.job.resident(iter(buffers), iter(ops), iter([4, 3]))
+        self.assertEqual(result['values'], [[60], [4, 7, 2, 9]])
+        self.assertEqual(result['stats'], dict(capacity=17, used=17, peak=17, operations=4,
+                                               upload_bytes=32, readback_bytes=40))
+        self.assertFalse(self.job.root.exists())
+
+    def test_resident_random_windows_replay_and_failures_are_atomic(self):
+        def draws(start, count):
+            op = dict(op='uniform', dst=0, seed=11, step=1, sample=start, purpose=9, draw=2)
+            return self.job.resident([dict(len=count)], [op], [0])['values'][0]
+
+        self.assertEqual(draws(9, 7), draws(9, 3) + draws(12, 4))
+        tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 15})
+        src = dict(len=2, values=[1, 2])
+        empty = dict(len=1)
+        for call in [lambda: draws(2**64 - 1, 2),
+                     lambda: tiny.resident([src], [], [0]),
+                     lambda: self.job.resident([src, empty], [], [0, 1]),
+                     lambda: self.job.resident([src], [], [1]),
+                     lambda: self.job.resident([dict(len=3, values=[1])], [], [0]),
+                     lambda: self.job.resident([src, empty], [dict(op='dot', dst=1, a=0, b=2)], [1]),
+                     lambda: self.job.resident([src], [dict(op='multiply', dst=0, a=0, b=0)], [0])]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                call()
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertTrue(caught.exception.stderr)
+            self.assertFalse(caught.exception.stdout)
+        self.assertFalse(self.job.root.exists())
+
     def test_complex_products_and_batched_fft_use_real_imaginary_pairs(self):
         def pairs(xs):
             return [[x.real, x.imag] for x in xs]
@@ -156,6 +192,8 @@ class JobsTest(unittest.TestCase):
         dense = dict(backend='cuda_native', rows=1, inner=1, cols=1, left=[2], right=[3])
         requests = {
             'dense': dense,
+            'resident': dict(backend='cuda_native', buffers=[dict(len=1, values=[1])],
+                             ops=[], outputs=[0]),
             'complex-dense': dict(dense, left=[[2, 0]], right=[[3, 0]]),
             'fft': dict(backend='cuda_native', shape=[1], batch=1, values=[[2, 0]],
                         direction='forward', normalization='inverse'),

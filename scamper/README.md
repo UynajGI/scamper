@@ -77,6 +77,14 @@ Alternatively, omit `compute` in the file and pass the object once as `--compute
 
 `cuda_native` uses the native worker built as described in the Carlo README. Enable `cuda`, set `CARLO_CUDA_WORKER` to the trusted absolute executable path, and expose one allocated GPU. Neither Python nor CuPy is required by the native Rust or CLI path.
 
+`research resident -` sends an entire sequence to one CPU or native CUDA session. For CUDA, build the worker with `CARLO_RESIDENT`. For example, compute `y = 2a + b` and return only `yᵀy`:
+
+```json
+{"backend":"cpu","buffers":[{"len":2,"values":[1,2]},{"len":2,"values":[3,-1]},{"len":2},{"len":1}],"ops":[{"op":"axpy","dst":2,"a":0,"b":1,"alpha":2},{"op":"dot","dst":3,"a":2,"b":2}],"outputs":[3]}
+```
+
+`job.resident(buffers, ops, outputs, backend="cpu")` returns the same `values` (`[[34.0]]`), `device` and `stats`. Indices start at zero. This example uploads 32 bytes and reads 8 bytes of logical data. Each destination must be distinct from its inputs. `multiply` is elementwise; `gemm` adds `rows`, `inner`, `cols` and optional `transpose_a`, `transpose_b` for row-major inputs. `uniform` takes `dst`, `seed`, `step`, `sample`, `purpose`, `draw` and advances the sample ID by one per element. Only the buffers listed in `outputs` are read back, in that order.
+
 `research complex-dense -` accepts the same matrix fields as `dense`, using `[real, imaginary]` for each value. `research fft -` accepts one to three dimensions and independent contiguous batches. Both support `cpu` and `cuda_native`. The following input transforms two length-three signals:
 
 ```json

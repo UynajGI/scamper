@@ -382,6 +382,15 @@ fn zero_force_does_not_mask_an_unavailable_explicit_backend() {
     );
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CARLO_CUDA_WORKER built with CARLO_RESIDENT and one idle CUDA device"]
+fn weighted_sr_single_device() {
+    let selector = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
+    assert!(!selector.is_empty() && !selector.contains(','));
+    weighted_sr_oracle(carlo_rs::compute::dense::DenseBackend::CudaNative);
+}
+
 #[test]
 fn weighted_sr_has_the_analytic_cpu_step() {
     weighted_sr_oracle(carlo_rs::compute::dense::DenseBackend::Cpu);

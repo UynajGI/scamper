@@ -1,8 +1,63 @@
 //! Post-hoc correlation functions.
 
+use carlo_rs::compute::dense::DenseShape;
 use carlo_rs::compute::device_fft::BatchedFft;
 use carlo_rs::compute::fft::{summed_autocorrelation, FftDirection, FftNormalization};
+use carlo_rs::compute::resident::ResidentBackend;
 use carlo_rs::compute::{Complex64, ComputeContext, ComputeError};
+
+/// Site-averaged spin dot products for every pair of replicas.
+///
+/// `spins` is row-major `[replicas, n_sites, spin_dim]`. The result is
+/// row-major `[replicas, replicas]`; components are summed, not averaged.
+pub fn spin_overlap_matrix_with_backend(
+    ctx: &ComputeContext,
+    backend: ResidentBackend,
+    spins: &[f64],
+    spin_dim: usize,
+    n_sites: usize,
+) -> Result<Vec<f64>, ComputeError> {
+    if spins.is_empty() || spin_dim == 0 || n_sites == 0 {
+        return Err(ComputeError::InvalidInput("empty spin batch or dimension"));
+    }
+    let inner = n_sites
+        .checked_mul(spin_dim)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    if !spins.len().is_multiple_of(inner) {
+        return Err(ComputeError::InvalidInput("spin buffer length mismatch"));
+    }
+    let replicas = spins.len() / inner;
+    let output_len = replicas
+        .checked_mul(replicas)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    let capacity = spins
+        .len()
+        .checked_add(output_len)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    if spins.iter().any(|value| !value.is_finite()) {
+        return Err(ComputeError::NonFinite("spins"));
+    }
+
+    let shape = DenseShape {
+        rows: replicas,
+        inner,
+        cols: replicas,
+    };
+    let _readback = ctx.reserve::<f64>(output_len)?;
+    let mut session = ctx.resident(backend, capacity)?;
+    let input = session.allocate(spins.len())?;
+    let output = session.allocate(output_len)?;
+    session.upload(input, spins)?;
+    session.gemm(output, input, input, shape, false, true)?;
+    let mut overlaps = session.download(output)?;
+    for value in &mut overlaps {
+        if !value.is_finite() {
+            return Err(ComputeError::NonFinite("spin overlap"));
+        }
+        *value /= n_sites as f64;
+    }
+    Ok(overlaps)
+}
 
 /// Compute 1D equal-time correlation function G(r) = ⟨s_i · s_{i+r}⟩.
 ///

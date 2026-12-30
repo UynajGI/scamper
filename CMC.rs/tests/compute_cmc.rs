@@ -12,6 +12,56 @@ use cmc_rs::{
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+fn replica_overlaps(backend: carlo_rs::compute::resident::ResidentBackend) {
+    use cmc_rs::observables::correlation::spin_overlap_matrix_with_backend as overlap;
+    let spins = [1., 0., 0., 1., 1., 0., 0., -1., -1., 0., 0., -1.];
+    let ctx = pool();
+    // Three two-site vector replicas: the third reverses the first.
+    assert_eq!(
+        overlap(&ctx, backend, &spins, 2, 2).unwrap(),
+        [1., 0., -1., 0., 1., 0., -1., 0., 1.]
+    );
+    assert_eq!(
+        overlap(&ctx, backend, &[1., 1., -1., -1., 1., 1.], 1, 3).unwrap(),
+        [1., -1. / 3., -1. / 3., 1.]
+    );
+    assert_eq!(ctx.reserved_bytes(), 0);
+}
+
+#[test]
+fn spin_overlaps_normalize_by_sites_and_reject_invalid_batches() {
+    use carlo_rs::compute::resident::ResidentBackend::Cpu;
+    use cmc_rs::observables::correlation::spin_overlap_matrix_with_backend as overlap;
+    replica_overlaps(Cpu);
+    let ctx = pool();
+    for (dim, sites) in [(0, 1), (1, 0), (2, 2), (usize::MAX, 2)] {
+        assert!(overlap(&ctx, Cpu, &[1.], dim, sites).is_err());
+    }
+    assert!(overlap(&ctx, Cpu, &[], 1, 1).is_err());
+    for x in [f64::NAN, f64::MAX] {
+        assert!(matches!(
+            overlap(&ctx, Cpu, &[x], 1, 1),
+            Err(ComputeError::NonFinite(_))
+        ));
+    }
+    let tiny = ComputeContext::cpu(1, 47).unwrap();
+    assert!(matches!(
+        overlap(&tiny, Cpu, &[1., -1.], 1, 1),
+        Err(ComputeError::BudgetExceeded { .. })
+    ));
+    assert_eq!(tiny.reserved_bytes(), 0);
+    assert_eq!(ctx.reserved_bytes(), 0);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CARLO_CUDA_WORKER built with CARLO_RESIDENT and one idle CUDA device"]
+fn overlap_single_device() {
+    let selector = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
+    assert!(!selector.is_empty() && !selector.contains(','));
+    replica_overlaps(carlo_rs::compute::resident::ResidentBackend::CudaNative);
+}
+
 fn pool() -> ComputeContext {
     ComputeContext::cpu(3, 1 << 20).unwrap()
 }

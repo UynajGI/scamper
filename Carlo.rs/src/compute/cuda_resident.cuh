@@ -1,0 +1,153 @@
+#pragma once
+
+// Included by cuda_worker.cpp after the shared framing and CUDA helpers.
+#include <cstring>
+#include "cuda_random.cuh"
+
+namespace {
+__global__ void carlo_binary(double* out, const double* a, const double* b, int n,
+                             bool multiply, double scale) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < static_cast<unsigned>(n)) out[i] = multiply ? a[i] * b[i] : scale * a[i] + b[i];
+}
+
+class ResidentWorker {
+public:
+    ResidentWorker() = default;
+    ResidentWorker(const ResidentWorker&) = delete;
+    ResidentWorker& operator=(const ResidentWorker&) = delete;
+
+    ~ResidentWorker() {
+        if (stream_) cudaStreamSynchronize(stream_);
+        if (blas_) cublasDestroy(blas_);
+        if (arena_) cudaFree(arena_);
+        if (host_) cudaFreeHost(host_);
+        if (stream_) cudaStreamDestroy(stream_);
+    }
+
+    void run() {
+        elements_ = positive_int(read_le<uint64_t>());
+        const size_t bytes = array_bytes(1, elements_, sizeof(double));
+        page_ = std::min(8192, elements_);
+        cudaDeviceProp device{};
+        select_device(device);
+        check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+        check(cublasCreate(&blas_), "cublasCreate");
+        check(cublasSetStream(blas_, stream_), "cublasSetStream");
+        check(cudaMalloc(&arena_, bytes), "cudaMalloc(arena)");
+        check(cudaMallocHost(&host_, page_ * sizeof(double)), "cudaMallocHost");
+        check(cudaMemsetAsync(arena_, 0, bytes, stream_), "cudaMemsetAsync");
+        check(cudaStreamSynchronize(stream_), "arena initialization");
+
+        static_assert(sizeof(device.name) == 256);
+        write_exact("RDY!", 4);
+        write_exact(device.name, sizeof(device.name));
+        flush();
+
+        char tag[4];
+        while (read_exact(tag, sizeof(tag), true)) {
+            execute(std::string_view(tag, sizeof(tag)));
+            flush();
+        }
+    }
+
+private:
+    double* range(uint64_t offset, uint64_t count) const {
+        const uint64_t capacity = elements_;
+        if (offset > capacity || count > capacity - offset) {
+            throw std::runtime_error("CR01 range outside arena");
+        }
+        return arena_ + offset;
+    }
+
+    const double* input(uint64_t offset, uint64_t count, uint64_t dst, uint64_t written) const {
+        const double* ptr = range(offset, count);
+        // Both ranges are in the arena, so their exclusive ends cannot overflow.
+        if (offset < dst + written && dst < offset + count) {
+            throw std::runtime_error("CR01 output overlaps input");
+        }
+        return ptr;
+    }
+
+    static void reserved(uint64_t bits) {
+        if (bits) throw std::runtime_error("nonzero CR01 reserved field");
+    }
+
+    void transfer(double* ptr, size_t count, bool upload) {
+        for (size_t i = 0; i < count; i += page_) {
+            const size_t bytes = std::min(page_, count - i) * sizeof(double);
+            if (upload) {
+                read_exact(host_, bytes);
+                check(cudaMemcpyAsync(ptr + i, host_, bytes, cudaMemcpyHostToDevice, stream_), "upload");
+            } else {
+                check(cudaMemcpyAsync(host_, ptr + i, bytes, cudaMemcpyDeviceToHost, stream_), "download");
+            }
+            // Finish the copy before reusing the single pinned page.
+            check(cudaStreamSynchronize(stream_), "CR01 transfer");
+            if (!upload) {
+                if (i == 0) write_exact("DATA", 4);
+                write_exact(host_, bytes);
+            }
+        }
+    }
+
+    void execute(std::string_view tag) {
+        uint64_t fields[8];
+        for (auto& field : fields) field = read_le<uint64_t>();
+        const auto& [dst, a, b, m, k, n, p, q] = fields;
+        const int rows = positive_int(m);
+        const unsigned blocks = (rows + 255u) / 256u;
+        if (tag == "PUT!" || tag == "GET!") {
+            reserved(a | b | k | n | p | q);
+            transfer(range(dst, m), rows, tag == "PUT!");
+            if (tag == "GET!") return;
+        } else if (tag == "GEMM") {
+            if (p > 1 || q > 1) throw std::runtime_error("invalid CR01 transpose flag");
+            // Bound all dimensions before multiplying the u64 fields.
+            const int inner = positive_int(k), cols = positive_int(n);
+            double* out = range(dst, m * n);
+            const double* left = input(a, m * k, dst, m * n);
+            const double* right = input(b, k * n, dst, m * n);
+            // Row-major C = A B becomes C^T = B^T A^T with physical row strides.
+            const double one = 1.0, zero = 0.0;
+            check(cublasDgemm(blas_, q ? CUBLAS_OP_T : CUBLAS_OP_N,
+                              p ? CUBLAS_OP_T : CUBLAS_OP_N, cols, rows, inner,
+                              &one, right, q ? inner : cols, left, p ? rows : inner,
+                              &zero, out, cols), "cublasDgemm");
+        } else if (tag == "MUL!" || tag == "AXPY" || tag == "DOT!") {
+            reserved(k | n | q | (tag == "AXPY" ? 0 : p));
+            const uint64_t written = tag == "DOT!" ? 1 : m;
+            double* out = range(dst, written);
+            const double* x = input(a, m, dst, written);
+            const double* y = input(b, m, dst, written);
+            if (tag == "DOT!") {
+                check(cublasSetPointerMode(blas_, CUBLAS_POINTER_MODE_DEVICE), "device pointer mode");
+                check(cublasDdot(blas_, rows, x, 1, y, 1, out), "cublasDdot");
+                check(cublasSetPointerMode(blas_, CUBLAS_POINTER_MODE_HOST), "host pointer mode");
+            } else {
+                double scale;
+                std::memcpy(&scale, &p, sizeof(scale));
+                carlo_binary<<<blocks, 256, 0, stream_>>>(out, x, y, rows, tag == "MUL!", scale);
+                check(cudaGetLastError(), "carlo_binary");
+            }
+        } else if (tag == "RNG!") {
+            reserved(q);
+            if (k > UINT64_MAX - (m - 1)) throw std::runtime_error("CR01 sample overflow");
+            double* out = range(dst, m);
+            carlo_uniform<<<blocks, 256, 0, stream_>>>(out, rows, a, b, k, n, p);
+            check(cudaGetLastError(), "carlo_uniform");
+        } else {
+            throw std::runtime_error("unknown CR01 command");
+        }
+        if (tag != "PUT!") check(cudaStreamSynchronize(stream_), "CR01 execution");
+        write_exact("OKAY", 4);
+    }
+
+    int elements_ = 0;
+    size_t page_ = 0;
+    cudaStream_t stream_ = nullptr;
+    cublasHandle_t blas_ = nullptr;
+    double* arena_ = nullptr;
+    double* host_ = nullptr;
+};
+} // namespace

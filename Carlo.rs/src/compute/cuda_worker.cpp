@@ -1,4 +1,4 @@
-// CD01: one fixed shape per process. stdout is reserved for binary replies.
+// CD01: fixed shape. Optional CR01: resident arena. stdout is reserved for binary replies.
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
 #include <cufft.h>
@@ -47,7 +47,7 @@ bool read_exact(void* dst, size_t bytes, bool frame_start = false) {
     if (count == bytes) return true;
     if (std::ferror(stdin)) throw std::runtime_error("stdin read failed");
     if (frame_start && count == 0 && std::feof(stdin)) return false;
-    throw std::runtime_error("truncated CD01 frame");
+    throw std::runtime_error("truncated CUDA worker frame");
 }
 
 template <typename UInt>
@@ -79,7 +79,15 @@ void fail(const char* message) noexcept {
     std::fflush(stdout);
 }
 
-int positive_int(uint32_t value) {
+void select_device(cudaDeviceProp& device) {
+    int count = 0;
+    check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
+    if (count != 1) throw std::runtime_error("expected exactly one visible CUDA device");
+    check(cudaSetDevice(0), "cudaSetDevice");
+    check(cudaGetDeviceProperties(&device, 0), "cudaGetDeviceProperties");
+}
+
+int positive_int(uint64_t value) {
     if (value == 0 || value > INT_MAX) {
         throw std::runtime_error("CUDA dimension or batch outside 1..INT_MAX");
     }
@@ -164,13 +172,9 @@ public:
     }
 
     void run() {
-        int count = 0;
-        check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
-        if (count != 1) throw std::runtime_error("expected exactly one visible CUDA device");
-        check(cudaSetDevice(0), "cudaSetDevice");
         cudaDeviceProp device{};
+        select_device(device);
         int driver = 0, runtime = 0;
-        check(cudaGetDeviceProperties(&device, 0), "cudaGetDeviceProperties");
         check(cudaDriverGetVersion(&driver), "cudaDriverGetVersion");
         check(cudaRuntimeGetVersion(&runtime), "cudaRuntimeGetVersion");
         char description[256]{};
@@ -294,6 +298,10 @@ private:
 };
 } // namespace
 
+#ifdef CARLO_RESIDENT
+#include "cuda_resident.cuh"
+#endif
+
 int main() {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
@@ -301,7 +309,15 @@ int main() {
     try {
         char magic[4];
         if (!read_exact(magic, sizeof(magic), true)) return 0;
-        if (std::string_view(magic, sizeof(magic)) != "CD01") {
+        const std::string_view protocol(magic, sizeof(magic));
+#ifdef CARLO_RESIDENT
+        if (protocol == "CR01") {
+            ResidentWorker worker;
+            worker.run();
+            return 0;
+        }
+#endif
+        if (protocol != "CD01") {
             throw std::runtime_error("invalid CD01 magic");
         }
         Worker worker(read_layout());

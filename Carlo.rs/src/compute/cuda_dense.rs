@@ -85,6 +85,50 @@ impl CudaDense {
         Ok(device)
     }
 
+    fn native_worker(output_len: usize) -> Result<Self, ComputeError> {
+        let path = std::env::var_os("CARLO_CUDA_WORKER")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or(ComputeError::Unsupported(
+                "set CARLO_CUDA_WORKER to an absolute executable path",
+            ))?;
+        Self::spawn(Command::new(path), true, output_len)
+    }
+
+    pub(super) fn resident(capacity: usize) -> Result<Self, ComputeError> {
+        let mut device = Self::native_worker(0)?;
+        device.name = device.exchange(|input, output| {
+            input.write_all(b"CR01")?;
+            input.write_all(&(capacity as u64).to_le_bytes())?;
+            ready(output)
+        })?;
+        Ok(device)
+    }
+
+    pub(super) fn command(
+        &mut self,
+        tag: &[u8; 4],
+        args: [u64; 8],
+        values: &[f64],
+    ) -> Result<(), ComputeError> {
+        self.exchange(|input, output| {
+            write_command(input, tag, args)?;
+            write_values(input, values)?;
+            expect_tag(output, b"OKAY")
+        })
+    }
+
+    pub(super) fn download(&mut self, offset: usize, len: usize) -> Result<Vec<f64>, ComputeError> {
+        self.exchange(|input, output| {
+            write_command(
+                input,
+                b"GET!",
+                [offset as u64, 0, 0, len as u64, 0, 0, 0, 0],
+            )?;
+            read_values(output, len)
+        })
+    }
+
     fn native<T: Wire>(
         kind: &[u8; 4],
         dims: [usize; 4],
@@ -92,13 +136,7 @@ impl CudaDense {
         left: &[T],
         output_len: usize,
     ) -> Result<Self, ComputeError> {
-        let path = std::env::var_os("CARLO_CUDA_WORKER")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or(ComputeError::Unsupported(
-                "set CARLO_CUDA_WORKER to an absolute executable path",
-            ))?;
-        let mut device = Self::spawn(Command::new(path), true, output_len)?;
+        let mut device = Self::native_worker(output_len)?;
         let (name, workspace) = device.exchange(|input, output| {
             input.write_all(b"CD01")?;
             input.write_all(kind)?;
@@ -186,17 +224,7 @@ impl CudaDense {
                 input.write_all(tag)?;
             }
             write_values(input, values)?;
-            expect_tag(output, b"DATA")?;
-            let mut result = Vec::new();
-            result.try_reserve_exact(len).map_err(io::Error::other)?;
-            let mut bytes = [0; 8192];
-            while result.len() < len {
-                let count = (len - result.len()).min(bytes.len() / T::WIDTH);
-                let chunk = &mut bytes[..count * T::WIDTH];
-                output.read_exact(chunk)?;
-                result.extend(chunk.chunks_exact(T::WIDTH).map(T::decode));
-            }
-            Ok(result)
+            read_values(output, len)
         })
     }
 
@@ -237,6 +265,29 @@ impl Drop for CudaDense {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn write_command(input: &mut ChildStdin, tag: &[u8; 4], args: [u64; 8]) -> io::Result<()> {
+    let mut frame = [0; 68];
+    frame[..4].copy_from_slice(tag);
+    for (dst, value) in frame[4..].as_chunks_mut::<8>().0.iter_mut().zip(args) {
+        *dst = value.to_le_bytes();
+    }
+    input.write_all(&frame)
+}
+
+fn read_values<T: Wire>(output: &mut ChildStdout, len: usize) -> io::Result<Vec<T>> {
+    expect_tag(output, b"DATA")?;
+    let mut result = Vec::new();
+    result.try_reserve_exact(len).map_err(io::Error::other)?;
+    let mut bytes = [0; 8192];
+    while result.len() < len {
+        let count = (len - result.len()).min(bytes.len() / T::WIDTH);
+        let chunk = &mut bytes[..count * T::WIDTH];
+        output.read_exact(chunk)?;
+        result.extend(chunk.chunks_exact(T::WIDTH).map(T::decode));
+    }
+    Ok(result)
 }
 
 fn ready(output: &mut ChildStdout) -> io::Result<String> {

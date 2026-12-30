@@ -138,7 +138,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|complex-dense|calibrate-dense|fft> <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | <words|dense|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
 fn execute(
     command: &str,
@@ -400,6 +400,178 @@ fn dense(input: &Path) -> Fallible<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResidentInput {
+    backend: scamper::compute::resident::ResidentBackend,
+    buffers: Vec<ResidentBuffer>,
+    ops: Vec<ResidentOp>,
+    outputs: Vec<usize>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResidentBuffer {
+    len: usize,
+    values: Option<Vec<f64>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ResidentOp {
+    Gemm {
+        dst: usize,
+        a: usize,
+        b: usize,
+        rows: usize,
+        inner: usize,
+        cols: usize,
+        #[serde(default)]
+        transpose_a: bool,
+        #[serde(default)]
+        transpose_b: bool,
+    },
+    Multiply {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    Dot {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    Axpy {
+        dst: usize,
+        a: usize,
+        b: usize,
+        alpha: f64,
+    },
+    Uniform {
+        dst: usize,
+        seed: u64,
+        step: u64,
+        sample: u64,
+        purpose: u64,
+        draw: u64,
+    },
+}
+
+struct ResidentSlot {
+    slot: scamper::compute::resident::Slot,
+    initialized: bool,
+}
+
+fn resident_source(
+    slots: &[ResidentSlot],
+    index: usize,
+) -> Fallible<scamper::compute::resident::Slot> {
+    let buffer = slots
+        .get(index)
+        .ok_or("resident buffer index out of bounds")?;
+    if !buffer.initialized {
+        return Err(format!("resident buffer {index} is uninitialized").into());
+    }
+    Ok(buffer.slot)
+}
+
+fn resident(input: &Path) -> Fallible<Value> {
+    use ResidentOp::*;
+
+    let request: ResidentInput = kernel_input(input)?;
+    let mut capacity = 0usize;
+    for buffer in &request.buffers {
+        if buffer.len == 0
+            || buffer
+                .values
+                .as_ref()
+                .is_some_and(|v| v.len() != buffer.len)
+        {
+            return Err("invalid resident buffer length".into());
+        }
+        capacity = capacity
+            .checked_add(buffer.len)
+            .ok_or("resident capacity overflow")?;
+    }
+    std::alloc::Layout::array::<f64>(capacity)?;
+    let ctx = request.compute.build()?;
+    let mut session = ctx.resident(request.backend, capacity)?;
+    let mut slots = Vec::with_capacity(request.buffers.len());
+    for buffer in request.buffers {
+        let slot = session.allocate(buffer.len)?;
+        if let Some(values) = &buffer.values {
+            session.upload(slot, values)?;
+        }
+        slots.push(ResidentSlot {
+            slot,
+            initialized: buffer.values.is_some(),
+        });
+    }
+    for op in request.ops {
+        let index = match op {
+            Gemm { dst, .. }
+            | Multiply { dst, .. }
+            | Dot { dst, .. }
+            | Axpy { dst, .. }
+            | Uniform { dst, .. } => dst,
+        };
+        let dst = slots
+            .get(index)
+            .ok_or("resident destination out of bounds")?
+            .slot;
+        let src = |i| resident_source(&slots, i);
+        match op {
+            Gemm {
+                a,
+                b,
+                rows,
+                inner,
+                cols,
+                transpose_a,
+                transpose_b,
+                ..
+            } => {
+                for (m, n) in [(rows, inner), (inner, cols), (rows, cols)] {
+                    let len = m.checked_mul(n).ok_or("resident gemm shape overflow")?;
+                    if len == 0 || len > capacity {
+                        return Err("invalid resident gemm shape".into());
+                    }
+                }
+                let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+                session.gemm(dst, src(a)?, src(b)?, shape, transpose_a, transpose_b)?;
+            }
+            Multiply { a, b, .. } => session.multiply(dst, src(a)?, src(b)?)?,
+            Dot { a, b, .. } => session.dot(dst, src(a)?, src(b)?)?,
+            Axpy { a, b, alpha, .. } => session.axpy(dst, src(a)?, src(b)?, alpha)?,
+            Uniform {
+                seed,
+                step,
+                sample,
+                purpose,
+                draw,
+                ..
+            } => {
+                let event = scamper::compute::RngEvent {
+                    key: scamper::carlo_rs::RngStreamKey::new(seed),
+                    step,
+                    sample,
+                    purpose,
+                    draw,
+                };
+                session.uniform(dst, event)?;
+            }
+        }
+        slots[index].initialized = true;
+    }
+    let mut values = Vec::with_capacity(request.outputs.len());
+    for index in request.outputs {
+        values.push(session.download(resident_source(&slots, index)?)?);
+    }
+    Ok(json!({"device": session.name(), "stats": session.stats(), "values": values}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ComplexInput {
     backend: scamper::compute::dense::DenseBackend,
     rows: usize,
@@ -543,6 +715,7 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
         }
         [command, input] if command == "words" => words(Path::new(input)),
         [command, input] if command == "dense" => dense(Path::new(input)),
+        [command, input] if command == "resident" => resident(Path::new(input)),
         [command, input] if command == "complex-dense" => complex_dense(Path::new(input)),
         [command, input] if command == "calibrate-dense" => calibrate_dense(Path::new(input)),
         [command, input] if command == "fft" => fft(Path::new(input)),

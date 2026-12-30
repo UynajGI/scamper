@@ -1,4 +1,5 @@
 use super::super::dense::{DenseBackend, DenseMatrix, DenseShape};
+use super::super::resident::{ResidentBackend, ResidentSession, Slot};
 use super::super::{ComputeContext, ComputeError, MemoryReservation};
 
 /// Borrowed real operator `Xᵀ X + diag(d)`, with scratch reused across
@@ -10,7 +11,111 @@ pub struct ShiftedGram<'a> {
     diagonal: &'a [f64],
     projections: Vec<f64>,
     _scratch: MemoryReservation,
-    device: Option<Box<DenseMatrix>>,
+    device: Option<GramDevice>,
+}
+
+#[derive(Debug)]
+enum GramDevice {
+    Projection(Box<DenseMatrix>),
+    Resident(Box<ResidentGram>),
+}
+
+#[derive(Debug)]
+struct ResidentGram {
+    session: ResidentSession,
+    shape: DenseShape,
+    matrix: Slot,
+    diagonal: Slot,
+    vector: Slot,
+    projection: Slot,
+    gram: Slot,
+    shift: Slot,
+}
+
+fn pack_rows(rows: &[Vec<f64>], len: usize) -> Result<Vec<f64>, ComputeError> {
+    let mut matrix = Vec::new();
+    matrix
+        .try_reserve_exact(len)
+        .map_err(|e| ComputeError::Execution(e.to_string()))?;
+    for row in rows {
+        matrix.extend_from_slice(row);
+    }
+    Ok(matrix)
+}
+
+impl ResidentGram {
+    fn new(
+        context: &ComputeContext,
+        shape: DenseShape,
+        rows: &[Vec<f64>],
+        diagonal: &[f64],
+    ) -> Result<Self, ComputeError> {
+        if rows.is_empty() {
+            return Err(ComputeError::InvalidInput("empty dense dimension"));
+        }
+        let matrix_len = shape
+            .rows
+            .checked_mul(shape.inner)
+            .ok_or(ComputeError::ShapeOverflow)?;
+        // X, Xx and four vectors of length inner: d, x/result, Xᵀ(Xx), d .* x.
+        let capacity = shape
+            .inner
+            .checked_mul(4)
+            .and_then(|len| len.checked_add(shape.rows))
+            .and_then(|len| len.checked_add(matrix_len))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        let mut session = context.resident(ResidentBackend::CudaNative, capacity)?;
+        let matrix_slot = session.allocate(matrix_len)?;
+        let diagonal_slot = session.allocate(shape.inner)?;
+        let vector = session.allocate(shape.inner)?;
+        let projection = session.allocate(shape.rows)?;
+        let gram = session.allocate(shape.inner)?;
+        let shift = session.allocate(shape.inner)?;
+        let _staging = context.reserve::<f64>(matrix_len)?;
+        session.upload(matrix_slot, &pack_rows(rows, matrix_len)?)?;
+        session.upload(diagonal_slot, diagonal)?;
+        Ok(Self {
+            session,
+            shape,
+            matrix: matrix_slot,
+            diagonal: diagonal_slot,
+            vector,
+            projection,
+            gram,
+            shift,
+        })
+    }
+
+    fn apply(&mut self, x: &[f64], out: &mut [f64]) -> Result<(), ComputeError> {
+        let transpose = DenseShape {
+            rows: self.shape.inner,
+            inner: self.shape.rows,
+            cols: 1,
+        };
+        self.session.upload(self.vector, x)?;
+        self.session.gemm(
+            self.projection,
+            self.matrix,
+            self.vector,
+            self.shape,
+            false,
+            false,
+        )?;
+        self.session.gemm(
+            self.gram,
+            self.matrix,
+            self.projection,
+            transpose,
+            true,
+            false,
+        )?;
+        self.session
+            .multiply(self.shift, self.diagonal, self.vector)?;
+        // The input vector is dead now and is not an operand of the sum.
+        self.session.axpy(self.vector, self.gram, self.shift, 1.0)?;
+        out.copy_from_slice(&self.session.download(self.vector)?);
+        Ok(())
+    }
 }
 
 impl ComputeContext {
@@ -51,13 +156,15 @@ impl ComputeContext {
             inner: diagonal.len(),
             cols: 1,
         };
-        self.plan_dense(backend, shape)?;
-        let _staging = self.reserve::<f64>(shape.rows * shape.inner)?;
-        let mut matrix = Vec::with_capacity(shape.rows * shape.inner);
-        for row in rows {
-            matrix.extend_from_slice(row);
-        }
-        gram.device = Some(Box::new(self.prepare_dense(backend, shape, &matrix)?));
+        gram.device = Some(if backend == DenseBackend::CudaNative {
+            GramDevice::Resident(Box::new(ResidentGram::new(self, shape, rows, diagonal)?))
+        } else {
+            self.plan_dense(backend, shape)?;
+            let len = shape.rows * shape.inner;
+            let _staging = self.reserve::<f64>(len)?;
+            let matrix = pack_rows(rows, len)?;
+            GramDevice::Projection(Box::new(self.prepare_dense(backend, shape, &matrix)?))
+        });
         Ok(gram)
     }
 }
@@ -76,9 +183,9 @@ fn projection(row: &[f64], x: &[f64]) -> f64 {
 }
 
 impl ShiftedGram<'_> {
-    /// Write `Xᵀ(X x) + d .* x`. The diagonal contribution comes first,
-    /// then rows in input order, even when their projections run in parallel.
-    /// IEEE non-finite values propagate to the caller's iterative diagnostics.
+    /// Write `Xᵀ(X x) + d .* x`. CPU accumulation starts with the diagonal
+    /// and visits rows in input order, even with parallel projections.
+    /// Native CUDA evaluates both products and the shift in one session.
     pub fn apply(&mut self, x: &[f64], out: &mut [f64]) -> Result<(), ComputeError> {
         self.apply_inner(x, out, true)
     }
@@ -97,12 +204,14 @@ impl ShiftedGram<'_> {
         if x.len() != self.diagonal.len() || out.len() != x.len() {
             return Err(ComputeError::InvalidInput("shifted Gram vector dimensions"));
         }
-        let projected = self
-            .device
-            .as_mut()
-            .filter(|_| use_device)
-            .map(|device| device.apply(x))
-            .transpose()?;
+        let projected = match self.device.as_mut().filter(|_| use_device) {
+            Some(GramDevice::Resident(device)) => {
+                let _readback = self.context.reserve::<f64>(out.len())?;
+                return device.apply(x, out);
+            }
+            Some(GramDevice::Projection(device)) => Some(device.apply(x)?),
+            None => None,
+        };
         for ((y, d), value) in out.iter_mut().zip(self.diagonal).zip(x) {
             *y = d * value;
         }

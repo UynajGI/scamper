@@ -22,6 +22,7 @@ pub mod linalg;
 pub mod operator;
 pub mod pool;
 pub mod random;
+pub mod resident;
 pub mod sparse;
 #[cfg(feature = "gpu-wgpu")]
 mod vulkan;
