@@ -28,6 +28,7 @@
 //! Time durations use `[[HH:]MM:]SS` format (e.g., `24:00:00` = 24 hours).
 //! For SLURM jobs, [`run_time_from_slurm()`] automatically detects remaining time.
 
+pub mod allocation;
 pub mod grid;
 mod jobinfo;
 pub mod record;

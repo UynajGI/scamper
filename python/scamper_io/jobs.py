@@ -86,6 +86,43 @@ class Job:
                                 encoding='utf-8', **kwargs)
         return json.loads(result.stdout)
 
+    def _allocation(self, action, payload):
+        return self._execute([self.binary, action, '-', str(self.root)],
+                             input=json.dumps(payload, allow_nan=False))
+
+    def allocation_preview(self, policy, *, scan=None, requests=None, refinement=(), exploration=None):
+        if scan is None:
+            scan = json.loads(self.input_file.read_text(encoding='utf-8'))
+            if self._compute is not None:
+                if 'compute' in scan:
+                    raise ValueError('specify compute only once')
+                scan['compute'] = json.loads(self._compute)
+        return self._allocation('allocate-preview', {
+            'scan': scan, 'policy': policy, 'requests': {} if requests is None else requests,
+            'refinement': list(refinement), 'exploration': exploration,
+        })
+
+    def allocation_apply(self, preview):
+        return self._allocation('allocate-apply', preview)
+
+    def adaptive(self, policy, *, max_stages, exploration=None, strategy=None, scan=None):
+        if not isinstance(max_stages, int) or max_stages < 1:
+            raise ValueError('max_stages must be a positive integer')
+        history = []
+        for _ in range(max_stages):
+            options = {} if strategy is None else strategy(tuple(history))
+            preview = self.allocation_preview(policy, scan=scan, exploration=exploration, **options)
+            decision = preview['decision']
+            if decision['allocation']['planned'] == 0 and decision['refinement_cost'] == 0:
+                history.append(preview)
+                break
+            applied = self.allocation_apply(preview)
+            history.append(applied)
+            if not applied['result']['complete']:
+                break
+            scan = decision['next']
+        return history
+
     def calibrate(self):
         return self._call('calibrate')
 

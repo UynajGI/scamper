@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::error::Error;
 use std::io;
 use std::path::Path;
+mod adaptive;
 mod cluster;
 mod scan;
 pub use cluster::{scheduler_status, SlurmOptions};
@@ -279,6 +280,17 @@ impl Config {
 }
 
 pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> Fallible<Value> {
+    if matches!(command, "allocate-preview" | "allocate-apply") {
+        if options.strict
+            || options.append_from.is_some()
+            || options.pause_after_commit
+            || options.chain.is_some()
+            || options.slurm.is_some()
+        {
+            return Err("invalid allocation options".into());
+        }
+        return adaptive::execute(command, input, root);
+    }
     if input.get("experiment").is_some() {
         return scan::execute(command, input, root, options);
     }
