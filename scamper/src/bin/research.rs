@@ -138,7 +138,7 @@ fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
 }
 
 const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | words <INPUT|->";
+                     [--compute JSON] [--pause-after-commit]\n       research devices | word-devices | words <INPUT|-> | dense <INPUT|->";
 
 fn execute(
     command: &str,
@@ -349,12 +349,57 @@ struct WordInput {
     compute: ComputeConfig,
 }
 
-fn words(input: &Path) -> Fallible<Value> {
-    let request: WordInput = if input == Path::new("-") {
-        serde_json::from_reader(io::stdin().lock())?
+fn kernel_input<T: serde::de::DeserializeOwned>(input: &Path) -> Fallible<T> {
+    if input == Path::new("-") {
+        Ok(serde_json::from_reader(io::stdin().lock())?)
     } else {
-        serde_json::from_reader(io::BufReader::new(fs::File::open(input)?))?
-    };
+        Ok(serde_json::from_reader(io::BufReader::new(
+            fs::File::open(input)?,
+        ))?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenseInput {
+    backend: scamper::compute::dense::DenseBackend,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    left: Vec<f64>,
+    right: Vec<f64>,
+    #[serde(default)]
+    compute: ComputeConfig,
+}
+
+fn dense(input: &Path) -> Fallible<Value> {
+    let DenseInput {
+        backend,
+        rows,
+        inner,
+        cols,
+        left,
+        right,
+        compute,
+    } = kernel_input(input)?;
+    let ctx = compute.build()?;
+    let shape = scamper::compute::dense::DenseShape { rows, inner, cols };
+    ctx.plan_dense(backend, shape)?;
+    if right.len() != inner * cols {
+        return Err("invalid dense right length".into());
+    }
+    let start = std::time::Instant::now();
+    let mut matrix = ctx.prepare_dense(backend, shape, &left)?;
+    let prepare_ns = start.elapsed().as_nanos();
+    let run = matrix.apply_profiled(&right)?;
+    Ok(
+        json!({"device": matrix.name(), "plan": matrix.plan(), "prepare_ns": prepare_ns,
+        "elapsed_ns": run.elapsed_ns, "values": run.values}),
+    )
+}
+
+fn words(input: &Path) -> Fallible<Value> {
+    let request: WordInput = kernel_input(input)?;
     let ctx = request.compute.build()?;
     let executor = ctx.words(request.backend)?;
     let run = executor.run_profiled(&request.left, &request.right, &request.ops)?;
@@ -369,6 +414,7 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
             Ok(json!(scamper::compute::words::word_devices()?))
         }
         [command, input] if command == "words" => words(Path::new(input)),
+        [command, input] if command == "dense" => dense(Path::new(input)),
         [command, input, root, flags @ ..] => {
             let command = command.to_str().unwrap_or_default();
             execute(command, Path::new(input), Path::new(root), flags)

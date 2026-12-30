@@ -146,9 +146,70 @@ pub fn preview(
     failures: Option<&[Failure]>,
     resources: Resources,
     ms_per_sweep: u64,
+    argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
+) -> Result<Preview, CarloError> {
+    render(
+        tasks,
+        failures,
+        resources,
+        ms_per_sweep,
+        Allocation::Cpu,
+        argv,
+    )
+}
+
+/// Like [`preview`], but request one GPU per element and let Slurm bind it.
+/// The array and time estimate use parallelism one regardless of the supplied
+/// positive limit. CPU, host memory and time requests are unchanged.
+/// `partition` must be a single name matching `[A-Za-z0-9][A-Za-z0-9_-]*`.
+pub fn preview_single_gpu(
+    tasks: &[GridTask],
+    failures: Option<&[Failure]>,
+    resources: Resources,
+    ms_per_sweep: u64,
+    partition: Option<&str>,
+    argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
+) -> Result<Preview, CarloError> {
+    render(
+        tasks,
+        failures,
+        resources,
+        ms_per_sweep,
+        Allocation::SingleGpu { partition },
+        argv,
+    )
+}
+
+enum Allocation<'a> {
+    Cpu,
+    SingleGpu { partition: Option<&'a str> },
+}
+
+fn render(
+    tasks: &[GridTask],
+    failures: Option<&[Failure]>,
+    mut resources: Resources,
+    ms_per_sweep: u64,
+    allocation: Allocation<'_>,
     mut argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
 ) -> Result<Preview, CarloError> {
     check_resources(resources, ms_per_sweep)?;
+    let mut directives = String::new();
+    if let Allocation::SingleGpu { partition } = allocation {
+        resources.parallelism = 1;
+        directives.push_str("#SBATCH --gres=gpu:1\n");
+        if let Some(name) = partition {
+            let mut bytes = name.bytes();
+            if !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+                || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(invalid("invalid Slurm partition name"));
+            }
+            directives.push_str("#SBATCH --partition=");
+            directives.push_str(name);
+            directives.push('\n');
+        }
+    }
     let pending = index_failures(tasks, failures.unwrap_or_default())?;
     let Resources {
         cpus,
@@ -211,7 +272,7 @@ pub fn preview(
              #SBATCH --cpus-per-task={cpus}\n\
              #SBATCH --mem={memory_mib}M\n\
              #SBATCH --time={minutes}\n\
-             set -eu\n\
+             {directives}set -eu\n\
              case \"${{SLURM_ARRAY_TASK_ID}}\" in\n\
              {body}  *) exit 64 ;;\n\
              esac\n"

@@ -114,7 +114,7 @@
 
 ## 6.1 开发记录（2026-12-30）
 
-首轮提交为 `cf22585`，第二轮为 `f026426`。下表汇总前三轮已接入的源码，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
+前三轮提交依次为 `cf22585`、`f026426`、`8bff98d`。下表汇总 CPU 路径，表后列出设备算子和第四轮调度改动，兼容基线为 `v0.1.0-dev3`。整项验收仍按第 7 节登记。使用说明见 [Carlo](../../Carlo.rs/README.md) 和 [Scamper](../../scamper/README.md)。
 
 | 任务 | 已接入的 CPU 路径 | 后续范围 |
 |---|---|---|
@@ -128,7 +128,9 @@
 
 **整数算子。** 四包转发可选特性 `gpu-wgpu`。Carlo 的[字运算接口](../../Carlo.rs/src/compute/words.rs)支持 CPU、Vulkan 软件适配器和集成或独立 GPU，复用一份指令序列。每个元素可依次执行位与、位或、异或、模加、模减及汉明距离。[Vulkan 后端](../../Carlo.rs/src/compute/vulkan.rs)复用管线，在一次[内核调用](../../Carlo.rs/src/compute/words.wgsl)内完成一个分片的全部指令。执行计划给出输出、工作区、分片及逻辑传输量。`research word-devices` 和 `Job.word_devices()` 枚举这类设备；`research words` 和 `Job.words()` 返回设备、计划、耗时和结果。[CMC 多副本 Ising](../../CMC.rs/src/multi_spin.rs) 按同一接口计算每条边的 64 副本反向自旋数，按边序累计双精度联合能量。单链翻转和随机访问顺序保持原实现。
 
-P3、V1 及 R1–R3 按原依赖执行。模型作业的 `auto` 选择 CPU，显式 `gpu` 请求返回不支持。整数算子单独显式选择后端；不将软件适配器计入实体 GPU 支持或加速比。
+**双精度算子。** [稠密矩阵接口](../../Carlo.rs/src/compute/dense.rs)支持行主序 `f64` 矩阵乘和矩阵向量乘，分列首次上传、每次上传、读回和工作区字节数。左矩阵及设备缓冲可重复使用。[Vulkan 实现](../../Carlo.rs/src/compute/vulkan_dense.rs)要求 `SHADER_F64`，区分软件与硬件适配器。`cuda` 特性目前提供显式 [CuPy 进程适配器](../../Carlo.rs/src/compute/cuda_dense.rs)，要求仅一张可见 CUDA 卡。原生 CUDA、复数和设备 FFT 仍待开发。`research dense` 和 `Job.dense()` 返回执行计划、准备时间、运算耗时和结果。[QMC 矩阵自由 SR](../../QMC.rs/src/variational/optimizer/matrix_free.rs) 可把 `Xv` 交给指定后端，CPU 按行序累加 `Xᵀ(Xv)+Dv`，收敛前使用 CPU 参考算子重新计算残差。
+
+**调度。** P3 已接入[单进程异构批次](../../Carlo.rs/src/compute/hybrid.rs)，按显式容量分配连续样本区间，按逻辑编号提交，恢复时允许调整分配。各执行器记录分片、分配、完成、提交和耗时。[Slurm 单卡预览](../../Carlo.rs/src/job/slurm.rs)限制同一数组同时执行一个元素。跨作业调度、多节点通信、V1 性能校准及 R1–R3 仍按原依赖推进。模型作业的 `auto` 选择 CPU，显式 `gpu` 请求返回不支持。字运算和双精度矩阵乘单独显式选择后端；软件适配器单独登记。
 
 ## 7. 验收与发布
 

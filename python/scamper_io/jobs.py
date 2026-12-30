@@ -51,9 +51,17 @@ class Job:
     def words(self, left, right, ops, *, backend='cpu'):
         """Execute an independent u32 operation using this job's host budget."""
         request = {'backend': backend, 'left': list(left), 'right': list(right), 'ops': list(ops)}
+        return self._kernel('words', request)
+
+    def dense(self, left, right, *, rows, inner, cols, backend='cpu'):
+        """Multiply flat row-major f64 arrays of shapes (rows, inner) and (inner, cols)."""
+        return self._kernel('dense', {'backend': backend, 'left': list(left), 'right': list(right),
+                                      'rows': rows, 'inner': inner, 'cols': cols})
+
+    def _kernel(self, command, request):
         if self._compute is not None:
             request['compute'] = json.loads(self._compute)
-        result = subprocess.run([self.binary, 'words', '-'], check=True, capture_output=True,
+        result = subprocess.run([self.binary, command, '-'], check=True, capture_output=True,
                                 encoding='utf-8', input=json.dumps(request, allow_nan=False))
         return json.loads(result.stdout)
 

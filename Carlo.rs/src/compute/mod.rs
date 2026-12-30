@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 pub mod array;
 pub mod batch;
 pub mod buffer;
+#[cfg(feature = "cuda")]
+mod cuda_dense;
+pub mod dense;
 mod event;
 pub mod fft;
 pub mod graph;
+pub mod hybrid;
 pub mod linalg;
 pub mod operator;
 pub mod pool;
@@ -19,6 +23,8 @@ pub mod random;
 pub mod sparse;
 #[cfg(feature = "gpu-wgpu")]
 mod vulkan;
+#[cfg(feature = "gpu-wgpu")]
+mod vulkan_dense;
 pub mod words;
 
 pub use batch::{Batch, BatchCheckpoint, ChainBoundaries, WorkerPlan};

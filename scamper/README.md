@@ -65,6 +65,16 @@ Each chain has its own stream and checkpoint directory. `target` counts producti
 
 Alternatively, omit `compute` in the file and pass the object once as `--compute JSON` or `Job(binary, input_file, root, compute={"device":"auto", "threads":2})`. The current backend resolves `auto` to CPU and rejects `gpu`. The default is one thread. The memory budget covers Carlo-managed workspace, not total process memory.
 
+## Double-precision matrix multiplication in this checkout
+
+`research dense INPUT` or `research dense -` accepts flat row-major arrays:
+
+```json
+{"backend":"cpu","rows":2,"inner":3,"cols":1,"left":[1,2,3,4,5,6],"right":[1,0,-1]}
+```
+
+`job.dense([1,2,3,4,5,6], [1,0,-1], rows=2, inner=3, cols=1, backend="cpu")` returns the same `values` (`[-2,-2]`), `device`, `plan`, `prepare_ns` and `elapsed_ns`. The optional `compute` object controls the host pool and managed workspace. The backend selects the operator independently of model execution. With `gpu-wgpu`, `vulkan_software` and `vulkan_gpu` require a matching adapter with double precision. With `cuda`, `cuda_cupy` starts a separate `python3 -I` process with NumPy and CUDA CuPy; restrict visibility to one allocated GPU before invoking it. Rust callers can reuse a prepared left operand via `scamper::compute::ComputeContext::prepare_dense`. Each CLI invocation prepares a new matrix.
+
 ## Word operations in this checkout
 
 `research devices` lists model execution devices. `research word-devices` separately identifies adapters for the integer kernels in `scamper::compute::words`. The default build provides `cpu`. Add `--features gpu-wgpu` when building `scamper` to enable `vulkan_software` and `vulkan_gpu` on compatible systems. An unavailable backend fails explicitly. Vulkan word support does not move a sampling job or its double-precision operators onto a GPU.

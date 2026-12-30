@@ -278,6 +278,72 @@ fn green_batch_isolates_a_singular_product_and_preserves_the_inputs() {
     }
 }
 
+fn weighted_sr_oracle(backend: carlo_rs::compute::dense::DenseBackend) {
+    // Independent x = ±1 with P(+1) = 3/4 and uniform y = ±2. For E = 2x - 3y,
+    // covariance = diag(3/4, 4), force = (3/2, -12), so no CG is needed here.
+    let sr = MatrixFreeSr::new([
+        (4., vec![-1., -2.], 1.),
+        (-8., vec![-1., 2.], 1.),
+        (8., vec![1., -2.], 3.),
+        (-4., vec![1., 2.], 3.),
+    ])
+    .unwrap();
+    for threads in [1, 3] {
+        let ctx = ComputeContext::cpu(threads, 8192).unwrap();
+        for (mode, expected) in [
+            (SrConvention::Relative, [-0.2, 0.3]),
+            (SrConvention::NetKet, [-0.375, 12. / 17.]),
+        ] {
+            let step = sr
+                .solve_with_backend((&ctx, backend), mode, 0.125, 0.25, 1e-12, 4)
+                .unwrap();
+            assert_eq!(step.delta.len(), 2);
+            for (value, exact) in step.delta.iter().zip(expected) {
+                assert!((value - exact).abs() < 1e-12, "{step:?}");
+            }
+            assert!(step.relative_residual <= 1e-12);
+            assert_eq!(ctx.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    feature = "gpu-wgpu",
+    ignore = "requires VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json"
+)]
+fn zero_force_does_not_mask_an_unavailable_explicit_backend() {
+    use carlo_rs::compute::dense::DenseBackend;
+    let flat = MatrixFreeSr::new([(2., vec![3.], 1.), (2., vec![5.], 2.)]).unwrap();
+    let ctx = ComputeContext::cpu(2, 8192).unwrap();
+    let solve = |backend| {
+        flat.solve_with_backend((&ctx, backend), SrConvention::Relative, 1., 0.1, 1e-10, 2)
+    };
+    assert_eq!(solve(DenseBackend::Cpu).unwrap().delta, [0.]);
+    assert!(solve(DenseBackend::VulkanGpu).is_err());
+    assert_eq!(ctx.reserved_bytes(), 0);
+    // Existing CPU fast path needs only the vectors, not projection scratch.
+    let tiny = ComputeContext::cpu(2, 7 * 8).unwrap();
+    assert_eq!(
+        flat.solve_with_context(&tiny, SrConvention::Relative, 1., 0.1, 1e-10, 2)
+            .unwrap()
+            .iterations,
+        0
+    );
+}
+
+#[test]
+fn weighted_sr_has_the_analytic_cpu_step() {
+    weighted_sr_oracle(carlo_rs::compute::dense::DenseBackend::Cpu);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[test]
+#[ignore = "requires VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json"]
+fn weighted_sr_projects_on_lavapipe_and_checks_the_cpu_residual() {
+    weighted_sr_oracle(carlo_rs::compute::dense::DenseBackend::VulkanSoftware);
+}
+
 #[test]
 fn matrix_free_parallel_projection_matches_weighted_serial_solution() {
     let sr = MatrixFreeSr::new((0..513).map(|i| {

@@ -1,7 +1,7 @@
 //! Weighted real SR via conjugate gradients. Stores the centered sample
 //! Jacobian (M × P), never a P × P metric or a `BlockStats`.
 use super::{require_finite_positive, VariationalError};
-use carlo_rs::compute::{ComputeContext, ComputeError};
+use carlo_rs::compute::{dense::DenseBackend, ComputeContext, ComputeError};
 use nalgebra::DVector;
 
 fn compute_error(error: ComputeError) -> VariationalError {
@@ -117,6 +117,26 @@ impl MatrixFreeSr {
         tolerance: f64,
         max_iterations: usize,
     ) -> Result<SrStep, VariationalError> {
+        self.solve_with_backend(
+            (ctx, DenseBackend::Cpu),
+            convention,
+            rate,
+            lambda,
+            tolerance,
+            max_iterations,
+        )
+    }
+
+    /// Project on the requested backend and certify convergence using the CPU reference.
+    pub fn solve_with_backend(
+        &self,
+        (ctx, backend): (&ComputeContext, DenseBackend),
+        convention: SrConvention,
+        rate: f64,
+        lambda: f64,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<SrStep, VariationalError> {
         require_finite_positive("rate", rate)?;
         require_finite_positive("lambda", lambda)?;
         require_finite_positive("tolerance", tolerance)?;
@@ -140,6 +160,12 @@ impl MatrixFreeSr {
         let mut ap = x.clone();
         let mut rr = r.norm_squared();
         if rhs.iter().all(|&x| x == 0.) {
+            // An exact zero step still has to honor an explicit device request.
+            // Preserve the CPU shortcut without allocating projection scratch.
+            if backend != DenseBackend::Cpu {
+                ctx.shifted_gram_with_backend(backend, &self.rows, shift.as_slice())
+                    .map_err(compute_error)?;
+            }
             return Ok(SrStep {
                 delta: vec![0.; n],
                 iterations: 0,
@@ -149,7 +175,7 @@ impl MatrixFreeSr {
         require_finite_positive("squared force", rr)?;
         let initial = rr.sqrt();
         let mut metric = ctx
-            .shifted_gram(&self.rows, shift.as_slice())
+            .shifted_gram_with_backend(backend, &self.rows, shift.as_slice())
             .map_err(compute_error)?;
         for iterations in 1..=max_iterations {
             metric
@@ -163,7 +189,7 @@ impl MatrixFreeSr {
             let next = r.norm_squared();
             if next.sqrt() <= tolerance * initial {
                 metric
-                    .apply(x.as_slice(), ap.as_mut_slice())
+                    .apply_reference(x.as_slice(), ap.as_mut_slice())
                     .map_err(compute_error)?;
                 r.copy_from(&rhs);
                 r -= &ap;

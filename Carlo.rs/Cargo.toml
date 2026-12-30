@@ -53,6 +53,7 @@ harness = false
 default = []
 hdf5 = ["dep:hdf5", "dep:tempfile"]
 mpi = ["dep:mpi", "mpi?/derive"]
+cuda = []
 gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 
 [lints]

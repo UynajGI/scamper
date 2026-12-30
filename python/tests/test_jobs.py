@@ -91,6 +91,47 @@ class JobsTest(unittest.TestCase):
         self.assertGreaterEqual(cpu['max_threads'], 1)
         self.assertFalse(self.job.root.exists())
 
+    def test_dense_accepts_generators_and_files_without_starting_a_job(self):
+        job = Job(self.binary, self.base / 'absent.json', self.job.root,
+                  compute={'threads': 3, 'memory_limit_bytes': 8192})
+        shape = dict(rows=2, inner=3, cols=2)
+        left = [1, 2, 3, 4, 5, 6]
+        right = [1, -1, 0, 1, 3, 2]
+        expected = [10, 7, 22, 13]
+        run = job.dense(iter(left), iter(right), **shape)
+        self.assertEqual(run['values'], expected)
+        self.assertEqual(run['plan']['shape'], shape)
+        self.assertEqual(run['plan']['backend'], 'cpu')
+        self.assertEqual(run['plan']['upload_bytes'], 0)
+        path = self.base / 'dense input.json'
+        path.write_text(json.dumps(dict(shape, left=left, right=right, backend='cpu')),
+                        encoding='utf-8')
+        result = subprocess.run([self.binary, 'dense', str(path)], check=True,
+                                capture_output=True, encoding='utf-8')
+        self.assertEqual(json.loads(result.stdout)['values'], expected)
+        if os.environ.get('SCAMPER_TEST_LAVAPIPE') == '1':
+            run = job.dense(left, right, backend='vulkan_software', **shape)
+            self.assertEqual(run['values'], expected)
+            self.assertEqual(run['plan']['backend'], 'vulkan_software')
+            self.assertEqual(run['plan']['upload_bytes'], 48)
+        self.assertFalse(job.root.exists())
+
+    def test_dense_rejects_bad_matrices_and_insufficient_budget(self):
+        tiny = Job(self.binary, self.input, self.job.root, compute={'memory_limit_bytes': 15})
+        for job, left, right, backend in [(tiny, [1], [2], 'cpu'),
+                                          (self.job, [1], [], 'cpu'),
+                                          (self.job, [], [1], 'cpu'),
+                                          (self.job, [1e300], [1e300], 'cpu'),
+                                          (self.job, [1], [1], 'unknown')]:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                job.dense(left, right, rows=1, inner=1, cols=1, backend=backend)
+            self.assertEqual(caught.exception.returncode, 2)
+            self.assertTrue(caught.exception.stderr)
+            self.assertFalse(caught.exception.stdout)
+        with self.assertRaises(ValueError):
+            self.job.dense([float('nan')], [1], rows=1, inner=1, cols=1)
+        self.assertFalse(self.job.root.exists())
+
     def test_words_use_stdin_or_file_without_creating_a_job(self):
         job = Job(self.binary, self.base / 'absent.json', self.job.root,
                   compute={'threads': 2, 'memory_limit_bytes': 8192})
