@@ -14,7 +14,7 @@ import re
 from contextlib import contextmanager
 from datetime import datetime
 
-__all__ = ["ReaderError", "read_archive", "read_legacy", "read_analysis",
+__all__ = ["ReaderError", "iter_archive", "read_archive", "read_legacy", "read_analysis",
            "to_numpy", "to_pandas", "to_xarray"]
 
 _MAX = (1 << 64) - 1
@@ -234,17 +234,34 @@ def _checksum(raw):
 def read_archive(directory):
     """Verify all committed entries. Gaps in sample coordinates are preserved."""
     root = Path(directory)
-    segments, tasks, streams = [], {}, {}
+    return [segment for _, segment in iter_archive(root)]
+
+
+def iter_archive(directory, *, points=None, chains=None, start=None, end=None, names=None):
+    """Yield (manifest, verified segment) for intersecting half-open ranges.
+
+    Filters apply to manifest coordinates. Only selected payloads are opened.
+    Exhaust the iterator to finish cross-segment validation.
+    """
+    root = Path(directory)
+    tasks, streams = {}, {}
     with _at(root):
-        names = {p.name for p in root.iterdir() if p.name.endswith(_SUFFIX)}
-        for index in range(len(names)):
+        manifests = {p.name for p in root.iterdir() if p.name.endswith(_SUFFIX)}
+        for index in range(len(manifests)):
             path = root / f"{index}{_SUFFIX}"
-            _require(path.name in names and not path.is_symlink(), f"manifest index {index}")
+            _require(path.name in manifests and not path.is_symlink(), f"manifest index {index}")
             with _at(path.name):
                 m = _json(path.read_bytes())
                 _uint(m["major"], "major", 1, 1)
                 _uint(m["minor"], "minor", 0, 2**32-1)
                 _uint(m["index"], "index", index, index)
+                stream, lo, hi = _coordinates(m)
+                if ((points is not None and stream[0] not in points)
+                        or (chains is not None and stream[1] not in chains)
+                        or (start is not None and hi <= start)
+                        or (end is not None and lo >= end)
+                        or (names is not None and not set(names).intersection(m['observables']))):
+                    continue
                 directory_name = _text(m["directory"], "directory")
                 _require(re.fullmatch(r"data-[A-Za-z0-9-]+", directory_name), "directory")
                 fmt = m["format"]
@@ -258,12 +275,11 @@ def read_archive(directory):
                              "checksum mismatch")
                     s = _json(raw) if fmt == "Json" else _hdf5(raw, False)
                     _segment(s, m, tasks, streams)
-                    segments.append(s)
+                    yield m, s
         for stream, (_, _, ranges) in streams.items():
             ranges.sort()
             for previous, current in zip(ranges, ranges[1:]):
                 _require(previous[1] <= current[0], f"overlapping ranges in stream {stream}")
-    return segments
 
 
 def _optional(name):

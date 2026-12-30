@@ -27,6 +27,21 @@ class Job:
 
         self.json_errors = json_errors
 
+    @classmethod
+    def from_scan(cls, binary, input_file, root, scan, **options):
+        """Persist a new scan JSON object for preview, run, resume and results.
+
+        Reopen existing inputs with Job(binary, input_file, root). The CLI owns
+        validation of point overrides, axes, constraints and model parameters.
+        """
+        if not isinstance(scan, dict):
+            raise TypeError('scan must be a JSON object')
+        job = cls(binary, input_file, root, **options)
+        payload = json.dumps(scan, allow_nan=False, indent=2)
+        with job.input_file.open('x', encoding='utf-8') as out:
+            out.write(payload)
+        return job
+
     @staticmethod
     def parse_error(stderr):
         """Return the complete CLI diagnostic, or None for plain or incomplete stderr."""
@@ -213,6 +228,25 @@ class Job:
     def result_report(self):
         """Return the full results JSON including generations and any per-chain reports."""
         return self._call('results')
+
+    def select(self, **filters):
+        """Select measurements from one results snapshot, including scan points."""
+        from .query import Selection
+        return Selection.from_report(self.result_report(), **filters)
+
+    def analyze(self, request, *, sources=None, code_version=None, parameters=None):
+        """Forward the complete JSON request to research analyze INPUT ROOT."""
+        from tempfile import TemporaryDirectory
+        from .analysis import analyze
+
+        def invoke(payload):
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / 'analysis.json'
+                path.write_text(json.dumps(payload, allow_nan=False), encoding='utf-8')
+                return self._execute([self.binary, 'analyze', str(path), str(self.root)])
+
+        return analyze(request, invoke, sources=sources, code_version=code_version,
+                       parameters=parameters)
 
     def records(self):
         report = self.result_report()
