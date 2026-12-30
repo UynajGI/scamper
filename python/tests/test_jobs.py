@@ -490,7 +490,10 @@ class JobsTest(unittest.TestCase):
                 self.assertEqual(self.input.read_bytes(), original)
                 control = Job(self.binary, self.input, self.base / (model + '-legacy'))
                 self.assertNotIn('compute', control.validate())
-                self.assertNotIn('compute', control.run())
+                default_plan = control.preview()['compute']
+                self.assertEqual(control.run()['compute'], default_plan)
+                for row in control.result_report()['generations']:
+                    self.assertEqual(row['compute_execution_plan'], default_plan)
                 self.assertEqual(self.samples(job, name), self.samples(control, name))
                 self.write_config(model=model, compute={'threads': 1})
                 changed = Job(self.binary, self.input, root)
@@ -557,16 +560,19 @@ class JobsTest(unittest.TestCase):
         self.check_failure(self.job.run, 'line')
         self.assertFalse(self.job.root.exists())
         self.write_config()
-        self.check_failure(self.job.resume, 'action conflicts')
-        self.job.run()
+        self.assertTrue(self.job.preview(strict=True)['blocked'])
+        self.check_failure(lambda: self.job.resume(strict=True), 'no committed checkpoint')
+        self.assertFalse(self.job.root.exists())
+        self.assertTrue(self.job.resume()['complete'])
 
         def snapshot():
             return {p: p.read_bytes() for p in self.job.root.rglob('*') if p.is_file()}
 
         before = snapshot()
         self.assertTrue(before)
-        self.check_failure(self.job.run, 'action conflicts')
-        self.check_failure(self.job.resume, 'action conflicts')
+        self.check_failure(self.job.run, 'already exists')
+        self.assertEqual(self.job.resume(), self.job.status())
+        self.assertEqual(before, snapshot())
         self.write_config(seed=43)
-        self.check_failure(self.job.results, 'resume')
+        self.check_failure(self.job.results, 'incompatible')
         self.assertEqual(before, snapshot())

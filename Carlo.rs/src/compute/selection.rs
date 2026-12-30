@@ -223,6 +223,16 @@ impl SelectionTable {
         Ok(recorded)
     }
 
+    pub fn recorded_layouts<'a>(
+        &'a self,
+        workload: &'a Workload,
+    ) -> impl Iterator<Item = &'a [DeviceSpec]> {
+        self.entries
+            .iter()
+            .filter(move |entry| &entry.workload == workload)
+            .map(|entry| entry.measurement.devices.as_slice())
+    }
+
     pub fn select(
         &self,
         host: &ComputeContext,

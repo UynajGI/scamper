@@ -67,7 +67,7 @@ fn invalid(reason: &str) -> CarloError {
 fn progress(task: &GridTask, failure: &Failure) -> Result<u64, CarloError> {
     let budget = task.budget;
     match (failure.action, failure.last) {
-        (Some(Action::Retry), None) => Ok(0),
+        (Some(Action::Retry | Action::AppendChain { .. }), None) => Ok(0),
         (Some(action), Some(b))
             if b.generation > 0
                 && b.sweeps > 0

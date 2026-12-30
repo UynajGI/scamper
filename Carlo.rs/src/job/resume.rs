@@ -71,7 +71,8 @@ impl Spec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     /// First attempt or retry before any checkpoint was published.
     Retry,
@@ -108,6 +109,8 @@ struct Checkpoint {
     model: String,
     spec: Spec,
     seed: u64,
+    #[serde(default)]
+    compute_execution_plan: Option<Value>,
     previous: Option<u64>,
     boundary: Boundary,
     start: u64,
@@ -164,7 +167,11 @@ impl Head {
     }
 }
 
-fn load(dir: &Path, spec: &Spec, head: Head) -> Result<(Checkpoint, u64, Vec<f64>), CarloError> {
+fn load(
+    dir: &Path,
+    spec: &Spec,
+    head: Head,
+) -> Result<(Checkpoint, u64, Option<Segment>), CarloError> {
     let bytes = read(&dir.join("checkpoint.json"))?;
     let hash = checksum(&bytes);
     if read(&dir.join("checksum"))? != hash.to_le_bytes() {
@@ -172,8 +179,8 @@ fn load(dir: &Path, spec: &Spec, head: Head) -> Result<(Checkpoint, u64, Vec<f64
     }
     let cp: Checkpoint = serde_json::from_slice(&bytes)?;
     validate_checkpoint(&cp, spec, head)?;
-    let samples = load_samples(dir, spec, &cp)?;
-    Ok((cp, hash, samples))
+    let segment = load_segment(dir, spec, &cp)?;
+    Ok((cp, hash, segment))
 }
 
 fn validate_checkpoint(cp: &Checkpoint, spec: &Spec, head: Head) -> Result<(), CarloError> {
@@ -205,15 +212,15 @@ fn validate_checkpoint(cp: &Checkpoint, spec: &Spec, head: Head) -> Result<(), C
     Ok(())
 }
 
-fn load_samples(dir: &Path, spec: &Spec, cp: &Checkpoint) -> Result<Vec<f64>, CarloError> {
+fn load_segment(dir: &Path, spec: &Spec, cp: &Checkpoint) -> Result<Option<Segment>, CarloError> {
     let mut segments = archive::read(dir)?;
     if cp.boundary.sweeps <= spec.thermalization {
         if !segments.is_empty() || cp.manifest.is_some() {
             return Err(invalid("unexpected warmup segment"));
         }
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let mut s = segments.pop().ok_or_else(|| invalid("missing segment"))?;
+    let s = segments.pop().ok_or_else(|| invalid("missing segment"))?;
     if !segments.is_empty()
         || cp.manifest != Some(checksum(&read(&dir.join("0.manifest.json"))?))
         || s.stream != spec.stream
@@ -224,19 +231,26 @@ fn load_samples(dir: &Path, spec: &Spec, cp: &Checkpoint) -> Result<Vec<f64>, Ca
         || s.retention != Retention::Series
         || s.observables.get(&spec.name) != Some(&spec.observable)
         || s.samples.len() != 1
+        || !s.samples.contains_key(&spec.name)
+        || cp.compute_execution_plan.as_ref().is_some_and(|plan| {
+            s.results.attribute("compute_execution_plan") != Some(plan)
+                || s.results.attribute("derived_seed").and_then(Value::as_u64) != Some(cp.seed)
+        })
     {
         return Err(invalid("checkpoint disagrees with archive"));
     }
-    s.samples
-        .remove(&spec.name)
-        .ok_or_else(|| invalid("missing scalar"))
+    Ok(Some(s))
+}
+
+fn samples<'a>(segment: Option<&'a Segment>, name: &str) -> &'a [f64] {
+    segment.map_or(&[], |s| s.samples[name].as_slice())
 }
 
 fn scan(
     root: &Path,
     spec: &Spec,
     head: &mut Head,
-    mut visit: impl FnMut(Checkpoint, Vec<f64>) -> Result<(), CarloError>,
+    mut visit: impl FnMut(Checkpoint, Option<Segment>) -> Result<(), CarloError>,
 ) -> Result<(), CarloError> {
     spec.validate()?;
     let dir = spec.directory(root);
@@ -257,10 +271,10 @@ fn scan(
             return Err(invalid(format!("missing or unexpected generation {name}")));
         }
         let path = dir.join(name);
-        let (cp, hash, samples) =
+        let (cp, hash, segment) =
             load(&path, spec, *head).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
         let boundary = cp.boundary;
-        visit(cp, samples)?;
+        visit(cp, segment)?;
         head.last = Some(boundary);
         head.hash = Some(hash);
     }
@@ -278,30 +292,173 @@ pub fn inspect_optional(root: &Path, spec: &Spec) -> Result<Option<Boundary>, Ca
     Ok(head.last)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct Recovery {
+    pub stream: Stream,
+    /// Last verified boundary, even if a later generation is corrupt.
+    pub last: Option<Boundary>,
+    pub last_compute: Option<Value>,
+    pub stored_target: Option<u64>,
+    pub requested_target: u64,
+    pub action: Option<Action>,
+    pub reason: String,
+    pub complete: bool,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryPolicy {
+    New,
+    Automatic,
+    RequireExisting,
+}
+
+impl Recovery {
+    pub fn apply_policy(&mut self, policy: RecoveryPolicy) {
+        if self.blocked {
+            return;
+        }
+        let reason = match (policy, self.action) {
+            (RecoveryPolicy::New, Some(Action::Retry)) => return,
+            (RecoveryPolicy::New, _) => "a chain already exists; use resume",
+            (RecoveryPolicy::RequireExisting, Some(Action::Retry)) => {
+                "no committed checkpoint; use run or explicitly append a chain"
+            }
+            _ => return,
+        };
+        self.blocked = true;
+        self.action = None;
+        self.reason = reason.into();
+    }
+}
+
+fn check_parent(root: &Path, spec: &Spec, parent: u64) -> Result<(), CarloError> {
+    let mut source = spec.clone();
+    source.stream.chain = parent;
+    if source.seed() == spec.seed() || inspect(root, &source)?.target != spec.target {
+        return Err(invalid("incompatible parent or duplicate stream"));
+    }
+    Ok(())
+}
+
+/// Plan in input order. An explicit parent applies only to missing streams.
+pub fn recovery_plan(root: &Path, specs: &[Spec], parent: Option<u64>) -> Vec<Recovery> {
+    specs
+        .iter()
+        .map(|spec| {
+            let mut head = Head::default();
+            let mut last_compute = None;
+            let result = scan(root, spec, &mut head, |cp, segment| {
+                last_compute = cp.compute_execution_plan.or_else(|| {
+                    segment.and_then(|s| s.results.attribute("compute_execution_plan").cloned())
+                });
+                Ok(())
+            });
+            let complete = result.is_ok()
+                && head
+                    .last
+                    .is_some_and(|b| b.target == spec.target && b.measurements == b.target);
+            let (action, reason) = match (result, head.last) {
+                (Err(e), _) => (None, e.to_string()),
+                (_, None) => match parent {
+                    None => (Some(Action::Retry), "no checkpoint".into()),
+                    Some(parent) => match check_parent(root, spec, parent) {
+                        Ok(()) => (Some(Action::AppendChain { parent }), "append chain".into()),
+                        Err(e) => (None, format!("parent {parent}: {e}")),
+                    },
+                },
+                _ if complete => (None, "complete".into()),
+                (_, Some(b)) if b.target == spec.target => {
+                    (Some(Action::Resume), "incomplete".into())
+                }
+                (_, Some(b)) if b.target < spec.target && b.measurements == b.target => {
+                    (Some(Action::Extend), "extension requested".into())
+                }
+                _ => (None, "conflicting target".into()),
+            };
+            Recovery {
+                stream: spec.stream,
+                last: head.last,
+                last_compute,
+                stored_target: head.last.map(|b| b.target),
+                requested_target: spec.target,
+                action,
+                reason,
+                complete,
+                blocked: action.is_none() && !complete,
+            }
+        })
+        .collect()
+}
+
 /// One entry per unfinished or unreadable request, in caller order.
 pub fn failures(root: &Path, specs: &[Spec]) -> Vec<Failure> {
-    let mut failed = Vec::new();
-    for spec in specs {
-        let mut head = Head::default();
-        let result = scan(root, spec, &mut head, |_, _| Ok(()));
-        let (action, reason) = match (result, head.last) {
-            (Err(e), _) => (None, e.to_string()),
-            (_, None) => (Some(Action::Retry), "no checkpoint".into()),
-            (_, Some(b)) if b.target == spec.target && b.measurements == b.target => continue,
-            (_, Some(b)) if b.target == spec.target => (Some(Action::Resume), "incomplete".into()),
-            (_, Some(b)) if b.target < spec.target && b.measurements == b.target => {
-                (Some(Action::Extend), "extension requested".into())
-            }
-            _ => (None, "conflicting target".into()),
-        };
-        failed.push(Failure {
-            stream: spec.stream,
-            last: head.last,
-            action,
-            reason,
-        });
-    }
-    failed
+    recovery_plan(root, specs, None)
+        .into_iter()
+        .filter(|r| !r.complete)
+        .map(|r| Failure {
+            stream: r.stream,
+            last: r.last,
+            action: r.action,
+            reason: r.reason,
+        })
+        .collect()
+}
+
+/// Read verified generations without replay or a target equality requirement.
+/// Warmup checkpoints have no archive or estimate. Counts are cumulative,
+/// while samples and statistics cover only the indicated generation.
+pub fn result_report(root: &Path, spec: &Spec) -> Result<Value, CarloError> {
+    let mut head = Head::default();
+    let mut archives = Vec::new();
+    let mut generations = Vec::new();
+    let directory = spec.directory(root);
+    scan(root, spec, &mut head, |cp, segment| {
+        let stored = &cp.spec;
+        let b = cp.boundary;
+        let segment = segment.as_ref();
+        let archive = segment.map(|_| directory.join(format!("{:020}", b.generation)));
+        if let Some(path) = &archive {
+            archives.push(serde_json::to_value(path)?);
+        }
+        let plan = segment
+            .and_then(|s| s.results.attribute("compute_execution_plan"))
+            .or(cp.compute_execution_plan.as_ref());
+        let mut row = serde_json::to_value(b)?;
+        row["archive"] = serde_json::to_value(archive)?;
+        row["compute_execution_plan"] = serde_json::to_value(plan)?;
+        row["model"] = cp.model.into();
+        row["stream"] = serde_json::to_value(stored.stream)?;
+        row["base_seed"] = stored.stream.base_seed.into();
+        row["derived_seed"] = cp.seed.into();
+        row["thermalization"] = stored.thermalization.into();
+        if let Some(s) = segment {
+            row["parameters"] = serde_json::to_value(&s.parameters)?;
+            row["versions"] = serde_json::to_value(&s.versions)?;
+            row["versions"]["carlo-rs"] = serde_json::to_value(&cp.carlo)?;
+        } else {
+            row["parameters"] = serde_json::to_value(stored.parameters())?;
+            row["versions"] = serde_json::json!({"carlo-rs": cp.carlo, "solver": stored.schema});
+        }
+        row["name"] = stored.name.clone().into();
+        row["unit"] = stored.observable.unit.clone().into();
+        row["normalization"] = stored.observable.normalization.clone().into();
+        row["range"] = serde_json::to_value(segment.map(|s| &s.range))?;
+        row["samples"] = serde_json::to_value(samples(segment, &stored.name))?;
+        row["statistics"] =
+            serde_json::to_value(segment.and_then(|s| s.results.get(&stored.name)))?;
+        generations.push(row);
+        Ok(())
+    })?;
+    let mut report = serde_json::json!({
+        "last": head.last,
+        "stored_target": head.last.map(|b| b.target),
+        "requested_target": spec.target,
+        "complete": head.last.is_some_and(|b| b.measurements == b.target && b.target == spec.target),
+    });
+    report["archives"] = Value::Array(archives);
+    report["generations"] = Value::Array(generations);
+    Ok(report)
 }
 
 /// The pool is available to model operators, not to concurrent sweeps of this chain.
@@ -321,7 +478,6 @@ pub struct Session<M: FromParams<Rng = Xoshiro256PlusPlus>> {
     head: Head,
     samples: Vec<f64>,
     poisoned: bool,
-    record_compute: bool,
     /// Caller-owned state at the current boundary, persisted verbatim.
     pub controller: Vec<u8>,
 }
@@ -365,7 +521,6 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             ..RunConfig::default()
         };
         let task = usize::try_from(spec.stream.task_id).map_err(invalid)?;
-        let record_compute = compute.is_some();
         let run = Run::new_with_compute(
             &spec.params,
             TaskId::new(task),
@@ -382,31 +537,24 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             head: Head::default(),
             samples: Vec::new(),
             poisoned: false,
-            record_compute,
             controller: Vec::new(),
         };
         let mut head = Head::default();
-        scan(root, spec, &mut head, |cp, samples| {
-            session.replay(cp, samples)
+        scan(root, spec, &mut head, |cp, segment| {
+            session.replay(cp, samples(segment.as_ref(), &spec.name))
         })?;
         match (action, head.last) {
             (Action::Retry, None) => {}
             (Action::Resume, Some(b)) if b.target == spec.target && b.measurements < b.target => {}
             (Action::Extend, Some(b)) if b.target < spec.target && b.measurements == b.target => {}
-            (Action::AppendChain { parent }, None) if parent != spec.stream.chain => {
-                let mut source = spec.clone();
-                source.stream.chain = parent;
-                if inspect(root, &source)?.target != spec.target || source.seed() == spec.seed() {
-                    return Err(invalid("incompatible parent or duplicate stream"));
-                }
-            }
+            (Action::AppendChain { parent }, None) => check_parent(root, spec, parent)?,
             _ => return Err(invalid("action conflicts with checkpoint or target")),
         }
         session.head = head;
         Ok(session)
     }
 
-    fn replay(&mut self, cp: Checkpoint, samples: Vec<f64>) -> Result<(), CarloError> {
+    fn replay(&mut self, cp: Checkpoint, samples: &[f64]) -> Result<(), CarloError> {
         if cp.model != std::any::type_name::<M>() {
             return Err(invalid("model type changed"));
         }
@@ -480,16 +628,20 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             }
         };
         let start = self.head.start(spec);
+        let plan = execution_metadata(self.run.context().compute_context().plan())?;
         let manifest = if self.samples.is_empty() {
             None
         } else {
             let estimates =
                 HashMap::from([(spec.name.clone(), Estimate::from_bins(&self.samples))]);
             let mut results = Results::from_measurements(&estimates);
-            if self.record_compute {
-                let plan = self.run.context().compute_context().plan();
-                results.set_attribute("compute_execution_plan", execution_metadata(plan)?);
-            }
+            let mut metadata = results.metadata().clone();
+            metadata.base_seed = spec.stream.base_seed;
+            metadata.thermalization_sweeps = spec.thermalization;
+            metadata.measurement_sweeps = boundary.sweeps - start;
+            metadata.set_attribute("compute_execution_plan", plan.clone());
+            metadata.set_attribute("derived_seed", spec.seed());
+            results.set_metadata(metadata);
             let mut s = Segment::new(spec.stream, start..boundary.sweeps, results);
             s.parameters = spec.parameters();
             s.versions.insert("solver".into(), spec.schema.clone());
@@ -507,6 +659,7 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             model: std::any::type_name::<M>().into(),
             spec: spec.clone(),
             seed: spec.seed(),
+            compute_execution_plan: Some(plan),
             previous: self.head.hash,
             boundary,
             start,
@@ -518,8 +671,10 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         let bytes = serde_json::to_vec(&cp)?;
         write(&dir.join("checkpoint.json"), &bytes)?;
         write(&dir.join("checksum"), &checksum(&bytes).to_le_bytes())?;
-        let (_, hash, samples) = load(&dir, spec, self.head)?;
-        if samples != self.samples || hash != checksum(&bytes) {
+        let (_, hash, segment) = load(&dir, spec, self.head)?;
+        if samples(segment.as_ref(), &spec.name) != self.samples.as_slice()
+            || hash != checksum(&bytes)
+        {
             return Err(invalid("staging read-back mismatch"));
         }
         Ok(Pending {

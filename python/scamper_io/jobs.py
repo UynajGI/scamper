@@ -11,9 +11,13 @@ class Job:
     Supply the optional compute object in the input or here, never both. For
     example, compute={'device': 'auto', 'threads': 4, 'memory_limit_bytes': 2**28}.
     Threads are a budget for operators; single-chain sweeps stay sequential.
+
+    Set json_errors=True to request a trailing diagnostic on every command.
+    Pass a CalledProcessError or the stderr from Popen.communicate() to
+    Job.parse_error() to read it without changing the original output.
     """
 
-    def __init__(self, binary, input_file, root, *, compute=None):
+    def __init__(self, binary, input_file, root, *, compute=None, json_errors=False):
         self.binary = str(binary)
         self.input_file = Path(input_file)
         self.root = Path(root)
@@ -21,24 +25,60 @@ class Job:
             raise TypeError('compute must be a JSON object')
         self._compute = None if compute is None else json.dumps(compute, allow_nan=False)
 
-    def _command(self, action):
+        self.json_errors = json_errors
+
+    @staticmethod
+    def parse_error(stderr):
+        """Return the complete CLI diagnostic, or None for plain or incomplete stderr."""
+        if isinstance(stderr, subprocess.CalledProcessError):
+            stderr = stderr.stderr
+        if not stderr:
+            return None
+        try:
+            newline = '\n' if isinstance(stderr, str) else b'\n'
+            error = json.loads(stderr.rstrip().rsplit(newline, 1)[-1])
+        except ValueError:
+            return None
+        fields = {'code', 'stage', 'stream', 'message', 'action'}
+        if isinstance(error, dict) and fields.issubset(error):
+            return error
+        return None
+
+    def _command(self, action, *, strict=False, append_from=None, slurm=None):
         args = [self.binary, action, str(self.input_file), str(self.root)]
         if self._compute is not None:
             args.extend(['--compute', self._compute])
+        if strict:
+            args.append('--strict')
+        if append_from is not None:
+            args.extend(['--append-from', str(append_from)])
+        if slurm is not None:
+            if not isinstance(slurm, dict):
+                raise TypeError('slurm must be a JSON object')
+            args.extend(['--slurm', json.dumps(slurm, allow_nan=False)])
         return args
 
-    def _call(self, action):
-        result = subprocess.run(self._command(action), check=True, capture_output=True,
-                                encoding='utf-8', stdin=subprocess.DEVNULL)
+    def _with_errors(self, args):
+        return args + ['--json-errors'] if self.json_errors else args
+
+    def _call(self, action, **options):
+        return self._execute(self._command(action, **options))
+
+    def _execute(self, args, **kwargs):
+        if 'input' not in kwargs:
+            kwargs['stdin'] = subprocess.DEVNULL
+        result = subprocess.run(self._with_errors(args), check=True, capture_output=True,
+                                encoding='utf-8', **kwargs)
         return json.loads(result.stdout)
+
+    def calibrate(self):
+        return self._call('calibrate')
 
     def validate(self):
         return self._call('validate')
 
     def _devices(self, command):
-        result = subprocess.run([self.binary, command], check=True, capture_output=True,
-                                encoding='utf-8', stdin=subprocess.DEVNULL)
-        return json.loads(result.stdout)
+        return self._execute([self.binary, command])
 
     def devices(self):
         """Query model compute devices without opening the job input or output."""
@@ -131,22 +171,20 @@ class Job:
             request['cuda'] = cuda
         if self._compute is not None:
             request['compute'] = json.loads(self._compute)
-        result = subprocess.run([self.binary, command, '-'], check=True, capture_output=True,
-                                encoding='utf-8', input=json.dumps(request, allow_nan=False))
-        return json.loads(result.stdout)
+        return self._execute([self.binary, command, '-'], input=json.dumps(request, allow_nan=False))
 
-    def preview(self):
+    def preview(self, *, strict=False, append_from=None):
         """Resolve the model and compute plan without starting workers or writing output."""
-        return self._call('preview')
+        return self._call('preview', strict=strict, append_from=append_from)
 
-    def start(self, *, resume=False, pause_after_commit=False):
+    def start(self, *, resume=False, pause_after_commit=False, strict=False, append_from=None):
         """Return a Popen. With pause enabled, send a newline after the first
         non-final commit to continue, or terminate at that durable boundary.
         """
-        args = self._command('resume' if resume else 'run')
+        args = self._command('resume' if resume else 'run', strict=strict, append_from=append_from)
         if pause_after_commit:
             args.append('--pause-after-commit')
-        return subprocess.Popen(args, encoding='utf-8', stdout=subprocess.PIPE,
+        return subprocess.Popen(self._with_errors(args), encoding='utf-8', stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 stdin=subprocess.PIPE if pause_after_commit else subprocess.DEVNULL)
 
@@ -157,9 +195,25 @@ class Job:
         """Return the last verified boundary, independent of process liveness."""
         return self._call('status')
 
-    def resume(self):
-        return self._call('resume')
+    def resume(self, *, strict=False, append_from=None):
+        return self._call('resume', strict=strict, append_from=append_from)
+
+    def slurm_preview(self, slurm=None, *, strict=False, append_from=None):
+        """Preview resources and script without submitting a scheduler job."""
+        return self._call('slurm-preview', strict=strict, append_from=append_from, slurm=slurm)
+
+    def slurm_submit(self, slurm=None, *, strict=False, append_from=None):
+        """Submit with the caller's optional Slurm configuration and return the CLI report."""
+        return self._call('slurm-submit', strict=strict, append_from=append_from, slurm=slurm)
+
+    def slurm_status(self, job_id):
+        """Query scheduler state independently of the local job and its archives."""
+        return self._execute([self.binary, 'slurm-status', str(job_id)])
+
+    def result_report(self):
+        """Return the full results JSON including generations and any per-chain reports."""
+        return self._call('results')
 
     def results(self):
         """Return committed archive directories in order for reader.read_archive."""
-        return [Path(path) for path in self._call('results')['archives']]
+        return [Path(path) for path in self.result_report()['archives']]

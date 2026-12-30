@@ -8,337 +8,54 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use scamper::carlo_rs::compute::{ComputeConfig, ComputeContext};
-use scamper::carlo_rs::job::resume::{
-    execution_metadata, failures, inspect, Action, Session, Spec,
-};
-use scamper::carlo_rs::output::archive::{self, Observable, Stream};
-use scamper::carlo_rs::{FromParams, MonteCarlo, Params};
-use scamper::cmc_rs::{ClassicalMC, HeatBathCore, IsingModel};
 use scamper::compute::{Complex64, DMatrix};
-use scamper::qmc_rs::lattice::sse::SseTfim;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
-type Chain = ClassicalMC<IsingModel, HeatBathCore>;
+const USAGE: &str = "usage: research <validate|preview|run|status|resume|results|calibrate|slurm-preview|slurm-submit> INPUT ROOT \
+                     [--compute JSON] [--pause-after-commit] [--strict] [--append-from CHAIN] [--slurm JSON] [--json-errors]\n       research slurm-status JOB_ID\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Model {
-    Cmc,
-    Sse,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    model: Model,
-    task_id: u64,
-    seed: u64,
-    thermalization: u64,
-    target: u64,
-    interval: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    chains: Option<std::num::NonZeroUsize>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "compute_config"
-    )]
-    compute: Option<ComputeConfig>,
-}
-
-// Only omission selects the legacy path; an explicit null is not a compute policy.
-fn compute_config<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ComputeConfig>, D::Error> {
-    ComputeConfig::deserialize(deserializer).map(Some)
-}
-
-impl Config {
-    fn spec(&self) -> Fallible<Spec> {
-        if self.interval == 0 {
-            return Err("interval must be positive".into());
-        }
-        if self.target == 0 || self.thermalization.checked_add(self.target).is_none() {
-            return Err("target must be positive and fit with thermalization in u64".into());
-        }
-        usize::try_from(self.task_id).map_err(|_| "task_id exceeds platform limit")?;
-
-        // Both reference kernels measure total energy on the same four-site ring.
-        let mut params = Params::new();
-        params.set("L", 4_usize);
-        params.set("pbc", true);
-        params.set("J", 1.0);
-        params.set("beta", 0.5);
-        let (schema, name) = match self.model {
-            Model::Cmc => {
-                params.set("lattice_type", "chain");
-                params.set("initial_state", "cold");
-                Chain::validate_params(&params)?;
-                ("ising-ring/heat-bath/v1", "Energy")
-            }
-            Model::Sse => {
-                params.set("topology", "chain");
-                params.set("h", 0.0);
-                params.set("slices", 64_usize);
-                SseTfim::validate_params(&params)?;
-                ("tfim-ring/sse/v1", "SseEnergy")
-            }
-        };
-        Ok(Spec {
-            stream: Stream {
-                task_id: self.task_id,
-                chain: 0,
-                replica: 0,
-                base_seed: self.seed,
-            },
-            params,
-            schema: schema.into(),
-            thermalization: self.thermalization,
-            target: self.target,
-            name: name.into(),
-            observable: Observable {
-                unit: "J".into(),
-                normalization: "total".into(),
-            },
-        })
-    }
-}
-
-fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
-    root: &Path,
-    spec: &Spec,
-    action: Action,
-    interval: u64,
-    compute: Option<&ComputeContext>,
-    mut pause: bool,
-    observe: fn(&M) -> f64,
-) -> Fallible<()> {
-    let mut job = match compute {
-        Some(ctx) => Session::open_with_compute(root, spec, action, observe, ctx.clone())?,
-        None => Session::open(root, spec, action, observe)?,
-    };
-    while !job.run().is_complete() {
-        if job.step()?.is_none() {
-            continue;
-        }
-        let complete = job.run().is_complete();
-        if complete || job.run().sweeps_done().is_multiple_of(interval) {
-            job.commit()?;
-            if pause && !complete {
-                let mut line = String::new();
-                if io::stdin().read_line(&mut line)? == 0 {
-                    return Err("stdin closed while paused after commit".into());
-                }
-                pause = false;
-            }
-        }
-    }
-    Ok(())
-}
-
-const USAGE: &str = "usage: research <validate|preview|run|status|resume|results> INPUT ROOT \
-                     [--compute JSON] [--pause-after-commit]\n       research devices | compute-devices | word-devices | <words|dense|batch-dense|calibrate-batch-dense|auto-batch-dense|factor|complex-factor|qr|resident|complex-dense|calibrate-dense|fft> <INPUT|->";
-
+use scamper::research::{self, Options};
 fn execute(
     command: &str,
     input: &Path,
     root: &Path,
     flags: &[std::ffi::OsString],
 ) -> Fallible<Value> {
-    let mut config: Config = serde_json::from_slice(&fs::read(input)?)?;
-    let mut pause = false;
+    let mut opts = Options::default();
+    let mut compute = None;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
+        let mut arg = || flags.next().and_then(|arg| arg.to_str()).ok_or(USAGE);
         match flag.to_str() {
-            Some("--compute") => {
-                if config.compute.is_some() {
-                    return Err("specify compute only once, in the input or via --compute".into());
-                }
-                let value = flags.next().and_then(|arg| arg.to_str()).ok_or(USAGE)?;
-                config.compute = Some(serde_json::from_str(value)?);
+            Some("--compute") if compute.is_none() => {
+                compute = Some(serde_json::from_str::<ComputeConfig>(arg()?)?)
             }
-            Some("--pause-after-commit") if !pause && matches!(command, "run" | "resume") => {
-                pause = true;
+            Some("--pause-after-commit") if !opts.pause_after_commit => {
+                opts.pause_after_commit = true
             }
+            Some("--strict") if !opts.strict => opts.strict = true,
+            Some("--append-from") if opts.append_from.is_none() => {
+                opts.append_from = Some(arg()?.parse()?)
+            }
+            Some("--slurm") if opts.slurm.is_none() => {
+                opts.slurm = Some(serde_json::from_str(arg()?)?)
+            }
+            Some("--chain") if opts.chain.is_none() => opts.chain = Some(arg()?.parse()?),
             _ => return Err(USAGE.into()),
         }
     }
-    let spec = config.spec()?;
-    let count = config.chains.map_or(1, std::num::NonZeroUsize::get);
-    if pause && count > 1 {
-        return Err("--pause-after-commit requires a single chain".into());
-    }
-    match command {
-        "validate" => {
-            if let Some(cfg) = config.compute {
-                cfg.plan()?;
-            }
-            return Ok(serde_json::to_value(config)?);
+    let mut request: Value = kernel_input(input)?;
+    if let Some(policy) = compute {
+        let object = request.as_object_mut().ok_or("expected job object")?;
+        if object.contains_key("compute") {
+            return Err("specify compute only once, in the input or via --compute".into());
         }
-        "preview" => {
-            let plan = config.compute.unwrap_or_default().plan()?;
-            let metadata = execution_metadata(plan)?;
-            let mut preview = json!({"model": config.model, "compute": metadata, "chains": count});
-            if count > 1 {
-                preview["thread_scope"] = json!("chains_and_operators");
-                preview["max_concurrent_chains"] = json!(count.min(plan.threads));
-            }
-            return Ok(preview);
-        }
-        "run" | "resume" | "status" | "results" => {}
-        _ => return Err(format!("unknown command {command}").into()),
+        object.insert("compute".to_owned(), json!(policy));
     }
-    let writing = matches!(command, "run" | "resume");
-    if count == 1 {
-        if writing {
-            let compute = config.compute.map(ComputeConfig::build).transpose()?;
-            let action = if command == "run" {
-                Action::Retry
-            } else {
-                Action::Resume
-            };
-            config.run_chain(root, &spec, action, compute.as_ref(), pause)?;
-        }
-        return read_chain(command, root, &spec, config.model, false);
-    }
-
-    let mut specs = Vec::new();
-    specs.try_reserve_exact(count)?;
-    for chain in 0..count {
-        let mut next = spec.clone();
-        next.stream.chain = chain as u64;
-        specs.push(next);
-    }
-    if writing {
-        config.run_chains(command, root, &specs)?;
-    }
-    let mut states = Vec::with_capacity(count);
-    let mut archives = Vec::new();
-    for spec in &specs {
-        let mut state = read_chain(command, root, spec, config.model, true)?;
-        state["chain"] = json!(spec.stream.chain);
-        if let Some(paths) = state.get("archives").and_then(Value::as_array) {
-            archives.extend_from_slice(paths);
-        }
-        states.push(state);
-    }
-    let complete = states.iter().all(|state| state["complete"] == true);
-    let mut report = json!({"model": config.model, "chains": states, "complete": complete,
-        "thread_scope": "chains_and_operators"});
-    if command == "results" {
-        report["archives"] = Value::Array(archives);
-    }
-    Ok(report)
+    research::execute(command, request, root, &opts)
 }
-
-impl Config {
-    fn run_chain(
-        &self,
-        root: &Path,
-        spec: &Spec,
-        action: Action,
-        compute: Option<&ComputeContext>,
-        pause: bool,
-    ) -> Fallible<()> {
-        match self.model {
-            Model::Cmc => {
-                simulate::<Chain>(root, spec, action, self.interval, compute, pause, |mc| {
-                    mc.system.energy
-                })
-            }
-            Model::Sse => {
-                simulate::<SseTfim>(root, spec, action, self.interval, compute, pause, |mc| {
-                    mc.sampler().energy()
-                })
-            }
-        }
-    }
-
-    fn run_chains(&self, command: &str, root: &Path, specs: &[Spec]) -> Fallible<()> {
-        let pending = failures(root, specs);
-        if command == "run" && pending.len() != specs.len() {
-            return Err("a chain already exists; use resume".into());
-        }
-        let mut tasks = Vec::with_capacity(pending.len());
-        for item in pending {
-            let chain = item.stream.chain;
-            let action = match item.action {
-                Some(Action::Retry) => Action::Retry,
-                Some(Action::Resume) if command == "resume" => Action::Resume,
-                _ => return Err(format!("chain {chain}: {}", item.reason).into()),
-            };
-            tasks.push((chain, action));
-        }
-        let ctx = self.compute.unwrap_or_default().build()?;
-        let outcomes = ctx.map_indexed(tasks.len(), |index| {
-            let (chain, action) = tasks[index];
-            self.run_chain(root, &specs[chain as usize], action, Some(&ctx), false)
-                .map_err(|error| format!("chain {chain}: {error}"))
-        });
-        for result in outcomes {
-            result?;
-        }
-        Ok(())
-    }
-}
-
-fn read_chain(
-    command: &str,
-    root: &Path,
-    spec: &Spec,
-    model: Model,
-    multi_chain: bool,
-) -> Fallible<Value> {
-    // inspect verifies the full chain but permits a different target for extensions.
-    let boundary = if command == "status" && multi_chain {
-        match scamper::carlo_rs::job::resume::inspect_optional(root, spec)? {
-            Some(boundary) => boundary,
-            None => {
-                return Ok(json!({"model": model, "complete": false, "generation": 0,
-                "sweeps": 0, "measurements": 0, "target": spec.target}))
-            }
-        }
-    } else {
-        inspect(root, spec)?
-    };
-    if boundary.target != spec.target {
-        return Err("resume target differs from committed target".into());
-    }
-    let mut state = serde_json::to_value(boundary)?;
-    state["model"] = json!(model);
-    state["complete"] = json!(boundary.measurements == boundary.target);
-    let directory = spec.directory(root);
-    // Report the last committed budget, never the policy in a possibly edited input.
-    // Earlier generations retain their own plans in the archive attributes.
-    if boundary.measurements > 0 {
-        let latest = directory.join(format!("{:020}", boundary.generation));
-        let segments = archive::read(&latest)?;
-        if let Some(plan) = segments.last().and_then(|segment| {
-            segment
-                .results
-                .metadata()
-                .attributes
-                .get("compute_execution_plan")
-        }) {
-            state["compute"] = plan.clone();
-        }
-    }
-    if command == "results" {
-        let mut archives = Vec::new();
-        for generation in 1..=boundary.generation {
-            let path = directory.join(format!("{generation:020}"));
-            // Carlo also supports checkpoints containing only warmup sweeps.
-            if path.join("0.manifest.json").try_exists()? {
-                archives.push(path);
-            }
-        }
-        state["archives"] = serde_json::to_value(archives)?;
-    }
-    Ok(state)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WordInput {
@@ -1043,6 +760,9 @@ fn words(input: &Path) -> Fallible<Value> {
 
 fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
     match args {
+        [command, id] if command == "slurm-status" => {
+            research::scheduler_status(id.to_str().ok_or(USAGE)?)
+        }
         [command] if command == "devices" => Ok(json!([scamper::compute::Capabilities::cpu()])),
         [command] if command == "compute-devices" => {
             Ok(json!(scamper::compute::device::devices()?))
@@ -1075,7 +795,11 @@ fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let structured = args.last().is_some_and(|arg| arg == "--json-errors");
+    if structured {
+        args.pop();
+    }
     match dispatch(&args) {
         Ok(value) => {
             println!("{value}");
@@ -1086,6 +810,10 @@ fn main() -> ExitCode {
                 eprint!("{}: ", Path::new(input).display());
             }
             eprintln!("{error}");
+            if structured {
+                let stage = args.first().and_then(|s| s.to_str()).unwrap_or("arguments");
+                eprintln!("{}", research::diagnostic(stage, error.as_ref()));
+            }
             ExitCode::from(2)
         }
     }

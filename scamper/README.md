@@ -172,7 +172,7 @@ target/debug/research status ring.json target/ring
 target/debug/research results ring.json target/ring
 ```
 
-`interval` counts production sweeps between commits. If interrupted after a commit, replace `run` with `resume` and use the original input, binary and directory. Recovery replays the committed prefix, verifies the RNG and measurements, then advances the chain. If no generation was committed, retry `run`. Preserve the original directory on validation failure. A completed chain rejects another run or resume.
+`interval` counts production sweeps between commits. If interrupted after a commit, replace `run` with `resume` and use the original input, binary and directory. Recovery replays the committed prefix, verifies the RNG and measurements, then advances the chain. `run` requires a fresh directory. `resume` starts missing chains and skips completed chains at the same target. Use `preview --strict` and `resume --strict` with the flags after the input and output paths to require existing checkpoints. Increase `target` on completed chains to extend them. To add independent chains, increase `chains` and pass `--append-from 0` to use chain 0 as the parent. Preserve the original directory on validation failure.
 
 From the checkout, install `./python` for the standard-library reader and process wrapper. The `hdf5`, `array`, `table` and `xarray` extras are optional. After the run above, the following reads the committed segments in order.
 
