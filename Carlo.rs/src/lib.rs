@@ -153,6 +153,7 @@
 //! | [`progress`] | Progress bars and status tables |
 
 mod acceptance;
+pub mod archive;
 pub mod backend;
 pub mod cli;
 mod clock;

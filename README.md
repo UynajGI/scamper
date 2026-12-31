@@ -19,7 +19,7 @@ guarantees.
 ## Quick Start
 
 ```bash
-cargo add scamper@0.1.0-dev7
+cargo add scamper@0.1.0-dev10
 ```
 
 The [Rust examples](scamper/README.md#extending-scamper-from-rust) cover a constrained classical model, a quantum bond estimator and a custom Carlo sampler. The [research workflow](scamper/README.md#research-workflow-in-this-checkout) uses the `research` executable and an optional Python reader.

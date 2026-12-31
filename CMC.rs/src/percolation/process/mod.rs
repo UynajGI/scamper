@@ -28,8 +28,9 @@ pub use bootstrap::{
     UpdateClockError, UpdateStep,
 };
 pub use firefighter::{
-    drive_firefighter, drive_firefighter_with_budget, Firefighter, FirefighterError,
-    FirefighterModel, FirefighterRound, FirefighterState,
+    drive_firefighter, drive_firefighter_with_budget, Firefighter, FirefighterBudgetSource,
+    FirefighterCheckpoint, FirefighterDriver, FirefighterError, FirefighterModel, FirefighterRound,
+    FirefighterState, FirefighterStatistics, FirefighterStrategy,
 };
 pub use incremental::{
     IncrementalError, IncrementalSummary, IncrementalUnionWorkspace, ProcessTrajectory,

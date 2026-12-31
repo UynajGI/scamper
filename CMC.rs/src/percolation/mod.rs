@@ -180,6 +180,10 @@ pub use process::{
     KCoreMC, KCoreSummary, KCoreWorkspace, NeighborCounters, ProcessError, ProcessQueue,
     ProcessTrajectory, StampFlags, TiePolicy, UpdateClock, UpdateClockError, UpdateStep,
 };
+pub use process::{
+    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterStatistics,
+    FirefighterStrategy,
+};
 pub use query::{BoundaryQuery, BoundaryQueryError};
 pub use random_cluster::{ClusterQ, RandomClusterError, RandomClusterMC};
 pub use scan::{

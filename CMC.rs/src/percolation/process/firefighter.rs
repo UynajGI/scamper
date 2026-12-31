@@ -3,6 +3,12 @@ use crate::{UndirectedGraphView, VertexId};
 use std::borrow::Borrow;
 use std::collections::TryReserveError;
 
+mod checkpoint;
+pub use checkpoint::{
+    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterStatistics,
+    FirefighterStrategy,
+};
+
 /// Dynamics for [`drive_firefighter`]. The model owns its state and defines legality,
 /// propagation and termination. The decision view may expose just part of that state.
 pub trait FirefighterModel {
@@ -74,7 +80,7 @@ where
 }
 
 /// Current state of a dense vertex. Burning and protected states are permanent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FirefighterState {
     Unburned,
     Burning,
@@ -373,6 +379,7 @@ pub enum FirefighterError {
     AlreadyProtected { vertex: usize },
     OverBudget { budget: usize, requested: usize },
     Terminated { round: usize },
+    InvalidCheckpoint(&'static str),
     Capacity(ProcessError),
 }
 
@@ -406,6 +413,9 @@ impl core::fmt::Display for FirefighterError {
             }
             Self::Terminated { round } => {
                 write!(formatter, "fire stopped spreading in round {round}")
+            }
+            Self::InvalidCheckpoint(reason) => {
+                write!(formatter, "invalid firefighter checkpoint: {reason}")
             }
             Self::Capacity(source) => source.fmt(formatter),
         }
