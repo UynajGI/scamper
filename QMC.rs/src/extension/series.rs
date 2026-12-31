@@ -31,6 +31,7 @@ pub(super) struct Catalog {
     operators: BTreeMap<String, Matrix>,
     beta: f64,
     cutoff: usize,
+    sampling_operators: BTreeSet<String>,
     basis: Vec<String>,
 }
 
@@ -43,6 +44,16 @@ pub(super) fn compile(
     beta: f64,
     cutoff: usize,
 ) -> Outcome<Catalog> {
+    if terms.is_empty() {
+        return Err("hamiltonian.terms must not be empty".into());
+    }
+    if cutoff > isize::MAX as usize / std::mem::size_of::<Option<SseOperator>>() {
+        return Err("parameters.cutoff exceeds addressable operator storage".into());
+    }
+    let sampling_operators = terms
+        .iter()
+        .flat_map(|term| term.factors.iter().map(|(_, name)| name.clone()))
+        .collect();
     let d = basis.len();
     if !(2..=65536).contains(&d)
         || basis.iter().any(|v| v.trim().is_empty())
@@ -171,11 +182,26 @@ pub(super) fn compile(
         operators,
         beta,
         cutoff,
+        sampling_operators,
         basis,
     })
 }
 
 impl Catalog {
+    pub(super) fn take_measurement_operators(
+        &self,
+        operators: &mut Value,
+    ) -> serde_json::Map<String, Value> {
+        let Some(map) = operators.as_object_mut() else {
+            return serde_json::Map::new();
+        };
+        self.operators
+            .keys()
+            .filter(|name| !self.sampling_operators.contains(*name))
+            .filter_map(|name| map.remove(name).map(|value| (name.clone(), value)))
+            .collect()
+    }
+
     pub(super) fn metadata(&self) -> Value {
         json!({
             "basis": self.basis, "matrix": "row-major [out,in]", "statistics": "spin",
@@ -271,14 +297,17 @@ impl Chain {
         let b = &self.operators[&c.operators[1]];
         let q = usize::from(cfg.initial_states()[i]);
         let r = usize::from(cfg.initial_states()[j]);
-        let mut result = Vec::new();
+        // Use the same ordered complex product checked by validate. Never
+        // project the two factors separately for coincident insertions.
+        let contact = (i == j && c.times.iter().any(|[t, u]| t == u)).then(|| (a * b)[(q, q)].re);
+        let mut result = Vec::with_capacity(c.times.len());
         // Translate the earlier insertion to the trace origin. Conditional on
         // order k, the number before the later insertion is Bin(k, |dt|/beta).
         for &[t, u] in &c.times {
-            let value = if t == u && i == j {
-                (a * b)[(q, q)].re
+            let value = if t == u {
+                contact.unwrap_or_else(|| a[(q, q)].re * b[(r, r)].re)
             } else {
-                let (site, late, early, mut state) = if t >= u {
+                let (site, late, early, mut state) = if t > u {
                     (i, a, b[(r, r)].re, q)
                 } else {
                     (j, b, a[(q, q)].re, r)

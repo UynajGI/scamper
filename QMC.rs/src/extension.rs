@@ -61,13 +61,17 @@ impl Parameters<'_> {
         match scalar {
             Scalar::Literal(x) => Ok(*x),
             Scalar::Parameter(key) => {
-                if key.trim().is_empty() || matches!(key.as_str(), "beta" | "cutoff" | "slices") {
+                if key.is_empty()
+                    || key.trim() != key
+                    || matches!(key.as_str(), "beta" | "cutoff" | "slices")
+                {
                     return Err(format!("invalid coupling parameter {key:?}"));
                 }
                 self.used.insert(key.clone());
                 self.values
                     .get(key)
                     .and_then(Value::as_f64)
+                    .filter(|x| x.is_finite())
                     .ok_or_else(|| format!("parameters.{key} must be numeric"))
             }
         }
@@ -126,7 +130,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
         .parameters
         .get("beta")
         .and_then(Value::as_f64)
-        .filter(|x| *x > 0.0)
+        .filter(|x| x.is_finite() && *x > 0.0)
         .ok_or("parameters.beta must be positive")?;
     let (key, minimum) = match point.update.as_str() {
         "sse" => ("cutoff", 1),
@@ -160,9 +164,16 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
             interaction,
             chemical_potential,
         } if key == "slices" => {
+            let t = params.resolve(&hopping)?;
+            if topology.edges.is_empty() {
+                // A shared parameter may still enter U or mu below.
+                if let Scalar::Parameter(name) = &hopping {
+                    params.used.remove(name);
+                }
+            }
             let model = determinant::compile(
                 &topology,
-                params.resolve(&hopping)?,
+                t,
                 params.resolve(&interaction)?,
                 params.resolve(&chemical_potential)?,
                 beta,
@@ -180,7 +191,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
                 "time_boundary": "antiperiodic",
                 "correlation": "T A(t) B(u), minus on exchange, no overall Green minus",
                 "weight": "absolute determinant",
-                "estimator": "mean(signed numerator) / mean(sign)",
+                "estimator": "mean(signed numerator) / mean(sign), paired by chain and sweep for each observable",
                 "phase": "real determinant sign",
                 "restore": "seed replay and HS field comparison"
             });
@@ -215,7 +226,10 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
         }
         if c.sites.iter().any(|i| *i >= n)
             || c.times.is_empty()
-            || c.times.iter().flatten().any(|&t| t < 0.0 || t >= beta)
+            || c.times
+                .iter()
+                .flatten()
+                .any(|&t| !t.is_finite() || t < 0.0 || t >= beta)
         {
             return Err(format!(
                 "{path}: sites must be in 0..{n} and times in [0,beta)"
@@ -231,7 +245,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
         }
         match &solver {
             Solver::Series(s) => s.validate(c),
-            Solver::Determinant(m) => determinant::validate(m, c),
+            Solver::Determinant(m) => determinant::grid(m, c).map(|_| ()),
         }
         .map_err(|e| format!("{path}: {e}"))?;
     }
@@ -252,6 +266,16 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
                 spec["coordinates"] = json!([topology.sites[i], topology.sites[j]]);
                 spec["shape"] = json!([c.times.len()]);
                 spec["time_unit"] = json!("inverse_energy");
+                match &solver {
+                    Solver::Determinant(model) => {
+                        spec["slice_indices"] = json!(determinant::grid(model, c)?)
+                    }
+                    Solver::Series(_) => {
+                        let ops = &point.definition["hamiltonian"]["operators"];
+                        spec["matrices"] =
+                            json!(c.operators.each_ref().map(|name| &ops[name.as_str()]));
+                    }
+                }
                 spec
             }
         };
@@ -283,7 +307,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
     })
 }
 
-fn plan_for(point: Point, prepared: &Prepared) -> Outcome<Plan> {
+fn plan_for(mut point: Point, prepared: &Prepared) -> Outcome<Plan> {
     let mut operations = BTreeMap::new();
     let mut reasons = BTreeMap::new();
     let mut versions = BTreeMap::from([
@@ -325,13 +349,30 @@ fn plan_for(point: Point, prepared: &Prepared) -> Outcome<Plan> {
             return Err(format!("unknown operation devices.{key}"));
         }
     }
+    // Carlo compares the effective definition before opening a chain. Keep
+    // measurement-only inputs in the plan, outside that sampling identity.
+    let mut metadata = prepared.metadata.clone();
+    if let Some(correlations) = point
+        .definition
+        .as_object_mut()
+        .and_then(|d| d.remove("correlations"))
+    {
+        metadata["correlations"] = correlations;
+    }
+    if let Solver::Series(catalog) = &prepared.solver {
+        let operators = &mut point.definition["hamiltonian"]["operators"];
+        let extra = catalog.take_measurement_operators(operators);
+        if !extra.is_empty() {
+            metadata["measurement_operators"] = Value::Object(extra);
+        }
+    }
     Ok(Plan {
         point,
         schema: SCHEMA.into(),
         versions,
         operations,
         reasons,
-        metadata: prepared.metadata.clone(),
+        metadata,
         observables: prepared.observables.clone(),
     })
 }
@@ -377,8 +418,23 @@ impl Model for QuantumModel {
 
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
         let point = &step.plan.point;
-        let prepared = prepare(point)?;
-        if &plan_for(point.clone(), &prepared)? != step.plan {
+        let mut request = point.clone();
+        if let Some(c) = step.plan.metadata.get("correlations") {
+            request.definition["correlations"] = c.clone();
+        }
+        if let Some(extra) = step
+            .plan
+            .metadata
+            .get("measurement_operators")
+            .and_then(Value::as_object)
+        {
+            request.definition["hamiltonian"]["operators"]
+                .as_object_mut()
+                .ok_or("missing spin operators")?
+                .extend(extra.clone());
+        }
+        let prepared = prepare(&request)?;
+        if &plan_for(request, &prepared)? != step.plan {
             return Err("quantum plan or version changed".into());
         }
         let identity = json!([
@@ -407,6 +463,12 @@ impl Model for QuantumModel {
             history = s.history;
             s.data
         });
+        if let Some(name) = history
+            .keys()
+            .find(|name| !prepared.observables.contains_key(*name))
+        {
+            return Err(format!("checkpoint observable {name} removed"));
+        }
         for (name, spec) in prepared.observables {
             if history.get(&name).is_some_and(|old| old != &spec) {
                 return Err(format!("checkpoint observable {name} changed definition"));
@@ -416,7 +478,7 @@ impl Model for QuantumModel {
         let engine = match prepared.solver {
             Solver::Series(c) => Engine::Series(Box::new(c.open(step.seed, data)?)),
             Solver::Determinant(m) => {
-                Engine::Determinant(Box::new(determinant::Chain::open(*m, step.seed, data)?))
+                Engine::Determinant(Box::new(determinant::Chain::open(*m, step, data)?))
             }
         };
         Ok(Box::new(Chain {

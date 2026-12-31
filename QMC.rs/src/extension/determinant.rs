@@ -62,7 +62,11 @@ fn pair(c: &Correlation) -> Outcome<(f64, bool)> {
 fn slice(model: &HubbardModel, t: f64) -> Outcome<usize> {
     let x = t / model.delta_tau();
     let k = x.round() as usize;
-    if k >= model.slices() || (x - x.round()).abs() > 32.0 * f64::EPSILON * x.max(1.0) {
+    if !x.is_finite()
+        || k >= model.slices()
+        || (k == 0 && t != 0.0)
+        || (x - x.round()).abs() > (32.0 * f64::EPSILON * x).min(0.25)
+    {
         return Err(format!(
             "time {t} is off the dqmc grid dt={}",
             model.delta_tau()
@@ -71,12 +75,12 @@ fn slice(model: &HubbardModel, t: f64) -> Outcome<usize> {
     Ok(k)
 }
 
-pub(super) fn validate(model: &HubbardModel, c: &Correlation) -> Outcome<()> {
+pub(super) fn grid(model: &HubbardModel, c: &Correlation) -> Outcome<Vec<[usize; 2]>> {
     pair(c)?;
-    for &t in c.times.iter().flatten() {
-        slice(model, t)?;
-    }
-    Ok(())
+    c.times
+        .iter()
+        .map(|&[t, u]| Ok([slice(model, t)?, slice(model, u)?]))
+        .collect()
 }
 
 // <T A_i(t) B_j(u)>, without the optional conventional overall Green minus.
@@ -86,17 +90,20 @@ fn correlation(model: &HubbardModel, fields: &[i8], c: &Correlation, sign: f64) 
     let (spin, creation) = pair(c)?;
     let n = model.site_count();
     let mut result = Vec::with_capacity(c.times.len());
-    for &[t, u] in &c.times {
-        let [i, j] = c.sites;
-        let (a, b) = (slice(model, t)?, slice(model, u)?);
-        let (start, end, row, col, parity) = if creation {
-            (a, b, j, i, if a < b { -1.0 } else { 1.0 })
-        } else {
-            (b, a, i, j, if a < b { -1.0 } else { 1.0 })
-        };
+    let [i, j] = c.sites;
+    for [a, b] in grid(model, c)? {
+        // Propagate from creation (column) to annihilation (row). Only
+        // swapping the written factors for time ordering contributes a minus.
+        let parity = if a < b { -1.0 } else { 1.0 };
+        let (start, end, row, col) = if creation { (a, b, j, i) } else { (b, a, i, j) };
         let mut rotated = fields.to_vec();
         rotated.rotate_left(start * n);
         let config = stabilized_configuration(model, &rotated).map_err(text)?;
+        if config.sign_and_log_abs_weight().0 != sign {
+            return Err(format!(
+                "dqmc determinant sign changed at time origin {start}"
+            ));
+        }
         let mut green = if spin > 0.0 {
             config.up.green
         } else {
@@ -157,12 +164,18 @@ struct Replay {
 }
 
 impl Chain {
-    pub(super) fn open(model: HubbardModel, seed: u64, data: Option<Value>) -> Outcome<Self> {
+    pub(super) fn open(model: HubbardModel, step: &Step<'_>, data: Option<Value>) -> Outcome<Self> {
         let saved = data
             .map(serde_json::from_value::<Replay>)
             .transpose()
             .map_err(text)?;
-        let initial = saved.as_ref().map_or(seed, |r| r.initial);
+        let initial = step.seed;
+        if saved
+            .as_ref()
+            .is_some_and(|r| r.initial != initial || r.seeds.len() as u64 != step.sweep)
+        {
+            return Err("dqmc checkpoint chain seed or sweep mismatch".into());
+        }
         let sampler =
             DqmcSampler::with_stabilization(model, &mut Rng::seed_from_u64(initial), true)
                 .map_err(text)?;
