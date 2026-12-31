@@ -1,3 +1,6 @@
+mod finite;
+pub use finite::*;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
