@@ -1,5 +1,11 @@
+mod archive;
+mod chain;
+mod equilibrium;
 mod finite;
 mod path;
+
+pub use chain::*;
+pub use equilibrium::*;
 pub use finite::*;
 pub use path::*;
 
