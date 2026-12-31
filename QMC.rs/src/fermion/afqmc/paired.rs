@@ -72,26 +72,39 @@ impl Pairing {
             }
         }
         if measurement {
-            // Temporary bra: two Hubbard caches, kinetic and both trials,
-            // complex half hop and adjoints (eight real matrix equivalents).
-            // Count graph edges separately: multiple bond kinds may coexist.
-            add(area, size_of::<[f64; 8]>())?;
-            add(sites, size_of::<f64>())?;
-            add(sites + 1, size_of::<usize>())?;
-            let edges = sampler.model.graph().edges().len();
-            add(edges, size_of::<crate::graph::Edge>())?;
-            add(edges, size_of::<[crate::graph::Neighbor; 2]>())?;
-            // Resampling reuses the staged population budget.
-            add(n, size_of::<Walker>())?;
-            add(population, size_of::<f64>())?;
-            add(n, size_of::<(f64, f64, f64)>())?;
-            if matches!(self, Self::Square) {
-                add(n, size_of::<[f64; 2]>())?; // endpoint corrections
-                add(n, size_of::<[DMatrix<f64>; square::IMAGES]>())?;
-                add(population / 2, size_of::<[f64; square::IMAGES]>())?;
-            }
+            self.add_measurement_bytes(sampler, n, sites, area, population, add)?;
         }
         ctx.reserve_bytes(bytes)
+    }
+
+    fn add_measurement_bytes(
+        self,
+        sampler: &AfqmcSampler,
+        n: usize,
+        sites: usize,
+        area: usize,
+        population: usize,
+        mut add: impl FnMut(usize, usize) -> Result<(), ComputeError>,
+    ) -> Result<(), ComputeError> {
+        // Temporary bra: two Hubbard caches, kinetic and both trials,
+        // complex half hop and adjoints (eight real matrix equivalents).
+        // Count graph edges separately: multiple bond kinds may coexist.
+        add(area, size_of::<[f64; 8]>())?;
+        add(sites, size_of::<f64>())?;
+        add(sites + 1, size_of::<usize>())?;
+        let edges = sampler.model.graph().edges().len();
+        add(edges, size_of::<crate::graph::Edge>())?;
+        add(edges, size_of::<[crate::graph::Neighbor; 2]>())?;
+        // Resampling reuses the staged population budget.
+        add(n, size_of::<Walker>())?;
+        add(population, size_of::<f64>())?;
+        add(n, size_of::<(f64, f64, f64)>())?;
+        if matches!(self, Self::Square) {
+            add(n, size_of::<[f64; 2]>())?; // endpoint corrections
+            add(n, size_of::<[DMatrix<f64>; square::IMAGES]>())?;
+            add(population / 2, size_of::<[f64; square::IMAGES]>())?;
+        }
+        Ok(())
     }
 
     pub(super) fn advance(

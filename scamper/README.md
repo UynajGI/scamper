@@ -6,12 +6,12 @@ single package while retaining access to each layer.
 
 ## Status
 
-`0.1.0-dev3` is a prerelease. It has no API or behavioral stability guarantee.
+`0.1.0-dev6` is a prerelease. It has no API or behavioral stability guarantee.
 
 ## Install
 
 ```bash
-cargo add scamper@0.1.0-dev3
+cargo add scamper@0.1.0-dev6
 ```
 
 The facade re-exports these crates:
@@ -32,7 +32,7 @@ layer.
 forwards MPI support and requires a usable native MPI installation.
 
 ```bash
-cargo add scamper@0.1.0-dev3 --features hdf5,mpi
+cargo add scamper@0.1.0-dev6 --features hdf5,mpi
 ```
 
 `statmc-rs` remains repository-only while it is under development.

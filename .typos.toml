@@ -13,13 +13,26 @@ extend-exclude = [
     "target",
     ".jj",
     "Carlo.jl",          # Julia baseline (if present)
-    ".trellis",
     "uv.lock",
     "Cargo.lock",
     "skills-lock.json",
 ]
 
+[default]
+extend-ignore-re = [
+    '\bmis-sampl(?:e|ed)\b',
+    '\b(?:Sigma|G)_2nd\b',
+    '\bSIAM J\. Comput\.',
+]
+
 [default.extend-words]
+"ket" = "ket"
+"hande" = "hande"
+"ba" = "ba"
+"sems" = "sems"
+"Makse" = "Makse"
+"Strang" = "Strang"
+"Yhat" = "Yhat"
 # Physics / MC domain terms that typos would otherwise flag. Add as the repo
 # grows; keep this list focused on real false positives.
 "MC" = "MC"
@@ -41,3 +54,8 @@ extend-exclude = [
 # Code identifiers (struct/function names) typos would rewrite.
 "Carlo" = "Carlo"
 "Scuttle" = "Scuttle"
+"iy" = "iy"
+"iz" = "iz"
+"max_ordr" = "max_ordr"
+"stabliize" = "stabliize"
+"test_params_unparseable_returns_none" = "test_params_unparseable_returns_none"

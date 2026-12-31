@@ -223,7 +223,15 @@ fn load_segment(dir: &Path, spec: &Spec, cp: &Checkpoint) -> Result<Option<Segme
     let s = segments.pop().ok_or_else(|| invalid("missing segment"))?;
     if !segments.is_empty()
         || cp.manifest != Some(checksum(&read(&dir.join("0.manifest.json"))?))
-        || s.stream != spec.stream
+        || segment_disagrees(&s, spec, cp)
+    {
+        return Err(invalid("checkpoint disagrees with archive"));
+    }
+    Ok(Some(s))
+}
+
+fn segment_disagrees(s: &Segment, spec: &Spec, cp: &Checkpoint) -> bool {
+    s.stream != spec.stream
         || s.range != (cp.start..cp.boundary.sweeps)
         || s.thermalization_end != Some(spec.thermalization)
         || s.parameters != spec.parameters()
@@ -236,10 +244,6 @@ fn load_segment(dir: &Path, spec: &Spec, cp: &Checkpoint) -> Result<Option<Segme
             s.results.attribute("compute_execution_plan") != Some(plan)
                 || s.results.attribute("derived_seed").and_then(Value::as_u64) != Some(cp.seed)
         })
-    {
-        return Err(invalid("checkpoint disagrees with archive"));
-    }
-    Ok(Some(s))
 }
 
 fn samples<'a>(segment: Option<&'a Segment>, name: &str) -> &'a [f64] {

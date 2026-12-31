@@ -200,6 +200,22 @@ impl EnergyChainRecord {
         {
             return None;
         }
+        Self::validate_spread(moments)?;
+        Some(Self {
+            chain_id,
+            beta,
+            n_sites,
+            moments,
+        })
+    }
+
+    fn validate_spread(moments: EnergyMoments) -> Option<()> {
+        let EnergyMoments {
+            count,
+            origin,
+            offset,
+            m2,
+        } = moments;
         // Only a pair can be reconstructed from the first sample and mean.
         // V1 cannot distinguish rounded subnormal sums for longer histories.
         if m2.is_subnormal() {
@@ -226,12 +242,7 @@ impl EnergyChainRecord {
                 return None;
             }
         }
-        Some(Self {
-            chain_id,
-            beta,
-            n_sites,
-            moments,
-        })
+        Some(())
     }
 
     pub fn chain_id(&self) -> u64 {

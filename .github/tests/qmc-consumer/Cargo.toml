@@ -1,0 +1,19 @@
+[package]
+name = "qmc-consumer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+hdf5 = ["qmc-rs/hdf5", "carlo-rs/hdf5", "dep:tempfile"]
+mpi = ["qmc-rs/mpi", "carlo-rs/mpi"]
+
+[dependencies]
+qmc-rs = { path = "../../../QMC.rs" }
+carlo-rs = { path = "../../../Carlo.rs" }
+rand = "0.10"
+rand_xoshiro = "0.8"
+tempfile = { version = "3", optional = true }

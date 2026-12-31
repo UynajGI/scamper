@@ -1,6 +1,6 @@
 use nalgebra::{linalg::LU, DMatrix, DVector, Dim, Dyn, Matrix, Storage};
 
-use super::{validate, ComputeContext, ComputeError, LinalgError, LinalgScalar};
+use super::{validate, ComputeContext, ComputeError, DynamicMatrix, LinalgError, LinalgScalar};
 
 /// Thin QR: `A = Q R`, with `min(rows, cols)` orthonormal columns in Q.
 #[derive(Debug)]
@@ -35,7 +35,7 @@ fn workspace(len: usize, copies: usize) -> Result<usize, ComputeError> {
 }
 
 fn square<T: LinalgScalar>(
-    a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+    a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
 ) -> Result<(), ComputeError> {
     if !a.is_square() {
         return Err(ComputeError::InvalidInput("expected a square matrix"));
@@ -51,7 +51,7 @@ impl ComputeContext {
     /// Householder QR, including for rectangular and rank-deficient inputs.
     pub fn qr<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
     ) -> Result<QrFactors<T>, LinalgError> {
         validate(a, "QR matrix")?;
         // Packed reflectors, diagonal, Q and R.
@@ -65,7 +65,7 @@ impl ComputeContext {
     /// Partial-pivot LU of a nonsingular square matrix, `P A = L U`.
     pub fn lu<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
     ) -> Result<LU<T, Dyn, Dyn>, LinalgError> {
         square(a)?;
         let _work = self.reserve::<T>(workspace(a.len(), 2)?)?;
@@ -83,7 +83,7 @@ impl ComputeContext {
     /// supplied and exactly Hermitian; neither is silently discarded.
     pub fn cholesky<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
     ) -> Result<DMatrix<T>, LinalgError> {
         square(a)?;
         for i in 0..a.nrows() {
@@ -110,7 +110,7 @@ impl ComputeContext {
     /// Bounded SVD. A deficient numerical rank is a result, not a failure.
     pub fn svd<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
     ) -> Result<SvdFactors<T>, LinalgError> {
         validate(a, "SVD matrix")?;
         let dim = a.nrows().max(a.ncols());
@@ -143,7 +143,7 @@ impl ComputeContext {
     /// right-hand side yields a single-column solution matrix.
     pub fn solve<T: LinalgScalar, C: Dim>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
         b: &Matrix<T, Dyn, C, impl Storage<T, Dyn, C>>,
     ) -> Result<SolveReport<T>, LinalgError> {
         square(a)?;

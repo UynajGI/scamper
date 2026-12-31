@@ -149,7 +149,7 @@ use rand::{Rng, RngExt};
 use crate::lattice::error::LatticeQmcError;
 
 use super::model::SseHeisenbergModel;
-use super::post_measurement::BondOperator;
+use super::post_measurement::{validate_measured_bonds, BondOperator};
 
 /// Index of the spin pair `(source, target)` in `{|up up>, |up down>, |down up>,
 /// |down down>}`, matching [`super::post_measurement`].
@@ -320,6 +320,162 @@ impl RotatedPostMeasurementHeisenberg {
         rng: &mut impl Rng,
     ) -> Result<Self, LatticeQmcError> {
         let sites = model.sites();
+        Self::validate_coloring(&model, sites, coloring)?;
+        validate_measured_bonds(sites, &measured)?;
+
+        let bonds: Vec<RotatedBond> = measured
+            .iter()
+            .map(|((source, target), operators)| RotatedBond {
+                source: *source,
+                target: *target,
+                operators: operators.clone(),
+                outcome: 0,
+                channel: RotatedChannel::Diagonal,
+                exchange_gauge: if coloring[*source] == coloring[*target] {
+                    1.0
+                } else {
+                    -1.0
+                },
+            })
+            .collect();
+
+        let slices = model.slices();
+        let trace = vec![1_i8; sites];
+        let mut sampler = Self {
+            measured: bonds,
+            trace: trace.clone(),
+            vertices: Vec::new(),
+            log_weight: 0.0,
+            sign: 1.0,
+            scratch: vec![0_i8; sites],
+            insertion_proposed: 0,
+            insertion_accepted: 0,
+            vertex_proposed: 0,
+            vertex_accepted: 0,
+            trace_proposed: 0,
+            trace_accepted: 0,
+            channel_proposed: 0,
+            channel_accepted: 0,
+            outcome_proposed: 0,
+            outcome_accepted: 0,
+            sign_sum: 0.0,
+            sign_samples: 0,
+            resample_proposed: 0,
+            resample_accepted: 0,
+            loop_proposed: 0,
+            loop_accepted: 0,
+            shift_proposed: 0,
+            shift_accepted: 0,
+            pair_proposed: 0,
+            pair_accepted: 0,
+            model,
+        };
+        sampler.initialize_trace(trace, slices, rng);
+        sampler.initialize_channels()?;
+        if let Some((log, sign)) = configuration_weight(
+            &sampler.model,
+            &sampler.measured,
+            &sampler.trace,
+            &sampler.vertices,
+            &mut sampler.scratch,
+        ) {
+            sampler.log_weight = log;
+            sampler.sign = sign;
+        } else {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                "the initial measurement strings do not close onto the trace state",
+            ));
+        }
+        Ok(sampler)
+    }
+
+    fn initialize_channels(&mut self) -> Result<(), LatticeQmcError> {
+        // Channels and outcomes are chosen so that the empty string closes; the
+        // left channel is derived inside `configuration_weight`.
+        for index in 0..self.measured.len() {
+            let (source, target) = (self.measured[index].source, self.measured[index].target);
+            let pair = (self.trace[source], self.trace[target]);
+            let antiparallel = pair.0 != pair.1;
+            let mut chosen = None;
+            for outcome in 0..self.measured[index].operators.len() {
+                let probe = RotatedBond {
+                    outcome,
+                    channel: RotatedChannel::Diagonal,
+                    ..self.measured[index].clone()
+                };
+                if probe.diagonal_element(pair).abs() > 0.0 {
+                    chosen = Some((outcome, RotatedChannel::Diagonal));
+                    break;
+                }
+                if antiparallel && probe.exchange_element().abs() > 0.0 {
+                    chosen = Some((outcome, RotatedChannel::Exchange));
+                    break;
+                }
+            }
+            let Some((outcome, channel)) = chosen else {
+                return Err(LatticeQmcError::parameter(
+                    "measured",
+                    "no outcome assignment closes the measurement strings on any trace state",
+                ));
+            };
+            self.measured[index].outcome = outcome;
+            self.measured[index].channel = channel;
+        }
+        Ok(())
+    }
+
+    fn initialize_trace(&mut self, mut trace: Vec<i8>, slices: usize, rng: &mut impl Rng) {
+        // Find an admissible starting configuration: draw trace states and, per
+        // measured bond, the first channel and outcome whose element does not
+        // vanish. A singlet on a parallel pair carries no diagonal weight, an
+        // exchange channel needs an antiparallel pair and so on, so the search
+        // is over trace states only and is exact when one exists.
+        for _ in 0..(4 * slices.max(1) + 64) {
+            let mut admissible = true;
+            for bond in &self.measured {
+                let pair = (trace[bond.source], trace[bond.target]);
+                let antiparallel = pair.0 != pair.1;
+                let mut found = false;
+                'outcomes: for outcome in 0..bond.operators.len() {
+                    for channel in [RotatedChannel::Diagonal, RotatedChannel::Exchange] {
+                        if channel == RotatedChannel::Exchange && !antiparallel {
+                            continue;
+                        }
+                        let probe = RotatedBond {
+                            outcome,
+                            channel,
+                            ..bond.clone()
+                        };
+                        let element = match channel {
+                            RotatedChannel::Diagonal => probe.diagonal_element(pair),
+                            RotatedChannel::Exchange => probe.exchange_element(),
+                        };
+                        if element.abs() > 0.0 {
+                            found = true;
+                            break 'outcomes;
+                        }
+                    }
+                }
+                if !found {
+                    admissible = false;
+                    break;
+                }
+            }
+            if admissible {
+                break;
+            }
+            let site = rng.random_range(0..trace.len());
+            trace[site] = -trace[site];
+        }
+        self.trace.clone_from(&trace);
+    }
+
+    fn validate_coloring(
+        model: &SseHeisenbergModel,
+        sites: usize,
+        coloring: &[u8],
+    ) -> Result<(), LatticeQmcError> {
         if sites == 0 {
             return Err(LatticeQmcError::parameter(
                 "model",
@@ -355,194 +511,7 @@ impl RotatedPostMeasurementHeisenberg {
                 ));
             }
         }
-        if measured.is_empty() {
-            return Err(LatticeQmcError::parameter(
-                "measured",
-                "must contain at least one measured bond",
-            ));
-        }
-        for (index, (pair, operators)) in measured.iter().enumerate() {
-            let (source, target) = *pair;
-            if source >= sites || target >= sites {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} has an endpoint outside the {sites} sites of the model"),
-                ));
-            }
-            if source == target {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} joins site {source} to itself"),
-                ));
-            }
-            if operators.is_empty() {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} has an empty operator list"),
-                ));
-            }
-            if measured[..index].iter().any(|(previous, _)| {
-                previous.0.min(previous.1) == source.min(target)
-                    && previous.0.max(previous.1) == source.max(target)
-            }) {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} repeats the bond ({source}, {target})"),
-                ));
-            }
-            if measured[..index].iter().any(|(previous, _)| {
-                previous.0 == source
-                    || previous.0 == target
-                    || previous.1 == source
-                    || previous.1 == target
-            }) {
-                return Err(LatticeQmcError::parameter(
-                    "bonds",
-                    "overlapping measured bonds are not supported",
-                ));
-            }
-        }
-
-        let bonds: Vec<RotatedBond> = measured
-            .iter()
-            .map(|((source, target), operators)| RotatedBond {
-                source: *source,
-                target: *target,
-                operators: operators.clone(),
-                outcome: 0,
-                channel: RotatedChannel::Diagonal,
-                exchange_gauge: if coloring[*source] == coloring[*target] {
-                    1.0
-                } else {
-                    -1.0
-                },
-            })
-            .collect();
-
-        let slices = model.slices();
-        let mut trace = vec![1_i8; sites];
-        let mut sampler = Self {
-            measured: bonds,
-            trace: trace.clone(),
-            vertices: Vec::new(),
-            log_weight: 0.0,
-            sign: 1.0,
-            scratch: vec![0_i8; sites],
-            insertion_proposed: 0,
-            insertion_accepted: 0,
-            vertex_proposed: 0,
-            vertex_accepted: 0,
-            trace_proposed: 0,
-            trace_accepted: 0,
-            channel_proposed: 0,
-            channel_accepted: 0,
-            outcome_proposed: 0,
-            outcome_accepted: 0,
-            sign_sum: 0.0,
-            sign_samples: 0,
-            resample_proposed: 0,
-            resample_accepted: 0,
-            loop_proposed: 0,
-            loop_accepted: 0,
-            shift_proposed: 0,
-            shift_accepted: 0,
-            pair_proposed: 0,
-            pair_accepted: 0,
-            model,
-        };
-        // Find an admissible starting configuration: draw trace states and, per
-        // measured bond, the first channel and outcome whose element does not
-        // vanish. A singlet on a parallel pair carries no diagonal weight, an
-        // exchange channel needs an antiparallel pair and so on, so the search
-        // is over trace states only and is exact when one exists.
-        for _ in 0..(4 * slices.max(1) + 64) {
-            let mut admissible = true;
-            for bond in &sampler.measured {
-                let pair = (trace[bond.source], trace[bond.target]);
-                let antiparallel = pair.0 != pair.1;
-                let mut found = false;
-                'outcomes: for outcome in 0..bond.operators.len() {
-                    for channel in [RotatedChannel::Diagonal, RotatedChannel::Exchange] {
-                        if channel == RotatedChannel::Exchange && !antiparallel {
-                            continue;
-                        }
-                        let probe = RotatedBond {
-                            outcome,
-                            channel,
-                            ..bond.clone()
-                        };
-                        let element = match channel {
-                            RotatedChannel::Diagonal => probe.diagonal_element(pair),
-                            RotatedChannel::Exchange => probe.exchange_element(),
-                        };
-                        if element.abs() > 0.0 {
-                            found = true;
-                            break 'outcomes;
-                        }
-                    }
-                }
-                if !found {
-                    admissible = false;
-                    break;
-                }
-            }
-            if admissible {
-                break;
-            }
-            let site = rng.random_range(0..sites);
-            trace[site] = -trace[site];
-        }
-        sampler.trace.clone_from(&trace);
-        // Channels and outcomes are chosen so that the empty string closes; the
-        // left channel is derived inside `configuration_weight`.
-        for index in 0..sampler.measured.len() {
-            let (source, target) = (
-                sampler.measured[index].source,
-                sampler.measured[index].target,
-            );
-            let pair = (sampler.trace[source], sampler.trace[target]);
-            let antiparallel = pair.0 != pair.1;
-            let mut chosen = None;
-            for outcome in 0..sampler.measured[index].operators.len() {
-                let probe = RotatedBond {
-                    outcome,
-                    channel: RotatedChannel::Diagonal,
-                    ..sampler.measured[index].clone()
-                };
-                if probe.diagonal_element(pair).abs() > 0.0 {
-                    chosen = Some((outcome, RotatedChannel::Diagonal));
-                    break;
-                }
-                if antiparallel && probe.exchange_element().abs() > 0.0 {
-                    chosen = Some((outcome, RotatedChannel::Exchange));
-                    break;
-                }
-            }
-            let Some((outcome, channel)) = chosen else {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    "no outcome assignment closes the measurement strings on any trace state",
-                ));
-            };
-            sampler.measured[index].outcome = outcome;
-            sampler.measured[index].channel = channel;
-        }
-        if let Some((log, sign)) = configuration_weight(
-            &sampler.model,
-            &sampler.measured,
-            &sampler.trace,
-            &sampler.vertices,
-            &mut sampler.scratch,
-        ) {
-            sampler.log_weight = log;
-            sampler.sign = sign;
-        } else {
-            return Err(LatticeQmcError::parameter(
-                "measured",
-                "the initial measurement strings do not close onto the trace state",
-            ));
-        }
-        Ok(sampler)
+        Ok(())
     }
 
     /// The model the sampler was built for.
@@ -1034,15 +1003,7 @@ impl RotatedPostMeasurementHeisenberg {
             } else {
                 ((count as f64 + 1.0) * adjacent.len() as f64) / eligible_after as f64
             };
-            if old > 0.0
-                && new > 0.0
-                && rng.random::<f64>() < (new / old * reverse).min(1.0)
-                && if joint {
-                    self.redraw_trace(rng).is_some()
-                } else {
-                    self.store_weight().is_some()
-                }
-            {
+            if self.accept_exchange_pair(old, new, reverse, joint, rng) {
                 self.pair_accepted += 1;
                 return;
             }
@@ -1073,15 +1034,7 @@ impl RotatedPostMeasurementHeisenberg {
                 self.local_weight()
             };
             let forward = eligible.len() as f64 / ((count as f64 - 1.0) * adjacent.len() as f64);
-            if old > 0.0
-                && new > 0.0
-                && rng.random::<f64>() < (new / old * forward).min(1.0)
-                && if joint {
-                    self.redraw_trace(rng).is_some()
-                } else {
-                    self.store_weight().is_some()
-                }
-            {
+            if self.accept_exchange_pair(old, new, forward, joint, rng) {
                 self.pair_accepted += 1;
                 return;
             }
@@ -1091,6 +1044,24 @@ impl RotatedPostMeasurementHeisenberg {
                 self.store_weight();
             }
         }
+    }
+
+    fn accept_exchange_pair(
+        &mut self,
+        old: f64,
+        new: f64,
+        proposal_ratio: f64,
+        joint: bool,
+        rng: &mut impl Rng,
+    ) -> bool {
+        old > 0.0
+            && new > 0.0
+            && rng.random::<f64>() < (new / old * proposal_ratio).min(1.0)
+            && if joint {
+                self.redraw_trace(rng).is_some()
+            } else {
+                self.store_weight().is_some()
+            }
     }
 
     /// One sweep: every move is proposed once per site or per bond.
@@ -1482,6 +1453,16 @@ fn attachment_weight(
             return None;
         }
     }
+    left_attachment_weight(bonds, trace, scratch, log, sign)
+}
+
+fn left_attachment_weight(
+    bonds: &[RotatedBond],
+    trace: &[i8],
+    scratch: &[i8],
+    mut log: f64,
+    mut sign: f64,
+) -> Option<(f64, f64)> {
     // Left attachment: the channel is derived from the trace pair and the pair
     // leaving the string.
     for bond in bonds {

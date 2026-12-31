@@ -52,3 +52,7 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.8
+exceptions = [
+    # naga 27.0.3 depends on this CC0-licensed hexadecimal float parser.
+    { name = "hexf-parse", version = "=0.2.1", allow = ["CC0-1.0"] },
+]

@@ -261,16 +261,10 @@ impl Policy {
         Ok((reason, limit))
     }
 
-    pub fn allocate(
-        &self,
-        mut rows: Vec<Evidence>,
-        strategy: impl Fn(&Evidence, Reason) -> Request,
-    ) -> Result<Allocation, CarloError> {
-        self.validate()?;
-        rows.sort_by(|a, b| a.point_id.cmp(&b.point_id));
+    fn committed_samples(&self, rows: &[Evidence]) -> Result<u64, CarloError> {
         let mut seen = BTreeSet::new();
         let mut used = 0_u64;
-        for e in &rows {
+        for e in rows {
             if e.point_id.is_empty()
                 || !seen.insert(&e.point_id)
                 || e.observable.is_empty()
@@ -295,68 +289,89 @@ impl Policy {
         if rows.is_empty() {
             return Err(invalid("no parameter points"));
         }
+        Ok(used)
+    }
+
+    fn decide(
+        &self,
+        e: Evidence,
+        remaining: u64,
+        strategy: &impl Fn(&Evidence, Reason) -> Request,
+    ) -> Result<Decision, CarloError> {
+        let (diagnostic, limit) = self.assess(&e)?;
+        let request = match self.goal {
+            Goal::Fixed => Request::Extend,
+            Goal::Custom { .. } => strategy(&e, diagnostic),
+            _ if diagnostic == Reason::TargetReached => Request::Stop,
+            _ if e.chains == 1
+                && (self.max_rhat.is_some() || self.min_tail_ess.is_some())
+                && self.max_chains > 1 =>
+            {
+                Request::AddChain
+            }
+            _ => Request::Extend,
+        };
+        let mut reason = diagnostic;
+        let mut target = e.samples_per_chain;
+        let mut chains = e.chains;
+        let cost = match request {
+            Request::Stop => {
+                if diagnostic != Reason::TargetReached {
+                    reason = Reason::CustomStop;
+                }
+                0
+            }
+            Request::AddChain => {
+                if chains >= self.max_chains {
+                    return Err(invalid("chain limit exceeded"));
+                }
+                if target <= remaining {
+                    chains += 1;
+                    target
+                } else {
+                    0
+                }
+            }
+            Request::Extend => {
+                let delta = self.interval.min(remaining / chains);
+                target = target
+                    .checked_add(delta)
+                    .ok_or_else(|| invalid("target overflow"))?;
+                delta * chains
+            }
+        };
+        if cost == 0 && request != Request::Stop {
+            reason = Reason::BudgetExhausted;
+        }
+        Ok(Decision {
+            evidence: e,
+            limit,
+            diagnostic,
+            request,
+            reason,
+            target,
+            chains,
+            cost,
+        })
+    }
+
+    pub fn allocate(
+        &self,
+        mut rows: Vec<Evidence>,
+        strategy: impl Fn(&Evidence, Reason) -> Request,
+    ) -> Result<Allocation, CarloError> {
+        self.validate()?;
+        rows.sort_by(|a, b| a.point_id.cmp(&b.point_id));
+        let used = self.committed_samples(&rows)?;
         let mut remaining = self
             .budget
             .checked_sub(used)
             .ok_or_else(|| invalid("committed samples exceed budget"))?;
         let mut decisions = Vec::new();
         for e in rows {
-            let (diagnostic, limit) = self.assess(&e)?;
-            let request = match self.goal {
-                Goal::Fixed => Request::Extend,
-                Goal::Custom { .. } => strategy(&e, diagnostic),
-                _ if diagnostic == Reason::TargetReached => Request::Stop,
-                _ if e.chains == 1
-                    && (self.max_rhat.is_some() || self.min_tail_ess.is_some())
-                    && self.max_chains > 1 =>
-                {
-                    Request::AddChain
-                }
-                _ => Request::Extend,
-            };
-            let mut reason = diagnostic;
-            let mut target = e.samples_per_chain;
-            let mut chains = e.chains;
-            let cost = match request {
-                Request::Stop => {
-                    if diagnostic != Reason::TargetReached {
-                        reason = Reason::CustomStop;
-                    }
-                    0
-                }
-                Request::AddChain => {
-                    if chains >= self.max_chains {
-                        return Err(invalid("chain limit exceeded"));
-                    }
-                    if target <= remaining {
-                        chains += 1;
-                        target
-                    } else {
-                        0
-                    }
-                }
-                Request::Extend => {
-                    let delta = self.interval.min(remaining / chains);
-                    target = target
-                        .checked_add(delta)
-                        .ok_or_else(|| invalid("target overflow"))?;
-                    delta * chains
-                }
-            };
-            if cost == 0 && request != Request::Stop {
-                reason = Reason::BudgetExhausted;
-            }
-            remaining -= cost;
-            decisions.push(Decision {
-                evidence: e,
-                limit,
-                diagnostic,
-                request,
-                reason,
-                target,
-                chains,
-                cost,
-            });
+            let decision = self.decide(e, remaining, &strategy)?;
+            remaining -= decision.cost;
+            decisions.push(decision);
         }
         let interpretation=match self.phase {
             Phase::Exploration=>"Exploratory standard errors use correlated chains and repeated checks. Use independent fixed-budget confirmation for interval inference.",

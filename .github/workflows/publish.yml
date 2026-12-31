@@ -7,8 +7,8 @@
 #   qmc-rs    — depends on carlo-rs
 #   scamper   — umbrella crate (carlo + cmc + qmc), must land last
 #
-# `mcmc-rs` is deliberately excluded. Its crates.io name is occupied by an
-# unrelated package and its manifest has `publish = false` until it is renamed.
+# `statmc-rs` is deliberately excluded while it is under development;
+# its manifest has `publish = false`.
 
 name: Publish
 
@@ -160,7 +160,7 @@ jobs:
 
           Prerelease quality — no API stability guarantees.
 
-          Not on crates.io: mcmc-rs (crate name taken by an unrelated package; workspace-only by design).
+          Not on crates.io: statmc-rs (under development; workspace-only).
           EOF
           )"
 

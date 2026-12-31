@@ -183,39 +183,7 @@ where
                 }
             }
             if workspace.lowlink[vertex] == workspace.index[vertex] {
-                let mut size = 0usize;
-                let mut canonical = usize::MAX;
-                // Locate the component extent: members run from this
-                // index to the stack top, ending at `vertex`.
-                let mut members_start = workspace.stack.len();
-                loop {
-                    members_start -= 1;
-                    let member = workspace.stack[members_start];
-                    workspace.on_stack[member] = false;
-                    canonical = canonical.min(member);
-                    size += 1;
-                    if member == vertex {
-                        break;
-                    }
-                }
-                let identity = graph.vertex_id(canonical).expect("dense canonical index");
-                // Label every member before dropping them from the stack.
-                for &member in &workspace.stack[members_start..] {
-                    workspace.labels[member] = identity;
-                }
-                workspace.stack.truncate(members_start);
-                summary.component_count += 1;
-                summary.raw_second_moment += (size as u128) * (size as u128);
-                if size > 1 {
-                    summary.acyclic = false;
-                }
-                if size > summary.largest_scc_size
-                    || (size == summary.largest_scc_size
-                        && summary.largest_scc.is_none_or(|current| identity < current))
-                {
-                    summary.largest_scc_size = size;
-                    summary.largest_scc = Some(identity);
-                }
+                finish_component(graph, workspace, vertex, &mut summary);
             }
         }
     }
@@ -225,4 +193,45 @@ where
         summary,
         labels: &workspace.labels,
     })
+}
+
+fn finish_component<G: DirectedGraphView>(
+    graph: &G,
+    workspace: &mut StrongComponentWorkspace,
+    vertex: usize,
+    summary: &mut StrongComponentSummary,
+) {
+    let mut size = 0usize;
+    let mut canonical = usize::MAX;
+    // Locate the component extent: members run from this
+    // index to the stack top, ending at `vertex`.
+    let mut members_start = workspace.stack.len();
+    loop {
+        members_start -= 1;
+        let member = workspace.stack[members_start];
+        workspace.on_stack[member] = false;
+        canonical = canonical.min(member);
+        size += 1;
+        if member == vertex {
+            break;
+        }
+    }
+    let identity = graph.vertex_id(canonical).expect("dense canonical index");
+    // Label every member before dropping them from the stack.
+    for &member in &workspace.stack[members_start..] {
+        workspace.labels[member] = identity;
+    }
+    workspace.stack.truncate(members_start);
+    summary.component_count += 1;
+    summary.raw_second_moment += (size as u128) * (size as u128);
+    if size > 1 {
+        summary.acyclic = false;
+    }
+    if size > summary.largest_scc_size
+        || (size == summary.largest_scc_size
+            && summary.largest_scc.is_none_or(|current| identity < current))
+    {
+        summary.largest_scc_size = size;
+        summary.largest_scc = Some(identity);
+    }
 }

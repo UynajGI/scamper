@@ -5,7 +5,7 @@ mod phase;
 use carlo_rs::compute::adaptive::{AdaptiveReport, RetryPolicy};
 use carlo_rs::compute::dense::DenseShape;
 use carlo_rs::compute::fleet::DevicePool;
-use carlo_rs::compute::resident::ResidentBackend;
+use carlo_rs::compute::resident::{ResidentBackend, ResidentSession, Slot};
 use carlo_rs::compute::{
     ComputeContext, ComputeError, ComputeError::ShapeOverflow, MemoryReservation,
 };
@@ -13,6 +13,13 @@ use nalgebra::DMatrix;
 use rand::Rng;
 
 use super::{sample_path_fields, AfqmcSampler, Constraint, PathStep, Walker};
+
+struct OrbitalBatch<'a> {
+    walkers: &'a [Walker],
+    fields: &'a [i8],
+    sites: usize,
+    hop: Slot,
+}
 
 struct Proposal {
     up: DMatrix<f64>,
@@ -199,52 +206,77 @@ impl PathStep<'_> {
         session.upload(hop, &packed)?;
         drop(packed);
 
+        let orbitals = OrbitalBatch {
+            walkers,
+            fields,
+            sites,
+            hop,
+        };
         for (up, cols) in [(true, up_cols), (false, down_cols)] {
             if cols == 0 {
                 continue;
             }
-            let shape = DenseShape {
-                rows: sites,
-                inner: sites,
-                cols,
-            };
-            let len = fields.len() * cols;
-            let phi = session.allocate(len)?;
-            let work = session.allocate(len)?;
-            let diagonal = session.allocate(len)?;
-            let mut values = Vec::with_capacity(len);
-            for walker in walkers {
-                let matrix = if up { &walker.up } else { &walker.down };
-                values.extend_from_slice(matrix.as_slice());
-            }
-            session.upload(phi, &values)?;
-            session.gemm_batch(work, hop, phi, shape, batch)?;
-
-            // Apply H D_sigma H to the occupied columns without forming B_sigma.
-            values.clear();
-            let spin = if up { 1.0 } else { -1.0 };
-            let coupling = spin * self.model.lambda();
-            for field in fields.chunks_exact(sites) {
-                let start = values.len();
-                values.extend(field.iter().map(|&s| (coupling * f64::from(s)).exp()));
-                for _ in 1..cols {
-                    values.extend_from_within(start..start + sites);
-                }
-            }
-            session.upload(diagonal, &values)?;
-            drop(values);
-            session.multiply(phi, diagonal, work)?;
-            session.gemm_batch(work, hop, phi, shape, batch)?;
-            let result = session.download(work)?;
-            for (p, matrix) in proposals.iter_mut().zip(result.chunks_exact(sites * cols)) {
-                let target = if up { &mut p.up } else { &mut p.down };
-                target.as_mut_slice().copy_from_slice(matrix);
-            }
-            session.release(diagonal)?;
-            session.release(work)?;
-            session.release(phi)?;
+            self.propagate_spin(&mut session, &orbitals, &mut proposals, up, cols)?;
         }
         Ok(proposals)
+    }
+
+    fn propagate_spin(
+        &self,
+        session: &mut ResidentSession,
+        orbitals: &OrbitalBatch<'_>,
+        proposals: &mut [Proposal],
+        up: bool,
+        cols: usize,
+    ) -> Result<(), ComputeError> {
+        let OrbitalBatch {
+            walkers,
+            fields,
+            sites,
+            hop,
+        } = *orbitals;
+        let batch = walkers.len();
+        let shape = DenseShape {
+            rows: sites,
+            inner: sites,
+            cols,
+        };
+        let len = fields.len() * cols;
+        let phi = session.allocate(len)?;
+        let work = session.allocate(len)?;
+        let diagonal = session.allocate(len)?;
+        let mut values = Vec::with_capacity(len);
+        for walker in walkers {
+            let matrix = if up { &walker.up } else { &walker.down };
+            values.extend_from_slice(matrix.as_slice());
+        }
+        session.upload(phi, &values)?;
+        session.gemm_batch(work, hop, phi, shape, batch)?;
+
+        // Apply H D_sigma H to the occupied columns without forming B_sigma.
+        values.clear();
+        let spin = if up { 1.0 } else { -1.0 };
+        let coupling = spin * self.model.lambda();
+        for field in fields.chunks_exact(sites) {
+            let start = values.len();
+            values.extend(field.iter().map(|&s| (coupling * f64::from(s)).exp()));
+            for _ in 1..cols {
+                values.extend_from_within(start..start + sites);
+            }
+        }
+        session.upload(diagonal, &values)?;
+        drop(values);
+        session.multiply(phi, diagonal, work)?;
+        session.gemm_batch(work, hop, phi, shape, batch)?;
+        let result = session.download(work)?;
+        for (p, matrix) in proposals.iter_mut().zip(result.chunks_exact(sites * cols)) {
+            let target = if up { &mut p.up } else { &mut p.down };
+            target.as_mut_slice().copy_from_slice(matrix);
+        }
+        session.release(diagonal)?;
+        session.release(work)?;
+        session.release(phi)?;
+        Ok(())
     }
 }
 

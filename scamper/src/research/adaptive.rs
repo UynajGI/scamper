@@ -1,7 +1,7 @@
 use super::{scan, Fallible, Options};
 use carlo_rs::job::allocation::{Allocation, Evidence, Phase, Policy, Request};
 use carlo_rs::job::record::input_digest as fingerprint;
-use carlo_rs::job::record::{Record, SampleIndex, Sampling};
+use carlo_rs::job::record::{Record, SampleIndex, Sampling, SeriesId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,51 @@ struct Proposal {
     exploration: Option<Value>,
 }
 
+fn index_chain(
+    chain: &Value,
+    id: &str,
+    observable: &mut Option<String>,
+    sources: &mut Vec<Value>,
+) -> Fallible<(SeriesId, SampleIndex)> {
+    let mut index = SampleIndex::default();
+    let mut current = None;
+    for row in chain["generations"]
+        .as_array()
+        .ok_or("missing generations")?
+    {
+        let record: Record = serde_json::from_value(row["record"].clone())?;
+        if record.format != carlo_rs::job::record::FORMAT
+            || record.sampling != Sampling::IndependentChain
+            || record.stride != Some(1)
+        {
+            return Err("adaptive sampling requires independent chain streams".into());
+        }
+        let key = record.id.clone().ok_or("unknown chain")?;
+        if key.point != id
+            || current.as_ref().is_some_and(|k| k != &key)
+            || observable
+                .as_ref()
+                .is_some_and(|name| name != &key.observable)
+        {
+            return Err("inconsistent series identity".into());
+        }
+        *observable = Some(key.observable.clone());
+        current = Some(key);
+        let samples = row["samples"].as_array().ok_or("missing raw samples")?;
+        if samples.is_empty() && record.start == Some(0) && record.end == Some(0) {
+            continue;
+        }
+        let values = samples
+            .iter()
+            .map(|x| x.as_f64().ok_or("expected real scalar"))
+            .collect::<Result<Vec<_>, _>>()?;
+        index.insert(&record, &values)?;
+        sources.push(json!({"record":row["record"],"digest":fingerprint(&row["samples"])?}));
+    }
+    let key = current.ok_or("missing chain identity")?;
+    Ok((key, index))
+}
+
 fn evidence(point: &Value) -> Fallible<Evidence> {
     let id = point["point_id"].as_str().ok_or("missing point_id")?;
     let state = &point["report"];
@@ -37,42 +82,7 @@ fn evidence(point: &Value) -> Fallible<Evidence> {
     let mut sources = Vec::new();
     let mut observable = None;
     for chain in chains {
-        let mut index = SampleIndex::default();
-        let mut current = None;
-        for row in chain["generations"]
-            .as_array()
-            .ok_or("missing generations")?
-        {
-            let record: Record = serde_json::from_value(row["record"].clone())?;
-            if record.format != carlo_rs::job::record::FORMAT
-                || record.sampling != Sampling::IndependentChain
-                || record.stride != Some(1)
-            {
-                return Err("adaptive sampling requires independent chain streams".into());
-            }
-            let key = record.id.clone().ok_or("unknown chain")?;
-            if key.point != id
-                || current.as_ref().is_some_and(|k| k != &key)
-                || observable
-                    .as_ref()
-                    .is_some_and(|name| name != &key.observable)
-            {
-                return Err("inconsistent series identity".into());
-            }
-            observable = Some(key.observable.clone());
-            current = Some(key);
-            let samples = row["samples"].as_array().ok_or("missing raw samples")?;
-            if samples.is_empty() && record.start == Some(0) && record.end == Some(0) {
-                continue;
-            }
-            let values = samples
-                .iter()
-                .map(|x| x.as_f64().ok_or("expected real scalar"))
-                .collect::<Result<Vec<_>, _>>()?;
-            index.insert(&record, &values)?;
-            sources.push(json!({"record":row["record"],"digest":fingerprint(&row["samples"])?}));
-        }
-        let key = current.ok_or("missing chain identity")?;
+        let (key, index) = index_chain(chain, id, &mut observable, &mut sources)?;
         let values = index.samples(&key).ok_or("no retained measurements")?;
         if let Some((expected, actual)) =
             (0_u64..).zip(values.keys().copied()).find(|(e, a)| e != a)
@@ -95,10 +105,12 @@ fn evidence(point: &Value) -> Fallible<Evidence> {
     )?)
 }
 
-fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
-    request.policy.validate()?;
-    let mut next = request.scan.clone();
-    let options = Options::default();
+fn allocation_for(
+    request: &Proposal,
+    next: &Value,
+    root: &Path,
+    options: &Options,
+) -> Fallible<Allocation> {
     if request.policy.phase == Phase::Confirmation {
         let previous = request
             .exploration
@@ -112,7 +124,7 @@ fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
             return Err("use a distinct experiment and seed for confirmation".into());
         }
     }
-    let results = scan::execute("results", next.clone(), root, &options)?;
+    let results = scan::execute("results", next.clone(), root, options)?;
     let points = results["points"]
         .as_array()
         .ok_or("expected scan results")?;
@@ -133,7 +145,16 @@ fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
     let allocation = request
         .policy
         .allocate(rows, |e, _| request.requests[&e.point_id])?;
-    next["overrides"] = serde_json::to_value(allocation.replay()?)?;
+    Ok(allocation)
+}
+
+fn refine(
+    request: &Proposal,
+    allocation: &Allocation,
+    next: &mut Value,
+    root: &Path,
+    options: &Options,
+) -> Fallible<u64> {
     let mut added = 0_u64;
     if !request.refinement.is_empty() {
         if request.policy.phase != Phase::Exploration {
@@ -143,7 +164,7 @@ fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
             .as_array_mut()
             .ok_or("refinement requires explicit points")?;
         existing.extend(request.refinement.iter().cloned());
-        let preview = scan::execute("preview", next.clone(), root, &options)?;
+        let preview = scan::execute("preview", next.clone(), root, options)?;
         let ids: BTreeSet<_> = allocation
             .decisions
             .iter()
@@ -173,6 +194,16 @@ fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
             return Err("invalid refinement or insufficient remaining budget".into());
         }
     }
+    Ok(added)
+}
+
+fn plan(request: &Proposal, root: &Path) -> Fallible<Value> {
+    request.policy.validate()?;
+    let mut next = request.scan.clone();
+    let options = Options::default();
+    let allocation = allocation_for(request, &next, root, &options)?;
+    next["overrides"] = serde_json::to_value(allocation.replay()?)?;
+    let added = refine(request, &allocation, &mut next, root, &options)?;
     let preview = scan::execute("preview", next.clone(), root, &options)?;
     if preview["blocked"] == true || preview["budget_exceeded"] == true {
         return Err("allocation exceeds sweep limit or conflicts with checkpoint".into());
@@ -212,58 +243,62 @@ fn publish(directory: &Path, key: &str, value: &Value) -> Fallible<Value> {
     result
 }
 
+fn saved_decision(input: &Value, root: &Path, directory: &Path) -> Fallible<Value> {
+    let digest = input["decision_id"]
+        .as_str()
+        .ok_or("expected preview with decision_id")?;
+    let supplied = &input["decision"];
+    if fingerprint(supplied)? != digest {
+        return Err("invalid decision digest".into());
+    }
+    let allocation: Allocation = serde_json::from_value(supplied["allocation"].clone())?;
+    if serde_json::to_value(allocation.replay()?)? != supplied["next"]["overrides"] {
+        return Err("inconsistent allocation".into());
+    }
+    let revision: Vec<_> = allocation
+        .decisions
+        .iter()
+        .map(|d| {
+            (
+                &d.evidence.point_id,
+                d.evidence.samples_per_chain,
+                d.evidence.chains,
+            )
+        })
+        .collect();
+    let key = fingerprint(&json!([
+        supplied["request"]["scan"]["experiment"],
+        revision
+    ]))?;
+    let path = directory.join(format!("{key}.json"));
+    let saved: Value = if path.try_exists()? {
+        serde_json::from_reader(File::open(&path)?)?
+    } else {
+        let current = plan(&serde_json::from_value(supplied["request"].clone())?, root)?;
+        if current != *supplied {
+            return Err("stale or altered allocation".into());
+        }
+        scan::execute(
+            "preview",
+            current["next"].clone(),
+            root,
+            &Options::default(),
+        )?;
+        publish(directory, &key, &current)?
+    };
+    if saved != *supplied {
+        return Err("conflicting allocation for this scan revision".into());
+    }
+    Ok(saved)
+}
+
 pub(super) fn execute(command: &str, input: Value, root: &Path) -> Fallible<Value> {
     let start = Instant::now();
     let directory = root.join(".scamper-allocations");
     let record = if command == "allocate-preview" {
         plan(&serde_json::from_value(input)?, root)?
     } else {
-        let digest = input["decision_id"]
-            .as_str()
-            .ok_or("expected preview with decision_id")?;
-        let supplied = &input["decision"];
-        if fingerprint(supplied)? != digest {
-            return Err("invalid decision digest".into());
-        }
-        let allocation: Allocation = serde_json::from_value(supplied["allocation"].clone())?;
-        if serde_json::to_value(allocation.replay()?)? != supplied["next"]["overrides"] {
-            return Err("inconsistent allocation".into());
-        }
-        let revision: Vec<_> = allocation
-            .decisions
-            .iter()
-            .map(|d| {
-                (
-                    &d.evidence.point_id,
-                    d.evidence.samples_per_chain,
-                    d.evidence.chains,
-                )
-            })
-            .collect();
-        let key = fingerprint(&json!([
-            supplied["request"]["scan"]["experiment"],
-            revision
-        ]))?;
-        let path = directory.join(format!("{key}.json"));
-        let saved: Value = if path.try_exists()? {
-            serde_json::from_reader(File::open(&path)?)?
-        } else {
-            let current = plan(&serde_json::from_value(supplied["request"].clone())?, root)?;
-            if current != *supplied {
-                return Err("stale or altered allocation".into());
-            }
-            scan::execute(
-                "preview",
-                current["next"].clone(),
-                root,
-                &Options::default(),
-            )?;
-            publish(&directory, &key, &current)?
-        };
-        if saved != *supplied {
-            return Err("conflicting allocation for this scan revision".into());
-        }
-        saved
+        saved_decision(&input, root, &directory)?
     };
     let elapsed = start.elapsed().as_secs_f64();
     let mut response =

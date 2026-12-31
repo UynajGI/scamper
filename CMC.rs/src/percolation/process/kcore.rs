@@ -302,50 +302,20 @@ pub fn kcore_decompose_with_clock<
     workspace.wave.resize(vertices, 0);
     workspace.deleted.new_generation();
 
-    // Split the workspace into disjoint borrows for the peeling loop.
+    let active_total = initialize_peeling(graph, vertices, workspace)?;
     let KCoreWorkspace {
         queue,
         residual,
         deleted,
-        visited,
         thresholds,
         wave,
         deletion_order,
         round_survivors,
         active,
+        ..
     } = workspace;
     let thresholds = &thresholds[..];
     let active = &active[..];
-
-    // Residual degrees over the active subgraph (usize accumulation; one
-    // checked conversion per vertex).
-    let mut active_total = 0usize;
-    for index in 0..vertices {
-        if !active[index] {
-            continue;
-        }
-        active_total += 1;
-        let mut degree = 0usize;
-        for incidence in graph.incidences(VertexId::from_valid_index(index)) {
-            if active[incidence.neighbor.index()] {
-                degree += 1;
-            }
-        }
-        let degree = u32::try_from(degree).map_err(|_| KCoreError::CounterRange {
-            value: degree,
-            what: "degree",
-        })?;
-        residual.set(index, degree);
-    }
-    round_survivors.push(active_total as f64);
-
-    // Initial deficiency scan (ascending dense index): round-1 deletions.
-    for index in 0..vertices {
-        if active[index] && residual.get(index) < thresholds[index] {
-            deleted.mark(index);
-            queue.push(index);
-        }
-    }
 
     // Freeze a prefix before deletion can append new crossings.
     let mut deleted_total = 0usize;
@@ -378,6 +348,81 @@ pub fn kcore_decompose_with_clock<
         round_survivors.push((active_total - deleted_total) as f64);
     }
 
+    Ok(summarize_core(
+        graph,
+        vertices,
+        workspace,
+        active_total,
+        deleted_total,
+        rounds,
+    ))
+}
+
+fn initialize_peeling<G: UndirectedGraphView>(
+    graph: &G,
+    vertices: usize,
+    workspace: &mut KCoreWorkspace,
+) -> Result<usize, KCoreError> {
+    let KCoreWorkspace {
+        queue,
+        residual,
+        deleted,
+        thresholds,
+        round_survivors,
+        active,
+        ..
+    } = workspace;
+    let thresholds = &thresholds[..];
+    let active = &active[..];
+    // Residual degrees over the active subgraph (usize accumulation; one
+    // checked conversion per vertex).
+    let mut active_total = 0usize;
+    for index in 0..vertices {
+        if !active[index] {
+            continue;
+        }
+        active_total += 1;
+        let mut degree = 0usize;
+        for incidence in graph.incidences(VertexId::from_valid_index(index)) {
+            if active[incidence.neighbor.index()] {
+                degree += 1;
+            }
+        }
+        let degree = u32::try_from(degree).map_err(|_| KCoreError::CounterRange {
+            value: degree,
+            what: "degree",
+        })?;
+        residual.set(index, degree);
+    }
+    round_survivors.push(active_total as f64);
+
+    // Initial deficiency scan (ascending dense index): round-1 deletions.
+    for index in 0..vertices {
+        if active[index] && residual.get(index) < thresholds[index] {
+            deleted.mark(index);
+            queue.push(index);
+        }
+    }
+
+    Ok(active_total)
+}
+
+fn summarize_core<G: UndirectedGraphView>(
+    graph: &G,
+    vertices: usize,
+    workspace: &mut KCoreWorkspace,
+    active_total: usize,
+    deleted_total: usize,
+    rounds: usize,
+) -> KCoreSummary {
+    let KCoreWorkspace {
+        active,
+        deleted,
+        visited,
+        queue,
+        ..
+    } = workspace;
+    let active = &active[..];
     // Core facts: vertex and edge counts plus the largest core component.
     let in_core = |index: usize| active[index] && !deleted.is_marked(index);
     let mut core_vertex_count = 0usize;
@@ -414,13 +459,13 @@ pub fn kcore_decompose_with_clock<
     }
     debug_assert_eq!(deleted_total + core_vertex_count, active_total);
 
-    Ok(KCoreSummary {
+    KCoreSummary {
         core_vertex_count,
         core_edge_count,
         largest_core_size,
         peeling_rounds: rounds,
         deleted_total,
-    })
+    }
 }
 
 /// Owned adapter: random initial activity plus deterministic k-core

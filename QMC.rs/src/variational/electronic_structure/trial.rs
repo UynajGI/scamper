@@ -55,6 +55,11 @@ impl Trial {
             m > 0 && u <= m && d <= m && u + d > 0,
             "invalid spin sector",
         )?;
+        self.validate_orbitals(periodic)?;
+        self.validate_expansion()
+    }
+
+    fn validate_orbitals(&self, periodic: bool) -> Result<()> {
         for orbital in &self.orbitals {
             check(!orbital.is_empty(), "empty orbital")?;
             for (c, p) in orbital {
@@ -76,6 +81,12 @@ impl Trial {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_expansion(&self) -> Result<()> {
+        let [u, d] = self.spins;
+        let m = self.orbitals.len();
         match &self.expansion {
             Expansion::Slater(terms) => {
                 check(terms.iter().any(|t| t.coefficient != 0.0), "zero expansion")?;

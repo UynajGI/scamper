@@ -746,37 +746,12 @@ where
 {
     let vertices = graph.vertex_count();
     let edges = graph.edge_count();
-    if vertices == 0 {
-        return Err(InvasionError::EmptyGraph);
-    }
-    let expected = match mode {
-        InvasionMode::Site => vertices,
-        InvasionMode::Bond => edges,
-    };
-    if thresholds.len() != expected {
-        return Err(InvasionError::ThresholdLengthMismatch {
-            expected,
-            actual: thresholds.len(),
-        });
-    }
-    for (index, &value) in thresholds.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(InvasionError::ThresholdNotFinite { index, value });
-        }
-    }
+    validate_invasion_thresholds(mode, thresholds, vertices, edges)?;
     validate_seeds_and_policies(seeds, &stop, trapping, vertices)?;
     workspace.prepare(vertices, edges)?;
     trapping.prepare(workspace);
 
-    // Plant the seeds (substrate step 0).
-    for &seed in seeds {
-        workspace.parent[seed] = seed;
-        workspace.order.push(seed);
-        workspace
-            .substrate
-            .activate_vertex(graph, VertexId::from_valid_index(seed), 0)
-            .map_err(|error| InvasionError::Substrate(error.to_string()))?;
-    }
+    plant_invasion_seeds(graph, seeds, workspace)?;
     if let Some(reason) = stop.after_seeding(workspace) {
         return Ok(finished(workspace, 0, reason, 0));
     }
@@ -839,6 +814,50 @@ where
         InvasionStopReason::FrontierExhausted,
         accepted,
     ))
+}
+
+fn plant_invasion_seeds<G: UndirectedGraphView>(
+    graph: &G,
+    seeds: &[usize],
+    workspace: &mut InvasionWorkspace,
+) -> Result<(), InvasionError> {
+    // Plant the seeds (substrate step 0).
+    for &seed in seeds {
+        workspace.parent[seed] = seed;
+        workspace.order.push(seed);
+        workspace
+            .substrate
+            .activate_vertex(graph, VertexId::from_valid_index(seed), 0)
+            .map_err(|error| InvasionError::Substrate(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn validate_invasion_thresholds(
+    mode: InvasionMode,
+    thresholds: &[f64],
+    vertices: usize,
+    edges: usize,
+) -> Result<(), InvasionError> {
+    if vertices == 0 {
+        return Err(InvasionError::EmptyGraph);
+    }
+    let expected = match mode {
+        InvasionMode::Site => vertices,
+        InvasionMode::Bond => edges,
+    };
+    if thresholds.len() != expected {
+        return Err(InvasionError::ThresholdLengthMismatch {
+            expected,
+            actual: thresholds.len(),
+        });
+    }
+    for (index, &value) in thresholds.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(InvasionError::ThresholdNotFinite { index, value });
+        }
+    }
+    Ok(())
 }
 
 /// Shared seed/stop/trapping domain validation (core and adapter).

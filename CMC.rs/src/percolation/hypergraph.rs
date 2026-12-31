@@ -407,7 +407,7 @@ impl SimplicialComplex {
         face: usize,
         coface: usize,
     ) -> Result<Self, SimplicialError> {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeSet;
         const LIMIT: usize = 4_000_000;
         if vertices == 0 {
             return Err(SimplicialError::NoVertices);
@@ -427,12 +427,7 @@ impl SimplicialComplex {
         }
         let mut input = Vec::new();
         for (index, facet) in facets.into_iter().enumerate() {
-            if facet.is_empty()
-                || facet.last().is_some_and(|&v| v >= vertices)
-                || facet.windows(2).any(|w| w[0] >= w[1])
-            {
-                return Err(SimplicialError::InvalidFacet { index });
-            }
+            Self::validate_facet(&facet, index, vertices)?;
             budget = budget
                 .checked_sub(facet.len())
                 .ok_or(SimplicialError::ResourceLimit)?;
@@ -442,40 +437,7 @@ impl SimplicialComplex {
             charge_layer(&mut budget, facet.len(), m)?;
             input.push((index, facet));
         }
-        // Only earlier facets can contain the current one. Check the shortest
-        // posting list, avoiding an all-pairs scan on sparse complexes.
-        input.sort_by(|(_, a), (_, b)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for pair in input.windows(2) {
-            if pair[0].1 == pair[1].1 {
-                return Err(SimplicialError::NonMaximal { index: pair[1].0 });
-            }
-        }
-        let mut postings = BTreeMap::<usize, Vec<usize>>::new();
-        let mut checks = LIMIT;
-        let mut indexed = 0;
-        for (index, facet) in &input {
-            while input[indexed].1.len() > facet.len() {
-                for &v in &input[indexed].1 {
-                    postings.entry(v).or_default().push(indexed);
-                }
-                indexed += 1;
-            }
-            if let Some(candidates) = facet
-                .iter()
-                .map(|v| postings.get(v).map_or(&[][..], Vec::as_slice))
-                .min_by_key(|ids| ids.len())
-            {
-                for &j in candidates {
-                    checks = checks
-                        .checked_sub(facet.len())
-                        .ok_or(SimplicialError::ResourceLimit)?;
-                    if facet.iter().all(|v| input[j].1.binary_search(v).is_ok()) {
-                        return Err(SimplicialError::NonMaximal { index: *index });
-                    }
-                }
-            }
-        }
-        drop(postings);
+        Self::check_maximal_facets(&mut input, LIMIT)?;
         let mut lower = BTreeSet::new();
         let mut upper = BTreeSet::new();
         for (_, facet) in input {
@@ -519,6 +481,60 @@ impl SimplicialComplex {
             cofaces,
             incidence,
         })
+    }
+
+    fn validate_facet(
+        facet: &[usize],
+        index: usize,
+        vertices: usize,
+    ) -> Result<(), SimplicialError> {
+        if facet.is_empty()
+            || facet.last().is_some_and(|&v| v >= vertices)
+            || facet.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(SimplicialError::InvalidFacet { index });
+        }
+        Ok(())
+    }
+
+    fn check_maximal_facets(
+        input: &mut [(usize, Vec<usize>)],
+        mut checks: usize,
+    ) -> Result<(), SimplicialError> {
+        use std::collections::BTreeMap;
+        // Only earlier facets can contain the current one. Check the shortest
+        // posting list, avoiding an all-pairs scan on sparse complexes.
+        input.sort_by(|(_, a), (_, b)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for pair in input.windows(2) {
+            if pair[0].1 == pair[1].1 {
+                return Err(SimplicialError::NonMaximal { index: pair[1].0 });
+            }
+        }
+        let mut postings = BTreeMap::<usize, Vec<usize>>::new();
+        let mut indexed = 0;
+        for (index, facet) in input.iter() {
+            while input[indexed].1.len() > facet.len() {
+                for &v in &input[indexed].1 {
+                    postings.entry(v).or_default().push(indexed);
+                }
+                indexed += 1;
+            }
+            if let Some(candidates) = facet
+                .iter()
+                .map(|v| postings.get(v).map_or(&[][..], Vec::as_slice))
+                .min_by_key(|ids| ids.len())
+            {
+                for &j in candidates {
+                    checks = checks
+                        .checked_sub(facet.len())
+                        .ok_or(SimplicialError::ResourceLimit)?;
+                    if facet.iter().all(|v| input[j].1.binary_search(v).is_ok()) {
+                        return Err(SimplicialError::NonMaximal { index: *index });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn faces(&self) -> &[Vec<usize>] {

@@ -15,7 +15,7 @@
 | P2 | 8 | 8 | 0 |
 | **Total** | **22** | **22** | **0** |
 
-Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · MCMC.rs ✅
+Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · StatMC.rs ✅
 
 ---
 
@@ -37,14 +37,14 @@ Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · MC
 - **Files:** `QMC.rs/tests/lattice/lattice_ed.rs`
 
 ### [x] P0.4 — MCMC detailed-balance test for accept/reject
-- **Crate:** MCMC.rs
+- **Crate:** StatMC.rs
 - **Done:** 2026-08-14. Two layers: (1) machine precision — the kernels' reported acceptance statistic is bit-for-bit `exp(min(0, Δlog p))`, tied to the real code path via an instrumented target, and the log-Metropolis rule satisfies `p(x)·A(x,y) = p(y)·A(y,x)` to round-off (incl. ulp-scale Δ sweeps); (2) statistical — 8-bucket empirical flow balance `n_ij ≈ n_ji` within a Poisson envelope plus occupancy vs Simpson-quadrature binned target, for RandomWalk and ComponentWise kernels.
-- **Files:** `MCMC.rs/tests/diagnostics/detailed_balance.rs`
+- **Files:** `StatMC.rs/tests/diagnostics/detailed_balance.rs`
 
 ### [x] P0.5 — MCMC AR(1) reference test for ESS
-- **Crate:** MCMC.rs
+- **Crate:** StatMC.rs
 - **Done:** 2026-08-14. AR(1) chains (ρ ∈ {0, 0.5, 0.9, 0.99}, 4 chains, burn-in 1000) fed through `diagnose()`; `ess_bulk` vs closed-form ESS/N = (1−ρ)/(1+ρ) with measured tolerances 5/5/15/30% widening with τ.
-- **Files:** `MCMC.rs/tests/diagnostics/ess_ar1.rs`
+- **Files:** `StatMC.rs/tests/diagnostics/ess_ar1.rs`
 
 ### [x] P0.6 — Carlo.rs HDF5 checkpoint round-trip
 - **Crate:** Carlo.rs
@@ -76,9 +76,9 @@ Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · MC
 - **Files:** `CMC.rs/tests/balance/detailed_balance.rs`
 
 ### [x] P1.5 — MCMC cross-solver posterior agreement
-- **Crate:** MCMC.rs
+- **Crate:** StatMC.rs
 - **Done:** 2026-08-14. Six solvers (RW-Metropolis, ComponentWise, Slice, StaticHMC, NUTS, Gibbs) on the same correlated 2D Gaussian: pairwise moment agreement (15 pairs × 5 moments, |z| < 4, MC errors from 8 independent seeds) plus each solver vs analytic moments; `#[ignore]` long-run variant for nightly.
-- **Files:** `MCMC.rs/tests/integration/cross_solver.rs`
+- **Files:** `StatMC.rs/tests/integration/cross_solver.rs`
 
 ### [x] P1.6 — Carlo.rs MPI PT exchange protocol
 - **Crate:** Carlo.rs
@@ -91,9 +91,9 @@ Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · MC
 - **Files:** `CMC.rs/tests/physics/long_convergence.rs`
 
 ### [x] P1.8 — MCMC non-Gaussian recovery
-- **Crate:** MCMC.rs
+- **Crate:** StatMC.rs
 - **Done:** 2026-08-14. Bimodal Gaussian mixture (mode-occupancy symmetry + moments) and 2D Student-t ν=5 (cov = ν/(ν−2)·Σ) recovered by 4 solvers within |z| < 4; `#[ignore]` long-run variants for nightly.
-- **Files:** `MCMC.rs/tests/covariance/non_gaussian.rs`
+- **Files:** `StatMC.rs/tests/covariance/non_gaussian.rs`
 
 ---
 
@@ -141,7 +141,7 @@ Per-crate VALIDATION.md trackers: Carlo.rs ✅ · CMC.rs ✅ · QMC.rs ✅ · MC
 | 2026-07-23 | Carlo.rs (8 tasks) | HDF5 checkpoint fixed+tested, autocorr_time fixed, MPI PT verified, strict-repro removed, thread-count independence |
 | 2026-07-23 | CMC.rs (12+4 tasks) | Ergodicity, SW DB, WL un-ignored, heat-bath, exact enum, z-score framework, connectivity, quantitative EOS, validated domain docs |
 | 2026-07-23 | QMC.rs (12 tasks) | Wormhole interacting ED, lattice limits, χ_z, Binder M⁴, cross-solver ×2, ergodicity ×2, S=1, thread-count |
-| 2026-08-14 | MCMC.rs (4 tasks) | Detailed balance (machine-precision + binned empirical flow), AR(1) ESS calibration, 6-solver posterior agreement, non-Gaussian recovery (bimodal + Student-t) |
+| 2026-08-14 | StatMC.rs (4 tasks) | Detailed balance (machine-precision + binned empirical flow), AR(1) ESS calibration, 6-solver posterior agreement, non-Gaussian recovery (bimodal + Student-t) |
 | 2026-08-14 | P2.8 nightly monitoring | SCUTTLE_ZSCORE_SEEDS scaling + zscore-monitor job @64 seeds + `just nightly-zscore`; Σz thresholds scale-invariant |
 | 2026-08-14 | P2.3 upgraded to full | NPT/μVT absolute equilibrium exact vs finite-N ideal gas (⟨V⟩=(N+1)kT/P, Poisson ⟨N⟩); long tests re-run green |
 | 2026-08-19 | CMC production hardening (beyond tracker) | Item-19 residues closed: Potts q=3/4 exact-enumeration validation for heat bath/SW/Wolff (8 tests), molecule dipolar external field vs Langevin/von Mises (4), WL `UnreachableBins` loud termination (4), worm multi-component rejection + cross-solver (2), criterion-G input-validation audit across all 19 solvers (10 tests, 3 source holes fixed). CMC.rs now 273 suite tests; 15/19 solvers production-ready — see `MATURITY_ASSESSMENT.md` and `CMC.rs/VALIDATION.md` |

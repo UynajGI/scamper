@@ -103,6 +103,31 @@ pub struct LocalMatrixTrace {
 }
 
 impl LocalMatrixTrace {
+    fn validate_hamiltonian(
+        hamiltonian: &DMatrix<f64>,
+        block_of: &[usize],
+    ) -> Result<(), ImpurityError> {
+        let dimension = block_of.len();
+        for column in 0..dimension {
+            for row in column..dimension {
+                let value = hamiltonian[(row, column)];
+                if !value.is_finite() || value != hamiltonian[(column, row)] {
+                    return Err(ImpurityError::parameter(
+                        "hamiltonian",
+                        "must be finite and symmetric",
+                    ));
+                }
+                if block_of[row] != block_of[column] && value != 0.0 {
+                    return Err(ImpurityError::parameter(
+                        "hamiltonian",
+                        "must conserve both spin populations",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Diagonalize the blocks of a finite real symmetric Hamiltonian in the
     /// Fock basis. Matrix element `(bra, ket)` uses the corresponding state
     /// bit masks as row and column indices.
@@ -145,23 +170,7 @@ impl LocalMatrixTrace {
             position.push(states[block].len());
             states[block].push(state);
         }
-        for column in 0..dimension {
-            for row in column..dimension {
-                let value = hamiltonian[(row, column)];
-                if !value.is_finite() || value != hamiltonian[(column, row)] {
-                    return Err(ImpurityError::parameter(
-                        "hamiltonian",
-                        "must be finite and symmetric",
-                    ));
-                }
-                if block_of[row] != block_of[column] && value != 0.0 {
-                    return Err(ImpurityError::parameter(
-                        "hamiltonian",
-                        "must conserve both spin populations",
-                    ));
-                }
-            }
-        }
+        Self::validate_hamiltonian(&hamiltonian, &block_of)?;
 
         let mut spectra = Vec::with_capacity(block_count);
         for basis in &states {

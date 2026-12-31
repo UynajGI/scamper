@@ -61,6 +61,13 @@ fn check(base: &HubbardModel) -> Result<(), FieldError> {
     Ok(())
 }
 
+struct TraceGeometry<'a> {
+    sites: usize,
+    dt: f64,
+    edges: &'a [crate::graph::Edge],
+    offset: usize,
+}
+
 impl ProjectedModel {
     /// J s_c · S_f, J>=0. Odd f parity enforces exactly one spin-1/2
     /// per site. Slice-major fields in {-1,0,1}, one per site.
@@ -174,13 +181,14 @@ impl ProjectedModel {
         let edges = self.base.graph().edges();
         let m = edges.len();
         let kondo = matches!(self.sector, Sector::Kondo { .. });
-        if x.len() != self.field_count()
-            || x.iter()
-                .any(|&v| !matches!(v, -1 | 1) && !(v == 0 && kondo))
-        {
-            return Err(FieldError::Invalid);
-        }
+        self.validate_trace_fields(x, kondo)?;
         let offset = if kondo { n } else { 0 };
+        let geometry = TraceGeometry {
+            sites: n,
+            dt,
+            edges,
+            offset,
+        };
         let mut product = LogScaleProduct::new(n + offset);
         let mut link = None;
         let mut scalar = -(n as f64) * std::f64::consts::LN_2;
@@ -217,21 +225,7 @@ impl ProjectedModel {
                 }
             }
             Sector::Gauge { h, .. } if n == 2 && m == 1 => {
-                // Opposite long domains cancel exactly in the common hopping eigenbasis.
-                let sum: i64 = x.iter().map(|&s| i64::from(s)).sum();
-                let mu = self.base.beta() * self.base.chemical_potential();
-                let hop = dt * self.base.hopping() * sum as f64;
-                let r = std::f64::consts::FRAC_1_SQRT_2;
-                let basis = DMatrix::from_row_slice(2, 2, &[r, r, r, -r]);
-                link = Some((basis, [mu + hop, mu - hop]));
-                let changes = x.windows(2).filter(|w| w[0] != w[1]).count();
-                for (same, count) in [(true, x.len() - 1 - changes), (false, changes)] {
-                    if count > 0 {
-                        let (log_w, ratio) = transfer(dt * h, same);
-                        scalar += count as f64 * log_w;
-                        bulk_electric += count as f64 * ratio;
-                    }
-                }
+                link = Some(self.single_link_product(x, dt, h, &mut scalar, &mut bulk_electric));
             }
             Sector::Gauge { h, k, loops, .. } => {
                 for (l, slice) in x.chunks_exact(m).enumerate() {
@@ -268,6 +262,79 @@ impl ProjectedModel {
             identity.row_mut(i).scale_mut((-log.max(0.)).exp());
             small.row_mut(i).scale_mut(log.min(0.).exp());
         }
+        let (out, magnitude, seam_scale) =
+            self.sum_twists(x, &geometry, bulk_electric, &identity, &small);
+        scalar += seam_scale;
+        Self::checked_trace(out, scalar, magnitude)
+    }
+
+    fn checked_trace(
+        out: ProjectedTrace,
+        scalar: f64,
+        magnitude: f64,
+    ) -> Result<(ProjectedTrace, f64), FieldError> {
+        if !scalar.is_finite()
+            || (magnitude > 0. && out.weight.abs() <= 64. * f64::EPSILON * magnitude)
+            || !out.weight.is_finite()
+            || !out.double.is_finite()
+            || !out.electric.is_finite()
+        {
+            return Err(FieldError::Numerical);
+        }
+        Ok((out, scalar))
+    }
+
+    fn validate_trace_fields(&self, x: &[i8], kondo: bool) -> Result<(), FieldError> {
+        if x.len() != self.field_count()
+            || x.iter()
+                .any(|&v| !matches!(v, -1 | 1) && !(v == 0 && kondo))
+        {
+            return Err(FieldError::Invalid);
+        }
+        Ok(())
+    }
+
+    fn single_link_product(
+        &self,
+        x: &[i8],
+        dt: f64,
+        h: &f64,
+        scalar: &mut f64,
+        bulk_electric: &mut f64,
+    ) -> (DMatrix<f64>, [f64; 2]) {
+        // Opposite long domains cancel exactly in the common hopping eigenbasis.
+        let sum: i64 = x.iter().map(|&s| i64::from(s)).sum();
+        let mu = self.base.beta() * self.base.chemical_potential();
+        let hop = dt * self.base.hopping() * sum as f64;
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let basis = DMatrix::from_row_slice(2, 2, &[r, r, r, -r]);
+        let logs = [mu + hop, mu - hop];
+        let changes = x.windows(2).filter(|w| w[0] != w[1]).count();
+        for (same, count) in [(true, x.len() - 1 - changes), (false, changes)] {
+            if count > 0 {
+                let (log_w, ratio) = transfer(dt * h, same);
+                *scalar += count as f64 * log_w;
+                *bulk_electric += count as f64 * ratio;
+            }
+        }
+        (basis, logs)
+    }
+
+    fn sum_twists(
+        &self,
+        x: &[i8],
+        geometry: &TraceGeometry<'_>,
+        bulk_electric: f64,
+        identity: &DMatrix<f64>,
+        small: &DMatrix<f64>,
+    ) -> (ProjectedTrace, f64, f64) {
+        let TraceGeometry {
+            sites: n,
+            dt,
+            edges,
+            offset,
+        } = *geometry;
+        let m = edges.len();
         let mut out = ProjectedTrace::default();
         let mut magnitude = 0.;
         let mut seam_scale = f64::NEG_INFINITY;
@@ -305,7 +372,7 @@ impl ProjectedModel {
                 seam_scale = seam;
             }
             factor *= (seam - seam_scale).exp();
-            b += &small;
+            b += small;
             let weight = factor * b.determinant().powi(2);
             magnitude += weight.abs();
             out.weight += weight;
@@ -318,16 +385,7 @@ impl ProjectedModel {
                 b.set_column(i, &old);
             }
         }
-        scalar += seam_scale;
-        if !scalar.is_finite()
-            || (magnitude > 0. && out.weight.abs() <= 64. * f64::EPSILON * magnitude)
-            || !out.weight.is_finite()
-            || !out.double.is_finite()
-            || !out.electric.is_finite()
-        {
-            return Err(FieldError::Numerical);
-        }
-        Ok((out, scalar))
+        (out, magnitude, seam_scale)
     }
 }
 

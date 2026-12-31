@@ -18,7 +18,7 @@ use qmc_rs::impurity::spin_boson::wormhole::{
     configuration::WormholeConfiguration,
     updates::WormholeEngine,
 };
-use qmc_rs::QmcKernel;
+use qmc_rs::algorithm::QmcKernel;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::fs;

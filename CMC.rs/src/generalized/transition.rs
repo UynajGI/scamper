@@ -169,9 +169,21 @@ impl TransitionMatrix {
         // Keep coordinate zero fixed in every vector, including the residual.
         rhs[0] = 0.;
         diagonal[0] = 1.;
+        Self::solve_weighted_dos(&edges, &diagonal, &rhs, seen, tolerance, max_iterations)
+    }
+
+    fn solve_weighted_dos(
+        edges: &[(usize, usize, f64)],
+        diagonal: &[f64],
+        rhs: &[f64],
+        seen: Vec<bool>,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<LogDensityOfStates, GeneralizedError> {
+        let n = rhs.len();
         let apply = |x: &[f64], out: &mut [f64]| {
             out.fill(0.);
-            for &(i, j, weight) in &edges {
+            for &(i, j, weight) in edges {
                 let flow = weight * (x[i] - x[j]);
                 out[i] += flow;
                 out[j] -= flow;
@@ -180,11 +192,11 @@ impl TransitionMatrix {
         };
         let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
         let mut values = vec![0.; n];
-        let norm = dot(&rhs, &rhs).sqrt();
+        let norm = dot(rhs, rhs).sqrt();
         if norm == 0. {
             return LogDensityOfStates::from_values(values, seen);
         }
-        let mut residual = rhs.clone();
+        let mut residual = rhs.to_vec();
         let mut direction = vec![0.; n];
         let mut work = vec![0.; n];
         let mut previous = 0.;
@@ -301,14 +313,20 @@ pub fn windowed_multi_histogram<A: MacrostateAxis>(
     fit_wham(axis, runs, Some(allowed), tolerance, max_iterations)
 }
 
-fn fit_wham<A: MacrostateAxis>(
+struct WhamData {
+    pooled: Vec<f64>,
+    log_sizes: Vec<f64>,
+    occupied: Vec<usize>,
+    energy: Vec<f64>,
+}
+
+fn prepare_wham<A: MacrostateAxis>(
     axis: &A,
     runs: &[(f64, &[u64])],
-    windows: Option<&[&[bool]]>,
+    allows: impl Fn(usize, usize) -> bool,
     tolerance: f64,
     max_iterations: usize,
-) -> Result<LogDensityOfStates, GeneralizedError> {
-    let allows = |k: usize, i: usize| windows.is_none_or(|masks| masks[k][i]);
+) -> Result<WhamData, GeneralizedError> {
     if runs.is_empty() || !tolerance.is_finite() || tolerance <= 0. || max_iterations == 0 {
         return Err(GeneralizedError::new(
             "WHAM requires runs, positive finite tolerance and an iteration budget",
@@ -356,6 +374,29 @@ fn fit_wham<A: MacrostateAxis>(
             return Err(GeneralizedError::new("non-finite reduced energy in WHAM"));
         }
     }
+    Ok(WhamData {
+        pooled,
+        log_sizes,
+        occupied,
+        energy,
+    })
+}
+
+fn fit_wham<A: MacrostateAxis>(
+    axis: &A,
+    runs: &[(f64, &[u64])],
+    windows: Option<&[&[bool]]>,
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<LogDensityOfStates, GeneralizedError> {
+    let allows = |k: usize, i: usize| windows.is_none_or(|masks| masks[k][i]);
+    let WhamData {
+        pooled,
+        log_sizes,
+        occupied,
+        energy,
+    } = prepare_wham(axis, runs, allows, tolerance, max_iterations)?;
+    let first = occupied[0];
     let mut log_z = vec![0.; runs.len()];
     let mut values = vec![0.; axis.bins()];
     for _ in 0..max_iterations {
@@ -673,32 +714,7 @@ fn bootstrap_with_lengths<A: MacrostateAxis, R: Rng + ?Sized>(
     max_iterations: usize,
     rng: &mut R,
 ) -> Result<MultiHistogramBootstrap, GeneralizedError> {
-    debug_assert_eq!(runs.len(), lengths.len());
-    if lengths.contains(&0) || resamples < 2 {
-        return Err(GeneralizedError::new(
-            "WHAM bootstrap requires positive block length and at least two resamples",
-        ));
-    }
-    std::alloc::Layout::array::<u64>(axis.bins())
-        .map_err(|_| GeneralizedError::new("WHAM histogram capacity overflow"))?;
-    let mut histograms = Vec::with_capacity(runs.len());
-    for (&(beta, trace), &block_len) in runs.iter().zip(lengths) {
-        if trace.len() / block_len < 2 || trace.len() % block_len != 0 {
-            return Err(GeneralizedError::new(format!(
-                "WHAM beta {beta} requires at least two complete blocks and no remainder"
-            )));
-        }
-        let mut histogram = Histogram::new(axis.bins())?;
-        for &bin in trace {
-            if bin >= axis.bins() {
-                return Err(GeneralizedError::new(format!(
-                    "WHAM beta {beta} has out-of-range bin {bin}"
-                )));
-            }
-            histogram.record(bin);
-        }
-        histograms.push(histogram);
-    }
+    let mut histograms = bootstrap_histograms(axis, runs, lengths, resamples)?;
     let predict = |histograms: &[Histogram]| {
         let counts: Vec<_> = runs
             .iter()
@@ -770,4 +786,39 @@ fn bootstrap_with_lengths<A: MacrostateAxis, R: Rng + ?Sized>(
         heat_capacity_se,
         resamples,
     })
+}
+
+fn bootstrap_histograms<A: MacrostateAxis>(
+    axis: &A,
+    runs: &[(f64, &[usize])],
+    lengths: &[usize],
+    resamples: usize,
+) -> Result<Vec<Histogram>, GeneralizedError> {
+    debug_assert_eq!(runs.len(), lengths.len());
+    if lengths.contains(&0) || resamples < 2 {
+        return Err(GeneralizedError::new(
+            "WHAM bootstrap requires positive block length and at least two resamples",
+        ));
+    }
+    std::alloc::Layout::array::<u64>(axis.bins())
+        .map_err(|_| GeneralizedError::new("WHAM histogram capacity overflow"))?;
+    let mut histograms = Vec::with_capacity(runs.len());
+    for (&(beta, trace), &block_len) in runs.iter().zip(lengths) {
+        if trace.len() / block_len < 2 || trace.len() % block_len != 0 {
+            return Err(GeneralizedError::new(format!(
+                "WHAM beta {beta} requires at least two complete blocks and no remainder"
+            )));
+        }
+        let mut histogram = Histogram::new(axis.bins())?;
+        for &bin in trace {
+            if bin >= axis.bins() {
+                return Err(GeneralizedError::new(format!(
+                    "WHAM beta {beta} has out-of-range bin {bin}"
+                )));
+            }
+            histogram.record(bin);
+        }
+        histograms.push(histogram);
+    }
+    Ok(histograms)
 }

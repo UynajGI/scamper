@@ -1026,38 +1026,7 @@ impl EpCtintSampler {
         let probe = self.model.beta * rng.random::<f64>();
         let mut density_matrices = Vec::with_capacity(self.model.flavors);
         for flavor in 0..self.model.flavors {
-            let matrix = self.matrix(flavor, &self.lines);
-            let endpoints = self.endpoints(flavor, &self.lines);
-            let size = matrix.nrows();
-            let inverse = if size == 0 {
-                None
-            } else {
-                matrix.try_inverse()
-            };
-            if size > 0 && inverse.is_none() {
-                return None;
-            }
-            let mut density = DMatrix::<f64>::zeros(sites, sites);
-            for row in 0..sites {
-                for column in 0..sites {
-                    let mut value = self.model.free_density_matrix(row, column);
-                    if let Some(ref inverse) = inverse {
-                        for (a, &(site_a, tau_a)) in endpoints.iter().enumerate() {
-                            let probe_row = self.model.free_green(row, probe, site_a, tau_a);
-                            if probe_row == 0.0 {
-                                continue;
-                            }
-                            let mut contraction = 0.0;
-                            for (b, &(site_b, tau_b)) in endpoints.iter().enumerate() {
-                                contraction += inverse[(a, b)]
-                                    * self.model.free_green(site_b, tau_b, column, probe);
-                            }
-                            value -= probe_row * contraction;
-                        }
-                    }
-                    density[(row, column)] = value;
-                }
-            }
+            let density = self.flavor_density_matrix(flavor, probe)?;
             density_matrices.push(density);
         }
         let mut density = 0.0;
@@ -1123,6 +1092,43 @@ impl EpCtintSampler {
             electron_phonon_energy,
             energy,
         })
+    }
+
+    fn flavor_density_matrix(&self, flavor: usize, probe: f64) -> Option<DMatrix<f64>> {
+        let sites = self.model.sites;
+        let matrix = self.matrix(flavor, &self.lines);
+        let endpoints = self.endpoints(flavor, &self.lines);
+        let size = matrix.nrows();
+        let inverse = if size == 0 {
+            None
+        } else {
+            matrix.try_inverse()
+        };
+        if size > 0 && inverse.is_none() {
+            return None;
+        }
+        let mut density = DMatrix::<f64>::zeros(sites, sites);
+        for row in 0..sites {
+            for column in 0..sites {
+                let mut value = self.model.free_density_matrix(row, column);
+                if let Some(ref inverse) = inverse {
+                    for (a, &(site_a, tau_a)) in endpoints.iter().enumerate() {
+                        let probe_row = self.model.free_green(row, probe, site_a, tau_a);
+                        if probe_row == 0.0 {
+                            continue;
+                        }
+                        let mut contraction = 0.0;
+                        for (b, &(site_b, tau_b)) in endpoints.iter().enumerate() {
+                            contraction += inverse[(a, b)]
+                                * self.model.free_green(site_b, tau_b, column, probe);
+                        }
+                        value -= probe_row * contraction;
+                    }
+                }
+                density[(row, column)] = value;
+            }
+        }
+        Some(density)
     }
 
     /// Equilibrate for `warmup` sweeps, then average `sweeps` measurements.

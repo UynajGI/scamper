@@ -213,6 +213,15 @@ pub fn compute_correlation_1d_batch_with_plan(
     // The exact circumference gives circular sums even for non-radix lengths.
     let sums = plan.transform(&power, FftDirection::Inverse, FftNormalization::Inverse)?;
     drop(power);
+    fold_chain_correlations(&sums, chains, chain_len, n_sites)
+}
+
+fn fold_chain_correlations(
+    sums: &[Complex64],
+    chains: usize,
+    chain_len: usize,
+    n_sites: usize,
+) -> Result<Vec<f64>, ComputeError> {
     let lags = n_sites / 2 + 1;
     let mut result = vec![0.0_f64; chains * lags];
     for (chain, g) in sums

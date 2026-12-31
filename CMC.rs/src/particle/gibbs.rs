@@ -284,26 +284,15 @@ impl<const D: usize, P: PairPotential> GibbsEnsemble<D, P> {
         } else {
             outgoing.delta_energy
         };
-        let mut selection: Option<(RosenbluthSum, GrandCanonicalMove<D>)> = None;
-        for _ in 0..trials.get() {
-            let candidate = GrandCanonicalMove::Insert(ParticleInsertion {
-                species: donor.configuration().species_of(particle),
-                position: cell.lengths().map(|length| rng.random_range(0.0..length)),
-            });
-            receiver.evaluate_grand_canonical(&self.potential, &candidate, incoming);
-            let delta = offset + incoming.delta_energy;
-            if !(receiver.energy + incoming.delta_energy).is_finite() || !delta.is_finite() {
-                continue;
-            }
-            if let Some((sum, chosen)) = &mut selection {
-                if rng.random::<f64>() < sum.include(delta, donor.beta) {
-                    *chosen = candidate;
-                }
-            } else {
-                selection = Some((RosenbluthSum::new(delta), candidate));
-            }
-        }
-        let Some((forward, insert)) = selection else {
+        let Some((forward, insert)) = Self::select_insertion(
+            &self.potential,
+            (donor, particle),
+            receiver,
+            offset,
+            incoming,
+            trials,
+            rng,
+        ) else {
             return false;
         };
         let mut reverse = RosenbluthSum::new(offset - outgoing.delta_energy);
@@ -359,6 +348,38 @@ impl<const D: usize, P: PairPotential> GibbsEnsemble<D, P> {
             receiver.commit_grand_canonical(&insert, incoming);
         }
         true
+    }
+
+    fn select_insertion(
+        potential: &P,
+        (donor, particle): (&ParticleSystem<D>, usize),
+        receiver: &ParticleSystem<D>,
+        offset: f64,
+        incoming: &mut GrandCanonicalPatch,
+        trials: std::num::NonZeroUsize,
+        rng: &mut impl Rng,
+    ) -> Option<(RosenbluthSum, GrandCanonicalMove<D>)> {
+        let cell = receiver.configuration().cell();
+        let mut selection: Option<(RosenbluthSum, GrandCanonicalMove<D>)> = None;
+        for _ in 0..trials.get() {
+            let candidate = GrandCanonicalMove::Insert(ParticleInsertion {
+                species: donor.configuration().species_of(particle),
+                position: cell.lengths().map(|length| rng.random_range(0.0..length)),
+            });
+            receiver.evaluate_grand_canonical(potential, &candidate, incoming);
+            let delta = offset + incoming.delta_energy;
+            if !(receiver.energy + incoming.delta_energy).is_finite() || !delta.is_finite() {
+                continue;
+            }
+            if let Some((sum, chosen)) = &mut selection {
+                if rng.random::<f64>() < sum.include(delta, donor.beta) {
+                    *chosen = candidate;
+                }
+            } else {
+                selection = Some((RosenbluthSum::new(delta), candidate));
+            }
+        }
+        selection
     }
 
     /// Symmetric walk in y = ln(V1/V2). Scaled coordinates contribute V_i^N_i

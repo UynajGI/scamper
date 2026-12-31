@@ -328,35 +328,7 @@ pub fn chemical_distance_run(
 ) -> Result<ChemicalDistanceOutcome, ChemicalDistanceError> {
     validate_parameters(beta, s)?;
     let vertices = box_.vertices();
-    if sources.is_empty() {
-        return Err(ChemicalDistanceError::NoSources);
-    }
-    for (index, &source) in sources.iter().enumerate() {
-        if source >= vertices {
-            return Err(ChemicalDistanceError::SourceOutOfRange {
-                index,
-                source,
-                vertices,
-            });
-        }
-    }
-    if tracking == DiameterTracking::AllVertexBfs && vertices > DIAMETER_VERTEX_CAP {
-        return Err(ChemicalDistanceError::DiameterCapExceeded {
-            vertices,
-            cap: DIAMETER_VERTEX_CAP,
-        });
-    }
-    if uniforms.len() != box_.pairs() {
-        return Err(ChemicalDistanceError::UniformLengthMismatch {
-            expected: box_.pairs(),
-            actual: uniforms.len(),
-        });
-    }
-    for (index, &value) in uniforms.iter().enumerate() {
-        if !value.is_finite() || value < 0.0 || value > 1.0 {
-            return Err(ChemicalDistanceError::UniformInvalid { index, value });
-        }
-    }
+    validate_distance_inputs(box_, vertices, uniforms, sources, tracking)?;
     let distance_range: usize = box_.sides().iter().map(|&side| side - 1).sum();
     workspace.prepare(vertices, box_.pairs(), distance_range)?;
 
@@ -370,43 +342,7 @@ pub fn chemical_distance_run(
         *probability = LongRangeBox::pair_probability(distance, beta, s);
     }
 
-    // Occupancy pass 1: degrees. The pair scan is the L1 consideration
-    // order (lexicographic (x, y), x < y — ascending pair index).
-    let mut pair = 0_usize;
-    let mut occupied_edges = 0_usize;
-    for first in 0..vertices {
-        for second in (first + 1)..vertices {
-            if uniforms[pair] < workspace.probability[box_.distance(first, second)] {
-                workspace.offsets[first + 1] += 1;
-                workspace.offsets[second + 1] += 1;
-                occupied_edges += 1;
-            }
-            pair += 1;
-        }
-    }
-    debug_assert_eq!(pair, box_.pairs());
-    for index in 0..vertices {
-        workspace.offsets[index + 1] += workspace.offsets[index];
-    }
-    workspace.neighbors.resize(2 * occupied_edges, usize::MAX);
-
-    // Occupancy pass 2: fill the CSR blocks.
-    workspace
-        .cursor
-        .copy_from_slice(&workspace.offsets[..vertices]);
-    let mut pair = 0_usize;
-    for first in 0..vertices {
-        for second in (first + 1)..vertices {
-            if uniforms[pair] < workspace.probability[box_.distance(first, second)] {
-                workspace.neighbors[workspace.cursor[first]] = second;
-                workspace.cursor[first] += 1;
-                workspace.neighbors[workspace.cursor[second]] = first;
-                workspace.cursor[second] += 1;
-            }
-            pair += 1;
-        }
-    }
-    debug_assert_eq!(pair, box_.pairs());
+    let occupied_edges = build_occupied_csr(box_, vertices, uniforms, workspace);
 
     // Multi-source BFS: the profile.
     workspace.profile.fill(f64::INFINITY);
@@ -477,6 +413,92 @@ pub fn chemical_distance_run(
         unreachable_count,
         diameter,
     })
+}
+
+fn validate_distance_inputs(
+    box_: &LongRangeBox,
+    vertices: usize,
+    uniforms: &[f64],
+    sources: &[usize],
+    tracking: DiameterTracking,
+) -> Result<(), ChemicalDistanceError> {
+    if sources.is_empty() {
+        return Err(ChemicalDistanceError::NoSources);
+    }
+    for (index, &source) in sources.iter().enumerate() {
+        if source >= vertices {
+            return Err(ChemicalDistanceError::SourceOutOfRange {
+                index,
+                source,
+                vertices,
+            });
+        }
+    }
+    if tracking == DiameterTracking::AllVertexBfs && vertices > DIAMETER_VERTEX_CAP {
+        return Err(ChemicalDistanceError::DiameterCapExceeded {
+            vertices,
+            cap: DIAMETER_VERTEX_CAP,
+        });
+    }
+    if uniforms.len() != box_.pairs() {
+        return Err(ChemicalDistanceError::UniformLengthMismatch {
+            expected: box_.pairs(),
+            actual: uniforms.len(),
+        });
+    }
+    for (index, &value) in uniforms.iter().enumerate() {
+        if !value.is_finite() || value < 0.0 || value > 1.0 {
+            return Err(ChemicalDistanceError::UniformInvalid { index, value });
+        }
+    }
+    Ok(())
+}
+
+fn build_occupied_csr(
+    box_: &LongRangeBox,
+    vertices: usize,
+    uniforms: &[f64],
+    workspace: &mut ChemicalDistanceWorkspace,
+) -> usize {
+    // Occupancy pass 1: degrees. The pair scan is the L1 consideration
+    // order (lexicographic (x, y), x < y — ascending pair index).
+    let mut pair = 0_usize;
+    let mut occupied_edges = 0_usize;
+    for first in 0..vertices {
+        for second in (first + 1)..vertices {
+            if uniforms[pair] < workspace.probability[box_.distance(first, second)] {
+                workspace.offsets[first + 1] += 1;
+                workspace.offsets[second + 1] += 1;
+                occupied_edges += 1;
+            }
+            pair += 1;
+        }
+    }
+    debug_assert_eq!(pair, box_.pairs());
+    for index in 0..vertices {
+        workspace.offsets[index + 1] += workspace.offsets[index];
+    }
+    workspace.neighbors.resize(2 * occupied_edges, usize::MAX);
+
+    // Occupancy pass 2: fill the CSR blocks.
+    workspace
+        .cursor
+        .copy_from_slice(&workspace.offsets[..vertices]);
+    let mut pair = 0_usize;
+    for first in 0..vertices {
+        for second in (first + 1)..vertices {
+            if uniforms[pair] < workspace.probability[box_.distance(first, second)] {
+                workspace.neighbors[workspace.cursor[first]] = second;
+                workspace.cursor[first] += 1;
+                workspace.neighbors[workspace.cursor[second]] = first;
+                workspace.cursor[second] += 1;
+            }
+            pair += 1;
+        }
+    }
+    debug_assert_eq!(pair, box_.pairs());
+
+    occupied_edges
 }
 
 /// Shared (beta, s) domain validation, mirroring the L1 core: both must

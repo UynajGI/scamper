@@ -116,14 +116,7 @@ impl Dca<'_> {
         })
     }
 
-    /// Iterate G0^-1 = Gbar^-1 + Sigma and Sigma_new = G0^-1 - Gc^-1.
-    /// The callback maps the Weiss field to the interacting cluster Green
-    /// function in the same layout. Solver failures propagate to the caller.
-    pub fn solve(
-        &self,
-        initial: &[C],
-        mut solver: impl FnMut(&[C]) -> Result<Vec<C>, ImpurityError>,
-    ) -> Result<ClusterResult, ImpurityError> {
+    fn validate_grid(&self, initial: &[C]) -> Result<usize, ImpurityError> {
         let nk = self.patches.len();
         if nk == 0
             || self.z.is_empty()
@@ -143,6 +136,18 @@ impl Dca<'_> {
                 "invalid patches, frequency grid, self-energy shape or iteration controls",
             ));
         }
+        Ok(nk)
+    }
+
+    /// Iterate G0^-1 = Gbar^-1 + Sigma and Sigma_new = G0^-1 - Gc^-1.
+    /// The callback maps the Weiss field to the interacting cluster Green
+    /// function in the same layout. Solver failures propagate to the caller.
+    pub fn solve(
+        &self,
+        initial: &[C],
+        mut solver: impl FnMut(&[C]) -> Result<Vec<C>, ImpurityError>,
+    ) -> Result<ClusterResult, ImpurityError> {
+        let nk = self.validate_grid(initial)?;
         let mut sigma = initial.to_vec();
         let mut residuals = Vec::new();
         loop {

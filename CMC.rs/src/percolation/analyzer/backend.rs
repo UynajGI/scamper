@@ -161,28 +161,41 @@ pub(in crate::percolation) fn analyze_rows<G: UndirectedGraphView>(
             other => other?,
         };
         for (i, row) in labels.as_slice().chunks_exact(vertices).enumerate() {
-            let mut summary = ComponentSummary::EMPTY;
-            sizes.fill(0);
-            for &label in row {
-                if label != vertices {
-                    sizes[label] += 1;
-                    summary.active_vertex_count += 1;
-                }
-            }
-            for (identity, &size) in sizes.iter().enumerate() {
-                if size != 0 {
-                    record_component(graph, &mut summary, identity, size);
-                }
-            }
-            let open = &bonds.as_slice()[i * edges.len()..][..edges.len()];
-            for (&(left, right), &active) in edges.iter().zip(open) {
-                if active && row[left] != vertices && row[right] != vertices {
-                    summary.active_edge_count += 1;
-                }
-            }
+            let summary = summarize_row(graph, vertices, row, sizes, edges, bonds.as_slice(), i);
             emit(start + i, summary, row);
         }
         start += count;
     }
     Ok(())
+}
+
+fn summarize_row<G: UndirectedGraphView>(
+    graph: &G,
+    vertices: usize,
+    row: &[usize],
+    sizes: &mut [usize],
+    edges: &[(usize, usize)],
+    bonds: &[bool],
+    i: usize,
+) -> ComponentSummary {
+    let mut summary = ComponentSummary::EMPTY;
+    sizes.fill(0);
+    for &label in row {
+        if label != vertices {
+            sizes[label] += 1;
+            summary.active_vertex_count += 1;
+        }
+    }
+    for (identity, &size) in sizes.iter().enumerate() {
+        if size != 0 {
+            record_component(graph, &mut summary, identity, size);
+        }
+    }
+    let open = &bonds[i * edges.len()..][..edges.len()];
+    for (&(left, right), &active) in edges.iter().zip(open) {
+        if active && row[left] != vertices && row[right] != vertices {
+            summary.active_edge_count += 1;
+        }
+    }
+    summary
 }

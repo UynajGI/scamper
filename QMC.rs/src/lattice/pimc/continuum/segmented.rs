@@ -144,7 +144,7 @@ impl Segmented {
             let ratio = winding::shift(m, &mut p, &mut seam, rng);
             return self.accept(p, seam, ratio, rng);
         }
-        let mut i = rng.random_range(0..n);
+        let i = rng.random_range(0..n);
         let mut log_ratio = 0.;
         let kind = rng.random_range(0..10);
         if kind < 2 {
@@ -175,50 +175,66 @@ impl Segmented {
                 );
             }
         } else {
-            let mut other = None;
-            if kind == 6 {
-                i = p.permutation.iter().position(|&j| j == 0).unwrap();
-                p.open = !p.open;
-            } else if kind == 7 && n > 1 && !self.weighted_swap {
-                let j = (i + rng.random_range(1..n)) % n;
-                p.permutation.swap(i, j);
-                other = Some(j);
-            }
-            let links = if rng.random_bool(0.8) {
-                rng.random_range(1..=s.min(4))
-            } else {
-                s
-            };
-            let first = s - links;
-            if kind == 7 && n > 1 && self.weighted_swap {
-                let (j, correction) = swap::propose(m, &mut p, first, i, rng);
-                other = Some(j);
-                log_ratio += correction;
-            }
-            // Choose the same source(s) and length in reverse. Each integrated
-            // closed tail contributes V*K/q(image); a free end contributes bias.
-            for src in std::iter::once(i).chain(other) {
-                let dest = p.permutation[src];
-                let cut = p.open && dest == 0;
-                for a in 0..d {
-                    let start = p.beads[(first * n + src) * d + a];
-                    let idx = dest * d + a;
-                    seam[idx] = if cut {
-                        0
-                    } else {
-                        ((start - p.beads[idx]) / m.length).round() as i64 + image(rng)
-                    };
-                    let end = (!cut).then(|| p.beads[idx] + m.length * seam[idx] as f64);
-                    let x = bridge(&mut p.beads[src * d + a..], n * d, first, s, end, var, rng);
-                    if cut {
-                        p.end[a] = x;
-                    }
-                }
-                log_ratio +=
-                    tail_mass(m, &p, &seam, src, first) - tail_mass(m, old, &self.seam, src, first);
-            }
+            log_ratio = self.propose_tails(&mut p, &mut seam, i, kind, var, rng);
         }
         self.accept(p, seam, log_ratio, rng)
+    }
+
+    fn propose_tails(
+        &self,
+        p: &mut Path,
+        seam: &mut [i64],
+        mut i: usize,
+        kind: i32,
+        var: f64,
+        rng: &mut impl Rng,
+    ) -> f64 {
+        let m = self.worm.model;
+        let (n, d, s) = (m.particles, m.dimensions, m.slices);
+        let mut log_ratio = 0.;
+        let mut other = None;
+        if kind == 6 {
+            i = p.permutation.iter().position(|&j| j == 0).unwrap();
+            p.open = !p.open;
+        } else if kind == 7 && n > 1 && !self.weighted_swap {
+            let j = (i + rng.random_range(1..n)) % n;
+            p.permutation.swap(i, j);
+            other = Some(j);
+        }
+        let links = if rng.random_bool(0.8) {
+            rng.random_range(1..=s.min(4))
+        } else {
+            s
+        };
+        let first = s - links;
+        if kind == 7 && n > 1 && self.weighted_swap {
+            let (j, correction) = swap::propose(m, p, first, i, rng);
+            other = Some(j);
+            log_ratio += correction;
+        }
+        // Choose the same source(s) and length in reverse. Each integrated
+        // closed tail contributes V*K/q(image); a free end contributes bias.
+        for src in std::iter::once(i).chain(other) {
+            let dest = p.permutation[src];
+            let cut = p.open && dest == 0;
+            for a in 0..d {
+                let start = p.beads[(first * n + src) * d + a];
+                let idx = dest * d + a;
+                seam[idx] = if cut {
+                    0
+                } else {
+                    ((start - p.beads[idx]) / m.length).round() as i64 + image(rng)
+                };
+                let end = (!cut).then(|| p.beads[idx] + m.length * seam[idx] as f64);
+                let x = bridge(&mut p.beads[src * d + a..], n * d, first, s, end, var, rng);
+                if cut {
+                    p.end[a] = x;
+                }
+            }
+            log_ratio += tail_mass(m, p, seam, src, first)
+                - tail_mass(m, &self.worm.path, &self.seam, src, first);
+        }
+        log_ratio
     }
     fn accept(
         &mut self,

@@ -99,41 +99,8 @@ impl TopologySpec {
             .unwrap_or_else(|| inferred.to_string())
             .to_ascii_lowercase();
         let lattice = match lattice_type.as_str() {
-            "chain" => {
-                let length = if params.contains("L") {
-                    dimension(params, "L", 10)?
-                } else {
-                    dimension(params, "Lx", 10)?
-                };
-                LatticeKind::Chain { length }
-            }
-            "square" => {
-                let lx = dimension(params, "Lx", 4)?;
-                let ly = dimension(params, "Ly", lx)?;
-                LatticeKind::Square { lx, ly }
-            }
-            "cubic" => {
-                let lx = dimension(params, "Lx", 4)?;
-                let ly = dimension(params, "Ly", lx)?;
-                let lz = dimension(params, "Lz", lx)?;
-                LatticeKind::Cubic { lx, ly, lz }
-            }
-            "hypercubic" => {
-                if params.contains("Lx") {
-                    let lx = dimension(params, "Lx", 4)?;
-                    let ly = dimension(params, "Ly", lx)?;
-                    if params.contains("Lz") {
-                        let lz = dimension(params, "Lz", lx)?;
-                        LatticeKind::Cubic { lx, ly, lz }
-                    } else {
-                        LatticeKind::Square { lx, ly }
-                    }
-                } else {
-                    LatticeKind::Chain {
-                        length: dimension(params, "L", 10)?,
-                    }
-                }
-            }
+            "chain" => Self::chain_kind(params)?,
+            "square" | "cubic" | "hypercubic" => Self::grid_kind(params, &lattice_type)?,
             "triangular" => {
                 let lx = dimension(params, "Lx", 4)?;
                 let ly = dimension(params, "Ly", lx)?;
@@ -156,6 +123,31 @@ impl TopologySpec {
             }
         };
         Ok(Self { lattice, periodic })
+    }
+
+    fn chain_kind(params: &Params) -> Result<LatticeKind, SpecError> {
+        let length = if params.contains("L") {
+            dimension(params, "L", 10)?
+        } else {
+            dimension(params, "Lx", 10)?
+        };
+        Ok(LatticeKind::Chain { length })
+    }
+
+    fn grid_kind(params: &Params, kind: &str) -> Result<LatticeKind, SpecError> {
+        if kind == "hypercubic" && !params.contains("Lx") {
+            return Ok(LatticeKind::Chain {
+                length: dimension(params, "L", 10)?,
+            });
+        }
+        let lx = dimension(params, "Lx", 4)?;
+        let ly = dimension(params, "Ly", lx)?;
+        if kind == "cubic" || (kind == "hypercubic" && params.contains("Lz")) {
+            let lz = dimension(params, "Lz", lx)?;
+            Ok(LatticeKind::Cubic { lx, ly, lz })
+        } else {
+            Ok(LatticeKind::Square { lx, ly })
+        }
     }
 
     /// Explicit parameters that reproduce this topology.

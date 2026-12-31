@@ -266,6 +266,77 @@ impl Block {
     }
 }
 
+fn evaluate_block(
+    b: &Block,
+    p: usize,
+    estimator: &impl Fn(&[f64]) -> Result<Vec<f64>, CarloError>,
+) -> Result<Vec<f64>, CarloError> {
+    if !b.weight.is_finite() || b.weight <= 0. {
+        return Err(invalid("unresolved resample weight"));
+    }
+    let x: Vec<_> = b.sums.iter().map(|v| v / b.weight).collect();
+    if !x.iter().all(|v| v.is_finite()) {
+        return Err(invalid("weighted mean overflow"));
+    }
+    let y = estimator(&x)?;
+    if y.len() != p || !y.iter().all(|v| v.is_finite()) {
+        return Err(invalid(
+            "estimator returned wrong dimension or nonfinite value",
+        ));
+    }
+    Ok(y)
+}
+
+fn resample_covariance(
+    input: &Input,
+    blocks: &[Block],
+    total: &Block,
+    mean: &[f64],
+    evaluate: impl Fn(&Block) -> Result<Vec<f64>, CarloError>,
+) -> Result<(usize, Vec<Vec<f64>>), CarloError> {
+    let n = blocks.len();
+    let width = input.labels.len();
+    let p = mean.len();
+    let (count, scale) = match input.method {
+        Method::Bootstrap => (input.replicates, 1. / (input.replicates - 1) as f64),
+        Method::Jackknife => (n, (n - 1) as f64 / n as f64),
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(input.seed);
+    let mut covariance = vec![vec![0.; p]; p];
+    let mut center = vec![0.; p];
+    for k in 0..count {
+        let sample = match input.method {
+            Method::Jackknife => total.delete(blocks, k),
+            Method::Bootstrap => {
+                let mut b = Block::empty(width);
+                for _ in 0..n {
+                    b.merge(&blocks[rng.random_range(0..n)], 1.);
+                }
+                b
+            }
+        };
+        let mut delta = evaluate(&sample).map_err(|e| invalid(format!("replicate {k}: {e}")))?;
+        // Center near the full estimate before the symmetric Welford update.
+        let m = (k + 1) as f64;
+        for ((d, c), u) in delta.iter_mut().zip(&mut center).zip(mean) {
+            *d = (*d - u) - *c;
+            *c += *d / m;
+        }
+        for (row, a) in covariance.iter_mut().zip(&delta) {
+            for (v, b) in row.iter_mut().zip(&delta) {
+                *v += (a * b) * (k as f64 / m);
+            }
+        }
+    }
+    for v in covariance.iter_mut().flatten() {
+        *v *= scale;
+        if !v.is_finite() {
+            return Err(invalid("resampling covariance overflow"));
+        }
+    }
+    Ok((count, covariance))
+}
+
 fn run(
     input: &Input,
     labels: Vec<String>,
@@ -290,60 +361,9 @@ fn run(
     for block in blocks {
         total.merge(block, 1.);
     }
-    let evaluate = |b: &Block| {
-        if !b.weight.is_finite() || b.weight <= 0. {
-            return Err(invalid("unresolved resample weight"));
-        }
-        let x: Vec<_> = b.sums.iter().map(|v| v / b.weight).collect();
-        if !x.iter().all(|v| v.is_finite()) {
-            return Err(invalid("weighted mean overflow"));
-        }
-        let y = estimator(&x)?;
-        if y.len() != p || !y.iter().all(|v| v.is_finite()) {
-            return Err(invalid(
-                "estimator returned wrong dimension or nonfinite value",
-            ));
-        }
-        Ok(y)
-    };
+    let evaluate = |b: &Block| evaluate_block(b, p, &estimator);
     let mean = evaluate(&total)?;
-    let (count, scale) = match input.method {
-        Method::Bootstrap => (input.replicates, 1. / (input.replicates - 1) as f64),
-        Method::Jackknife => (n, (n - 1) as f64 / n as f64),
-    };
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(input.seed);
-    let mut covariance = vec![vec![0.; p]; p];
-    let mut center = vec![0.; p];
-    for k in 0..count {
-        let sample = match input.method {
-            Method::Jackknife => total.delete(blocks, k),
-            Method::Bootstrap => {
-                let mut b = Block::empty(width);
-                for _ in 0..n {
-                    b.merge(&blocks[rng.random_range(0..n)], 1.);
-                }
-                b
-            }
-        };
-        let mut delta = evaluate(&sample).map_err(|e| invalid(format!("replicate {k}: {e}")))?;
-        // Center near the full estimate before the symmetric Welford update.
-        let m = (k + 1) as f64;
-        for ((d, c), u) in delta.iter_mut().zip(&mut center).zip(&mean) {
-            *d = (*d - u) - *c;
-            *c += *d / m;
-        }
-        for (row, a) in covariance.iter_mut().zip(&delta) {
-            for (v, b) in row.iter_mut().zip(&delta) {
-                *v += (a * b) * (k as f64 / m);
-            }
-        }
-    }
-    for v in covariance.iter_mut().flatten() {
-        *v *= scale;
-        if !v.is_finite() {
-            return Err(invalid("resampling covariance overflow"));
-        }
-    }
+    let (count, covariance) = resample_covariance(input, blocks, &total, &mean, evaluate)?;
     let stderr = covariance
         .iter()
         .enumerate()

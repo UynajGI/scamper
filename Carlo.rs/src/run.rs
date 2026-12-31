@@ -452,6 +452,37 @@ impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send> Run<MC, R> {
 }
 
 #[cfg(feature = "hdf5")]
+fn checkpoint_scalar(group: &hdf5::Group, name: &str) -> Result<u64, CarloError> {
+    let data = group.dataset(name)?.read_1d::<u64>()?;
+    match data.as_slice() {
+        Some([value]) => Ok(*value),
+        _ => Err(CarloError::CheckpointCorrupted {
+            detail: format!("expected one {name}"),
+        }),
+    }
+}
+
+#[cfg(feature = "hdf5")]
+struct RunMetadata {
+    task_id: u64,
+    run_id: u64,
+    sweeps_done: u64,
+    target_sweeps: u64,
+}
+
+#[cfg(feature = "hdf5")]
+impl RunMetadata {
+    fn read(group: &hdf5::Group) -> Result<Self, CarloError> {
+        Ok(Self {
+            task_id: checkpoint_scalar(group, "task_id")?,
+            run_id: checkpoint_scalar(group, "run_id")?,
+            sweeps_done: checkpoint_scalar(group, "sweeps_done")?,
+            target_sweeps: checkpoint_scalar(group, "target_sweeps")?,
+        })
+    }
+}
+
+#[cfg(feature = "hdf5")]
 impl<MC: MonteCarlo<Rng = R>, R: Rng + SeedableRng + Send + crate::RngCheckpointHdf5> Run<MC, R>
 where
     MC: crate::MonteCarloCheckpoint,
@@ -549,7 +580,28 @@ where
         }
         let written_scope = crate::CheckpointScope::of_group(&mc_group);
 
-        // Write run metadata
+        self.write_run_metadata(&file, written_scope)?;
+
+        drop((mc_group, rank_group, context_group, version_group));
+        file.flush()?;
+        file.close()?;
+        std::fs::File::open(&staged)
+            .and_then(|f| f.sync_all())
+            .map_err(io_error)?;
+        staged.persist(path).map_err(|e| io_error(e.error))?;
+        // Record checkpoint write time
+        let checkpoint_time = checkpoint_start.elapsed().as_secs_f64();
+        self.context
+            .measure(timing::CHECKPOINT_WRITE_TIME, checkpoint_time);
+
+        Ok(())
+    }
+
+    fn write_run_metadata(
+        &self,
+        file: &Hdf5File,
+        written_scope: crate::CheckpointScope,
+    ) -> Result<(), CarloError> {
         let meta_group = file
             .create_group("metadata")
             .map_err(|e| CarloError::InvalidConfig {
@@ -606,25 +658,6 @@ where
                 field: "checkpoint".into(),
                 reason: format!("Cannot write checkpoint_scope: {}", e),
             })?;
-
-        drop((
-            meta_group,
-            mc_group,
-            rank_group,
-            context_group,
-            version_group,
-        ));
-        file.flush()?;
-        file.close()?;
-        std::fs::File::open(&staged)
-            .and_then(|f| f.sync_all())
-            .map_err(io_error)?;
-        staged.persist(path).map_err(|e| io_error(e.error))?;
-        // Record checkpoint write time
-        let checkpoint_time = checkpoint_start.elapsed().as_secs_f64();
-        self.context
-            .measure(timing::CHECKPOINT_WRITE_TIME, checkpoint_time);
-
         Ok(())
     }
 
@@ -670,76 +703,12 @@ where
         Self::load(path, config, true, || Ok(mc))
     }
 
-    fn load(
+    fn validate_checkpoint_scope(
         path: &Path,
-        config: &RunConfig,
+        meta_group: &hdf5::Group,
+        mc_group: &hdf5::Group,
         strict: bool,
-        build: impl FnOnce() -> Result<MC, CarloError>,
-    ) -> Result<Option<Self>, CarloError> {
-        if !path
-            .try_exists()
-            .map_err(|e| CarloError::CheckpointCorrupted {
-                detail: e.to_string(),
-            })?
-        {
-            return Ok(None);
-        }
-
-        let checkpoint_start = Instant::now();
-
-        let file = Hdf5File::open(path).map_err(|e| CarloError::InvalidConfig {
-            field: "checkpoint".into(),
-            reason: format!("Cannot open checkpoint file {}: {}", path.display(), e),
-        })?;
-
-        // Read metadata
-        let meta_group = file
-            .group("metadata")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot open metadata group: {}", e),
-            })?;
-
-        let scalar = |group: &hdf5::Group, name: &str| -> Result<u64, CarloError> {
-            let data = group.dataset(name)?.read_1d::<u64>()?;
-            match data.as_slice() {
-                Some([value]) => Ok(*value),
-                _ => Err(CarloError::CheckpointCorrupted {
-                    detail: format!("expected one {name}"),
-                }),
-            }
-        };
-        let task_id = scalar(&meta_group, "task_id")?;
-        let run_id = scalar(&meta_group, "run_id")?;
-        let sweeps_done = scalar(&meta_group, "sweeps_done")?;
-        let target_sweeps = scalar(&meta_group, "target_sweeps")?;
-
-        // Read context
-        let context_group = file
-            .group("context")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot open context group: {}", e),
-            })?;
-
-        let rank_group = context_group.group(&format!("rank{:04}", 0)).map_err(|e| {
-            CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot open rank group: {}", e),
-            }
-        })?;
-
-        let (mut context, report) =
-            Context::<R>::read_checkpoint_hdf5_with_report(&rank_group, config.binsize)?;
-
-        // Read MC state (if available)
-        let mc_group = file
-            .group("simulation")
-            .map_err(|e| CarloError::InvalidConfig {
-                field: "checkpoint".into(),
-                reason: format!("Cannot open simulation group: {}", e),
-            })?;
-
+    ) -> Result<crate::CheckpointScope, CarloError> {
         // Reject a checkpoint written by a model that saved more (or less) than
         // this one restores: resuming a stateful run into a context-only model
         // would silently continue from the wrong state. Files written before
@@ -787,14 +756,26 @@ where
         {
             tracing::warn!("loading context_only checkpoint with a fresh model, trajectory continuity is not guaranteed");
         }
+        Ok(stored_scope)
+    }
+
+    fn validate_run_context(
+        metadata: &RunMetadata,
+        config: &RunConfig,
+        context: &mut Context<R>,
+        rank_group: &hdf5::Group,
+        report: &crate::CheckpointLoadReport,
+        stored_scope: crate::CheckpointScope,
+    ) -> Result<(), CarloError> {
         if report.defaulted_any() {
             tracing::warn!(missing = ?report.legacy_defaults, "checkpoint lacks algorithm clocks");
         }
         let warmup = config.thermalization_sweeps;
-        if target_sweeps != config.measurement_sweeps
+        if metadata.target_sweeps != config.measurement_sweeps
             || context.thermalization_sweeps() != warmup
-            || context.sweep_count().saturating_sub(warmup) != sweeps_done
-            || scalar(&rank_group, "measurements/default_binsize")? != config.binsize as u64
+            || context.sweep_count().saturating_sub(warmup) != metadata.sweeps_done
+            || checkpoint_scalar(rank_group, "measurements/default_binsize")?
+                != config.binsize as u64
             || (stored_scope == crate::CheckpointScope::ModelState && report.defaulted_any())
         {
             return Err(CarloError::CheckpointCorrupted {
@@ -805,20 +786,100 @@ where
         if warmup > 0 && context.sweep_count() == warmup {
             context.enter_phase(RunPhase::Thermalization);
         }
+        Ok(())
+    }
+
+    fn restore_model(
+        build: impl FnOnce() -> Result<MC, CarloError>,
+        mc_group: &hdf5::Group,
+        context: &Context<R>,
+    ) -> Result<MC, CarloError> {
         let mut mc = build()?;
-        mc.read_checkpoint(&mc_group)?;
-        if let Some(tag) = mc.checkpoint_context_tag(&context)? {
+        mc.read_checkpoint(mc_group)?;
+        if let Some(tag) = mc.checkpoint_context_tag(context)? {
             let schema = mc_group.dataset("schema")?.read_1d::<u8>()?;
             let current = MC::checkpoint_schema().map(str::as_bytes) == schema.as_slice();
             let tagged = mc_group.link_exists("context_tag");
             if (current && !tagged)
-                || (tagged && scalar(&mc_group, "context_tag")? != context.measurement_tag(tag))
+                || (tagged
+                    && checkpoint_scalar(mc_group, "context_tag")? != context.measurement_tag(tag))
             {
                 return Err(CarloError::CheckpointCorrupted {
                     detail: "model and context integrity check failed".into(),
                 });
             }
         }
+        Ok(mc)
+    }
+
+    fn load(
+        path: &Path,
+        config: &RunConfig,
+        strict: bool,
+        build: impl FnOnce() -> Result<MC, CarloError>,
+    ) -> Result<Option<Self>, CarloError> {
+        if !path
+            .try_exists()
+            .map_err(|e| CarloError::CheckpointCorrupted {
+                detail: e.to_string(),
+            })?
+        {
+            return Ok(None);
+        }
+
+        let checkpoint_start = Instant::now();
+
+        let file = Hdf5File::open(path).map_err(|e| CarloError::InvalidConfig {
+            field: "checkpoint".into(),
+            reason: format!("Cannot open checkpoint file {}: {}", path.display(), e),
+        })?;
+
+        // Read metadata
+        let meta_group = file
+            .group("metadata")
+            .map_err(|e| CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot open metadata group: {}", e),
+            })?;
+
+        let metadata = RunMetadata::read(&meta_group)?;
+
+        // Read context
+        let context_group = file
+            .group("context")
+            .map_err(|e| CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot open context group: {}", e),
+            })?;
+
+        let rank_group = context_group.group(&format!("rank{:04}", 0)).map_err(|e| {
+            CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot open rank group: {}", e),
+            }
+        })?;
+
+        let (mut context, report) =
+            Context::<R>::read_checkpoint_hdf5_with_report(&rank_group, config.binsize)?;
+
+        // Read MC state (if available)
+        let mc_group = file
+            .group("simulation")
+            .map_err(|e| CarloError::InvalidConfig {
+                field: "checkpoint".into(),
+                reason: format!("Cannot open simulation group: {}", e),
+            })?;
+
+        let stored_scope = Self::validate_checkpoint_scope(path, &meta_group, &mc_group, strict)?;
+        Self::validate_run_context(
+            &metadata,
+            config,
+            &mut context,
+            &rank_group,
+            &report,
+            stored_scope,
+        )?;
+        let mut mc = Self::restore_model(build, &mc_group, &context)?;
         if !strict && stored_scope == crate::CheckpointScope::ContextOnly {
             mc.on_phase_start(context.phase(), &mut context);
         }
@@ -830,10 +891,10 @@ where
         Ok(Some(Self {
             context,
             mc,
-            task_id: TaskId::new(task_id as usize),
-            run_id: RunId::new(run_id),
-            target_sweeps,
-            sweeps_done,
+            task_id: TaskId::new(metadata.task_id as usize),
+            run_id: RunId::new(metadata.run_id),
+            target_sweeps: metadata.target_sweeps,
+            sweeps_done: metadata.sweeps_done,
             config: config.clone(),
         }))
     }

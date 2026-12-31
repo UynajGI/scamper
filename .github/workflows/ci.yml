@@ -55,14 +55,49 @@ jobs:
       # (which runs without system libs) can't reach.
       - run: cargo clippy --all-targets --all-features --workspace
 
-  # ──────────────────────────────────────────────────────────────────────
-  # test — the full test matrix. Runs on every push & PR.
-  # (Moved here from pre-push so local pushes stay fast — see lefthook.yml.)
-  # ──────────────────────────────────────────────────────────────────────
-  test:
-    name: test
+  research-python:
+    name: Research archive and process interoperability
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      SCAMPER_FIXTURE_DIR: ${{ github.workspace }}/target/io-fixture
+      SCAMPER_JOB_DIR: ${{ github.workspace }}/target/io-jobs
+      SCAMPER_RESEARCH_BIN: ${{ github.workspace }}/target/debug/research
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
+      - run: cargo run --locked -p carlo-rs --features hdf5 --example research_fixture -- "$SCAMPER_FIXTURE_DIR"
+      - run: PYTHONPATH=python python -S -m unittest discover -s python/tests -p test_reader.py -v
+      - run: python -m pip install './python[array,table,xarray,hdf5]'
+      - run: cargo build --locked -p scamper --bin research
+      - run: mkdir -p "$SCAMPER_JOB_DIR" && python -m unittest discover -s python/tests -v
+
+  test-system:
+    name: Test selection and scheduling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 -B -m unittest discover -s .github/tests -v
+
+  # ──────────────────────────────────────────────────────────────────────
+  # test — quick test matrix (non-ignored tests only), one runner per crate
+  # so the suites run in parallel. Long #[ignore] physics tests stay in
+  # nightly.yml; local equivalent: `just test-fast`.
+  # ──────────────────────────────────────────────────────────────────────
+  test:
+    name: test (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [carlo-rs, cmc-rs, qmc-rs, statmc-rs, scamper]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,8 +107,37 @@ jobs:
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: test-all-features
-      - run: cargo test --all-features --workspace
+          key: test-${{ matrix.crate }}
+      - run: python3 -B .github/scripts/test-parallel.py --locked --profile test-fast -p ${{ matrix.crate }} --all-features --no-fail-fast
+
+  # ──────────────────────────────────────────────────────────────────────
+  # typos — spelling gate, matching the local pre-commit hook.
+  # ──────────────────────────────────────────────────────────────────────
+  typos:
+    name: typos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@master
+
+  # ──────────────────────────────────────────────────────────────────────
+  # complexity — Lizard ratchet, same thresholds and baseline as
+  # `just complexity`. Keep the two commands in sync.
+  # ──────────────────────────────────────────────────────────────────────
+  complexity:
+    name: complexity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --quiet lizard==1.24.1
+      - run: |
+          lizard -l rust -C 20 -L 150 -a 10 -w -i 0 -t 4 \
+            Carlo.rs/src CMC.rs/src QMC.rs/src StatMC.rs/src scamper/src
 
   # ──────────────────────────────────────────────────────────────────────
   # deny — advisories (RUSTSEC) + licenses.
