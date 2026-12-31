@@ -185,7 +185,7 @@ impl System {
                 json!({"primitive_potential":identity(p.identity(),p.weight())?})
             }
             Target::Ordered(model, limit) => {
-                json!({"ordered_trace":model.metadata()?,"dimension_limit":limit,"order":"latest-left","estimator":"insertion at bead zero","kinetic":"free links","phase_tolerance":1e-12,"algorithm":"scaled Hermitian propagators/v1"})
+                json!({"ordered_trace":model.metadata()?,"dimension_limit":limit,"order":"latest-left","estimator":"insertion at bead zero","kinetic":"free links","phase_tolerance":Model::PHASE_TOLERANCE,"algorithm":"scaled Hermitian propagators with compensated trace/v2"})
             }
             Target::Full(a) => json!({"full_action":identity(a.identity(),a.weight())?}),
         };
@@ -273,17 +273,64 @@ enum Proposal {
     Bridge { start: usize, span: usize },
 }
 
-impl System {
-    fn extra(&self, path: &[f64], c: &PimcConfig) -> Result<f64, String> {
-        let mut sum = match &self.target {
-            Target::Full(a) => finite(a.value(path, &self.axes, c), "full action")?,
-            Target::Ordered(model, limit) => -model.ordered_log_weight(path, c.beta, *limit)?,
-            Target::Primitive(_) => 0.0,
-        };
-        for a in &self.additions {
-            sum = finite(sum + a.value(path, &self.axes, c), "additive action")?;
+struct Extra {
+    action: f64,
+    zero: bool,
+    trace: Option<(f64, f64, f64)>,
+}
+
+impl Extra {
+    fn checked(&self, value: f64, what: &str) -> Result<f64, String> {
+        finite(value, what).map_err(|e| match self.trace {
+            Some(_) => Model::trace_error(&e, self.trace),
+            None => e,
+        })
+    }
+
+    fn current(&self) -> Result<f64, String> {
+        if self.zero {
+            return Err(Model::trace_error(
+                "zero ordered trace on current path",
+                self.trace,
+            ));
         }
-        Ok(sum)
+        Ok(self.action)
+    }
+}
+
+impl System {
+    fn before_trace(&self, reason: String) -> String {
+        if matches!(self.target, Target::Ordered(..)) {
+            Model::trace_error(&reason, None)
+        } else {
+            reason
+        }
+    }
+
+    fn extra(&self, path: &[f64], c: &PimcConfig) -> Result<Extra, String> {
+        let mut extra = Extra {
+            action: 0.0,
+            zero: false,
+            trace: None,
+        };
+        match &self.target {
+            Target::Full(a) => extra.action = finite(a.value(path, &self.axes, c), "full action")?,
+            Target::Ordered(model, limit) => {
+                let (log_weight, trace) = model.path_log_weight(path, c.beta, *limit)?;
+                extra.trace = Some(trace);
+                extra.zero = log_weight.is_none();
+                extra.action = -log_weight.unwrap_or_default();
+            }
+            Target::Primitive(_) => {}
+        }
+        // Even a zero trace must not hide a non-finite additive action.
+        for a in &self.additions {
+            extra.action = extra.checked(
+                extra.action + a.value(path, &self.axes, c),
+                "additive action",
+            )?;
+        }
+        Ok(extra)
     }
 
     // Only two links change in a single-coordinate proposal, including both
@@ -294,8 +341,17 @@ impl System {
         old: &[f64],
         new: &[f64],
         proposal: Proposal,
-    ) -> Result<f64, String> {
-        let mut ds = self.extra(new, c)? - self.extra(old, c)?;
+    ) -> Result<Option<f64>, String> {
+        let current = self
+            .extra(old, c)
+            .and_then(|w| w.current())
+            .map_err(|e| format!("current path: {e}"))?;
+        let trial = self.extra(new, c).map_err(|e| format!("trial path: {e}"))?;
+        let mut ds = if trial.zero {
+            0.0
+        } else {
+            trial.action - current
+        };
         if !matches!(self.target, Target::Full(_)) {
             let d = self.axes.len();
             let dt = c.beta / c.beads as f64;
@@ -319,7 +375,8 @@ impl System {
             // Translation preserves the links. For a free bridge their ratio
             // cancels the reverse/forward proposal density exactly.
             let Target::Primitive(p) = &self.target else {
-                return finite(ds, "ordered action difference");
+                trial.checked(ds, "ordered action difference")?;
+                return Ok((!trial.zero).then_some(ds));
             };
             for time in range {
                 let t = time % c.beads;
@@ -328,7 +385,7 @@ impl System {
                 ds += dt * (v - u);
             }
         }
-        finite(ds, "action difference")
+        finite(ds, "action difference").map(Some)
     }
 }
 
@@ -355,7 +412,14 @@ impl Sampler {
     /// Repeat one initial configuration across all imaginary times, or accept
     /// an explicit bead-major path of length beads * axes.len().
     pub fn new(system: &System, config: &PimcConfig, initial: &[f64]) -> Result<Self, String> {
-        system.metadata(config)?;
+        Self::initialize(system, config, initial)
+            .map_err(|e| format!("chain={} initialization: {e}", config.chain))
+    }
+
+    fn initialize(system: &System, config: &PimcConfig, initial: &[f64]) -> Result<Self, String> {
+        system
+            .metadata(config)
+            .map_err(|e| system.before_trace(e))?;
         let n = system.layout(config)?;
         if initial.len() != system.axes.len() && initial.len() != n {
             return Err("invalid initial coordinate count".into());
@@ -381,13 +445,16 @@ impl Sampler {
     }
 
     pub fn validate(&self, system: &System, config: &PimcConfig) -> Result<(), String> {
-        system.metadata(config)?;
-        self.check(system, config)
+        system
+            .metadata(config)
+            .map_err(|e| system.before_trace(e))
+            .and_then(|_| self.check(system, config))
+            .map_err(|e| format!("chain={} restore validation: {e}", config.chain))
     }
 
     fn check(&self, s: &System, c: &PimcConfig) -> Result<(), String> {
-        if self.path.len() != s.layout(c)? {
-            return Err("path length mismatch".into());
+        if self.path.len() != s.layout(c).map_err(|e| s.before_trace(e))? {
+            return Err(s.before_trace("path length mismatch".into()));
         }
         let weight = match &s.target {
             Target::Ordered(..) => Weight::Real,
@@ -407,8 +474,16 @@ impl Sampler {
         let mut total = 0.0;
         for (t, x) in self.path.chunks_exact(d).enumerate() {
             for (j, axis) in s.axes.iter().enumerate() {
-                if !x[j].is_finite() || !axis.contains(x[j]) {
-                    return Err(format!("invalid coordinate {} at bead {t}", axis.id));
+                if !x[j].is_finite() {
+                    return Err(s.before_trace(format!(
+                        "non-finite coordinate {}={} at bead {t}",
+                        axis.id, x[j]
+                    )));
+                }
+                if !axis.contains(x[j]) {
+                    return Err(
+                        s.before_trace(format!("invalid coordinate {} at bead {t}", axis.id))
+                    );
                 }
                 if !matches!(s.target, Target::Full(_)) {
                     let z =
@@ -420,12 +495,14 @@ impl Sampler {
                 total += dt * finite(p.value(x), "potential")?;
             }
         }
-        finite(total + s.extra(&self.path, c)?, "path action")?;
+        let extra = s.extra(&self.path, c)?;
+        extra.checked(total + extra.current()?, "path action")?;
         Ok(())
     }
 
     pub fn measure(&self, system: &System, config: &PimcConfig) -> Result<Vec<f64>, String> {
-        self.check(system, config)?;
+        self.check(system, config)
+            .map_err(|e| format!("chain={} measurement: {e}", config.chain))?;
         let d = system.axes.len();
         let n = config.beads;
         let mut values = vec![
@@ -462,7 +539,9 @@ impl Sampler {
             }
         }
         if let Target::Ordered(model, limit) = &system.target {
-            model.insertions(&self.path, config.beta, *limit, &mut values)?;
+            model
+                .insertions(&self.path, config.beta, *limit, &mut values)
+                .map_err(|e| format!("chain={} measurement insertion: {e}", config.chain))?;
         }
         for &v in &values {
             finite(v, "measurement")?;
@@ -478,10 +557,13 @@ impl Sampler {
         config: &PimcConfig,
         rng: &mut impl Rng,
     ) -> Result<(), String> {
-        self.check(system, config)?;
+        self.check(system, config)
+            .map_err(|e| format!("chain={} current path before sweep: {e}", config.chain))?;
         let mut next = self.clone();
-        next.update(system, config, rng)?;
-        next.check(system, config)?;
+        next.update(system, config, rng)
+            .map_err(|e| format!("chain={} {e}", config.chain))?;
+        next.check(system, config)
+            .map_err(|e| format!("chain={} after sweep: {e}", config.chain))?;
         *self = next;
         Ok(())
     }
@@ -494,12 +576,19 @@ impl Sampler {
             for (j, axis) in s.axes.iter().enumerate() {
                 let i = t * d + j;
                 trial[i] += displacement(c.local_step, rng);
-                let delta = if trial[i].is_finite() && axis.contains(trial[i]) {
-                    Some(s.delta(c, &self.path, &trial, Proposal::Local(t, j))?)
+                let context = |e: String| format!("local proposal axis={} bead={t}: {e}", axis.id);
+                if !trial[i].is_finite() {
+                    return Err(context(
+                        s.before_trace(format!("non-finite trial coordinate {}", trial[i])),
+                    ));
+                }
+                let delta = if axis.contains(trial[i]) {
+                    s.delta(c, &self.path, &trial, Proposal::Local(t, j))
+                        .map_err(context)?
                 } else {
                     None
                 };
-                if self.local.decide(delta, rng)? {
+                if self.local.decide(delta, rng).map_err(context)? {
                     self.path[i] = trial[i];
                 } else {
                     trial[i] = self.path[i];
@@ -509,16 +598,23 @@ impl Sampler {
         for (j, axis) in s.axes.iter().enumerate() {
             let shift = displacement(c.global_step, rng);
             let mut valid = true;
-            for x in trial[j..].iter_mut().step_by(d) {
+            let context = |e: String| format!("global translation proposal axis={}: {e}", axis.id);
+            for (t, x) in trial[j..].iter_mut().step_by(d).enumerate() {
                 *x += shift;
-                valid &= x.is_finite() && axis.contains(*x);
+                if !x.is_finite() {
+                    return Err(context(s.before_trace(format!(
+                        "non-finite trial coordinate {x} at bead {t}"
+                    ))));
+                }
+                valid &= axis.contains(*x);
             }
             let delta = if valid {
-                Some(s.delta(c, &self.path, &trial, Proposal::Translation)?)
+                s.delta(c, &self.path, &trial, Proposal::Translation)
+                    .map_err(context)?
             } else {
                 None
             };
-            if self.global.decide(delta, rng)? {
+            if self.global.decide(delta, rng).map_err(context)? {
                 self.path.copy_from_slice(&trial);
             } else {
                 trial.copy_from_slice(&self.path);
@@ -530,6 +626,12 @@ impl Sampler {
             let mut span = 2;
             loop {
                 let start = rng.random_range(0..n);
+                let context = |e: String| {
+                    format!(
+                        "bridge proposal axis={} start={start} span={span}: {e}",
+                        axis.id
+                    )
+                };
                 let end = self.path[((start + span) % n) * d + j];
                 let mut prev = self.path[start * d + j];
                 let mut valid = true;
@@ -538,7 +640,13 @@ impl Sampler {
                     let r = (span - k + 1) as f64;
                     let mean = prev + (end - prev) / r;
                     let x = mean + sigma * (1.0 - 1.0 / r).sqrt() * normal(rng);
-                    if !x.is_finite() || !axis.contains(x) {
+                    if !x.is_finite() {
+                        return Err(context(s.before_trace(format!(
+                            "non-finite trial coordinate {x} at bead {}",
+                            (start + k) % n
+                        ))));
+                    }
+                    if !axis.contains(x) {
                         valid = false;
                         break;
                     }
@@ -546,11 +654,12 @@ impl Sampler {
                     prev = x;
                 }
                 let delta = if valid {
-                    Some(s.delta(c, &self.path, &trial, Proposal::Bridge { start, span })?)
+                    s.delta(c, &self.path, &trial, Proposal::Bridge { start, span })
+                        .map_err(context)?
                 } else {
                     None
                 };
-                let accept = self.bridge.decide(delta, rng)?;
+                let accept = self.bridge.decide(delta, rng).map_err(context)?;
                 for k in 1..span {
                     let i = ((start + k) % n) * d + j;
                     if accept {
