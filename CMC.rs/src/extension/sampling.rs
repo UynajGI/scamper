@@ -87,6 +87,18 @@ pub(super) fn open(
 }
 
 fn builtin_sweep(h: &Hamiltonian, state: &mut [usize], step: &Step<'_>) -> Outcome<()> {
+    sweep_with(h, state, step, |s, i, x| h.delta(s, i, x), |_| {})
+}
+
+// The serial and group paths must consume exactly the same draws, including
+// Metropolis' conditional acceptance draw and the heat-bath threshold.
+fn sweep_with(
+    h: &Hamiltonian,
+    state: &mut [usize],
+    step: &Step<'_>,
+    mut delta: impl FnMut(&[usize], usize, usize) -> Outcome<f64>,
+    mut commit: impl FnMut(&mut usize),
+) -> Outcome<()> {
     let p = &step.plan.point;
     let beta = p.parameters["beta"].as_f64().ok_or("invalid beta")?;
     let passes = p.parameters["passes"].as_u64().ok_or("invalid passes")?;
@@ -99,14 +111,14 @@ fn builtin_sweep(h: &Hamiltonian, state: &mut [usize], step: &Step<'_>) -> Outco
                 // The symmetric proposal includes the current state so beta=0
                 // remains ergodic even on a single two-state site.
                 let proposed = rng.random_range(0..q);
-                let delta = h.delta(state, site, proposed)?;
+                let delta = delta(state, site, proposed)?;
                 if delta <= 0.0 || rng.random::<f64>() < (-beta * delta).exp() {
                     state[site] = proposed;
                 }
             } else {
                 let mut minimum = f64::INFINITY;
                 for (i, weight) in weights.iter_mut().enumerate() {
-                    *weight = h.delta(state, site, i)?;
+                    *weight = delta(state, site, i)?;
                     minimum = minimum.min(*weight);
                 }
                 let mut sum = 0.0;
@@ -129,6 +141,7 @@ fn builtin_sweep(h: &Hamiltonian, state: &mut [usize], step: &Step<'_>) -> Outco
                     }
                 }
             }
+            commit(&mut state[site]);
         }
     }
     Ok(())
@@ -141,24 +154,101 @@ fn magnetization(h: &Hamiltonian, state: &[usize], _: &Step<'_>) -> Outcome<f64>
     finite(state.iter().map(|&i| h.spins()[i]).sum())
 }
 
-impl State for Chain {
-    fn update(&mut self, step: &Step<'_>) -> Outcome<()> {
+impl Chain {
+    fn check_step(&self, step: &Step<'_>) -> Outcome<()> {
         if step.chain != self.chain
             || step.plan.point != self.point
             || step.plan.operations != self.operations
         {
             return Err("classical chain or operation plan mismatch".into());
         }
+        Ok(())
+    }
+}
+
+impl State for Chain {
+    fn supports_group(&self) -> bool {
+        super::group_supported(&self.point.update)
+    }
+
+    #[cfg(feature = "mpi")]
+    fn update_group(
+        &mut self,
+        step: &Step<'_>,
+        comm: &carlo_rs::extension::mpi::topology::SimpleCommunicator,
+    ) -> Outcome<()> {
+        use carlo_rs::extension::mpi::{collective::SystemOperation, traits::*};
+
+        let leader = comm.process_at_rank(0);
+        // Agree on the transition inputs before entering variable-size collectives.
+        // Measurement plans can differ between hosts and do not enter this identity.
+        let identity = self.snapshot.identity.to_string();
+        let header = [step.sweep, step.seed, identity.len() as u64];
+        let mut expected = header;
+        leader.broadcast_into(&mut expected[..]);
+        let invalid = i32::from(
+            !self.supports_group() || self.check_step(step).is_err() || header != expected,
+        );
+        let mut mismatch = 0_i32;
+        comm.all_reduce_into(&invalid, &mut mismatch, SystemOperation::max());
+        if mismatch != 0 {
+            return Err(
+                "classical MPI group requires a built-in update and matching chain steps".into(),
+            );
+        }
+        let mut reference = identity.as_bytes().to_vec();
+        for chunk in reference.chunks_mut(1 << 20) {
+            leader.broadcast_into(chunk);
+        }
+        let invalid = i32::from(reference != identity.as_bytes());
+        comm.all_reduce_into(&invalid, &mut mismatch, SystemOperation::max());
+        if mismatch != 0 {
+            return Err("classical MPI transition identity mismatch".into());
+        }
+        let state = &mut self.snapshot.state;
+        for chunk in state.chunks_mut(1 << 20) {
+            leader.broadcast_into(chunk);
+        }
+        let rank = comm.rank() as usize;
+        let size = comm.size() as usize;
+        let h = &self.h;
+        let mut owned = Vec::new();
+        let mut gathered = Vec::new();
+        let mut first = (step.sweep % size as u64) as usize;
+        sweep_with(
+            h,
+            state,
+            step,
+            |s, site, proposed| {
+                owned.clear();
+                for (slot, change) in h.changes(s, site, proposed).enumerate() {
+                    // Exactly one owner per slot. MAX over unsigned bits and zero
+                    // transports even negative values and NaNs without FP reordering.
+                    owned.push(if (first + slot) % size == rank {
+                        change().to_bits()
+                    } else {
+                        0
+                    });
+                }
+                first = (first + 1) % size;
+                gathered.resize(owned.len(), 0_u64);
+                for (src, dst) in owned.chunks(1 << 20).zip(gathered.chunks_mut(1 << 20)) {
+                    comm.all_reduce_into(src, dst, SystemOperation::max());
+                }
+                Hamiltonian::sum_changes(gathered.iter().copied().map(f64::from_bits))
+            },
+            |selected| leader.broadcast_into(selected),
+        )?;
+        h.validate(state)
+    }
+
+    fn update(&mut self, step: &Step<'_>) -> Outcome<()> {
+        self.check_step(step)?;
         (self.sweep)(&self.h, &mut self.snapshot.state, step)?;
         self.h.validate(&self.snapshot.state)
     }
     fn measure(&mut self, step: &Step<'_>, name: &str) -> Outcome<Value> {
-        if step.chain != self.chain
-            || step.plan.point != self.point
-            || step.plan.operations != self.operations
-        {
-            return Err("classical chain or operation plan mismatch".into());
-        }
+        self.check_step(step)?;
         let measure = self
             .measurements
             .get(name)

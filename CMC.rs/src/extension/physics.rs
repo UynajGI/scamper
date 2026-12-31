@@ -275,33 +275,48 @@ impl Hamiltonian {
         self.delta(state, site, proposed)
     }
     pub(super) fn delta(&self, state: &[usize], site: usize, proposed: usize) -> Outcome<f64> {
-        let change = |terms: &[usize], old: usize, new: usize| -> f64 {
-            terms
-                .iter()
-                .map(|&t| {
-                    let f = &self.factors[t];
-                    f.coefficient * f.table[new] - f.coefficient * f.table[old]
-                })
-                .sum()
-        };
-        let mut result = change(&self.local[site], state[site], proposed);
-        let after = |i: usize| if i == site { proposed } else { state[i] };
+        Self::sum_changes(self.changes(state, site, proposed).map(|change| change()))
+    }
+
+    // Keep the local subtotal first, then one subtotal per physical edge in CSR order.
+    // Lazy evaluation lets MPI ranks skip arithmetic for slots owned by their peers.
+    pub(super) fn changes<'a>(
+        &'a self,
+        state: &'a [usize],
+        site: usize,
+        proposed: usize,
+    ) -> impl Iterator<Item = impl FnOnce() -> f64 + 'a> + 'a {
+        let after = move |i: usize| if i == site { proposed } else { state[i] };
         let q = self.spins.len();
-        // CSR appends incidences in edge-ID order. Only a loop repeats an ID.
-        let mut previous = None;
-        for &id in self.graph.edge_ids(site) {
-            if previous == Some(id) {
-                continue;
+        let ids = self.graph.edge_ids(site);
+        let local = std::iter::once((&self.local[site], state[site], proposed));
+        let edges = ids.iter().enumerate().filter_map(move |(i, &id)| {
+            // Only self-loops have two consecutive incidences with the same ID.
+            if i > 0 && ids[i - 1] == id {
+                return None;
             }
-            previous = Some(id);
             let e = &self.topology.edges[id];
-            result += change(
+            Some((
                 &self.bonds[id],
                 state[e.from] * q + state[e.to],
                 after(e.from) * q + after(e.to),
-            );
-        }
-        finite(result)
+            ))
+        });
+        local.chain(edges).map(move |(terms, old, new)| {
+            move || {
+                terms
+                    .iter()
+                    .map(|&t| {
+                        let f = &self.factors[t];
+                        f.coefficient * f.table[new] - f.coefficient * f.table[old]
+                    })
+                    .sum()
+            }
+        })
+    }
+
+    pub(super) fn sum_changes(changes: impl Iterator<Item = f64>) -> Outcome<f64> {
+        finite(changes.reduce(|a, b| a + b).unwrap_or(0.0))
     }
 }
 
