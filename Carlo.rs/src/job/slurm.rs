@@ -301,15 +301,10 @@ enum Allocation<'a> {
     },
 }
 
-fn render(
-    tasks: &[GridTask],
-    failures: Option<&[Failure]>,
-    mut resources: Resources,
-    ms_per_sweep: u64,
+fn allocation_directives(
+    resources: &mut Resources,
     allocation: Allocation<'_>,
-    mut argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
-) -> Result<Preview, CarloError> {
-    check_resources(resources, ms_per_sweep)?;
+) -> Result<(String, String), CarloError> {
     let mut directives = String::new();
     let mut launch = String::new();
     let partition = match allocation {
@@ -320,7 +315,7 @@ fn render(
             partition
         }
         Allocation::Mpi { layout, partition } => {
-            launch = layout.launch(&mut resources, &mut directives)?;
+            launch = layout.launch(resources, &mut directives)?;
             partition
         }
     };
@@ -333,6 +328,19 @@ fn render(
         }
         writeln!(directives, "#SBATCH --partition={name}").unwrap();
     }
+    Ok((directives, launch))
+}
+
+fn render(
+    tasks: &[GridTask],
+    failures: Option<&[Failure]>,
+    mut resources: Resources,
+    ms_per_sweep: u64,
+    allocation: Allocation<'_>,
+    mut argv: impl FnMut(usize, &GridTask, Action) -> Vec<String>,
+) -> Result<Preview, CarloError> {
+    check_resources(resources, ms_per_sweep)?;
+    let (directives, launch) = allocation_directives(&mut resources, allocation)?;
     let pending = index_failures(tasks, failures.unwrap_or_default())?;
     let Resources {
         cpus,

@@ -56,6 +56,41 @@ fn guide(q: &DMatrix<f64>, kinetic: &DMatrix<f64>) -> f64 {
     value
 }
 
+fn sample_square_fields(
+    fields: &mut [i8; SITES],
+    density: &mut DMatrix<f64>,
+    samples: &[[u64; WALKERS]],
+    index: usize,
+    coupling: f64,
+    weight: &mut f64,
+) -> Result<(), &'static str> {
+    for (i, field) in fields.iter_mut().enumerate() {
+        let m = 2. * density[(i, i)] - 1.;
+        let bias = coupling * m;
+        let p = 0.5 * (1. + bias);
+        if !(p > 0. && p < 1.) {
+            return Err("invalid spin field probability");
+        }
+        *field = if (samples[i][index] as f64) * 2_f64.powi(-53) < p {
+            1
+        } else {
+            -1
+        };
+        let s = f64::from(*field);
+        let ratio = 1. + s * bias;
+        *weight /= ratio;
+        // Condition the unvisited sites on this field, lower triangle only.
+        let c = 2. * s * coupling / ratio;
+        for j in i + 1..SITES {
+            let factor = c * density[(j, i)];
+            for k in j..SITES {
+                density[(k, j)] -= factor * density[(k, i)];
+            }
+        }
+    }
+    Ok(())
+}
+
 impl AfqmcSampler {
     pub(in super::super) fn advance_square_window(
         &mut self,
@@ -86,30 +121,14 @@ impl AfqmcSampler {
                 let initial = guide(&walker.up, &self.kinetic);
                 let q = (&half * &walker.up).qr().q();
                 let mut density = &q * q.transpose();
-                for (i, field) in fields.iter_mut().enumerate() {
-                    let m = 2. * density[(i, i)] - 1.;
-                    let bias = coupling * m;
-                    let p = 0.5 * (1. + bias);
-                    if !(p > 0. && p < 1.) {
-                        return Err("invalid spin field probability");
-                    }
-                    *field = if (samples[i][index] as f64) * 2_f64.powi(-53) < p {
-                        1
-                    } else {
-                        -1
-                    };
-                    let s = f64::from(*field);
-                    let ratio = 1. + s * bias;
-                    walker.weight /= ratio;
-                    // Condition the unvisited sites on this field, lower triangle only.
-                    let c = 2. * s * coupling / ratio;
-                    for j in i + 1..SITES {
-                        let factor = c * density[(j, i)];
-                        for k in j..SITES {
-                            density[(k, j)] -= factor * density[(k, i)];
-                        }
-                    }
-                }
+                sample_square_fields(
+                    &mut fields,
+                    &mut density,
+                    &samples,
+                    index,
+                    coupling,
+                    &mut walker.weight,
+                )?;
                 for (spin, orbitals) in [(1.0, &mut walker.up), (-1.0, &mut walker.down)] {
                     let (q, r) = (slice_matrix(&self.model, spin, &fields) * &*orbitals)
                         .qr()
@@ -137,32 +156,42 @@ impl AfqmcSampler {
                     advance(index, walker)?;
                 }
             }
-            self.path_attempts = self
-                .path_attempts
-                .checked_add(WALKERS as u64)
-                .ok_or("square path counter overflow")?;
-            let ess = self.effective_samples();
-            if !(1.0..=WALKERS as f64 + 1e-8).contains(&ess) {
-                return Err("invalid square effective population".into());
-            }
-            self.record_effective(ess);
-            let elapsed = self.path_attempts / WALKERS as u64;
-            if !elapsed.is_multiple_of(period) && ess > 0.8 * WALKERS as f64 {
-                // Reserve the systematic resampling draw even on skipped slices.
-                let _ = rng.random::<f64>();
-                continue;
-            }
-            let total = self.walkers.iter().map(|w| w.weight).sum::<f64>();
-            growth += (total / WALKERS as f64).ln();
-            if !growth.is_finite() {
-                return Err("nonfinite paired log growth".into());
-            }
-            self.control_population(rng);
-            if self.walkers.len() != WALKERS {
-                return Err("lost square population".into());
-            }
+            self.control_square_population(rng, period, &mut growth)?;
         }
         Ok(growth)
+    }
+
+    fn control_square_population(
+        &mut self,
+        rng: &mut impl Rng,
+        period: u64,
+        growth: &mut f64,
+    ) -> Result<(), String> {
+        self.path_attempts = self
+            .path_attempts
+            .checked_add(WALKERS as u64)
+            .ok_or("square path counter overflow")?;
+        let ess = self.effective_samples();
+        if !(1.0..=WALKERS as f64 + 1e-8).contains(&ess) {
+            return Err("invalid square effective population".into());
+        }
+        self.record_effective(ess);
+        let elapsed = self.path_attempts / WALKERS as u64;
+        if !elapsed.is_multiple_of(period) && ess > 0.8 * WALKERS as f64 {
+            // Reserve the systematic resampling draw even on skipped slices.
+            let _ = rng.random::<f64>();
+            return Ok(());
+        }
+        let total = self.walkers.iter().map(|w| w.weight).sum::<f64>();
+        *growth += (total / WALKERS as f64).ln();
+        if !growth.is_finite() {
+            return Err("nonfinite paired log growth".into());
+        }
+        self.control_population(rng);
+        if self.walkers.len() != WALKERS {
+            return Err("lost square population".into());
+        }
+        Ok(())
     }
 
     pub(in super::super) fn join_square(

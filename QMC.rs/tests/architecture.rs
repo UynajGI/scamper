@@ -238,6 +238,25 @@ fn family_errors_do_not_leak_the_host_error() {
 }
 
 #[test]
+fn hosting_identifiers_respect_token_boundaries() {
+    assert!(names_identifier(
+        "use carlo_rs::{Context, MpiBackend};",
+        "Context"
+    ));
+    assert!(names_identifier("carlo_rs::Context::new()", "Context"));
+    assert!(!names_identifier(
+        "use carlo_rs::ComputeContext;",
+        "Context"
+    ));
+    assert!(!names_identifier("carlo_rs::Context_v2", "Context"));
+}
+
+fn names_identifier(line: &str, name: &str) -> bool {
+    line.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| token == name)
+}
+
+#[test]
 fn hosting_types_stay_in_adapters() {
     let hosting = [
         "CarloError",
@@ -258,7 +277,7 @@ fn hosting_types_stay_in_adapters() {
             }
             for name in hosting {
                 assert!(
-                    !line.contains(name),
+                    !names_identifier(line, name),
                     "{rel} uses Carlo hosting type `{name}` outside an adapter: {line}"
                 );
             }

@@ -1090,21 +1090,7 @@ fn run_rung(
     for replica in 0..spec.samples {
         field.sample(&mut rng);
         let values = field.values();
-        order.sort_unstable_by(|&left, &right| {
-            values[right]
-                .total_cmp(&values[left])
-                .then(left.cmp(&right))
-        });
-
-        // Occupation counts n_p = #{field > z_p}; thresholds descend as p
-        // ascends, so one advancing pointer computes every count.
-        let mut count = 0;
-        for (point, &threshold) in thresholds.iter().enumerate() {
-            while count < vertices && values[order[count]] > threshold {
-                count += 1;
-            }
-            counts[point] = count;
-        }
+        rank_occupations(values, &mut order, thresholds, &mut counts);
 
         workspace.reset();
         for edge in 0..edges {
@@ -1136,82 +1122,20 @@ fn run_rung(
         }
     }
 
-    let mut susceptibility = vec![f64::NAN; points];
-    let mut finite_susceptibility = vec![f64::NAN; points];
-    let mut largest_fraction = vec![0.0; points];
-    let mut defined_fraction = vec![0.0; points];
-    for point in 0..points {
-        let mut defined = 0;
-        let mut finite_sum = 0.0;
-        let mut largest_sum = 0.0;
-        let mut largest_square = 0.0;
-        for replica in 0..spec.samples {
-            let value = chi[replica * points + point];
-            if value.is_finite() {
-                defined += 1;
-                finite_sum += value;
-            }
-            let fraction = largest[replica * points + point];
-            largest_sum += fraction;
-            largest_square += fraction * fraction;
-        }
-        defined_fraction[point] = defined as f64 / spec.samples as f64;
-        if defined != 0 {
-            finite_susceptibility[point] = finite_sum / defined as f64;
-        }
-        let mean_fraction = largest_sum / spec.samples as f64;
-        let variance =
-            (largest_square / spec.samples as f64 - mean_fraction * mean_fraction).max(0.0);
-        largest_fraction[point] = mean_fraction;
-        // Order-parameter susceptibility N Var(S_max/N) = Var(S_max)/N.
-        susceptibility[point] = vertices as f64 * variance;
-    }
+    let RungCurves {
+        susceptibility,
+        finite_susceptibility,
+        largest_fraction,
+        defined_fraction,
+    } = reduce_rung(spec, points, vertices, &chi, &largest);
 
     let pseudo_critical = peak_estimate(probabilities, &susceptibility, side)?;
     let largest_fraction_at_peak =
         interpolate(probabilities, &largest_fraction, pseudo_critical.value);
     let susceptibility_peak = interpolate(probabilities, &susceptibility, pseudo_critical.value);
 
-    // Bootstrap: resample replicas, recompute the variance susceptibility
-    // curve, its peak, and its maximum log-derivative.
-    let mut bootstrap_pc = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
-    let mut bootstrap_slope = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
-    let mut bootstrap_rng = Xoshiro256PlusPlus::seed_from_u64(
-        spec.seed ^ 0xd1b5_4a32_d192_ed03_u64.wrapping_mul(rung_index as u64 + 1),
-    );
-    let mut indices = vec![0_usize; spec.samples];
-    let mut curvature = vec![f64::NAN; points];
-    let mut fractions = vec![0.0_f64; points];
-    for _ in 0..BOOTSTRAP_RESAMPLES {
-        for index in &mut indices {
-            *index = bootstrap_rng.random_range(0..spec.samples);
-        }
-        fractions.fill(0.0);
-        for &replica in &indices {
-            let base = replica * points;
-            for point in 0..points {
-                fractions[point] += largest[base + point];
-            }
-        }
-        let mut sums = vec![0.0_f64; points];
-        for &replica in &indices {
-            let base = replica * points;
-            for point in 0..points {
-                let value = largest[base + point];
-                sums[point] += value * value;
-            }
-        }
-        for point in 0..points {
-            let mean = fractions[point] / spec.samples as f64;
-            let variance = (sums[point] / spec.samples as f64 - mean * mean).max(0.0);
-            curvature[point] = vertices as f64 * variance;
-        }
-        match peak_estimate(probabilities, &curvature, side) {
-            Ok(estimate) => bootstrap_pc.push(estimate.value),
-            Err(_) => bootstrap_pc.push(f64::NAN),
-        }
-        bootstrap_slope.push(maximum_log_derivative(probabilities, &curvature));
-    }
+    let (bootstrap_pc, bootstrap_slope) =
+        bootstrap_rung(spec, side, probabilities, rung_index, vertices, &largest);
 
     let finite_pc: Vec<f64> = bootstrap_pc
         .iter()
@@ -1257,6 +1181,131 @@ fn run_rung(
             slope_bootstrap: slope_values,
         },
     ))
+}
+
+fn rank_occupations(values: &[f64], order: &mut [usize], thresholds: &[f64], counts: &mut [usize]) {
+    let vertices = order.len();
+    order.sort_unstable_by(|&left, &right| {
+        values[right]
+            .total_cmp(&values[left])
+            .then(left.cmp(&right))
+    });
+
+    // Occupation counts n_p = #{field > z_p}; thresholds descend as p
+    // ascends, so one advancing pointer computes every count.
+    let mut count = 0;
+    for (point, &threshold) in thresholds.iter().enumerate() {
+        while count < vertices && values[order[count]] > threshold {
+            count += 1;
+        }
+        counts[point] = count;
+    }
+}
+
+struct RungCurves {
+    susceptibility: Vec<f64>,
+    finite_susceptibility: Vec<f64>,
+    largest_fraction: Vec<f64>,
+    defined_fraction: Vec<f64>,
+}
+
+fn reduce_rung(
+    spec: &ThresholdLadderSpec,
+    points: usize,
+    vertices: usize,
+    chi: &[f64],
+    largest: &[f64],
+) -> RungCurves {
+    let mut susceptibility = vec![f64::NAN; points];
+    let mut finite_susceptibility = vec![f64::NAN; points];
+    let mut largest_fraction = vec![0.0; points];
+    let mut defined_fraction = vec![0.0; points];
+    for point in 0..points {
+        let mut defined = 0;
+        let mut finite_sum = 0.0;
+        let mut largest_sum = 0.0;
+        let mut largest_square = 0.0;
+        for replica in 0..spec.samples {
+            let value = chi[replica * points + point];
+            if value.is_finite() {
+                defined += 1;
+                finite_sum += value;
+            }
+            let fraction = largest[replica * points + point];
+            largest_sum += fraction;
+            largest_square += fraction * fraction;
+        }
+        defined_fraction[point] = defined as f64 / spec.samples as f64;
+        if defined != 0 {
+            finite_susceptibility[point] = finite_sum / defined as f64;
+        }
+        let mean_fraction = largest_sum / spec.samples as f64;
+        let variance =
+            (largest_square / spec.samples as f64 - mean_fraction * mean_fraction).max(0.0);
+        largest_fraction[point] = mean_fraction;
+        // Order-parameter susceptibility N Var(S_max/N) = Var(S_max)/N.
+        susceptibility[point] = vertices as f64 * variance;
+    }
+
+    RungCurves {
+        susceptibility,
+        finite_susceptibility,
+        largest_fraction,
+        defined_fraction,
+    }
+}
+
+fn bootstrap_rung(
+    spec: &ThresholdLadderSpec,
+    side: usize,
+    probabilities: &[f64],
+    rung_index: usize,
+    vertices: usize,
+    largest: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let points = probabilities.len();
+    // Bootstrap: resample replicas, recompute the variance susceptibility
+    // curve, its peak, and its maximum log-derivative.
+    let mut bootstrap_pc = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    let mut bootstrap_slope = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    let mut bootstrap_rng = Xoshiro256PlusPlus::seed_from_u64(
+        spec.seed ^ 0xd1b5_4a32_d192_ed03_u64.wrapping_mul(rung_index as u64 + 1),
+    );
+    let mut indices = vec![0_usize; spec.samples];
+    let mut curvature = vec![f64::NAN; points];
+    let mut fractions = vec![0.0_f64; points];
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        for index in &mut indices {
+            *index = bootstrap_rng.random_range(0..spec.samples);
+        }
+        fractions.fill(0.0);
+        for &replica in &indices {
+            let base = replica * points;
+            for point in 0..points {
+                fractions[point] += largest[base + point];
+            }
+        }
+        let mut sums = vec![0.0_f64; points];
+        for &replica in &indices {
+            let base = replica * points;
+            for point in 0..points {
+                let value = largest[base + point];
+                sums[point] += value * value;
+            }
+        }
+        for point in 0..points {
+            let mean = fractions[point] / spec.samples as f64;
+            let variance = (sums[point] / spec.samples as f64 - mean * mean).max(0.0);
+            curvature[point] = vertices as f64 * variance;
+        }
+        match peak_estimate(probabilities, &curvature, side) {
+            Ok(estimate) => bootstrap_pc.push(estimate.value),
+            Err(_) => bootstrap_pc.push(f64::NAN),
+        }
+        bootstrap_slope.push(maximum_log_derivative(probabilities, &curvature));
+    }
+
+    (bootstrap_pc, bootstrap_slope)
 }
 
 /// Parabolic peak of `curve` on an equally spaced grid; the peak must be

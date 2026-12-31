@@ -32,7 +32,7 @@ impl MatrixFreeSr {
         let n = self.force.len();
         let _system = ctx.reserve::<[f64; 2]>(n).map_err(compute_error)?;
         let (shift, rhs) = self.system(convention, rate, lambda);
-        let mut rr = rhs.norm_squared();
+        let rr = rhs.norm_squared();
         let zero = rhs.iter().all(|&x| x == 0.);
         if !zero {
             require_finite_positive("squared force", rr)?;
@@ -41,11 +41,24 @@ impl MatrixFreeSr {
         if zero && backend == ResidentBackend::Cpu {
             return Ok((zero_step(rhs), ResidentStats::default()));
         }
-        let mut cg = ResidentCg::new(ctx, backend, &self.rows, shift.as_slice(), rhs.as_slice())
+        let cg = ResidentCg::new(ctx, backend, &self.rows, shift.as_slice(), rhs.as_slice())
             .map_err(compute_error)?;
         if zero {
             return Ok((zero_step(rhs), cg.session.stats()));
         }
+        self.solve_nonzero(ctx, cg, (&shift, &rhs), rr, tolerance, max_iterations)
+    }
+
+    fn solve_nonzero(
+        &self,
+        ctx: &ComputeContext,
+        mut cg: ResidentCg,
+        (shift, rhs): (&DVector<f64>, &DVector<f64>),
+        mut rr: f64,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<(SrStep, ResidentStats), VariationalError> {
+        let n = self.force.len();
         let initial = rr.sqrt();
         let mut reference = ctx
             .shifted_gram(&self.rows, shift.as_slice())
@@ -55,14 +68,7 @@ impl MatrixFreeSr {
         let _check = ctx.reserve::<[f64; 2]>(n).map_err(compute_error)?;
         let mut residual = DVector::zeros(n);
         for iterations in 1..=max_iterations {
-            let curvature = cg.curvature().map_err(|error| match error {
-                ComputeError::NonFinite(_) => {
-                    VariationalError::invalid("CG curvature", error.to_string())
-                }
-                _ => compute_error(error),
-            })?;
-            require_finite_positive("CG curvature", curvature)?;
-            let next = cg.advance(rr / curvature).map_err(compute_error)?;
+            let next = cg.iterate(rr)?;
             if next.sqrt() <= tolerance * initial {
                 let delta = cg.session.download(cg.x).map_err(compute_error)?;
                 reference
@@ -84,10 +90,7 @@ impl MatrixFreeSr {
                     ));
                 }
                 if iterations < max_iterations {
-                    cg.session
-                        .upload(cg.r, residual.as_slice())
-                        .map_err(compute_error)?;
-                    cg.direction(0.).map_err(compute_error)?;
+                    cg.restart(residual.as_slice()).map_err(compute_error)?;
                 }
             } else {
                 if iterations < max_iterations {
@@ -143,18 +146,7 @@ impl ResidentCg {
             .and_then(|v| v.checked_add(1))
             .ok_or(ComputeError::ShapeOverflow)?;
         let mut session = ctx.resident(backend, capacity)?;
-        let matrix = session.allocate(len)?;
-        {
-            let _staging = ctx.reserve::<f64>(len)?;
-            let mut packed = Vec::new();
-            packed
-                .try_reserve_exact(len)
-                .map_err(|e| ComputeError::Execution(e.to_string()))?;
-            for row in rows {
-                packed.extend_from_slice(row);
-            }
-            session.upload(matrix, &packed)?;
-        }
+        let matrix = Self::upload_matrix(ctx, &mut session, rows, len)?;
         let diagonal = session.allocate(n)?;
         let x = session.allocate(n)?;
         let r = session.allocate(n)?;
@@ -181,6 +173,43 @@ impl ResidentCg {
             scalar: session.allocate(1)?,
             session,
         })
+    }
+
+    fn upload_matrix(
+        ctx: &ComputeContext,
+        session: &mut ResidentSession,
+        rows: &[Vec<f64>],
+        len: usize,
+    ) -> Result<Slot, ComputeError> {
+        let matrix = session.allocate(len)?;
+        {
+            let _staging = ctx.reserve::<f64>(len)?;
+            let mut packed = Vec::new();
+            packed
+                .try_reserve_exact(len)
+                .map_err(|e| ComputeError::Execution(e.to_string()))?;
+            for row in rows {
+                packed.extend_from_slice(row);
+            }
+            session.upload(matrix, &packed)?;
+        }
+        Ok(matrix)
+    }
+
+    fn restart(&mut self, residual: &[f64]) -> Result<(), ComputeError> {
+        self.session.upload(self.r, residual)?;
+        self.direction(0.)
+    }
+
+    fn iterate(&mut self, rr: f64) -> Result<f64, VariationalError> {
+        let curvature = self.curvature().map_err(|error| match error {
+            ComputeError::NonFinite(_) => {
+                VariationalError::invalid("CG curvature", error.to_string())
+            }
+            _ => compute_error(error),
+        })?;
+        require_finite_positive("CG curvature", curvature)?;
+        self.advance(rr / curvature).map_err(compute_error)
     }
 
     fn dot(&mut self, a: Slot, b: Slot) -> Result<f64, ComputeError> {

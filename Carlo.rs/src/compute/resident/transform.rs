@@ -4,6 +4,32 @@ use crate::compute::{
     Complex64,
 };
 
+struct FftDimensions {
+    #[cfg(feature = "cuda")]
+    volume: usize,
+    elements: usize,
+}
+
+impl FftDimensions {
+    fn new(shape: &[usize], batch: usize, slot_elements: usize) -> Result<Self, ComputeError> {
+        if !(1..=3).contains(&shape.len()) || shape.contains(&0) || batch == 0 {
+            return Err(InvalidInput("invalid resident FFT dimensions"));
+        }
+        let volume = shape
+            .iter()
+            .try_fold(1usize, |n, &axis| n.checked_mul(axis).ok_or(ShapeOverflow))?;
+        let elements = volume.checked_mul(batch).ok_or(ShapeOverflow)?;
+        if elements != slot_elements {
+            return Err(InvalidInput("resident FFT length mismatch"));
+        }
+        Ok(Self {
+            #[cfg(feature = "cuda")]
+            volume,
+            elements,
+        })
+    }
+}
+
 impl ResidentSession {
     /// In-place transforms of contiguous tensors. The batch dimension is never transformed.
     pub fn fft(
@@ -17,21 +43,13 @@ impl ResidentSession {
     ) -> Result<(), ComputeError> {
         let slot = slot.0;
         self.check(slot, true)?;
-        if !(1..=3).contains(&shape.len()) || shape.contains(&0) || batch == 0 {
-            return Err(InvalidInput("invalid resident FFT dimensions"));
-        }
-        let volume = shape
-            .iter()
-            .try_fold(1usize, |n, &axis| n.checked_mul(axis).ok_or(ShapeOverflow))?;
-        let elements = volume.checked_mul(batch).ok_or(ShapeOverflow)?;
-        if elements != slot.len / 2 {
-            return Err(InvalidInput("resident FFT length mismatch"));
-        }
+        let dimensions = FftDimensions::new(shape, batch, slot.len / 2)?;
         match &mut self.arena {
             Arena::Cpu(data) => {
                 let plan = FftPlan::new(&self.context, shape, &[0, 1, 2][..shape.len()])?;
                 let (line, temp) = plan.scratch_lengths();
-                let count = elements
+                let count = dimensions
+                    .elements
                     .checked_add(line)
                     .and_then(|n| n.checked_add(temp))
                     .ok_or(ShapeOverflow)?;
@@ -52,7 +70,7 @@ impl ResidentSession {
                 let pairs = data[slot.range()].as_chunks_mut::<2>().0;
                 work.extend(pairs.iter().map(|&[re, im]| Complex64::new(re, im)));
                 work.resize(count, Complex64::default());
-                let (values, scratch) = work.split_at_mut(elements);
+                let (values, scratch) = work.split_at_mut(dimensions.elements);
                 let (line, temp) = scratch.split_at_mut(line);
                 plan.transform_blocks(values, direction, normalization, line, temp);
                 for (pair, z) in pairs.iter_mut().zip(values) {
@@ -71,7 +89,7 @@ impl ResidentSession {
                     batch as u64,
                     axes[2] as u64,
                     (direction == FftDirection::Inverse) as u64,
-                    normalization.scale(direction, volume).to_bits(),
+                    normalization.scale(direction, dimensions.volume).to_bits(),
                     held.min(workspace_limit_bytes) as u64,
                 ];
                 // A short budget returns the required size before the slot is mutated.

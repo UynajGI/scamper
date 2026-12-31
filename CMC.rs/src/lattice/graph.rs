@@ -300,7 +300,10 @@ impl CsrLattice {
         if self.offsets[self.n_sites] != self.n_bonds {
             return Err("last offset must equal n_bonds".to_string());
         }
+        self.validate_incidences()
+    }
 
+    fn validate_incidences(&self) -> Result<(), String> {
         let mut incidence_counts = Self::filled_array(self.edges.len(), 0usize)?;
         let mut endpoint_counts = Self::filled_array(self.edges.len(), [0usize; 2])?;
         for site in 0..self.n_sites {

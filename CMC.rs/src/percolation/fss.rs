@@ -629,44 +629,9 @@ pub enum FssError {
     NoCrossing,
 }
 
-impl core::fmt::Display for FssError {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl FssError {
+    fn fmt_sampling_error(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::ZeroSize => write!(formatter, "finite-size labels must be non-zero"),
-            Self::Probability { probability } => {
-                write!(formatter, "probability {probability} outside [0, 1]")
-            }
-            Self::Value { value } => write!(formatter, "value {value} is not finite"),
-            Self::StandardError { standard_error } => {
-                write!(
-                    formatter,
-                    "standard error {standard_error} is not finite and non-negative"
-                )
-            }
-            Self::EmptyTopology => write!(formatter, "Binder sample needs a non-empty topology"),
-            Self::LargestExceedsTotal { largest, total } => write!(
-                formatter,
-                "largest component {largest} exceeds topology size {total}"
-            ),
-            Self::EmptyCurve => write!(formatter, "finite-size curve has no points"),
-            Self::EmptyCollapse => write!(formatter, "collapse needs at least one point"),
-            Self::Window { reason } => write!(formatter, "invalid scaling window: {reason}"),
-            Self::Tolerance { tolerance } => {
-                write!(
-                    formatter,
-                    "coordinate tolerance {tolerance} must be finite and positive"
-                )
-            }
-            Self::NoCollapsePairs => {
-                write!(
-                    formatter,
-                    "no cross-size pair falls inside the coordinate tolerance"
-                )
-            }
-            Self::DegeneratePair { first, second } => write!(
-                formatter,
-                "points {first} and {second} differ with zero combined uncertainty"
-            ),
             Self::EmptySamples => write!(formatter, "bootstrap needs at least one sample"),
             Self::EmptyCorrelation => {
                 write!(formatter, "correlation length needs at least one point")
@@ -705,6 +670,58 @@ impl core::fmt::Display for FssError {
                 )
             }
             Self::Capacity => write!(formatter, "could not reserve bootstrap storage"),
+            _ => unreachable!("only bootstrap and correlation errors are delegated"),
+        }
+    }
+}
+
+impl core::fmt::Display for FssError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ZeroSize => write!(formatter, "finite-size labels must be non-zero"),
+            Self::Probability { probability } => {
+                write!(formatter, "probability {probability} outside [0, 1]")
+            }
+            Self::Value { value } => write!(formatter, "value {value} is not finite"),
+            Self::StandardError { standard_error } => {
+                write!(
+                    formatter,
+                    "standard error {standard_error} is not finite and non-negative"
+                )
+            }
+            Self::EmptyTopology => write!(formatter, "Binder sample needs a non-empty topology"),
+            Self::LargestExceedsTotal { largest, total } => write!(
+                formatter,
+                "largest component {largest} exceeds topology size {total}"
+            ),
+            Self::EmptyCurve => write!(formatter, "finite-size curve has no points"),
+            Self::EmptyCollapse => write!(formatter, "collapse needs at least one point"),
+            Self::Window { reason } => write!(formatter, "invalid scaling window: {reason}"),
+            Self::Tolerance { tolerance } => {
+                write!(
+                    formatter,
+                    "coordinate tolerance {tolerance} must be finite and positive"
+                )
+            }
+            Self::NoCollapsePairs => {
+                write!(
+                    formatter,
+                    "no cross-size pair falls inside the coordinate tolerance"
+                )
+            }
+            Self::DegeneratePair { first, second } => write!(
+                formatter,
+                "points {first} and {second} differ with zero combined uncertainty"
+            ),
+            Self::EmptySamples
+            | Self::EmptyCorrelation
+            | Self::Dimensions { .. }
+            | Self::Distance { .. }
+            | Self::CorrelationValue { .. }
+            | Self::UndefinedCorrelation
+            | Self::Resamples { .. }
+            | Self::Statistic { .. }
+            | Self::Capacity => self.fmt_sampling_error(formatter),
             Self::CurveSize {
                 index,
                 expected,

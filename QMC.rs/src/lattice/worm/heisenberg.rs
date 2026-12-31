@@ -322,6 +322,20 @@ mod checkpoint {
         pair_delete_ok
     );
     impl WormHeisenbergSampler {
+        fn valid_sample_counts(&self, steps: u64) -> bool {
+            self.diagonal_samples == steps
+                && self.closed_samples == steps
+                && self.order_samples == steps
+                && self.closes <= steps
+                && self.order_sum >= 0.0
+                && self.insert_ok <= self.insert_tried
+                && self.delete_ok <= self.delete_tried
+                && self.toggle_ok <= self.toggle_tried
+                && self.flip_ok <= self.flip_tried
+                && self.pair_ok <= self.pair_tried
+                && self.pair_delete_ok <= self.pair_delete_tried
+        }
+
         pub(in crate::lattice::worm) fn valid_clock(&self, steps: u64, original: &Self) -> bool {
             let n = self.graph.site_count();
             let nodes = self.loop_parent.len();
@@ -352,17 +366,7 @@ mod checkpoint {
                     .iter()
                     .zip(&self.open_tries)
                     .all(|(hits, tries)| hits <= tries && *tries <= steps)
-                && self.diagonal_samples == steps
-                && self.closed_samples == steps
-                && self.order_samples == steps
-                && self.closes <= steps
-                && self.order_sum >= 0.0
-                && self.insert_ok <= self.insert_tried
-                && self.delete_ok <= self.delete_tried
-                && self.toggle_ok <= self.toggle_tried
-                && self.flip_ok <= self.flip_tried
-                && self.pair_ok <= self.pair_tried
-                && self.pair_delete_ok <= self.pair_delete_tried
+                && self.valid_sample_counts(steps)
                 && propagates(
                     &self.graph,
                     self.tail,

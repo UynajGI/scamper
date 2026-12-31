@@ -163,12 +163,8 @@ impl Sparse {
         }
     }
 
-    fn evolve(&mut self, trial: &[C], shift: f64, time: f64, step: f64) -> Result<Vec<C>> {
-        let mut v = trial.to_vec();
-        if time == 0. {
-            return Ok(v);
-        }
-        let mut diagonal = Vec::with_capacity(v.len());
+    fn shift_diagonal(&mut self, shift: f64, capacity: usize) -> (Vec<f64>, f64) {
+        let mut diagonal = Vec::with_capacity(capacity);
         let mut bound = 0_f64;
         for (i, row) in self.0.iter_mut().enumerate() {
             let mut sum = 0.;
@@ -181,6 +177,15 @@ impl Sparse {
             }
             bound = bound.max(sum);
         }
+        (diagonal, bound)
+    }
+
+    fn evolve(&mut self, trial: &[C], shift: f64, time: f64, step: f64) -> Result<Vec<C>> {
+        let mut v = trial.to_vec();
+        if time == 0. {
+            return Ok(v);
+        }
+        let (diagonal, bound) = self.shift_diagonal(shift, v.len());
         let steps = (time / step).max(time * bound / 2.).ceil().max(1.);
         check(
             steps <= 4096. && bound.is_finite(),

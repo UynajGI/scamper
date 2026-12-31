@@ -357,11 +357,26 @@ fn detect_winding_axes(graph: &CsrGraph) -> WindingAxes {
     if step != sites {
         return WindingAxes::default();
     }
+    if !periodic_neighbors(graph, &kinds, &lengths, &steps) {
+        return WindingAxes::default();
+    }
+    if !unambiguous_hops(graph, &lengths, &steps) {
+        return WindingAxes::default();
+    }
+    let degenerate = lengths.iter().filter(|&&length| length == 2).count();
+    WindingAxes {
+        lengths,
+        steps,
+        degenerate,
+    }
+}
+
+fn periodic_neighbors(graph: &CsrGraph, kinds: &[u16], lengths: &[usize], steps: &[usize]) -> bool {
     for axis in 0..kinds.len() {
         let length = lengths[axis];
         let width = steps[axis];
         let kind = kinds[axis];
-        for site in 0..sites {
+        for site in 0..graph.site_count() {
             let (forward, backward) = axis_neighbors(width, length, site);
             let mut forward_found = false;
             let mut backward_found = false;
@@ -376,13 +391,17 @@ fn detect_winding_axes(graph: &CsrGraph) -> WindingAxes {
             }
             if length == 2 {
                 if degree != 1 || !forward_found {
-                    return WindingAxes::default();
+                    return false;
                 }
             } else if degree != 2 || !forward_found || !backward_found {
-                return WindingAxes::default();
+                return false;
             }
         }
     }
+    true
+}
+
+fn unambiguous_hops(graph: &CsrGraph, lengths: &[usize], steps: &[usize]) -> bool {
     // Each hop of a non-degenerate axis must have a resolvable direction, and
     // no hop of another axis may be mistaken for it.
     for edge in graph.edges() {
@@ -392,24 +411,19 @@ fn detect_winding_axes(graph: &CsrGraph) -> WindingAxes {
         }
         for (source, target) in [(edge.source, edge.target), (edge.target, edge.source)] {
             if hop_displacement(steps[axis], lengths[axis], source, target) == 0 {
-                return WindingAxes::default();
+                return false;
             }
-            for other in 0..kinds.len() {
+            for other in 0..lengths.len() {
                 if other == axis || lengths[other] < 3 {
                     continue;
                 }
                 if hop_displacement(steps[other], lengths[other], source, target) != 0 {
-                    return WindingAxes::default();
+                    return false;
                 }
             }
         }
     }
-    let degenerate = lengths.iter().filter(|&&length| length == 2).count();
-    WindingAxes {
-        lengths,
-        steps,
-        degenerate,
-    }
+    true
 }
 
 /// `true` when some component of `graph` contains a cycle.
@@ -1751,62 +1765,15 @@ impl BoseWormSampler {
                     worms += 1;
                 } else {
                     real += 1;
-                    let partner = match self.legs.get(leg.partner as usize) {
-                        Some(partner) if !partner.is_free() => partner,
-                        _ => {
-                            return Err(LatticeQmcError::InvalidConfiguration(format!(
-                                "leg {id} has dangling partner {}",
-                                leg.partner
-                            )))
-                        }
-                    };
-                    if partner.partner != id {
-                        return Err(LatticeQmcError::InvalidConfiguration(format!(
-                            "leg {id} partner link is not symmetric"
-                        )));
-                    }
-                    if partner.tau != leg.tau || partner.delta == leg.delta {
-                        return Err(LatticeQmcError::InvalidConfiguration(format!(
-                            "leg {id} and its partner are not an opposite-sign equal-time kink"
-                        )));
-                    }
-                    if partner.site == leg.site {
-                        return Err(LatticeQmcError::InvalidConfiguration(format!(
-                            "leg {id} kink joins site {} to itself",
-                            leg.site
-                        )));
-                    }
+                    self.validate_partner(id, leg)?;
                 }
             }
-            let mut n = line.base;
-            if n < 0 || n > cutoff {
-                return Err(LatticeQmcError::InvalidConfiguration(format!(
-                    "site {site} base occupation {n} outside [0, {cutoff}]"
-                )));
-            }
-            let mut shift = 0i32;
-            for &(_, delta, id) in &line.events {
-                n += delta as i32;
-                if self.legs[id as usize].is_worm() {
-                    shift += delta as i32;
-                }
-                if n < 0 || n > cutoff {
-                    return Err(LatticeQmcError::InvalidConfiguration(format!(
-                        "site {site} occupation {n} outside [0, {cutoff}]"
-                    )));
-                }
-            }
-            // Every site must carry a periodic worldline. The two worm legs
-            // realise the `a^dag`/`a` insertion of the extended ensemble and
-            // are always compensated by the kink set, so the same condition
-            // holds while the worm is open.
-            if n != line.base {
-                return Err(LatticeQmcError::InvalidConfiguration(format!(
-                    "site {site} worldline is not periodic"
-                )));
-            }
-            let _ = shift;
+            self.validate_occupation(site, line, cutoff)?;
         }
+        self.validate_leg_counts(real, worms)
+    }
+
+    fn validate_leg_counts(&self, real: usize, worms: usize) -> Result<(), LatticeQmcError> {
         if !real.is_multiple_of(2) {
             return Err(LatticeQmcError::InvalidConfiguration(
                 "odd number of kink legs".into(),
@@ -1831,6 +1798,72 @@ impl BoseWormSampler {
         if worms != expected {
             return Err(LatticeQmcError::InvalidConfiguration(format!(
                 "expected {expected} attached worm legs, found {worms}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_occupation(
+        &self,
+        site: usize,
+        line: &SiteLine,
+        cutoff: i32,
+    ) -> Result<(), LatticeQmcError> {
+        let mut n = line.base;
+        if n < 0 || n > cutoff {
+            return Err(LatticeQmcError::InvalidConfiguration(format!(
+                "site {site} base occupation {n} outside [0, {cutoff}]"
+            )));
+        }
+        let mut shift = 0i32;
+        for &(_, delta, id) in &line.events {
+            n += delta as i32;
+            if self.legs[id as usize].is_worm() {
+                shift += delta as i32;
+            }
+            if n < 0 || n > cutoff {
+                return Err(LatticeQmcError::InvalidConfiguration(format!(
+                    "site {site} occupation {n} outside [0, {cutoff}]"
+                )));
+            }
+        }
+        // Every site must carry a periodic worldline. The two worm legs
+        // realise the `a^dag`/`a` insertion of the extended ensemble and
+        // are always compensated by the kink set, so the same condition
+        // holds while the worm is open.
+        if n != line.base {
+            return Err(LatticeQmcError::InvalidConfiguration(format!(
+                "site {site} worldline is not periodic"
+            )));
+        }
+        let _ = shift;
+        Ok(())
+    }
+
+    fn validate_partner(&self, id: u32, leg: Leg) -> Result<(), LatticeQmcError> {
+        let partner = match self.legs.get(leg.partner as usize) {
+            Some(partner) if !partner.is_free() => partner,
+            _ => {
+                return Err(LatticeQmcError::InvalidConfiguration(format!(
+                    "leg {id} has dangling partner {}",
+                    leg.partner
+                )))
+            }
+        };
+        if partner.partner != id {
+            return Err(LatticeQmcError::InvalidConfiguration(format!(
+                "leg {id} partner link is not symmetric"
+            )));
+        }
+        if partner.tau != leg.tau || partner.delta == leg.delta {
+            return Err(LatticeQmcError::InvalidConfiguration(format!(
+                "leg {id} and its partner are not an opposite-sign equal-time kink"
+            )));
+        }
+        if partner.site == leg.site {
+            return Err(LatticeQmcError::InvalidConfiguration(format!(
+                "leg {id} kink joins site {} to itself",
+                leg.site
             )));
         }
         Ok(())

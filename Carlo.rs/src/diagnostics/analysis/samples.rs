@@ -89,7 +89,9 @@ struct Run<'a> {
     rows: Vec<Draw<'a>>,
 }
 
-pub(super) fn prepare(input: &Input) -> Result<Data, CarloError> {
+type Draws<'a> = BTreeMap<(&'a str, u64), Draw<'a>>;
+
+fn collect_draws(input: &Input) -> Result<(Draws<'_>, usize), CarloError> {
     let mut unique = BTreeMap::new();
     let mut duplicates = 0;
     for c in &input.chains {
@@ -135,6 +137,10 @@ pub(super) fn prepare(input: &Input) -> Result<Data, CarloError> {
             }
         }
     }
+    Ok((unique, duplicates))
+}
+
+fn contiguous_runs(unique: Draws<'_>) -> Vec<Run<'_>> {
     let mut runs: Vec<Run<'_>> = Vec::new();
     for ((id, index), row) in unique {
         if let Some(last) = runs.last_mut() {
@@ -152,9 +158,16 @@ pub(super) fn prepare(input: &Input) -> Result<Data, CarloError> {
             rows: vec![row],
         });
     }
+    runs
+}
+
+fn build_blocks(
+    input: &Input,
+    runs: &mut [Run<'_>],
+) -> Result<(Vec<Interval>, Vec<Block>), CarloError> {
     let mut intervals = Vec::new();
     let mut blocks = Vec::new();
-    for run in &mut runs {
+    for run in runs {
         let n = run.rows.len();
         let dropped = n % input.block_size;
         if dropped != 0 && input.remainder == Remainder::Reject {
@@ -183,6 +196,13 @@ pub(super) fn prepare(input: &Input) -> Result<Data, CarloError> {
             "missing raw samples or fewer than two complete blocks for uncertainty estimation",
         ));
     }
+    Ok((intervals, blocks))
+}
+
+pub(super) fn prepare(input: &Input) -> Result<Data, CarloError> {
+    let (unique, duplicates) = collect_draws(input)?;
+    let mut runs = contiguous_runs(unique);
+    let (intervals, blocks) = build_blocks(input, &mut runs)?;
     let unavailable = if input.sampling != Sampling::IndependentChain {
         Some("independent chains not declared")
     } else if runs.windows(2).any(|w| w[0].id == w[1].id) {

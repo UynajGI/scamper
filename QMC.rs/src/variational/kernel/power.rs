@@ -595,6 +595,14 @@ impl<'a> PowerProjector<'a> {
             }
             block = self.orthonormal_basis(&applied)?;
         }
+        self.rayleigh_ritz(&block, dim)
+    }
+
+    fn rayleigh_ritz(
+        &self,
+        block: &[Vec<f64>],
+        dim: usize,
+    ) -> Result<PowerSubspace, VariationalError> {
         let k = block.len();
         let mut hamiltonian = DMatrix::zeros(k, k);
         for (i, vector) in block.iter().enumerate() {
@@ -1705,6 +1713,51 @@ impl<'a> WalkerProjector<'a> {
                  projector would have a sign problem",
             )
         })?;
+        let (start, max_parallel_diagonal) = Self::select_start(trial, graph, sector)?;
+        let start_energy = trial.local_energy(&start.config, graph).ok_or_else(|| {
+            VariationalError::invalid("trial", "the start configuration is an amplitude node")
+        })?;
+        let diagonal_weight = 1.0 - options.time_step * (max_parallel_diagonal - start_energy);
+        if diagonal_weight < 0.0 {
+            return Err(VariationalError::invalid(
+                "time_step",
+                format!(
+                    "τ = {} makes the diagonal weight negative ({diagonal_weight:.3e}); the \
+                     largest diagonal element is {max_parallel_diagonal} and the start energy is \
+                     {start_energy}",
+                    options.time_step
+                ),
+            ));
+        }
+        let projector = Self {
+            trial,
+            graph,
+            sector,
+            options,
+            colour,
+            start,
+            start_energy,
+            max_parallel_diagonal,
+        };
+        let violations = projector.marshall_residual()?;
+        if violations > 0 {
+            return Err(VariationalError::invalid(
+                "trial",
+                format!(
+                    "{violations} configuration(s) of the sector are outside the Marshall gauge \
+                     (nodes or relative sign flips); the walker projector needs a sign-consistent \
+                     nodeless trial"
+                ),
+            ));
+        }
+        Ok(projector)
+    }
+
+    fn select_start(
+        trial: &dyn PowerTrial,
+        graph: &HeisenbergGraph,
+        sector: &SpinSector,
+    ) -> Result<(ProjectionWalker, f64), VariationalError> {
         let mut best: Option<(SpinConfig, u64, f64)> = None;
         let mut max_parallel_diagonal = f64::NEG_INFINITY;
         for row in 0..sector.dim() {
@@ -1731,48 +1784,15 @@ impl<'a> WalkerProjector<'a> {
                 "every amplitude in the sector vanishes, nothing to project",
             ));
         }
-        let start_energy = trial.local_energy(&config, graph).ok_or_else(|| {
-            VariationalError::invalid("trial", "the start configuration is an amplitude node")
-        })?;
-        let diagonal_weight = 1.0 - options.time_step * (max_parallel_diagonal - start_energy);
-        if diagonal_weight < 0.0 {
-            return Err(VariationalError::invalid(
-                "time_step",
-                format!(
-                    "τ = {} makes the diagonal weight negative ({diagonal_weight:.3e}); the \
-                     largest diagonal element is {max_parallel_diagonal} and the start energy is \
-                     {start_energy}",
-                    options.time_step
-                ),
-            ));
-        }
-        let projector = Self {
-            trial,
-            graph,
-            sector,
-            options,
-            colour,
-            start: ProjectionWalker {
+        Ok((
+            ProjectionWalker {
                 config,
                 bits,
                 magnitude,
                 weight: 1.0,
             },
-            start_energy,
             max_parallel_diagonal,
-        };
-        let violations = projector.marshall_residual()?;
-        if violations > 0 {
-            return Err(VariationalError::invalid(
-                "trial",
-                format!(
-                    "{violations} configuration(s) of the sector are outside the Marshall gauge \
-                     (nodes or relative sign flips); the walker projector needs a sign-consistent \
-                     nodeless trial"
-                ),
-            ));
-        }
-        Ok(projector)
+        ))
     }
 
     /// Options the projector was built with.

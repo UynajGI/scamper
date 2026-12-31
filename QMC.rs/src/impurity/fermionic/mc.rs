@@ -944,6 +944,28 @@ struct DmftRequest {
     kind: DmftSolverKind,
 }
 
+fn dmft_iteration_controls(params: &Params) -> Result<(usize, f64, f64), CarloError> {
+    let max_iter = params.get::<usize>("max_iter").unwrap_or(100);
+    if max_iter == 0 {
+        return Err(invalid("max_iter", "must be at least 1".to_string()));
+    }
+    let tolerance = params.get::<f64>("tol").unwrap_or(1e-10);
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(invalid(
+            "tol",
+            format!("must be finite and positive, got {tolerance}"),
+        ));
+    }
+    let mixing = params.get::<f64>("mixing").unwrap_or(0.5);
+    if !mixing.is_finite() || mixing <= 0.0 || mixing > 1.0 {
+        return Err(invalid(
+            "mixing",
+            format!("must be in (0, 1], got {mixing}"),
+        ));
+    }
+    Ok((max_iter, tolerance, mixing))
+}
+
 fn dmft_request(params: &Params) -> Result<DmftRequest, CarloError> {
     let beta = required::<f64>(params, "beta")?;
     if !beta.is_finite() || beta <= 0.0 {
@@ -973,24 +995,7 @@ fn dmft_request(params: &Params) -> Result<DmftRequest, CarloError> {
             "`ctint` requires U > 0 (CT-INT expands in the interaction)",
         ));
     }
-    let max_iter = params.get::<usize>("max_iter").unwrap_or(100);
-    if max_iter == 0 {
-        return Err(invalid("max_iter", "must be at least 1".to_string()));
-    }
-    let tolerance = params.get::<f64>("tol").unwrap_or(1e-10);
-    if !tolerance.is_finite() || tolerance <= 0.0 {
-        return Err(invalid(
-            "tol",
-            format!("must be finite and positive, got {tolerance}"),
-        ));
-    }
-    let mixing = params.get::<f64>("mixing").unwrap_or(0.5);
-    if !mixing.is_finite() || mixing <= 0.0 || mixing > 1.0 {
-        return Err(invalid(
-            "mixing",
-            format!("must be in (0, 1], got {mixing}"),
-        ));
-    }
+    let (max_iter, tolerance, mixing) = dmft_iteration_controls(params)?;
     // Half filling: `mu = U / 2` is the particle-hole-symmetric point, where
     // the `U = 0` Bethe solution has `n = 0.5` exactly.
     let config = DmftConfig::new(beta, half_bandwidth, interaction, 0.5 * interaction)

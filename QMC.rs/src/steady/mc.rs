@@ -398,6 +398,17 @@ struct KeldyshSpec {
 }
 
 impl KeldyshSpec {
+    fn budget(params: &Params) -> Result<KeldyshConfig, SteadyError> {
+        let config = KeldyshConfig {
+            thermalization: count_param(params, "thermalization", KELDYSH_THERMALIZATION)?,
+            measurements: count_param(params, "measurements", KELDYSH_MEASUREMENTS)?,
+            bins: count_param(params, "bins", KELDYSH_BINS)?,
+            max_order: count_param(params, "max_order", KELDYSH_MAX_ORDER)?,
+        };
+        config.validate_budget()?;
+        Ok(config)
+    }
+
     /// Builds and validates the model, probe and budget of one run.
     fn from_params(params: &Params) -> Result<Self, SteadyError> {
         let energy = real_param(params, "energy", KELDYSH_ENERGY)?;
@@ -420,13 +431,7 @@ impl KeldyshSpec {
         let origin = real_param(params, "origin", KELDYSH_ORIGIN)?;
         let offsets = list_param(params, "offsets", &KELDYSH_OFFSETS)?;
         let bath = bath_param(params, coupling)?;
-        let config = KeldyshConfig {
-            thermalization: count_param(params, "thermalization", KELDYSH_THERMALIZATION)?,
-            measurements: count_param(params, "measurements", KELDYSH_MEASUREMENTS)?,
-            bins: count_param(params, "bins", KELDYSH_BINS)?,
-            max_order: count_param(params, "max_order", KELDYSH_MAX_ORDER)?,
-        };
-        config.validate_budget()?;
+        let config = Self::budget(params)?;
         let contour = KeldyshContour::new(max_time, beta)?;
         let model = KeldyshModel::new(energy, interaction, contour, &bath)?;
         let probe = KeldyshProbe::new(origin, offsets)?;
@@ -743,6 +748,40 @@ struct LindbladSpec {
 }
 
 impl LindbladSpec {
+    fn build_model(
+        params: &Params,
+        kind: LindbladKind,
+        dt: f64,
+    ) -> Result<LindbladModel, SteadyError> {
+        let gamma = real_param(params, "gamma", TRAJECTORY_GAMMA)?;
+        if gamma < 0.0 {
+            return Err(SteadyError::parameter("gamma", "must be non-negative"));
+        }
+        let model = match kind {
+            LindbladKind::TwoLevel => {
+                let omega = real_param(params, "omega", TRAJECTORY_OMEGA)?;
+                two_level_model(omega, gamma, dt)?
+            }
+            LindbladKind::Driven => {
+                let omega = real_param(params, "omega", TRAJECTORY_OMEGA)?;
+                let drive = real_param(params, "drive", TRAJECTORY_DRIVE)?;
+                driven_model(omega, drive, gamma, dt)?
+            }
+            LindbladKind::Chain => {
+                let sites = count_param(params, "sites", TRAJECTORY_SITES)?;
+                if sites == 0 || sites > CHAIN_MAX_SITES {
+                    return Err(SteadyError::parameter(
+                        "sites",
+                        format!("must be between 1 and {CHAIN_MAX_SITES}"),
+                    ));
+                }
+                let hopping = real_param(params, "hopping", TRAJECTORY_HOPPING)?;
+                chain_model(sites, hopping, gamma, dt)?
+            }
+        };
+        Ok(model)
+    }
+
     /// Builds and validates the model, ensemble size and step count.
     fn from_params(params: &Params) -> Result<Self, SteadyError> {
         let kind = match params.get::<String>("model") {
@@ -779,32 +818,7 @@ impl LindbladSpec {
                 "at least one step per sweep is required",
             ));
         }
-        let gamma = real_param(params, "gamma", TRAJECTORY_GAMMA)?;
-        if gamma < 0.0 {
-            return Err(SteadyError::parameter("gamma", "must be non-negative"));
-        }
-        let model = match kind {
-            LindbladKind::TwoLevel => {
-                let omega = real_param(params, "omega", TRAJECTORY_OMEGA)?;
-                two_level_model(omega, gamma, dt)?
-            }
-            LindbladKind::Driven => {
-                let omega = real_param(params, "omega", TRAJECTORY_OMEGA)?;
-                let drive = real_param(params, "drive", TRAJECTORY_DRIVE)?;
-                driven_model(omega, drive, gamma, dt)?
-            }
-            LindbladKind::Chain => {
-                let sites = count_param(params, "sites", TRAJECTORY_SITES)?;
-                if sites == 0 || sites > CHAIN_MAX_SITES {
-                    return Err(SteadyError::parameter(
-                        "sites",
-                        format!("must be between 1 and {CHAIN_MAX_SITES}"),
-                    ));
-                }
-                let hopping = real_param(params, "hopping", TRAJECTORY_HOPPING)?;
-                chain_model(sites, hopping, gamma, dt)?
-            }
-        };
+        let model = Self::build_model(params, kind, dt)?;
         Ok(Self {
             model,
             trajectories,

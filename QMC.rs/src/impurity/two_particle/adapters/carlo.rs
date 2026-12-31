@@ -20,6 +20,26 @@ fn require_resolved(values: impl Iterator<Item = C>) -> Result<(), CarloError> {
     Ok(())
 }
 
+fn invalid_density() -> CarloError {
+    CarloError::InvalidConfig {
+        field: "MatrixOccupations".into(),
+        reason: "need aligned independent chain results and a resolved partition denominator"
+            .into(),
+    }
+}
+
+fn validate_chain_width(result: &carlo_rs::Results, n_bins: usize) -> Result<(), CarloError> {
+    let width = result
+        .attribute("binsize")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(invalid_density)?;
+    if width == 0 || width.checked_mul(n_bins as u64) != Some(result.metadata().measurement_sweeps)
+    {
+        return Err(invalid_density());
+    }
+    Ok(())
+}
+
 /// Equal-time connected up/down density of one orbital. Supply independent
 /// equal-length MatrixCthyb runs at the same parameters. Treat each whole
 /// chain as one bin, retaining correlations with the signed partition sector.
@@ -29,32 +49,20 @@ pub fn connected_density(
     chains: &[carlo_rs::Results],
     orbital: usize,
 ) -> Result<carlo_rs::Estimate, CarloError> {
-    let invalid = || CarloError::InvalidConfig {
-        field: "MatrixOccupations".into(),
-        reason: "need aligned independent chain results and a resolved partition denominator"
-            .into(),
-    };
     if chains.len() < 2 {
-        return Err(invalid());
+        return Err(invalid_density());
     }
     let mut bins = std::array::from_fn::<_, 4, _>(|_| carlo_rs::Accumulator::new(1));
     let mut shape = None;
     for result in chains {
         let values = &result
             .get_array("MatrixOccupations")
-            .ok_or_else(invalid)?
+            .ok_or_else(invalid_density)?
             .elements;
-        let denominator = result.get("MatrixDenominator").ok_or_else(invalid)?;
-        let width = result
-            .attribute("binsize")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(invalid)?;
-        if width == 0
-            || width.checked_mul(denominator.n_bins as u64)
-                != Some(result.metadata().measurement_sweeps)
-        {
-            return Err(invalid());
-        }
+        let denominator = result
+            .get("MatrixDenominator")
+            .ok_or_else(invalid_density)?;
+        validate_chain_width(result, denominator.n_bins)?;
         let count = values.len() / 3;
         let layout = (
             values.len(),
@@ -68,7 +76,7 @@ pub fn connected_density(
                 .replace(layout)
                 .is_some_and(|previous| previous != layout)
         {
-            return Err(invalid());
+            return Err(invalid_density());
         }
         for (bin, estimate) in bins.iter_mut().zip([
             &values[2 * orbital],
@@ -77,7 +85,7 @@ pub fn connected_density(
             denominator,
         ]) {
             if !estimate.mean.is_finite() || estimate.n_bins != denominator.n_bins {
-                return Err(invalid());
+                return Err(invalid_density());
             }
             bin.add(estimate.mean);
         }
@@ -102,7 +110,7 @@ pub fn connected_density(
     let mean = value[[0, 0]];
     let stderr = error[[0, 0]];
     if !mean.is_finite() || !stderr.is_finite() {
-        return Err(invalid());
+        return Err(invalid_density());
     }
     Ok(carlo_rs::Estimate {
         mean,
@@ -114,6 +122,37 @@ pub fn connected_density(
 
 /// Real and imaginary parts measured in the same bins.
 pub type ComplexBins<'a> = [&'a ResultObservable<f64>; 2];
+
+fn invalid_vertex(reason: &str) -> CarloError {
+    CarloError::InvalidConfig {
+        field: "vertex".into(),
+        reason: reason.into(),
+    }
+}
+
+fn validate_vertex_bins(
+    first: &ResultObservable<f64>,
+    inputs: &[&ResultObservable<f64>],
+) -> Result<(), CarloError> {
+    let count = first.rebin_means.len();
+    if first.internal_bin_length == 0
+        || first.rebin_length == 0
+        || count < 2
+        || inputs.iter().any(|obs| {
+            obs.mean.len() != 1
+                || obs.rebin_means.shape().last() != Some(&count)
+                || obs.rebin_means.len() != count
+                || obs.internal_bin_length != first.internal_bin_length
+                || obs.rebin_length != first.rebin_length
+                || obs.rebin_means.iter().any(|x| !x.is_finite())
+        })
+    {
+        return Err(invalid_vertex(
+            "need aligned finite scalar bins of equal length",
+        ));
+    }
+    Ok(())
+}
 
 /// Bias-corrected vertex and standard errors in real, imaginary order.
 /// Supply sign-weighted G4/beta and G when `sign` is present. Each deletion
@@ -128,41 +167,23 @@ pub fn vertex_jackknife<'a>(
     lines: impl Fn(usize, i32) -> Option<ComplexBins<'a>>,
     sign: Option<&'a ResultObservable<f64>>,
 ) -> Result<[JackknifeResult; 2], CarloError> {
-    let invalid = |reason: &str| CarloError::InvalidConfig {
-        field: "vertex".into(),
-        reason: reason.into(),
-    };
     let mut inputs = g4.to_vec();
     let mut keys = Vec::new();
     for (f, n) in [left, right] {
         for k in [
             n,
             n.checked_add(transfer)
-                .ok_or_else(|| invalid("frequency overflow"))?,
+                .ok_or_else(|| invalid_vertex("frequency overflow"))?,
         ] {
             if !keys.contains(&(f, k)) {
                 keys.push((f, k));
-                inputs.extend(lines(f, k).ok_or_else(|| invalid("missing Green function"))?);
+                inputs.extend(lines(f, k).ok_or_else(|| invalid_vertex("missing Green function"))?);
             }
         }
     }
     inputs.extend(sign);
     let first = g4[0];
-    let count = first.rebin_means.len();
-    if first.internal_bin_length == 0
-        || first.rebin_length == 0
-        || count < 2
-        || inputs.iter().any(|obs| {
-            obs.mean.len() != 1
-                || obs.rebin_means.shape().last() != Some(&count)
-                || obs.rebin_means.len() != count
-                || obs.internal_bin_length != first.internal_bin_length
-                || obs.rebin_length != first.rebin_length
-                || obs.rebin_means.iter().any(|x| !x.is_finite())
-        })
-    {
-        return Err(invalid("need aligned finite scalar bins of equal length"));
-    }
+    validate_vertex_bins(first, &inputs)?;
     if let Some(s) = sign {
         require_resolved(s.rebin_means.iter().map(|&d| C::new(d, 0.)))?;
     }
@@ -213,7 +234,9 @@ pub fn vertex_jackknife<'a>(
             .chain(result.1.iter())
             .any(|x| !x.is_finite())
         {
-            return Err(invalid("unresolved sign or singular full/deleted vertex"));
+            return Err(invalid_vertex(
+                "unresolved sign or singular full/deleted vertex",
+            ));
         }
         Ok(result)
     };

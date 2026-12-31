@@ -14,6 +14,7 @@ use crate::capabilities::determinant::MatrixError;
 use crate::fermion::stabilization::{dense_from_nalgebra, nalgebra_from_dense, LogScaleProduct};
 use crate::fermion::HubbardModel;
 
+#[path = "compute/adapters/carlo.rs"]
 mod checkpoint;
 #[cfg(feature = "mpi")]
 pub use checkpoint::stabilized_configuration_batch_with_mpi_checkpoint;

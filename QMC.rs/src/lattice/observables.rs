@@ -289,11 +289,22 @@ impl BuiltinObservable {
             Self::NearestNeighborSzCorrelation => "NearestNeighborSzCorrelation",
             Self::EdgeVertexFraction => "EdgeVertexFraction",
             Self::AverageSign => "AverageSign",
+            Self::DiagonalAcceptance
+            | Self::MeanLoopSteps
+            | Self::BounceFraction
+            | Self::SpatialExitFraction
+            | Self::AbortedLoops => self.update_stat_name(),
+        }
+    }
+
+    const fn update_stat_name(self) -> &'static str {
+        match self {
             Self::DiagonalAcceptance => "DiagonalAcceptance",
             Self::MeanLoopSteps => "MeanLoopSteps",
             Self::BounceFraction => "BounceFraction",
             Self::SpatialExitFraction => "SpatialExitFraction",
             Self::AbortedLoops => "AbortedLoops",
+            _ => unreachable!(),
         }
     }
 
@@ -308,34 +319,14 @@ impl BuiltinObservable {
         view: &mut LatticeMeasureView<'_, M>,
     ) -> Result<f64, LatticeQmcError> {
         match self {
-            Self::MagnetizationZ => view.uniform_magnetization(),
-            Self::AbsMagnetizationZ => Ok(view.uniform_magnetization()?.abs()),
-            Self::M2Z => {
-                let magnetization = view.uniform_magnetization()?;
-                Ok(magnetization * magnetization)
-            }
-            Self::M4Z => {
-                let magnetization = view.uniform_magnetization()?;
-                let squared = magnetization * magnetization;
-                Ok(squared * squared)
-            }
-            Self::StaggeredMagnetizationZ => view.staggered_magnetization(),
-            Self::StaggeredM2Z => {
-                let staggered = view.staggered_magnetization()?;
-                Ok(staggered * staggered)
-            }
-            Self::ChiZRaw => {
-                let magnetization = view.uniform_magnetization()?;
-                let squared = magnetization * magnetization;
-                let n_sites = view.model().graph().site_count() as f64;
-                Ok(view.configuration().beta() * n_sites * squared)
-            }
-            Self::StaggeredChiZRaw => {
-                let staggered = view.staggered_magnetization()?;
-                let squared = staggered * staggered;
-                let n_sites = view.model().graph().site_count() as f64;
-                Ok(view.configuration().beta() * n_sites * squared)
-            }
+            Self::MagnetizationZ
+            | Self::AbsMagnetizationZ
+            | Self::M2Z
+            | Self::M4Z
+            | Self::StaggeredMagnetizationZ
+            | Self::StaggeredM2Z
+            | Self::ChiZRaw
+            | Self::StaggeredChiZRaw => self.evaluate_magnetic(view),
             Self::Energy => {
                 let expansion_order = view.configuration().expansion_order() as f64;
                 Ok(view.model().constant_shift() - expansion_order / view.configuration().beta())
@@ -384,6 +375,43 @@ impl BuiltinObservable {
             Self::BounceFraction => Ok(view.stats().bounce_fraction()),
             Self::SpatialExitFraction => Ok(view.stats().spatial_exit_fraction()),
             Self::AbortedLoops => Ok(view.stats().aborted_loops as f64),
+        }
+    }
+
+    fn evaluate_magnetic<M: PositiveOperatorModel>(
+        self,
+        view: &mut LatticeMeasureView<'_, M>,
+    ) -> Result<f64, LatticeQmcError> {
+        match self {
+            Self::MagnetizationZ => view.uniform_magnetization(),
+            Self::AbsMagnetizationZ => Ok(view.uniform_magnetization()?.abs()),
+            Self::M2Z => {
+                let magnetization = view.uniform_magnetization()?;
+                Ok(magnetization * magnetization)
+            }
+            Self::M4Z => {
+                let magnetization = view.uniform_magnetization()?;
+                let squared = magnetization * magnetization;
+                Ok(squared * squared)
+            }
+            Self::StaggeredMagnetizationZ => view.staggered_magnetization(),
+            Self::StaggeredM2Z => {
+                let staggered = view.staggered_magnetization()?;
+                Ok(staggered * staggered)
+            }
+            Self::ChiZRaw => {
+                let magnetization = view.uniform_magnetization()?;
+                let squared = magnetization * magnetization;
+                let n_sites = view.model().graph().site_count() as f64;
+                Ok(view.configuration().beta() * n_sites * squared)
+            }
+            Self::StaggeredChiZRaw => {
+                let staggered = view.staggered_magnetization()?;
+                let squared = staggered * staggered;
+                let n_sites = view.model().graph().site_count() as f64;
+                Ok(view.configuration().beta() * n_sites * squared)
+            }
+            _ => unreachable!(),
         }
     }
 }

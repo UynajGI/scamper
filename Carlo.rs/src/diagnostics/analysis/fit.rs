@@ -100,12 +100,12 @@ fn spectrum(matrix: DMatrix<f64>) -> Result<SymmetricEigen<f64, nalgebra::Dyn>, 
     Ok(eigen)
 }
 
-pub(super) fn solve(
+fn validate_input(
     labels: &[String],
     mean: &[f64],
     covariance: &[Vec<f64>],
     cfg: &FitConfig,
-) -> Result<FitReport, CarloError> {
+) -> Result<(), CarloError> {
     let n = mean.len();
     if !labels_valid(labels)
         || labels.len() != n
@@ -132,6 +132,10 @@ pub(super) fn solve(
             "fit requires degrees, finite at, ridge >= 0 and 0 < rcond < 1",
         ));
     }
+    Ok(())
+}
+
+fn fit_config(cfg: &FitConfig, n: usize) -> Result<FitConfig, CarloError> {
     let mut config = cfg.clone();
     if config.ranges.is_empty() {
         config.ranges.push([0, n]);
@@ -146,6 +150,11 @@ pub(super) fn solve(
     if config.degrees.iter().any(|&d| !degrees.insert(d) || d >= n) {
         return Err(invalid("duplicate or excessive polynomial degree"));
     }
+    Ok(config)
+}
+
+fn covariance_matrix(covariance: &[Vec<f64>]) -> Result<DMatrix<f64>, CarloError> {
+    let n = covariance.len();
     for (i, row) in covariance.iter().enumerate() {
         if row[i] < 0. {
             return Err(invalid("negative covariance diagonal"));
@@ -160,6 +169,44 @@ pub(super) fn solve(
     let matrix = DMatrix::from_fn(n, n, |i, j| {
         covariance[i][j] + 0.5 * (covariance[j][i] - covariance[i][j])
     });
+    Ok(matrix)
+}
+
+fn design_inverse(
+    design: &DMatrix<f64>,
+    y: &DVector<f64>,
+    rcond: f64,
+    range: [usize; 2],
+    degree: usize,
+) -> Result<DMatrix<f64>, CarloError> {
+    if !design.iter().chain(y.iter()).all(|v| v.is_finite()) {
+        return Err(invalid("nonfinite whitened design or response"));
+    }
+    let svd = nalgebra::linalg::SVD::try_new(design.clone(), true, true, f64::EPSILON, 10000)
+        .ok_or_else(|| invalid("fit SVD did not converge"))?;
+    let threshold = rcond * svd.singular_values.amax();
+    if svd
+        .singular_values
+        .iter()
+        .any(|&s| !s.is_finite() || s <= threshold)
+    {
+        return Err(invalid(format!(
+            "range {range:?}, degree {degree}: rank deficient whitened design"
+        )));
+    }
+    svd.pseudo_inverse(threshold).map_err(invalid)
+}
+
+pub(super) fn solve(
+    labels: &[String],
+    mean: &[f64],
+    covariance: &[Vec<f64>],
+    cfg: &FitConfig,
+) -> Result<FitReport, CarloError> {
+    let n = mean.len();
+    validate_input(labels, mean, covariance, cfg)?;
+    let config = fit_config(cfg, n)?;
+    let matrix = covariance_matrix(covariance)?;
     let full = spectrum(matrix.clone())?;
     let mut fits = Vec::new();
     let mut systematic_error = 0_f64;
@@ -201,23 +248,7 @@ pub(super) fn solve(
             }
             let design =
                 &whiten * DMatrix::from_fn(size, p, |i, j| cfg.x[start + i].powi(j as i32));
-            if !design.iter().chain(y.iter()).all(|v| v.is_finite()) {
-                return Err(invalid("nonfinite whitened design or response"));
-            }
-            let svd =
-                nalgebra::linalg::SVD::try_new(design.clone(), true, true, f64::EPSILON, 10000)
-                    .ok_or_else(|| invalid("fit SVD did not converge"))?;
-            let threshold = cfg.rcond * svd.singular_values.amax();
-            if svd
-                .singular_values
-                .iter()
-                .any(|&s| !s.is_finite() || s <= threshold)
-            {
-                return Err(invalid(format!(
-                    "range {range:?}, degree {degree}: rank deficient whitened design"
-                )));
-            }
-            let mut inverse = svd.pseudo_inverse(threshold).map_err(invalid)?;
+            let mut inverse = design_inverse(&design, &y, cfg.rcond, range, degree)?;
             let beta = &inverse * &y;
             let chi_square = (&design * &beta - &y).norm_squared();
             // Propagate the sampling covariance, excluding artificial ridge noise.

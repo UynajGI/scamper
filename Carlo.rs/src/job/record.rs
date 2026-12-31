@@ -149,6 +149,22 @@ pub struct SampleIndex {
     series: BTreeMap<SeriesId, (Record, BTreeMap<u64, f64>)>,
 }
 
+fn check_metadata(prior: &Record, record: &Record) -> Result<(), CarloError> {
+    if prior.parameters != record.parameters
+        || prior.units != record.units
+        || prior.unit != record.unit
+        || prior.stream != record.stream
+        || prior.derived_seed != record.derived_seed
+        || prior.stride != record.stride
+        || prior.thermalization != record.thermalization
+        || prior.sampling != record.sampling
+        || prior.versions != record.versions
+    {
+        return Err(invalid("incompatible series metadata"));
+    }
+    Ok(())
+}
+
 impl SampleIndex {
     pub fn samples(&self, id: &SeriesId) -> Option<&BTreeMap<u64, f64>> {
         self.series.get(id).map(|(_, values)| values)
@@ -172,18 +188,7 @@ impl SampleIndex {
             return Err(invalid("invalid sample interval or values"));
         }
         if let Some((prior, values)) = self.series.get(id) {
-            if prior.parameters != record.parameters
-                || prior.units != record.units
-                || prior.unit != record.unit
-                || prior.stream != record.stream
-                || prior.derived_seed != record.derived_seed
-                || prior.stride != record.stride
-                || prior.thermalization != record.thermalization
-                || prior.sampling != record.sampling
-                || prior.versions != record.versions
-            {
-                return Err(invalid("incompatible series metadata"));
-            }
+            check_metadata(prior, record)?;
             for (i, value) in (start..end).zip(samples) {
                 if values.get(&i).is_some_and(|old| old != value) {
                     return Err(invalid(&format!("conflict {id:?} [{i},{})", i + 1)));

@@ -2032,6 +2032,60 @@ pub struct GeneralPostMeasurementHeisenberg {
     check: Vec<Vec<i8>>,
 }
 
+pub(super) fn validate_measured_bonds(
+    sites: usize,
+    measured: &[((usize, usize), Vec<BondOperator>)],
+) -> Result<(), LatticeQmcError> {
+    if measured.is_empty() {
+        return Err(LatticeQmcError::parameter(
+            "measured",
+            "must contain at least one measured bond",
+        ));
+    }
+    for (index, (pair, operators)) in measured.iter().enumerate() {
+        let (source, target) = *pair;
+        if source >= sites || target >= sites {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                format!("bond {index} has an endpoint outside the {sites} sites of the model"),
+            ));
+        }
+        if source == target {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                format!("bond {index} joins site {source} to itself"),
+            ));
+        }
+        if operators.is_empty() {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                format!("bond {index} has an empty operator list"),
+            ));
+        }
+        if measured[..index].iter().any(|(previous, _)| {
+            previous.0.min(previous.1) == source.min(target)
+                && previous.0.max(previous.1) == source.max(target)
+        }) {
+            return Err(LatticeQmcError::parameter(
+                "measured",
+                format!("bond {index} repeats the bond ({source}, {target})"),
+            ));
+        }
+        if measured[..index].iter().any(|(previous, _)| {
+            previous.0 == source
+                || previous.0 == target
+                || previous.1 == source
+                || previous.1 == target
+        }) {
+            return Err(LatticeQmcError::parameter(
+                "bonds",
+                "overlapping measured bonds are not supported",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl GeneralPostMeasurementHeisenberg {
     /// Build a general sampler from a model and a list of measured bonds.
     ///
@@ -2064,53 +2118,7 @@ impl GeneralPostMeasurementHeisenberg {
                 "must contain at least one site",
             ));
         }
-        if measured.is_empty() {
-            return Err(LatticeQmcError::parameter(
-                "measured",
-                "must contain at least one measured bond",
-            ));
-        }
-        for (index, (pair, operators)) in measured.iter().enumerate() {
-            let (source, target) = *pair;
-            if source >= sites || target >= sites {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} has an endpoint outside the {sites} sites of the model"),
-                ));
-            }
-            if source == target {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} joins site {source} to itself"),
-                ));
-            }
-            if operators.is_empty() {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} has an empty operator list"),
-                ));
-            }
-            if measured[..index].iter().any(|(previous, _)| {
-                previous.0.min(previous.1) == source.min(target)
-                    && previous.0.max(previous.1) == source.max(target)
-            }) {
-                return Err(LatticeQmcError::parameter(
-                    "measured",
-                    format!("bond {index} repeats the bond ({source}, {target})"),
-                ));
-            }
-            if measured[..index].iter().any(|(previous, _)| {
-                previous.0 == source
-                    || previous.0 == target
-                    || previous.1 == source
-                    || previous.1 == target
-            }) {
-                return Err(LatticeQmcError::parameter(
-                    "bonds",
-                    "overlapping measured bonds are not supported",
-                ));
-            }
-        }
+        validate_measured_bonds(sites, &measured)?;
 
         let mut trace = Vec::with_capacity(sites);
         for _ in 0..sites {

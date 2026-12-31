@@ -10,6 +10,8 @@ use super::{Complex64, ComputeContext, ComputeError};
 mod factor;
 mod gram;
 
+type DynamicMatrix<T, S> = Matrix<T, Dyn, Dyn, S>;
+
 pub use factor::{QrFactors, SolveReport, SvdFactors};
 pub use gram::ShiftedGram;
 
@@ -90,7 +92,7 @@ impl ComputeContext {
     /// Compute `op(A) x` without materializing a transposed matrix.
     pub fn gemv<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
         op: MatrixOp,
         x: &Matrix<T, Dyn, U1, impl Storage<T, Dyn, U1>>,
     ) -> Result<DVector<T>, LinalgError> {
@@ -113,9 +115,9 @@ impl ComputeContext {
     /// Compute `op(A) op(B)`. The two operations are independent.
     pub fn gemm<T: LinalgScalar>(
         &self,
-        a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
         op_a: MatrixOp,
-        b: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+        b: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
         op_b: MatrixOp,
     ) -> Result<DMatrix<T>, LinalgError> {
         let (rows, inner) = op_a.shape(a.shape());
@@ -160,9 +162,9 @@ impl ComputeContext {
 }
 
 fn multiply<T: LinalgScalar>(
-    a: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+    a: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
     op: MatrixOp,
-    b: &Matrix<T, Dyn, Dyn, impl Storage<T, Dyn, Dyn>>,
+    b: &DynamicMatrix<T, impl Storage<T, Dyn, Dyn>>,
 ) -> DMatrix<T> {
     match op {
         MatrixOp::Normal => a * b,

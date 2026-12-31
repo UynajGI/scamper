@@ -110,18 +110,12 @@ impl ComputeContext {
         self.dense_plan::<Complex64>(backend, shape)
     }
 
-    fn dense_plan<T>(
+    fn validate_dense_backend(
         &self,
         backend: DenseBackend,
         shape: DenseShape,
-    ) -> Result<DensePlan, ComputeError> {
+    ) -> Result<(), ComputeError> {
         let DenseShape { rows, inner, cols } = shape;
-        if rows == 0 || inner == 0 || cols == 0 {
-            return Err(ComputeError::InvalidInput("empty dense dimension"));
-        }
-        let left = matrix_bytes::<T>(rows, inner)?;
-        let right = matrix_bytes::<T>(inner, cols)?;
-        let out = matrix_bytes::<T>(rows, cols)?;
         match backend {
             DenseBackend::VulkanSoftware | DenseBackend::VulkanGpu
                 if !cfg!(feature = "gpu-wgpu") =>
@@ -148,6 +142,22 @@ impl ComputeContext {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn dense_plan<T>(
+        &self,
+        backend: DenseBackend,
+        shape: DenseShape,
+    ) -> Result<DensePlan, ComputeError> {
+        let DenseShape { rows, inner, cols } = shape;
+        if rows == 0 || inner == 0 || cols == 0 {
+            return Err(ComputeError::InvalidInput("empty dense dimension"));
+        }
+        let left = matrix_bytes::<T>(rows, inner)?;
+        let right = matrix_bytes::<T>(inner, cols)?;
+        let out = matrix_bytes::<T>(rows, cols)?;
+        self.validate_dense_backend(backend, shape)?;
         // The initial upload can still be queued when the first right operand arrives.
         let buffers = if backend == DenseBackend::Cpu {
             [left, out, 0, 0, 0, 0, 0]

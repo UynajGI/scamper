@@ -72,89 +72,15 @@ impl Integrals {
             .split_once("&END")
             .or_else(|| upper.split_once('/'))
             .ok_or_else(|| Error::invalid("FCIDUMP", "unterminated header"))?;
-        check(head.trim_start().starts_with("&FCI"), "missing &FCI")?;
-        let fields: Vec<_> = head
-            .split(|c: char| c.is_whitespace() || c == ',' || c == '=')
-            .filter(|s| !s.is_empty())
-            .collect();
-        let number = |key: &str| {
-            fields
-                .windows(2)
-                .find(|w| w[0] == key)
-                .and_then(|w| w[1].parse::<i32>().ok())
-                .ok_or_else(|| Error::invalid("FCIDUMP", format!("invalid {key}")))
-        };
-        for flag in ["IUHF", "UHF", "IGENERAL", "ITGENERAL", "COMPLEX"] {
-            if let Some(w) = fields.windows(2).find(|w| w[0] == flag) {
-                check(
-                    matches!(w[1], "0" | ".FALSE." | "F"),
-                    "unsupported integral convention",
-                )?;
-            }
-        }
-        let (n, e, m) = (number("NORB")?, number("NELEC")?, number("MS2")?);
-        check(
-            (1..=24).contains(&n)
-                && (1..=2 * n).contains(&e)
-                && (-e..=e).contains(&m)
-                && (e + m) % 2 == 0
-                && e + m.abs() <= 2 * n,
-            "invalid dimension or spin",
-        )?;
-        let spins = [((e + m) / 2) as usize, ((e - m) / 2) as usize];
-        let n = n as usize;
+        let (n, spins) = Self::fcidump_sector(head)?;
         let mut h = DMatrix::from_element(n, n, f64::NAN);
         let mut eri = DMatrix::from_element(n * n, n * n, f64::NAN);
         let mut core = f64::NAN;
-        let assign = |slot: &mut f64, v: f64| -> Result<()> {
-            check(
-                slot.is_nan() || (*slot - v).abs() < 1e-11,
-                "inconsistent duplicate integral",
-            )?;
-            *slot = v;
-            Ok(())
-        };
         for line in body.lines() {
-            let mut words = line
-                .split(['!', '#'])
-                .next()
-                .unwrap_or_default()
-                .split_whitespace();
-            let Some(token) = words.next() else { continue };
-            let bad = || Error::invalid("FCIDUMP", format!("invalid record {line}"));
-            let v = token.replace('D', "E").parse::<f64>().map_err(|_| bad())?;
-            let mut index = [0; 4];
-            for x in &mut index {
-                *x = words
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&i| i <= n)
-                    .ok_or_else(bad)?;
-            }
-            check(
-                words.next().is_none() && v.is_finite(),
-                "malformed integral",
-            )?;
-            match index {
-                [0, 0, 0, 0] => assign(&mut core, v)?,
-                // Optional orbital eigenvalues in Molpro/HANDE dumps are
-                // metadata, already accounted for by the Hamiltonian.
-                [_, 0, 0, 0] => continue,
-                [i, j, 0, 0] if i * j != 0 => {
-                    assign(&mut h[(i - 1, j - 1)], v)?;
-                    assign(&mut h[(j - 1, i - 1)], v)?;
-                }
-                [i, j, k, l] if i * j * k * l != 0 => {
-                    let pair = |a, b| (a - 1) * n + b - 1;
-                    for p in [pair(i, j), pair(j, i)] {
-                        for q in [pair(k, l), pair(l, k)] {
-                            assign(&mut eri[(p, q)], v)?;
-                            assign(&mut eri[(q, p)], v)?;
-                        }
-                    }
-                }
-                _ => return Err(bad()),
-            }
+            let Some((v, index)) = Self::fcidump_record(line, n)? else {
+                continue;
+            };
+            Self::store_integral(&mut core, &mut h, &mut eri, v, index, line)?;
         }
         check(
             core.is_finite() && h.iter().any(|x| x.is_finite()),
@@ -186,6 +112,108 @@ impl Integrals {
             factors,
         })
     }
+    fn fcidump_sector(head: &str) -> Result<(usize, [usize; 2])> {
+        check(head.trim_start().starts_with("&FCI"), "missing &FCI")?;
+        let fields: Vec<_> = head
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '=')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let number = |key: &str| {
+            fields
+                .windows(2)
+                .find(|w| w[0] == key)
+                .and_then(|w| w[1].parse::<i32>().ok())
+                .ok_or_else(|| Error::invalid("FCIDUMP", format!("invalid {key}")))
+        };
+        for flag in ["IUHF", "UHF", "IGENERAL", "ITGENERAL", "COMPLEX"] {
+            if let Some(w) = fields.windows(2).find(|w| w[0] == flag) {
+                check(
+                    matches!(w[1], "0" | ".FALSE." | "F"),
+                    "unsupported integral convention",
+                )?;
+            }
+        }
+        let (n, e, m) = (number("NORB")?, number("NELEC")?, number("MS2")?);
+        check(
+            (1..=24).contains(&n)
+                && (1..=2 * n).contains(&e)
+                && (-e..=e).contains(&m)
+                && (e + m) % 2 == 0
+                && e + m.abs() <= 2 * n,
+            "invalid dimension or spin",
+        )?;
+        let spins = [((e + m) / 2) as usize, ((e - m) / 2) as usize];
+        let n = n as usize;
+        Ok((n, spins))
+    }
+
+    fn fcidump_record(line: &str, n: usize) -> Result<Option<(f64, [usize; 4])>> {
+        let mut words = line
+            .split(['!', '#'])
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        let Some(token) = words.next() else {
+            return Ok(None);
+        };
+        let bad = || Error::invalid("FCIDUMP", format!("invalid record {line}"));
+        let v = token.replace('D', "E").parse::<f64>().map_err(|_| bad())?;
+        let mut index = [0; 4];
+        for x in &mut index {
+            *x = words
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&i| i <= n)
+                .ok_or_else(bad)?;
+        }
+        check(
+            words.next().is_none() && v.is_finite(),
+            "malformed integral",
+        )?;
+        Ok(Some((v, index)))
+    }
+
+    fn store_integral(
+        core: &mut f64,
+        h: &mut DMatrix<f64>,
+        eri: &mut DMatrix<f64>,
+        v: f64,
+        index: [usize; 4],
+        line: &str,
+    ) -> Result<()> {
+        let n = h.nrows();
+        let bad = || Error::invalid("FCIDUMP", format!("invalid record {line}"));
+        let assign = |slot: &mut f64, v: f64| -> Result<()> {
+            check(
+                slot.is_nan() || (*slot - v).abs() < 1e-11,
+                "inconsistent duplicate integral",
+            )?;
+            *slot = v;
+            Ok(())
+        };
+        match index {
+            [0, 0, 0, 0] => assign(core, v)?,
+            // Optional orbital eigenvalues in Molpro/HANDE dumps are
+            // metadata, already accounted for by the Hamiltonian.
+            [_, 0, 0, 0] => (),
+            [i, j, 0, 0] if i * j != 0 => {
+                assign(&mut h[(i - 1, j - 1)], v)?;
+                assign(&mut h[(j - 1, i - 1)], v)?;
+            }
+            [i, j, k, l] if i * j * k * l != 0 => {
+                let pair = |a, b| (a - 1) * n + b - 1;
+                for p in [pair(i, j), pair(j, i)] {
+                    for q in [pair(k, l), pair(l, k)] {
+                        assign(&mut eri[(p, q)], v)?;
+                        assign(&mut eri[(q, p)], v)?;
+                    }
+                }
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+
     /// Orthonormal columns for the first occupied orbitals of each spin.
     pub fn reference(&self) -> Determinant {
         self.spins.map(|count| Matrix::identity(self.size(), count))
