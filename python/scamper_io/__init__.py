@@ -15,7 +15,7 @@ from .reader import (
 )
 from .stored import read_records
 
-__version__ = "0.1.0.dev7"
+__version__ = "0.1.0.dev8"
 
 __all__ = [
     "__version__",
