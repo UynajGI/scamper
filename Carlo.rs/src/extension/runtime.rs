@@ -1,5 +1,6 @@
-//! Independent logical chains. A model must checkpoint its mutable RNG along
-//! with its state, and execute the implementations it selected in `plan`.
+//! Independent logical chains with optional cooperative MPI updates.
+//! Models must checkpoint mutable RNG state and execute the implementations
+//! selected in `plan`.
 use super::{Fields, Outcome, Plan, Point, Registry, State, Step};
 use crate::RngStreamKey;
 use rayon::prelude::*;
@@ -13,10 +14,31 @@ mod dispatch;
 use archive::{Archive, Chain, Record, Sample};
 use dispatch::Group;
 
+/// Read stdin once and run the same CLI callback on every rank. The callback
+/// must enter the same collective operations in the same order on all ranks.
+/// Keep MPI alive through the callback, including repeated `execute` calls.
+pub fn with_cli_input(f: impl FnOnce(&[u8]) -> Outcome<Value>) -> Outcome<Option<Value>> {
+    use std::io::Read;
+    let group = Group::new()?;
+    let input = group.primary(|| {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    })?;
+    let result = group.agree(f(&input))?;
+    Ok((group.rank == 0).then_some(result))
+}
+
 /// `target` and `chains` are totals. Resume extends the measurement budget,
 /// append increases the chain count at the same budget. Records selects by ID
-/// only (empty selects all). Preview never opens model state or storage.
+/// only (empty selects all). Preview never touches storage. Cooperative preview
+/// opens a fresh state to query support, without updating or measuring.
 ///
+/// SCAMPER_RANKS_PER_CHAIN defaults to 1. Larger values require MPI, must
+/// divide world size and select collective updates within contiguous groups.
 /// SCAMPER_CHAIN_MODE=serial|rayon (default)|mpi. MPI requires feature `mpi`
 /// and collective invocation on world, with the same request on every rank.
 /// For repeated collective calls the caller should hold the MPI Universe.
@@ -26,8 +48,10 @@ pub fn execute(
     points: Vec<Point>,
     root: &Path,
 ) -> Outcome<Value> {
+    let mut group = Group::new()?;
+    group.same_request(command, &points)?;
     if command == "records" {
-        let archive = Archive::load(root)?;
+        let archive = group.primary(|| Archive::load(root))?;
         let ids = if points.is_empty() {
             archive.points.keys().copied().collect()
         } else {
@@ -50,6 +74,22 @@ pub fn execute(
     });
     if command == "preview" {
         let rows: Vec<_> = planned
+            .map(|(id, result)| {
+                let result = result.and_then(|plan| {
+                    if group.width > 1 {
+                        let step = Step {
+                            plan: &plan,
+                            chain: 0,
+                            sweep: 0,
+                            seed: seed(&plan.point, 0),
+                        };
+                        let state = registry.open(&step, None)?;
+                        group.check_state(state.as_ref())?;
+                    }
+                    Ok(plan)
+                });
+                (id, group.agree(result))
+            })
             .map(|(id, result)| match result {
                 Ok(plan) => json!({"id":id,"plan":plan,"error":null}),
                 Err(error) => json!({"id":id,"plan":null,"error":error}),
@@ -60,7 +100,7 @@ pub fn execute(
     if !matches!(command, "run" | "resume" | "append") {
         return Err(format!("unknown extension command {command}"));
     }
-    let group = Group::new()?;
+    group.split()?;
     let mut plans = Vec::new();
     let mut errors = Vec::new();
     for (id, result) in planned {
@@ -259,6 +299,9 @@ fn prepare(
                     let state = registry
                         .open(&step, previous.map(|c| c.checkpoint.as_slice()))
                         .map_err(|e| format!("point {} chain {i} open: {e}", p.id))?;
+                    group
+                        .check_state(state.as_ref())
+                        .map_err(|e| format!("point {} chain {i}: {e}", p.id))?;
                     let chain = previous
                         .cloned()
                         .unwrap_or_else(|| Chain::new(i, step.seed));
@@ -278,17 +321,24 @@ fn sample_batch(
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
     let location = (group.mode, group.rank, group.size);
-    let run = |job: Job| {
+    // Never capture a communicator in the Rayon closure.
+    let run = |job: Job, team: Option<&Group>| {
         peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
         let id = job.chain.chain;
-        let result = sample(plan, request, job, location).map_err(|e| format!("chain {id}: {e}"));
+        let result =
+            sample(plan, request, job, location, team).map_err(|e| format!("chain {id}: {e}"));
         active.fetch_sub(1, Ordering::SeqCst);
         result
     };
     let mut chains: Vec<Chain> = if group.parallel() {
-        jobs.into_par_iter().map(run).collect::<Outcome<_>>()?
+        jobs.into_par_iter()
+            .map(|job| run(job, None))
+            .collect::<Outcome<_>>()?
     } else {
-        jobs.into_iter().map(run).collect::<Outcome<_>>()?
+        let team = (group.width > 1).then_some(group);
+        jobs.into_iter()
+            .map(|job| run(job, team))
+            .collect::<Outcome<_>>()?
     };
     for chain in &mut chains {
         if let Some(last) = chain.intervals.last_mut().filter(|i| i.local_peak == 0) {
@@ -303,7 +353,16 @@ fn sample(
     request: &Point,
     job: Job,
     (mode, rank, size): (&str, usize, usize),
+    team: Option<&Group>,
 ) -> Outcome<Chain> {
+    let leader = team.is_none_or(Group::leader);
+    let on_leader = |action: &mut dyn FnMut() -> Outcome<()>| {
+        let local = if leader { action() } else { Ok(()) };
+        match team {
+            Some(group) => group.sync(local),
+            None => local,
+        }
+    };
     let Job {
         mut state,
         mut chain,
@@ -330,21 +389,39 @@ fn sample(
             })
             .with_substream(sweep)
             .seed();
-        state
-            .update(&step)
-            .map_err(|e| format!("update sweep {sweep}: {e}"))?;
-        if sweep > p.thermalization && (sweep - p.thermalization).is_multiple_of(p.interval) {
-            let mut values = Fields::new();
-            for name in &p.observables {
-                let value = state
-                    .measure(&step, name)
-                    .map_err(|e| format!("measure {name} sweep {sweep}: {e}"))?;
-                values.insert(name.clone(), value);
+        match team {
+            #[cfg(feature = "mpi")]
+            Some(group) => {
+                let comm = group.team.as_ref().ok_or("missing chain communicator")?;
+                group.sync(state.update_group(&step, comm))
             }
-            chain.samples.push(Sample { sweep, values });
+            #[cfg(not(feature = "mpi"))]
+            Some(_) => Err("MPI unavailable".into()),
+            None => state.update(&step),
+        }
+        .map_err(|e| format!("update sweep {sweep}: {e}"))?;
+        if sweep > p.thermalization && (sweep - p.thermalization).is_multiple_of(p.interval) {
+            on_leader(&mut || {
+                let mut values = Fields::new();
+                for name in &p.observables {
+                    let value = state
+                        .measure(&step, name)
+                        .map_err(|e| format!("measure {name} sweep {sweep}: {e}"))?;
+                    values.insert(name.clone(), value);
+                }
+                chain.samples.push(Sample { sweep, values });
+                Ok(())
+            })?;
         }
     }
-    chain.checkpoint = state.checkpoint()?;
+    on_leader(&mut || {
+        chain.checkpoint = state.checkpoint()?;
+        Ok(())
+    })?;
+    if !leader {
+        // Only the leader's chain is gathered.
+        return Ok(chain);
+    }
     chain.sweep = stop;
     chain.intervals.push(archive::Interval {
         first,
@@ -360,6 +437,15 @@ fn sample(
         mode: mode.into(),
         rank,
         world_size: size,
+        participation: (mode == "mpi").then(|| {
+            let width = team.map_or(1, |g| g.width);
+            archive::Participation {
+                group: rank / width,
+                ranks_per_chain: width,
+                update_ranks: (rank..rank + width).collect(),
+                measurement_rank: rank,
+            }
+        }),
         pid: std::process::id(),
         thread: format!("{:?}", std::thread::current().id()),
         local_peak: 0,

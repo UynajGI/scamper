@@ -40,6 +40,14 @@ pub(super) struct Sample {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Participation {
+    pub group: usize,
+    pub ranks_per_chain: usize,
+    pub update_ranks: Vec<usize>,
+    pub measurement_rank: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Interval {
     pub first: u64,
     pub last: u64,
@@ -54,6 +62,9 @@ pub(super) struct Interval {
     pub mode: String,
     pub rank: usize,
     pub world_size: usize,
+    // Omit on reserialization to preserve checksums of pre-group archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participation: Option<Participation>,
     pub pid: u32,
     pub thread: String,
     pub local_peak: usize,
@@ -94,6 +105,23 @@ impl Chain {
                 || span.rank >= span.world_size
             {
                 return Err("inconsistent execution interval".into());
+            }
+            if let Some(team) = &span.participation {
+                let width = team.ranks_per_chain;
+                if span.mode != "mpi"
+                    || width == 0
+                    || !span.world_size.is_multiple_of(width)
+                    || !span.rank.is_multiple_of(width)
+                    || team.group != span.rank / width
+                    || team.measurement_rank != span.rank
+                    || !team
+                        .update_ranks
+                        .iter()
+                        .copied()
+                        .eq(span.rank..span.rank + width)
+                {
+                    return Err("inconsistent MPI participation".into());
+                }
             }
             through = through.max(p.thermalization);
             if through.checked_add(p.interval) != Some(span.first_measurement) {
