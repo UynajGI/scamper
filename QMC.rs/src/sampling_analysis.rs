@@ -242,13 +242,13 @@ fn estimate_signed(
     let ratio = analysis::estimate_with(&input, report.components.clone(), "signed_mean_v1", |x| {
         let d = x[width];
         if d.abs() <= request.sign_floor || d.signum() != sign.signum() {
-            return Err(carlo_rs::CarloError::InvalidConfig {
-                field: "sign".into(),
-                reason: format!(
+            return Err(crate::adapters::carlo::invalid(
+                "sign",
+                format!(
                     "unstable signed denominator {d}, full sign {sign}, floor {}",
                     request.sign_floor
                 ),
-            });
+            ));
         }
         let values: Vec<_> = x[..width].iter().map(|v| v / d).collect();
         if let Some(rows) = &draws {
