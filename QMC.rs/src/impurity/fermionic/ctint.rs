@@ -303,7 +303,8 @@ impl CtiSampler {
 
     /// One sweep of insert/remove/move proposals.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> CtiSweepReport {
-        let proposals = self.proposals_per_sweep.max(self.times.len() + 1);
+        // A state-dependent number of transitions biases sweep-boundary measurements.
+        let proposals = self.proposals_per_sweep;
         let accepted_before = self.accepted;
         for _ in 0..proposals {
             self.proposed += 1;

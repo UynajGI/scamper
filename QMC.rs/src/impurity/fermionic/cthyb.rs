@@ -275,7 +275,8 @@ impl CthybSampler {
 
     /// One sweep of insert/remove/shift/flip proposals.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> CthybSweepReport {
-        let proposals = self.proposals_per_sweep.max(self.order() + 1);
+        // A state-dependent number of transitions biases sweep-boundary measurements.
+        let proposals = self.proposals_per_sweep;
         let accepted_before = self.accepted;
         for _ in 0..proposals {
             self.proposed += 1;
@@ -624,14 +625,50 @@ impl CthybSampler {
     /// Connected estimator, Gull et al. (2011) Eq. (104), restricted to the
     /// operator pairs whose removal does *not* leave an alternating operator
     /// sequence (those are produced by the insertion term instead).
+    pub(crate) fn green_bin_averages(
+        &self,
+        edges: &[f64],
+        draws: &[f64],
+    ) -> Result<Vec<f64>, ImpurityError> {
+        let mut green = vec![0.0; draws.len()];
+        self.add_insertion_green(draws, &mut green);
+        let Some(inverse) = self.connected_inverse()? else {
+            return Ok(green);
+        };
+        let segments = &self.segments[GREEN_SPIN];
+        let beta = self.model.beta();
+        let excluded = self.cyclic_successors(GREEN_SPIN);
+        for (row, end) in segments.iter().enumerate() {
+            for (column, start) in segments.iter().enumerate() {
+                if column == row || Some(column) == excluded[row] {
+                    continue;
+                }
+                let (tau, branch) = reduce_time(end.end - start.start, beta);
+                let upper = edges.partition_point(|&edge| edge <= tau);
+                if upper > 0 && upper < edges.len() {
+                    green[upper - 1] -= branch * inverse[(column, row)]
+                        / (beta * (edges[upper] - edges[upper - 1]));
+                }
+            }
+        }
+        Ok(green)
+    }
+
     fn add_connected_green(
         &self,
         taus: &[f64],
         spacing: f64,
         green: &mut [f64],
     ) -> Result<(), ImpurityError> {
+        if let Some(inverse) = self.connected_inverse()? {
+            self.deposit_connected_green(taus, spacing, green, &inverse);
+        }
+        Ok(())
+    }
+
+    fn connected_inverse(&self) -> Result<Option<DenseMatrix>, ImpurityError> {
         let Some(size) = self.connected_order() else {
-            return Ok(());
+            return Ok(None);
         };
         let segments = &self.segments[GREEN_SPIN];
         let mut entries = Vec::with_capacity(size * size);
@@ -645,8 +682,7 @@ impl CthybSampler {
         let inverse = matrix
             .inverse()
             .map_err(|error: MatrixError| self.matrix_error(error))?;
-        self.deposit_connected_green(taus, spacing, green, &inverse);
-        Ok(())
+        Ok(Some(inverse))
     }
 
     fn solve_connected_green(

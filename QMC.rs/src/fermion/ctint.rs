@@ -3,7 +3,7 @@
 //! Expanding in `U` gives vertices `(site, tau)` and the configuration weight
 //! `(-U)^n det[G0(site_i, tau_i; site_j, tau_j)]^2`. The sign is `(-1)^n`.
 //! The expansion order is the interaction-energy estimator
-//! `<n> = beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
+//! `<n>_signed = -beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
 //! `order / (beta U sites)` after sign correction.
 //!
 //! `det[G0]^2` (rather than `det[G0^up] det[G0^dn]`) is exact because the
@@ -22,7 +22,7 @@ use rand::{Rng, RngExt};
 
 use crate::capabilities::determinant::DenseMatrix;
 
-use super::hubbard::HubbardModel;
+use super::hubbard::{HubbardKernel, HubbardModel};
 
 /// One interaction vertex.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,17 +62,17 @@ pub struct CtintLatticeObservables {
 
 /// Lattice CT-INT configuration and sampler.
 #[derive(Debug, Clone)]
-pub struct CtintLatticeSampler {
-    model: HubbardModel,
+pub struct CtintLatticeSampler<M = HubbardModel> {
+    model: M,
     vertices: Vec<CtintLatticeVertex>,
     proposals_per_sweep: usize,
     proposed: u64,
     accepted: u64,
 }
 
-impl CtintLatticeSampler {
+impl<M: std::ops::Deref<Target = HubbardKernel>> CtintLatticeSampler<M> {
     /// Construct an empty sampler. CT-INT requires `U > 0`.
-    pub fn new(model: HubbardModel, proposals_per_sweep: usize) -> Result<Self, String> {
+    pub fn new(model: M, proposals_per_sweep: usize) -> Result<Self, String> {
         if model.interaction() <= 0.0 {
             return Err("CT-INT requires a positive Hubbard interaction".into());
         }
@@ -89,7 +89,7 @@ impl CtintLatticeSampler {
     }
 
     /// Model parameters.
-    pub fn model(&self) -> &HubbardModel {
+    pub fn model(&self) -> &M {
         &self.model
     }
 
@@ -220,7 +220,7 @@ impl CtintLatticeSampler {
         rng: &mut impl Rng,
         mut observe: impl FnMut(usize, &'static str, f64),
     ) -> CtintLatticeSweepReport {
-        let proposals = self.proposals_per_sweep.max(self.vertices.len() + 1);
+        let proposals = self.proposals_per_sweep;
         let accepted_before = self.accepted;
         for proposal in 0..proposals {
             self.proposed += 1;
