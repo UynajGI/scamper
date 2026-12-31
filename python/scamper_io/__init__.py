@@ -1,3 +1,4 @@
+from .extensions import ExtensionError, ExtensionJob, bond, lattice, point, scan
 from .reader import (
     ReaderError,
     read_analysis,
@@ -9,6 +10,12 @@ from .reader import (
 )
 
 __all__ = [
+    "ExtensionError",
+    "ExtensionJob",
+    "bond",
+    "lattice",
+    "point",
+    "scan",
     "ReaderError",
     "read_analysis",
     "read_archive",
