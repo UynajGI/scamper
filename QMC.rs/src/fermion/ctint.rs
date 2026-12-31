@@ -182,14 +182,12 @@ impl<M: std::ops::Deref<Target = HubbardKernel>> CtintLatticeSampler<M> {
         for site in 0..sites {
             particle_number += 2.0 * green[site * sites + site];
         }
-        // `G` is real and symmetric, so `<c^dag_x c_y> = <c^dag_y c_x> = G_xy`
-        // and each undirected edge carries both hopping directions. The graph
-        // stores one entry per undirected edge with `source < target`.
+        // A fixed time-ordered vertex configuration need not have symmetric G.
         let mut kinetic_energy = 0.0;
         for edge in self.model.graph().edges() {
-            // One hop term per undirected edge, summed over both directions
-            // and both spin species: `-2 t (G_xy + G_yx) = -4 t G_xy`.
-            kinetic_energy -= 4.0 * self.model.hopping() * green[edge.source * sites + edge.target];
+            let forward = green[edge.source * sites + edge.target];
+            let backward = green[edge.target * sites + edge.source];
+            kinetic_energy -= 2.0 * self.model.hopping() * (forward + backward);
         }
         let energy = kinetic_energy
             - self.model.chemical_potential() * particle_number

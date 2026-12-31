@@ -49,6 +49,36 @@ impl Model for Hamiltonian {
     }
 }
 
+impl Model for crate::fermion::HubbardModel {
+    fn hamiltonian(&self) -> Outcome<Hamiltonian> {
+        std::ops::Deref::deref(self).hamiltonian()
+    }
+}
+
+impl Model for crate::fermion::hubbard::HubbardKernel {
+    fn hamiltonian(&self) -> Outcome<Hamiltonian> {
+        // The legacy hopping matrix assigns one amplitude per pair regardless of CSR weight.
+        let mut bonds: Vec<_> = self
+            .graph()
+            .edges()
+            .iter()
+            .map(|e| [e.source, e.target])
+            .collect();
+        bonds.sort_unstable();
+        if bonds.windows(2).any(|b| b[0] == b[1]) {
+            return Err("ambiguous parallel edges in existing Hubbard kernel".into());
+        }
+        Ok(Hamiltonian::Hubbard {
+            sites: self.site_count(),
+            bonds,
+            hopping: self.hopping(),
+            interaction: self.interaction(),
+            mu: self.chemical_potential(),
+            beta: self.beta(),
+        })
+    }
+}
+
 impl Model for SiamModel {
     fn hamiltonian(&self) -> Outcome<Hamiltonian> {
         Ok(Hamiltonian::Siam {
@@ -83,16 +113,22 @@ impl Hamiltonian {
         mu: f64,
         beta: f64,
     ) -> Outcome<Self> {
-        if graph
-            .edges()
-            .iter()
-            .any(|edge| edge.weight != 1.0 || edge.kind != 0)
-        {
-            return Err("uniform Hubbard hopping requires unweighted, untyped edges".into());
+        let mut bonds = Vec::with_capacity(graph.edges().len());
+        for edge in graph.edges() {
+            let pair = [edge.source, edge.target];
+            if edge.weight == 2.0 {
+                bonds.push(pair);
+            } else if edge.weight != 1.0 {
+                return Err(format!(
+                    "unsupported Hubbard bond weight {} at {pair:?}",
+                    edge.weight
+                ));
+            }
+            bonds.push(pair);
         }
         Ok(Self::Hubbard {
             sites: graph.site_count(),
-            bonds: graph.edges().iter().map(|e| [e.source, e.target]).collect(),
+            bonds,
             hopping,
             interaction,
             mu,
@@ -245,6 +281,8 @@ pub struct Sample {
     pub double_occupancy: f64,
     pub energy_per_site: Option<f64>,
     pub green: Vec<f64>,
+    pub measurement_times: Vec<f64>,
+    pub raw_density: f64,
     pub raw_energy: Option<f64>,
     pub raw_double: f64,
     pub order: Option<usize>,

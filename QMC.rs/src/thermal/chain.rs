@@ -2,7 +2,7 @@ use super::*;
 use crate::fermion::hubbard::HubbardKernel;
 use crate::fermion::{CtintLatticeSampler, DqmcSampler, HubbardModel, LatticeAuxSampler};
 use crate::impurity::fermionic::{CauxSampler, CthybSampler, CtiSampler};
-use rand::RngExt;
+use rand::distr::{Distribution, Open01};
 use rand_xoshiro::Xoshiro256PlusPlus as Rng;
 
 pub(super) enum Chain {
@@ -95,8 +95,15 @@ impl Chain {
             Some(Grid::Points(points)) => points.clone(),
             Some(Grid::BinEdges(edges)) => edges
                 .windows(2)
-                .map(|ab| ab[0] + (ab[1] - ab[0]) * rng.random::<f64>())
-                .collect(),
+                .map(|ab| {
+                    let u: f64 = Open01.sample(rng);
+                    let t = ab[0] + (ab[1] - ab[0]) * u;
+                    if t <= ab[0] || t >= ab[1] {
+                        return Err("Green interval cannot resolve an interior sample");
+                    }
+                    Ok(t)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         };
         let mut sample = match self {
             Self::Dqmc(s) => {
@@ -104,12 +111,14 @@ impl Chain {
                 Sample {
                     sign: x.sign,
                     density: x.density,
+                    raw_density: x.density,
                     double_occupancy: x.double_occupancy,
                     raw_double: x.double_occupancy,
                     energy_per_site: Some(x.energy),
                     raw_energy: Some(x.energy * n),
                     order: None,
                     green: Vec::new(),
+                    measurement_times: times,
                 }
             }
             Self::Int(s) => {
@@ -120,12 +129,14 @@ impl Chain {
                 Sample {
                     sign: s.sign(),
                     density: x.particle_number / n,
+                    raw_density: x.particle_number / n,
                     double_occupancy: -raw,
                     raw_double: raw,
                     energy_per_site: Some(x.energy / n + plan.physical.interaction() / 4.0),
                     raw_energy: Some(x.energy),
                     order: Some(s.order()),
                     green: Vec::new(),
+                    measurement_times: times,
                 }
             }
             Self::Aux(s) => {
@@ -133,12 +144,14 @@ impl Chain {
                 Sample {
                     sign: s.sign(),
                     density: x.density,
+                    raw_density: x.density,
                     double_occupancy: x.double_occupancy,
                     raw_double: x.double_occupancy,
                     energy_per_site: Some(x.total_energy),
                     raw_energy: Some(x.total_energy * n),
                     order: Some(s.order()),
                     green: Vec::new(),
+                    measurement_times: times,
                 }
             }
             Self::ImpurityInt(s) => {
@@ -147,12 +160,14 @@ impl Chain {
                 Sample {
                     sign: s.sign(),
                     density,
+                    raw_density: density,
                     double_occupancy: -raw,
                     raw_double: raw,
                     energy_per_site: None,
                     raw_energy: None,
                     order: Some(s.order()),
                     green: s.green_function_grid(&times).map_err(text)?,
+                    measurement_times: times,
                 }
             }
             Self::ImpurityAux(s) => {
@@ -167,12 +182,14 @@ impl Chain {
                 Sample {
                     sign: s.sign(),
                     density,
+                    raw_density: density,
                     double_occupancy: raw / plan.physical.interaction() + density / 2.0,
                     raw_double: raw,
                     energy_per_site: None,
                     raw_energy: None,
                     order: Some(s.order()),
                     green,
+                    measurement_times: times,
                 }
             }
             Self::Hyb(s) => {
@@ -186,12 +203,14 @@ impl Chain {
                 Sample {
                     sign: s.sign(),
                     density: s.density(0) + s.density(1),
+                    raw_density: s.density(0) + s.density(1),
                     double_occupancy: s.double_occupancy(),
                     raw_double: s.double_occupancy(),
                     energy_per_site: None,
                     raw_energy: None,
                     order: Some(s.order()),
                     green,
+                    measurement_times: times,
                 }
             }
         };
@@ -199,6 +218,7 @@ impl Chain {
             sample.density = 1.0;
         }
         if sample.sign.abs() != 1.0
+            || !sample.raw_density.is_finite()
             || !sample.raw_double.is_finite()
             || sample.raw_energy.is_some_and(|v| !v.is_finite())
         {

@@ -144,6 +144,13 @@ pub struct Estimate {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
+    pub model: String,
+    pub physical: Hamiltonian,
+    pub grid: Option<Grid>,
+    pub parameters: [Parameters; 2],
+    pub origins: [Origin; 2],
+    pub sampling: [Sampling; 2],
+    pub sources: [Provenance; 2],
     pub observable: String,
     pub left: Estimate,
     pub right: Estimate,
@@ -326,6 +333,8 @@ impl Archive {
         study.grid = self.plan.grid.clone();
         let baseline = study.compatibility(p.solver, p.update)?;
         if p != &baseline.parameters
+            || baseline.representation != self.plan.representation
+            || baseline.error_sources != self.plan.error_sources
             || baseline
                 .observables
                 .iter()
@@ -347,8 +356,47 @@ impl Archive {
                 "inconsistent checkpoint coordinates, sign, grid or update counters".into(),
             );
         }
-        if let Some(grid) = &self.plan.grid {
-            grid.validate(self.plan.physical.beta(), self.plan.parameters.solver)?;
+        let custom: Vec<_> = self
+            .plan
+            .observables
+            .keys()
+            .filter(|k| !baseline.observables.contains_key(*k))
+            .collect();
+        for record in &self.records {
+            let sample = &record.sample;
+            let times = &sample.measurement_times;
+            let valid = match &self.plan.grid {
+                None => times.is_empty(),
+                Some(Grid::Points(x)) => times == x,
+                Some(Grid::BinEdges(edges)) => {
+                    times.len() == sample.green.len()
+                        && times
+                            .iter()
+                            .zip(edges.windows(2))
+                            .all(|(&t, w)| w[0] < t && t < w[1])
+                }
+            };
+            if !valid
+                || record.custom.len() != custom.len()
+                || custom.iter().any(|k| !record.custom.contains_key(*k))
+            {
+                return Err(format!(
+                    "measurement coordinates or observable set changed at sweep {}",
+                    record.sweep
+                ));
+            }
+            if !sample.raw_density.is_finite()
+                || !sample.raw_double.is_finite()
+                || sample.raw_energy.is_some_and(|x| !x.is_finite())
+                || sample.energy_per_site.is_some() != p.effective_mu.is_some()
+                || sample.raw_energy.is_some() != p.effective_mu.is_some()
+                || sample.order.is_none() != matches!(p.solver, Solver::Dqmc { .. })
+            {
+                return Err(format!("invalid raw estimator at sweep {}", record.sweep));
+            }
+            for name in self.plan.observables.keys() {
+                record.value(name)?;
+            }
         }
         if self.resumed_at.windows(2).any(|v| v[0] > v[1])
             || self
@@ -455,6 +503,16 @@ impl Archive {
         let left = self.estimate(name)?;
         let right = other.estimate(name)?;
         Ok(Comparison {
+            model: self.plan.model.clone(),
+            physical: self.plan.physical.clone(),
+            grid: self.plan.grid.clone(),
+            parameters: [self.plan.parameters.clone(), other.plan.parameters.clone()],
+            origins: [
+                self.plan.observables[name].clone(),
+                other.plan.observables[name].clone(),
+            ],
+            sampling: [self.sampling, other.sampling],
+            sources: [self.provenance.clone(), other.provenance.clone()],
             observable: name.to_owned(),
             difference: left.mean - right.mean,
             independent_error: left.standard_error.hypot(right.standard_error),
