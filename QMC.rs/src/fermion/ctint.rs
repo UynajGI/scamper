@@ -212,14 +212,23 @@ impl CtintLatticeSampler {
 
     /// One sweep of insert/remove/move proposals.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> CtintLatticeSweepReport {
+        self.sweep_observed(rng, |_, _, _| {})
+    }
+
+    pub(crate) fn sweep_observed(
+        &mut self,
+        rng: &mut impl Rng,
+        mut observe: impl FnMut(usize, &'static str, f64),
+    ) -> CtintLatticeSweepReport {
         let proposals = self.proposals_per_sweep.max(self.vertices.len() + 1);
         let accepted_before = self.accepted;
-        for _ in 0..proposals {
+        for proposal in 0..proposals {
             self.proposed += 1;
+            let mut record = |stage, value| observe(proposal, stage, value);
             let accepted = match rng.random::<f64>() {
-                x if x < 1.0 / 3.0 => self.insert(rng),
-                x if x < 2.0 / 3.0 => self.remove(rng),
-                _ => self.move_vertex(rng),
+                x if x < 1.0 / 3.0 => self.insert(rng, &mut record),
+                x if x < 2.0 / 3.0 => self.remove(rng, &mut record),
+                _ => self.move_vertex(rng, &mut record),
             };
             if accepted {
                 self.accepted += 1;
@@ -233,9 +242,10 @@ impl CtintLatticeSampler {
         }
     }
 
-    fn insert(&mut self, rng: &mut impl Rng) -> bool {
+    fn insert(&mut self, rng: &mut impl Rng, record: &mut impl FnMut(&'static str, f64)) -> bool {
         let order = self.vertices.len();
         let old_det = self.determinant(&self.vertices);
+        record("current_determinant", old_det);
         if old_det.abs() < f64::MIN_POSITIVE {
             return false;
         }
@@ -254,6 +264,8 @@ impl CtintLatticeSampler {
             * self.model.beta()
             * self.model.site_count() as f64
             / (order + 1) as f64;
+        record("candidate_determinant", new_det);
+        record("ratio", ratio);
         if rng.random::<f64>() < ratio.min(1.0) {
             self.vertices = candidate;
             true
@@ -262,12 +274,13 @@ impl CtintLatticeSampler {
         }
     }
 
-    fn remove(&mut self, rng: &mut impl Rng) -> bool {
+    fn remove(&mut self, rng: &mut impl Rng, record: &mut impl FnMut(&'static str, f64)) -> bool {
         let order = self.vertices.len();
         if order == 0 {
             return false;
         }
         let old_det = self.determinant(&self.vertices);
+        record("current_determinant", old_det);
         if old_det.abs() < f64::MIN_POSITIVE {
             return false;
         }
@@ -277,6 +290,8 @@ impl CtintLatticeSampler {
         let new_det = self.determinant(&candidate);
         let ratio = (new_det / old_det).powi(2) * order as f64
             / (self.model.interaction() * self.model.beta() * self.model.site_count() as f64);
+        record("candidate_determinant", new_det);
+        record("ratio", ratio);
         if rng.random::<f64>() < ratio.min(1.0) {
             self.vertices = candidate;
             true
@@ -285,12 +300,17 @@ impl CtintLatticeSampler {
         }
     }
 
-    fn move_vertex(&mut self, rng: &mut impl Rng) -> bool {
+    fn move_vertex(
+        &mut self,
+        rng: &mut impl Rng,
+        record: &mut impl FnMut(&'static str, f64),
+    ) -> bool {
         let order = self.vertices.len();
         if order == 0 {
             return false;
         }
         let old_det = self.determinant(&self.vertices);
+        record("current_determinant", old_det);
         if old_det.abs() < f64::MIN_POSITIVE {
             return false;
         }
@@ -301,6 +321,8 @@ impl CtintLatticeSampler {
         candidate.sort_by(|left, right| left.time.total_cmp(&right.time));
         let new_det = self.determinant(&candidate);
         let ratio = (new_det / old_det).powi(2);
+        record("candidate_determinant", new_det);
+        record("ratio", ratio);
         if rng.random::<f64>() < ratio.min(1.0) {
             self.vertices = candidate;
             true

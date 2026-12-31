@@ -180,6 +180,16 @@ impl ThermalDqmcSampler {
         &mut self,
         rng: &mut impl Rng,
     ) -> Result<ThermalDqmcSweepReport, ThermalDqmcError> {
+        self.sweep_observed::<false>(rng, |_, _, _| {})
+    }
+
+    // Keep the ordinary sweep free of extra dense scans. The observer sees
+    // the last operation even when a fallible solve aborts before commit.
+    pub(crate) fn sweep_observed<const CHECK: bool>(
+        &mut self,
+        rng: &mut impl Rng,
+        mut observe: impl FnMut(&'static str, usize, Option<usize>),
+    ) -> Result<ThermalDqmcSweepReport, ThermalDqmcError> {
         let sites = self.model.site_count();
         let block_fields = BLOCK_SLICES * sites;
         let mut fields = self.fields.clone();
@@ -197,8 +207,14 @@ impl ThermalDqmcSampler {
         let identity = LogScaleProduct::new(sites);
         let mut suffix = identity.clone();
         let mut suffixes = Vec::with_capacity(fields.len().div_ceil(block_fields) - 1);
-        for block in fields.chunks(block_fields).skip(1).rev() {
-            suffix.push(&self.kinetic.block(block).transpose())?;
+        for (index, block) in fields.chunks(block_fields).enumerate().skip(1).rev() {
+            let slice = index * BLOCK_SLICES;
+            observe("suffix", slice, None);
+            let product = self.kinetic.block(block);
+            if CHECK && !product.iter().all(|v| v.is_finite()) {
+                return Err(ThermalDqmcError::NonFinite { slice });
+            }
+            suffix.push(&product.transpose())?;
             suffixes.push(suffix.clone());
         }
 
@@ -207,18 +223,28 @@ impl ThermalDqmcSampler {
             let first_slice = block_index * BLOCK_SLICES;
             if block_index > 0 {
                 let suffix = suffixes.pop().expect("one suffix per later block");
+                observe("reset", first_slice, None);
                 let (fresh, _, spin_log_det) = prefix.cyclic_equal_time(&suffix)?;
                 max_green_drift = max_green_drift.max(green_drift(&green, &fresh, first_slice)?);
                 green = fresh;
                 let fresh_log_weight = log_weight(lambda, field_sum, spin_log_det, first_slice)?;
                 max_log_weight_drift =
                     max_log_weight_drift.max((carried_log_weight - fresh_log_weight).abs());
+                if CHECK && !max_log_weight_drift.is_finite() {
+                    return Err(ThermalDqmcError::NonFinite { slice: first_slice });
+                }
                 carried_log_weight = fresh_log_weight;
+                observe("rebuilt", first_slice, None);
             }
             for (offset, slice_fields) in block.chunks_mut(sites).enumerate() {
                 let slice = first_slice + offset;
+                observe("wrap", slice, None);
                 self.kinetic.wrap(&mut green, slice_fields);
+                if CHECK && !green.iter().all(|v| v.is_finite()) {
+                    return Err(ThermalDqmcError::NonFinite { slice });
+                }
                 for (site, field) in slice_fields.iter_mut().enumerate() {
+                    observe("ratio", slice, Some(site));
                     let exponent = -2.0 * lambda * f64::from(*field);
                     let delta = exponent.exp_m1();
                     let ratio = flip_ratio(&green, site, delta);
@@ -231,24 +257,43 @@ impl ThermalDqmcSampler {
                     // field multiplier removed in log space.
                     let log_ratio = 2.0 * ratio.abs().ln() - exponent;
                     if rng.random::<f64>().ln() < log_ratio.min(0.0) {
+                        observe("flip", slice, Some(site));
                         apply_flip(&mut green, site, delta, ratio);
                         field_sum -= 2 * i64::from(*field);
                         *field = -*field;
                         carried_log_weight += log_ratio;
+                        if CHECK
+                            && (!carried_log_weight.is_finite()
+                                || !green.iter().all(|v| v.is_finite()))
+                        {
+                            return Err(ThermalDqmcError::NonFinite { slice });
+                        }
                         accepted += 1;
                     }
                 }
             }
-            prefix.push(&self.kinetic.block(block))?;
+            observe("prefix", first_slice, None);
+            let product = self.kinetic.block(block);
+            if CHECK && !product.iter().all(|v| v.is_finite()) {
+                return Err(ThermalDqmcError::NonFinite { slice: first_slice });
+            }
+            prefix.push(&product)?;
         }
 
         // After the last slice the cut is again at the origin, now with all
         // flipped slices in the prefix. Retain the exact reset for measurement.
+        observe("reset", self.model.slices(), None);
         let (fresh, _, spin_log_det) = prefix.cyclic_equal_time(&identity)?;
         max_green_drift = max_green_drift.max(green_drift(&green, &fresh, self.model.slices())?);
         let log_abs_weight = log_weight(lambda, field_sum, spin_log_det, self.model.slices())?;
         max_log_weight_drift =
             max_log_weight_drift.max((carried_log_weight - log_abs_weight).abs());
+        if CHECK && !max_log_weight_drift.is_finite() {
+            return Err(ThermalDqmcError::NonFinite {
+                slice: self.model.slices(),
+            });
+        }
+        observe("rebuilt", self.model.slices(), None);
         self.green = fresh;
         self.fields = fields;
         self.log_abs_weight = log_abs_weight;

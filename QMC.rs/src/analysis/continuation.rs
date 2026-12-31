@@ -72,12 +72,25 @@ pub fn maximum_entropy(input: &MaxEntInput) -> Result<MaxEntSolution, AnalysisEr
 
 /// Recover a non-negative spectrum with the Bryan SVD variant.
 ///
-/// `rcond` keeps singular values above `rcond * sigma_max`; the default
+/// `rcond` keeps squared singular values above `rcond * sigma_max^2`; the default
 /// full-space method is recovered in the limit of a full-rank basis.
 pub fn maximum_entropy_svd(
     input: &MaxEntInput,
     rcond: f64,
 ) -> Result<MaxEntSolution, AnalysisError> {
+    let (prepared, basis) = prepare_bryan(input, rcond)?;
+    scan_alphas(input, &prepared, &basis)
+}
+
+/// Dimension used by `maximum_entropy_svd`, independent of alpha convergence.
+pub(crate) fn bryan_rank(input: &MaxEntInput, rcond: f64) -> Result<usize, AnalysisError> {
+    prepare_bryan(input, rcond).map(|(_, basis)| basis.ncols())
+}
+
+fn prepare_bryan(
+    input: &MaxEntInput,
+    rcond: f64,
+) -> Result<(Prepared, DMatrix<f64>), AnalysisError> {
     if !rcond.is_finite() || !(0.0..1.0).contains(&rcond) {
         return Err(AnalysisError::invalid(
             "rcond",
@@ -85,8 +98,14 @@ pub fn maximum_entropy_svd(
         ));
     }
     let prepared = prepare(input)?;
+    if !prepared.weighted_kernel.iter().all(|x| x.is_finite()) {
+        return Err(AnalysisError::invalid(
+            "kernel",
+            "nonfinite weighted Gram matrix",
+        ));
+    }
     let basis = singular_basis(&prepared.weighted_kernel, rcond)?;
-    scan_alphas(input, &prepared, &basis)
+    Ok((prepared, basis))
 }
 
 fn prepare(input: &MaxEntInput) -> Result<Prepared, AnalysisError> {
