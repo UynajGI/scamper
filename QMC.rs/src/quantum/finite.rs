@@ -9,7 +9,9 @@ use std::{
     sync::Arc,
 };
 
+mod grid;
 mod ordered;
+pub use grid::AxisGrid;
 
 type C = Complex<f64>;
 type Matrix = DMatrix<C>;
@@ -74,7 +76,7 @@ enum Expr {
     Unit(usize, usize, usize),
     Sum(Operator, Operator),
     Product(Operator, Operator),
-    ProjectedSquare(Operator),
+    Annotated(Operator, Value),
 }
 
 /// Products act on kets from right to left. Local matrices and matrix units
@@ -127,11 +129,14 @@ impl Operator {
     /// Supply P D² P independently of the projected dipole P D P.
     /// For (P D P)², use the product of two projected dipoles.
     pub fn projected_square(square: Operator) -> Self {
-        Self::new(Expr::ProjectedSquare(square))
+        Self::new(Expr::Annotated(
+            square,
+            json!({"projection":"project_after_square"}),
+        ))
     }
     pub fn dagger(&self) -> Self {
         match self.0.as_ref() {
-            Expr::ProjectedSquare(a) => Self::projected_square(a.dagger()),
+            Expr::Annotated(a, info) => Self::new(Expr::Annotated(a.dagger(), info.clone())),
             Expr::Scalar(c) => Self::scalar(c.conj()),
             Expr::Coefficient(id, f, conj) => {
                 Self::new(Expr::Coefficient(id.clone(), f.clone(), !*conj))
@@ -147,7 +152,7 @@ impl Operator {
     }
     fn metadata(&self) -> Value {
         match self.0.as_ref() {
-            Expr::ProjectedSquare(a) => json!({"project_after_square":a.metadata()}),
+            Expr::Annotated(a, info) => json!({"operator":a.metadata(),"convention":info}),
             Expr::Scalar(c) => json!({"scalar":[c.re,c.im]}),
             Expr::Coefficient(id, _, conj) => json!({"coefficient":id,"conjugate":conj}),
             Expr::Mode(s, k) => json!({"mode":k,"site":s}),
@@ -206,7 +211,7 @@ fn finite(c: &C) -> bool {
 impl Operator {
     fn diagnose(&self, sites: &[Site], path: &str, errors: &mut Vec<String>) {
         let problem = match self.0.as_ref() {
-            Expr::ProjectedSquare(a) => return a.diagnose(sites, path, errors),
+            Expr::Annotated(a, _) => return a.diagnose(sites, path, errors),
             Expr::Sum(a, b) | Expr::Product(a, b) => {
                 a.diagnose(sites, &format!("{path}.left"), errors);
                 b.diagnose(sites, &format!("{path}.right"), errors);
@@ -325,7 +330,7 @@ impl Basis<'_> {
     }
     fn eval(&self, op: &Operator, x: &[f64]) -> Result<Matrix, String> {
         let m = match op.0.as_ref() {
-            Expr::ProjectedSquare(a) => self.eval(a, x)?,
+            Expr::Annotated(a, _) => self.eval(a, x)?,
             Expr::Scalar(c) => Matrix::from_diagonal_element(self.size, self.size, *c),
             Expr::Coefficient(id, f, conj) => {
                 let c = f(x).map_err(|e| format!("{}: {e}", id.name))?;
