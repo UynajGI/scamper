@@ -21,17 +21,146 @@ const FERMI_CLIP: f64 = 40.0;
 /// Validated Hubbard parameters and cached single-particle propagator.
 #[derive(Debug, Clone)]
 pub struct HubbardModel {
+    kernel: HubbardKernel,
+    slices: usize,
+    delta_tau: f64,
+    lambda: f64,
+    half_hop: DenseMatrix,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubbardKernel {
     graph: CsrGraph,
     hopping: f64,
     interaction: f64,
     chemical_potential: f64,
     beta: f64,
-    slices: usize,
-    delta_tau: f64,
-    lambda: f64,
-    half_hop: DenseMatrix,
     eigenvalues: Vec<f64>,
     eigenvectors: DenseMatrix,
+}
+
+impl HubbardKernel {
+    pub fn new(
+        graph: CsrGraph,
+        hopping: f64,
+        interaction: f64,
+        chemical_potential: f64,
+        beta: f64,
+    ) -> Result<Self, String> {
+        if !hopping.is_finite() {
+            return Err("hopping must be finite".into());
+        }
+        if !interaction.is_finite() || interaction < 0.0 {
+            return Err("interaction must be finite and non-negative".into());
+        }
+        if !chemical_potential.is_finite() {
+            return Err("chemical potential must be finite".into());
+        }
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err("beta must be finite and positive".into());
+        }
+        if graph.site_count() == 0 {
+            return Err("Hubbard model requires at least one site".into());
+        }
+        let sites = graph.site_count();
+        // Single-particle K = -t adjacency - mu I.
+        let mut hopping_matrix = DenseMatrix::zeros(sites, sites);
+        for edge in graph.edges() {
+            hopping_matrix[(edge.source, edge.target)] = -hopping;
+            hopping_matrix[(edge.target, edge.source)] = -hopping;
+        }
+        for site in 0..sites {
+            hopping_matrix[(site, site)] = -chemical_potential;
+        }
+        let nalgebra_h = DMatrix::from_row_slice(sites, sites, hopping_matrix.data());
+        let eigen = crate::capabilities::free_fermion::one_body_eigen(&nalgebra_h)
+            .map_err(|error| error.to_string())?;
+        let eigenvalues = eigen.eigenvalues.iter().copied().collect::<Vec<_>>();
+        let mut eigenvector_data = Vec::with_capacity(sites * sites);
+        for row in 0..sites {
+            for column in 0..sites {
+                eigenvector_data.push(eigen.eigenvectors[(row, column)]);
+            }
+        }
+        let eigenvectors = DenseMatrix::from_row_major(sites, sites, eigenvector_data)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            graph,
+            hopping,
+            interaction,
+            chemical_potential,
+            beta,
+            eigenvalues,
+            eigenvectors,
+        })
+    }
+
+    /// Topology.
+    pub fn graph(&self) -> &CsrGraph {
+        &self.graph
+    }
+
+    /// Hopping amplitude.
+    pub fn hopping(&self) -> f64 {
+        self.hopping
+    }
+
+    /// Hubbard interaction.
+    pub fn interaction(&self) -> f64 {
+        self.interaction
+    }
+
+    /// Chemical potential.
+    pub fn chemical_potential(&self) -> f64 {
+        self.chemical_potential
+    }
+
+    /// Inverse temperature.
+    pub fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    /// Number of spatial sites.
+    pub fn site_count(&self) -> usize {
+        self.graph.site_count()
+    }
+
+    /// Finite-temperature non-interacting lattice Green's function
+    /// `G0(i, tau; j, 0)` with the antiperiodic convention.
+    ///
+    /// `G(i, 0; j, 0)` returns the equal-time `G(0^-) = <c_j^dag c_i>`.
+    pub fn lattice_green_function(&self, site_i: usize, site_j: usize, tau: f64) -> f64 {
+        let shifts = (tau / self.beta).floor() as i64;
+        let time = tau.rem_euclid(self.beta);
+        let sign = if shifts.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+        let sites = self.site_count();
+        if time.abs() < 1e-12 {
+            let value = (0..sites)
+                .map(|level| {
+                    self.eigenvectors[(site_i, level)]
+                        * self.eigenvectors[(site_j, level)]
+                        * fermi(self.eigenvalues[level], self.beta)
+                })
+                .sum::<f64>();
+            return sign * value;
+        }
+        let value = -(0..sites)
+            .map(|level| {
+                self.eigenvectors[(site_i, level)]
+                    * self.eigenvectors[(site_j, level)]
+                    * (-time * self.eigenvalues[level]).exp()
+                    * (1.0 - fermi(self.eigenvalues[level], self.beta))
+            })
+            .sum::<f64>();
+        sign * value
+    }
+}
+
+impl std::ops::Deref for HubbardModel {
+    type Target = HubbardKernel;
+    fn deref(&self) -> &Self::Target {
+        &self.kernel
+    }
 }
 
 impl HubbardModel {
@@ -65,51 +194,25 @@ impl HubbardModel {
         beta: f64,
         slices: usize,
     ) -> Result<Self, String> {
-        if !hopping.is_finite() {
-            return Err("hopping must be finite".into());
-        }
-        if !interaction.is_finite() || interaction < 0.0 {
-            return Err("interaction must be finite and non-negative".into());
-        }
-        if !chemical_potential.is_finite() {
-            return Err("chemical potential must be finite".into());
-        }
-        if !beta.is_finite() || beta <= 0.0 {
-            return Err("beta must be finite and positive".into());
-        }
         if slices < 2 {
             return Err("Trotter slices must be at least 2".into());
         }
-        if graph.site_count() == 0 {
-            return Err("Hubbard model requires at least one site".into());
-        }
-        let sites = graph.site_count();
+        let kernel = HubbardKernel::new(graph, hopping, interaction, chemical_potential, beta)?;
+        let sites = kernel.site_count();
         let delta_tau = beta / slices as f64;
         let lambda = if interaction == 0.0 {
             0.0
         } else {
             (0.5 * delta_tau * interaction).exp().acosh()
         };
-        // Single-particle K = -t adjacency - mu I.
-        let mut hopping_matrix = DenseMatrix::zeros(sites, sites);
-        for edge in graph.edges() {
-            hopping_matrix[(edge.source, edge.target)] = -hopping;
-            hopping_matrix[(edge.target, edge.source)] = -hopping;
-        }
-        for site in 0..sites {
-            hopping_matrix[(site, site)] = -chemical_potential;
-        }
-        let nalgebra_h = DMatrix::from_row_slice(sites, sites, hopping_matrix.data());
-        let eigen = crate::capabilities::free_fermion::one_body_eigen(&nalgebra_h)
-            .map_err(|error| error.to_string())?;
         let mut half_hop = DMatrix::<f64>::zeros(sites, sites);
         for row in 0..sites {
             for column in 0..sites {
                 let mut sum = 0.0;
                 for level in 0..sites {
-                    sum += eigen.eigenvectors[(row, level)]
-                        * (-0.5 * delta_tau * eigen.eigenvalues[level]).exp()
-                        * eigen.eigenvectors[(column, level)];
+                    sum += kernel.eigenvectors[(row, level)]
+                        * (-0.5 * delta_tau * kernel.eigenvalues[level]).exp()
+                        * kernel.eigenvectors[(column, level)];
                 }
                 half_hop[(row, column)] = sum;
             }
@@ -117,53 +220,51 @@ impl HubbardModel {
         let half_hop =
             DenseMatrix::from_row_major(sites, sites, half_hop.iter().copied().collect())
                 .map_err(|error| error.to_string())?;
-        let eigenvalues = eigen.eigenvalues.iter().copied().collect::<Vec<_>>();
-        let mut eigenvector_data = Vec::with_capacity(sites * sites);
-        for row in 0..sites {
-            for column in 0..sites {
-                eigenvector_data.push(eigen.eigenvectors[(row, column)]);
-            }
-        }
-        let eigenvectors = DenseMatrix::from_row_major(sites, sites, eigenvector_data)
-            .map_err(|error| error.to_string())?;
         Ok(Self {
-            graph,
-            hopping,
-            interaction,
-            chemical_potential,
-            beta,
+            kernel,
             slices,
             delta_tau,
             lambda,
             half_hop,
-            eigenvalues,
-            eigenvectors,
         })
     }
 
     /// Topology.
     pub fn graph(&self) -> &CsrGraph {
-        &self.graph
+        self.kernel.graph()
     }
 
     /// Hopping amplitude.
     pub fn hopping(&self) -> f64 {
-        self.hopping
+        self.kernel.hopping()
     }
 
     /// Hubbard interaction.
     pub fn interaction(&self) -> f64 {
-        self.interaction
+        self.kernel.interaction()
     }
 
     /// Chemical potential.
     pub fn chemical_potential(&self) -> f64 {
-        self.chemical_potential
+        self.kernel.chemical_potential()
     }
 
     /// Inverse temperature.
     pub fn beta(&self) -> f64 {
-        self.beta
+        self.kernel.beta()
+    }
+
+    /// Number of spatial sites.
+    pub fn site_count(&self) -> usize {
+        self.kernel.site_count()
+    }
+
+    /// Finite-temperature non-interacting lattice Green's function
+    /// `G0(i, tau; j, 0)` with the antiperiodic convention.
+    ///
+    /// `G(i, 0; j, 0)` returns the equal-time `G(0^-) = <c_j^dag c_i>`.
+    pub fn lattice_green_function(&self, site_i: usize, site_j: usize, tau: f64) -> f64 {
+        self.kernel.lattice_green_function(site_i, site_j, tau)
     }
 
     /// Number of Trotter slices.
@@ -181,11 +282,6 @@ impl HubbardModel {
         self.lambda
     }
 
-    /// Number of spatial sites.
-    pub fn site_count(&self) -> usize {
-        self.graph.site_count()
-    }
-
     /// Number of HS fields.
     pub fn field_count(&self) -> usize {
         self.slices * self.site_count()
@@ -200,36 +296,6 @@ impl HubbardModel {
         (0..self.site_count())
             .map(|row| self.half_hop[(row, site)])
             .collect()
-    }
-
-    /// Finite-temperature non-interacting lattice Green's function
-    /// `G0(i, tau; j, 0)` with the antiperiodic convention.
-    ///
-    /// `G(i, 0; j, 0)` returns the equal-time `G(0^-) = <c_i c_j^dag>`.
-    pub fn lattice_green_function(&self, site_i: usize, site_j: usize, tau: f64) -> f64 {
-        let shifts = (tau / self.beta).floor() as i64;
-        let time = tau.rem_euclid(self.beta);
-        let sign = if shifts.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
-        let sites = self.site_count();
-        if time.abs() < 1e-12 {
-            let value = (0..sites)
-                .map(|level| {
-                    self.eigenvectors[(site_i, level)]
-                        * self.eigenvectors[(site_j, level)]
-                        * fermi(self.eigenvalues[level], self.beta)
-                })
-                .sum::<f64>();
-            return sign * value;
-        }
-        let value = -(0..sites)
-            .map(|level| {
-                self.eigenvectors[(site_i, level)]
-                    * self.eigenvectors[(site_j, level)]
-                    * (-time * self.eigenvalues[level]).exp()
-                    * (1.0 - fermi(self.eigenvalues[level], self.beta))
-            })
-            .sum::<f64>();
-        sign * value
     }
 
     /// One slice propagator `B_l = e^{-dt K/2} e^{sigma lambda s_l} e^{-dt K/2}`.

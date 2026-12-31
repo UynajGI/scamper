@@ -27,7 +27,7 @@ use rand::{Rng, RngExt};
 
 use crate::capabilities::determinant::{DenseMatrix, MatrixError};
 
-use super::hubbard::HubbardModel;
+use super::hubbard::{HubbardKernel, HubbardModel};
 
 /// Failure to evaluate a spin-resolved equal-time Green function.
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
@@ -85,9 +85,9 @@ pub struct LatticeAuxObservables {
 
 /// Lattice CT-AUX configuration and sampler.
 #[derive(Debug, Clone)]
-pub struct LatticeAuxSampler {
+pub struct LatticeAuxSampler<M = HubbardModel> {
     /// Non-interacting part (`-t sum c^dag c - mu sum n`) used for `G0`.
-    model: HubbardModel,
+    model: M,
     beta: f64,
     k_parameter: f64,
     gamma: f64,
@@ -97,13 +97,9 @@ pub struct LatticeAuxSampler {
     accepted: u64,
 }
 
-impl LatticeAuxSampler {
+impl<M: std::ops::Deref<Target = HubbardKernel>> LatticeAuxSampler<M> {
     /// Construct from the non-interacting part of the Hubbard model.
-    pub fn new(
-        model: HubbardModel,
-        k_parameter: f64,
-        proposals_per_sweep: usize,
-    ) -> Result<Self, String> {
+    pub fn new(model: M, k_parameter: f64, proposals_per_sweep: usize) -> Result<Self, String> {
         if model.interaction() <= 0.0 {
             return Err("CT-AUX requires a positive Hubbard interaction".into());
         }
@@ -136,7 +132,7 @@ impl LatticeAuxSampler {
     }
 
     /// Non-interacting part of the Hubbard model.
-    pub fn model(&self) -> &HubbardModel {
+    pub fn model(&self) -> &M {
         &self.model
     }
 

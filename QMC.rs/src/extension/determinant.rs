@@ -1,7 +1,7 @@
 use super::*;
 use crate::fermion::dqmc::stabilized_configuration;
 use crate::fermion::{DqmcSampler, HubbardModel};
-use crate::graph::{CsrGraph, EdgeSpec};
+use crate::thermal::Hamiltonian;
 
 pub(super) fn compile(
     topology: &Topology,
@@ -12,34 +12,13 @@ pub(super) fn compile(
     slices: usize,
 ) -> Outcome<HubbardModel> {
     let n = topology.sites.len();
-    let mut pairs = BTreeMap::new();
-    for (index, e) in topology.edges.iter().enumerate() {
-        if e.directed || e.from == e.to {
-            return Err(format!(
-                "lattice edge {index} ({}): dqmc requires undirected non-loop hopping",
-                e.kind
-            ));
-        }
-        *pairs
-            .entry((e.from.min(e.to), e.from.max(e.to)))
-            .or_insert(0usize) += 1;
-    }
-    // HubbardModel assigns, rather than accumulates, a uniform hopping to each
-    // CSR pair. Fold a uniform multiplicity (e.g. the two-cell ring) into t.
-    let multiplicity = pairs.values().next().copied().unwrap_or(1);
-    if let Some((pair, _)) = pairs.iter().find(|(_, m)| **m != multiplicity) {
-        return Err(format!(
-            "dqmc cannot represent nonuniform bond multiplicity at {pair:?}"
-        ));
-    }
     n.checked_mul(slices)
         .and_then(|x| x.checked_mul(n))
         .and_then(|x| x.checked_mul(8))
         .filter(|x| *x <= isize::MAX as usize)
         .ok_or("dqmc matrix storage overflow")?;
-    let graph = CsrGraph::from_edges(n, pairs.into_keys().map(|(i, j)| EdgeSpec::new(i, j)))
-        .map_err(text)?;
-    let model = HubbardModel::new(graph, t * multiplicity as f64, u, mu, beta, slices)?;
+    let (graph, hopping) = Hamiltonian::from_topology(topology, t, u, mu, beta)?.graph()?;
+    let model = HubbardModel::new(graph, hopping, u, mu, beta, slices)?;
     if !model.lambda().is_finite() || model.delta_tau() <= 0.0 || !model.lambda().exp().is_finite()
     {
         return Err("nonrepresentable dqmc slice, adjust beta, interaction or slices".into());

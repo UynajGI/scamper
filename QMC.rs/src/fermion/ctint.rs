@@ -3,8 +3,8 @@
 //! Expanding in `U` gives vertices `(site, tau)` and the configuration weight
 //! `(-U)^n det[G0(site_i, tau_i; site_j, tau_j)]^2`. The sign is `(-1)^n`.
 //! The expansion order is the interaction-energy estimator
-//! `<n> = beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
-//! `order / (beta U sites)` after sign correction.
+//! `<n>_signed = -beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
+//! `-<order>_signed / (beta U sites)` after sign correction.
 //!
 //! `det[G0]^2` (rather than `det[G0^up] det[G0^dn]`) is exact because the
 //! [`HubbardModel`] API exposes a single `t` and `mu`, so both spin sectors
@@ -22,7 +22,7 @@ use rand::{Rng, RngExt};
 
 use crate::capabilities::determinant::DenseMatrix;
 
-use super::hubbard::HubbardModel;
+use super::hubbard::{HubbardKernel, HubbardModel};
 
 /// One interaction vertex.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,17 +62,17 @@ pub struct CtintLatticeObservables {
 
 /// Lattice CT-INT configuration and sampler.
 #[derive(Debug, Clone)]
-pub struct CtintLatticeSampler {
-    model: HubbardModel,
+pub struct CtintLatticeSampler<M = HubbardModel> {
+    model: M,
     vertices: Vec<CtintLatticeVertex>,
     proposals_per_sweep: usize,
     proposed: u64,
     accepted: u64,
 }
 
-impl CtintLatticeSampler {
+impl<M: std::ops::Deref<Target = HubbardKernel>> CtintLatticeSampler<M> {
     /// Construct an empty sampler. CT-INT requires `U > 0`.
-    pub fn new(model: HubbardModel, proposals_per_sweep: usize) -> Result<Self, String> {
+    pub fn new(model: M, proposals_per_sweep: usize) -> Result<Self, String> {
         if model.interaction() <= 0.0 {
             return Err("CT-INT requires a positive Hubbard interaction".into());
         }
@@ -89,7 +89,7 @@ impl CtintLatticeSampler {
     }
 
     /// Model parameters.
-    pub fn model(&self) -> &HubbardModel {
+    pub fn model(&self) -> &M {
         &self.model
     }
 
@@ -112,7 +112,7 @@ impl CtintLatticeSampler {
         }
     }
 
-    /// Double occupancy per site implied by the expansion order.
+    /// Unsigned order estimator. Multiply by minus the configuration sign for the numerator.
     pub fn double_occupancy(&self) -> f64 {
         self.vertices.len() as f64
             / (self.model.beta() * self.model.interaction() * self.model.site_count() as f64)
@@ -182,14 +182,12 @@ impl CtintLatticeSampler {
         for site in 0..sites {
             particle_number += 2.0 * green[site * sites + site];
         }
-        // `G` is real and symmetric, so `<c^dag_x c_y> = <c^dag_y c_x> = G_xy`
-        // and each undirected edge carries both hopping directions. The graph
-        // stores one entry per undirected edge with `source < target`.
+        // A fixed time-ordered vertex configuration need not have symmetric G.
         let mut kinetic_energy = 0.0;
         for edge in self.model.graph().edges() {
-            // One hop term per undirected edge, summed over both directions
-            // and both spin species: `-2 t (G_xy + G_yx) = -4 t G_xy`.
-            kinetic_energy -= 4.0 * self.model.hopping() * green[edge.source * sites + edge.target];
+            let forward = green[edge.source * sites + edge.target];
+            let backward = green[edge.target * sites + edge.source];
+            kinetic_energy -= 2.0 * self.model.hopping() * (forward + backward);
         }
         let energy = kinetic_energy
             - self.model.chemical_potential() * particle_number
@@ -220,7 +218,7 @@ impl CtintLatticeSampler {
         rng: &mut impl Rng,
         mut observe: impl FnMut(usize, &'static str, f64),
     ) -> CtintLatticeSweepReport {
-        let proposals = self.proposals_per_sweep.max(self.vertices.len() + 1);
+        let proposals = self.proposals_per_sweep;
         let accepted_before = self.accepted;
         for proposal in 0..proposals {
             self.proposed += 1;

@@ -311,7 +311,8 @@ impl CauxSampler {
 
     /// One sweep of insert/remove/move/spin-flip proposals.
     pub fn sweep(&mut self, rng: &mut impl Rng) -> CauxSweepReport {
-        let proposals = self.proposals_per_sweep.max(self.vertices.len() + 1);
+        // A state-dependent number of transitions biases sweep-boundary measurements.
+        let proposals = self.proposals_per_sweep;
         let accepted_before = self.accepted;
         for _ in 0..proposals {
             self.proposed += 1;
@@ -847,21 +848,33 @@ impl CauxSampler {
     /// the paper convention `G(0^+) = 1 - <n>`; negate to compare with
     /// `-<T d d^dag>`.
     pub fn green_function_grid(&self, taus: &[f64]) -> Result<Vec<f64>, MatrixError> {
+        self.sector_green(taus, 1)
+    }
+
+    pub(crate) fn density(&self) -> Result<f64, MatrixError> {
+        Ok(2.0 - self.sector_green(&[0.0], 1)?[0] - self.sector_green(&[0.0], -1)?[0])
+    }
+
+    fn sector_green(&self, taus: &[f64], spin: i8) -> Result<Vec<f64>, MatrixError> {
         let order = self.vertices.len();
         if order == 0 {
             return Ok(taus.iter().map(|&tau| self.paper_green0(tau)).collect());
         }
         let rebuilt;
         let inverse = if self.path.is_cached() {
-            self.up.inverse()
+            if spin == 1 {
+                self.up.inverse()
+            } else {
+                self.down.inverse()
+            }
         } else {
-            rebuilt = InverseMatrix::new(&self.determinant_matrix(1, &self.vertices))?;
+            rebuilt = InverseMatrix::new(&self.determinant_matrix(spin, &self.vertices))?;
             &rebuilt
         };
         let exponent: Vec<f64> = self
             .vertices
             .iter()
-            .map(|vertex| (self.gamma * f64::from(vertex.spin)).exp())
+            .map(|vertex| (self.gamma * f64::from(spin) * f64::from(vertex.spin)).exp())
             .collect();
         let mut values = Vec::with_capacity(taus.len());
         for &tau in taus {
