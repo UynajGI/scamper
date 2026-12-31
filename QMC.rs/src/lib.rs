@@ -67,6 +67,7 @@ pub mod algorithm;
 pub mod analysis;
 pub mod capabilities;
 pub mod diagrammatic;
+pub mod extension;
 pub mod fermion;
 pub mod graph;
 pub mod impurity;
