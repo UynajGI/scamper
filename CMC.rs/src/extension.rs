@@ -60,6 +60,10 @@ fn parameter(
     }
 }
 
+fn group_supported(update: &str) -> bool {
+    cfg!(feature = "mpi") && matches!(update, "metropolis" | "heat_bath")
+}
+
 fn builtin(id: &str) -> Component {
     let mut parameters = BTreeMap::new();
     if matches!(id, "metropolis" | "heat_bath") {
@@ -246,7 +250,7 @@ impl ExtendedModel {
             *counts.entry(&edge.kind).or_default() += 1;
         }
         let metadata = json!({"site_count":h.topology().sites.len(),"edge_count":h.topology().edges.len(),"bonds":counts,"topology":h.topology(),
-            "boundary":def.lattice.periodic,"parameters":point.parameters,"independent_chains":true,"intra_chain_parallel":false,
+            "boundary":def.lattice.periodic,"parameters":point.parameters,"independent_chains":true,"intra_chain_parallel":group_supported(&point.update),
             "counting":"one per surviving cell/template, ordered from/to, including loops and parallel bonds",
             "coefficients":h.parameters,"rng":"Xoshiro256PlusPlus seeded by Step.seed"});
         let plan = Plan {
@@ -309,8 +313,13 @@ impl Model for ExtendedModel {
                 observables.insert(name, spec);
             }
         }
+        let group_updates: Vec<_> = ["metropolis", "heat_bath"]
+            .into_iter()
+            .filter(|id| group_supported(id))
+            .collect();
         json!({"id":"classical", "version":VERSION, "schema":SCHEMA,
-            "devices":["cpu","gpu","auto"],"independent_chains":true,"intra_chain_parallel":false,
+            "devices":["cpu","gpu","auto"],"independent_chains":true,"intra_chain_parallel":cfg!(feature = "mpi"),
+            "group_updates":group_updates,
             "parameters":{"beta":parameter("float", "physical", "inverse_energy", Some(0.0), None),"passes":builtin("metropolis").parameters["passes"]},
             "couplings":{"source":"string references in definition.terms[].coefficient","kind":"float","unit":"energy","role":"physical"},
             "updates":updates,"observables":observables,

@@ -1,6 +1,22 @@
 use super::{Hamiltonian, Implementation, Outcome};
 use carlo_rs::compute::dense::{DenseBackend, DenseMatrix, DenseShape};
+use carlo_rs::compute::{fleet::DeviceSpec, selection::Environment, ComputeContext};
 use carlo_rs::ComputeConfig;
+
+// DenseMatrix reports the worker's visible CUDA index and device name. Enrich
+// it with the physical UUID when Carlo can capture the calibration environment.
+fn cuda_uuid(context: &ComputeContext) -> Option<String> {
+    let ordinal = context.cuda_ordinal().unwrap_or(0);
+    let layout = vec![DeviceSpec::CudaNative {
+        ordinal,
+        capacity: 1,
+        memory_limit_bytes: context.memory_limit_bytes(),
+    }];
+    let environment = Environment::capture(context, &[layout]).ok()?;
+    let value = serde_json::to_value(environment).ok()?;
+    let bytes: [u8; 16] = serde_json::from_value(value["cuda"][0]["uuid"].clone()).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
 
 pub(super) fn check(device: &str) -> Outcome<()> {
     match device {
@@ -9,7 +25,7 @@ pub(super) fn check(device: &str) -> Outcome<()> {
     }
 }
 
-fn prepare(weights: &[f64]) -> Outcome<DenseMatrix> {
+fn prepare(weights: &[f64]) -> Outcome<(DenseMatrix, String)> {
     let context = ComputeConfig::default()
         .build()
         .map_err(|e| e.to_string())?;
@@ -23,12 +39,33 @@ fn prepare(weights: &[f64]) -> Outcome<DenseMatrix> {
         let attempt = context
             .prepare_dense(backend, shape, weights)
             .and_then(|mut matrix| {
-                // Check dispatch and readback as well as driver availability before sampling.
-                matrix.apply(&vec![0.0; weights.len()])?;
-                Ok(matrix)
+                // One nonzero product avoids reduction roundoff while exercising
+                // input bits that would vanish on conversion to single precision.
+                let mut input = vec![0.0; weights.len()];
+                let mut expected = 0.0;
+                if let Some(i) = weights.iter().position(|w| *w != 0.0) {
+                    input[i] = 1.0 - 2.0_f64.powi(-30);
+                    expected = weights[i] * input[i];
+                }
+                let output = matrix.apply(&input)?;
+                Ok((matrix, output == [expected]))
             });
         match attempt {
-            Ok(matrix) => return Ok(matrix),
+            Ok((matrix, true)) if !matrix.name().trim().is_empty() => {
+                let identity = if backend == DenseBackend::CudaNative {
+                    format!(
+                        "{}; uuid={}",
+                        matrix.name(),
+                        cuda_uuid(&context).as_deref().unwrap_or("unavailable")
+                    )
+                } else {
+                    format!("{}; uuid=unavailable", matrix.name())
+                };
+                return Ok((matrix, identity));
+            }
+            Ok(_) => errors.push(format!(
+                "{backend:?}: invalid f64 readback or missing device name"
+            )),
             Err(e) => errors.push(format!("{backend:?}: {e}")),
         }
     }
@@ -57,12 +94,11 @@ pub(super) fn select(
         _ => Err(format!("{kernel} has only a CPU implementation")),
     };
     match device {
-        Ok(matrix) => {
+        Ok((matrix, identity)) => {
             implementation.device = "gpu".into();
             implementation.name = format!(
-                "cmc.{kernel}.dense_dot.{:?}.{}",
-                matrix.plan().backend,
-                matrix.name()
+                "cmc.{kernel}.dense_dot.{:?}.{identity}",
+                matrix.plan().backend
             );
             Ok((
                 implementation,
