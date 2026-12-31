@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 mod registry;
 mod runtime;
+#[cfg(feature = "mpi")]
+pub use mpi::{self, topology::SimpleCommunicator, traits};
 pub use registry::*;
 pub use runtime::*;
 
@@ -80,6 +82,19 @@ pub trait State: Send {
     fn update(&mut self, step: &Step<'_>) -> Outcome<()>;
     fn measure(&mut self, step: &Step<'_>, name: &str) -> Outcome<Value>;
     fn checkpoint(&self) -> Outcome<Vec<u8>>;
+
+    /// Opt in only when this state implements cooperative MPI updates.
+    fn supports_group(&self) -> bool {
+        false
+    }
+
+    /// Collective on the chain communicator. All members must participate and
+    /// finish matching internal collectives even on error. Rank zero alone
+    /// measures and checkpoints, and its checkpoint must reopen on every rank.
+    #[cfg(feature = "mpi")]
+    fn update_group(&mut self, _step: &Step<'_>, _comm: &SimpleCommunicator) -> Outcome<()> {
+        Err("cooperative MPI update is unsupported".into())
+    }
 }
 
 pub trait Model: Send + Sync {
