@@ -74,6 +74,7 @@ pub mod graph;
 pub mod impurity;
 pub mod lattice;
 pub mod prelude;
+pub mod quantum;
 pub mod sampling_analysis;
 pub mod spectral_analysis;
 pub mod steady;

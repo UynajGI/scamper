@@ -181,7 +181,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "carlo-rs"
-version = "0.1.0-dev8"
+version = "0.1.0-dev9"
 dependencies = [
  "clap",
  "hdf5",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "qmc-rs"
-version = "0.1.0-dev8"
+version = "0.1.0-dev9"
 dependencies = [
  "argmin",
  "argmin-math",
@@ -1028,6 +1028,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
