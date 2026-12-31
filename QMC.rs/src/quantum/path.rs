@@ -166,6 +166,10 @@ impl System {
     }
 
     pub fn metadata(&self, config: &PimcConfig) -> Result<Value, String> {
+        self.identities(config).map(|(archive, _)| archive)
+    }
+
+    pub(super) fn identities(&self, config: &PimcConfig) -> Result<(Value, Value), String> {
         self.layout(config)?;
         let mut ids = HashSet::new();
         let mut axes = vec![];
@@ -180,12 +184,20 @@ impl System {
             };
             axes.push(json!({"id":axis.id,"unit":axis.unit,"mass":axis.mass,"boundary":boundary}));
         }
+        let mut insertions = None;
         let target = match &self.target {
             Target::Primitive(p) => {
                 json!({"primitive_potential":identity(p.identity(),p.weight())?})
             }
             Target::Ordered(model, limit) => {
-                json!({"ordered_trace":model.metadata()?,"dimension_limit":limit,"order":"latest-left","estimator":"insertion at bead zero","kinetic":"free links","phase_tolerance":Model::PHASE_TOLERANCE,"algorithm":"scaled Hermitian propagators with compensated trace/v2"})
+                let mut finite = model.metadata()?;
+                insertions = Some(
+                    finite
+                        .as_object_mut()
+                        .and_then(|m| m.remove("observables"))
+                        .ok_or("missing matrix observable definitions")?,
+                );
+                json!({"ordered_trace":finite,"dimension_limit":limit,"order":"latest-left","kinetic":"free links","phase_tolerance":Model::PHASE_TOLERANCE,"algorithm":"scaled Hermitian propagators with compensated trace/v2"})
             }
             Target::Full(a) => json!({"full_action":identity(a.identity(),a.weight())?}),
         };
@@ -207,14 +219,20 @@ impl System {
                 Measurement::Correlation(a,b,lag) => json!({"name":name,"periodic_product":[identity(a.identity(),Weight::Real)?,identity(b.identity(),Weight::Real)?],"lag_beads":lag}),
             });
         }
-        Ok(
-            json!({"axes":axes,"target":target,"additive_actions":additions,"weight":"real_scalar",
-            "statistics":"distinguishable","hbar":1,"time":"closed","columns":names,
-            "defaults":"bead means of x, x^2 per axis and primitive V when present","measurements":measurements,
+        let sampling = json!({"axes":axes,"target":target,"additive_actions":additions,"weight":"real_scalar",
+            "statistics":"distinguishable","hbar":1,"time":"closed",
             "algorithm":"metropolis-local-translation-v1","bridge":if self.bridge_enabled(config) {"dyadic-and-full-free-v1"} else {"off"},
             "beta":config.beta,"beads":config.beads,"local_step":config.local_step,"global_step":config.global_step,
-            "warmup":config.warmup,"stride":config.stride,"seed":config.seed,"chain":config.chain}),
-        )
+            "warmup":config.warmup,"stride":config.stride,"seed":config.seed,"chain":config.chain});
+        let mut archive = sampling.clone();
+        archive["columns"] = json!(names);
+        archive["defaults"] = json!("bead means of x, x^2 per axis and primitive V when present");
+        archive["measurements"] = Value::Array(measurements);
+        if let Some(definitions) = insertions {
+            archive["target"]["ordered_trace"]["observables"] = definitions;
+            archive["target"]["estimator"] = json!("insertion at bead zero");
+        }
+        Ok((archive, sampling))
     }
 
     fn bridge_enabled(&self, c: &PimcConfig) -> bool {

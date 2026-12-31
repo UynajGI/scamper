@@ -64,8 +64,8 @@ fn provenance(
     config: &PimcConfig,
     initial: &[f64],
 ) -> Result<(Value, RngStreamKey), String> {
-    let model = system.metadata(config)?;
-    let point = digest(&json!([&model, initial]));
+    let (model, sampling) = system.identities(config)?;
+    let point = digest(&json!([sampling, initial]));
     let task_id = u64::from_str_radix(&point[..16], 16).map_err(|e| e.to_string())?;
     let key = RngStreamKey::new(config.seed)
         .with_task(task_id)
@@ -74,7 +74,8 @@ fn provenance(
         json!({
             "model": model,
             "task_id": task_id,
-            "stream_policy":"separate point, initial state, chain and phase/v1",
+            "sampling_id":point,
+            "stream_policy":"physical target, updates, initial state, chain and phase without read-only measurements/v2",
             "rng": "Carlo RngStreamKey/v1 Xoshiro256PlusPlus",
             "warmup_seed":key.with_phase(RngPhase::Thermalization).seed(),
             "sampling_seed":key.with_phase(RngPhase::Measurement).seed(),
