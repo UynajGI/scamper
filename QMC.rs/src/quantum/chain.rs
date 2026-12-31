@@ -59,20 +59,30 @@ pub struct Chain {
     samples: Vec<Vec<f64>>,
 }
 
-fn stream(config: &PimcConfig) -> RngStreamKey {
-    RngStreamKey::new(config.seed).with_chain(config.chain)
-}
-
-fn provenance(system: &System, config: &PimcConfig) -> Result<Value, String> {
-    let key = stream(config);
-    Ok(json!({
-        "model": system.metadata(config)?,
-        "rng": "Carlo RngStreamKey/v1 Xoshiro256PlusPlus",
-        "warmup_seed":key.with_phase(RngPhase::Thermalization).seed(),
-        "sampling_seed":key.with_phase(RngPhase::Measurement).seed(),
-        "dt":config.beta / config.beads as f64,
-        "estimator":"Carlo series::diagnose; tau_int in stored samples",
-    }))
+fn provenance(
+    system: &System,
+    config: &PimcConfig,
+    initial: &[f64],
+) -> Result<(Value, RngStreamKey), String> {
+    let model = system.metadata(config)?;
+    let point = digest(&json!([&model, initial]));
+    let task_id = u64::from_str_radix(&point[..16], 16).map_err(|e| e.to_string())?;
+    let key = RngStreamKey::new(config.seed)
+        .with_task(task_id)
+        .with_chain(config.chain);
+    Ok((
+        json!({
+            "model": model,
+            "task_id": task_id,
+            "stream_policy":"separate point, initial state, chain and phase/v1",
+            "rng": "Carlo RngStreamKey/v1 Xoshiro256PlusPlus",
+            "warmup_seed":key.with_phase(RngPhase::Thermalization).seed(),
+            "sampling_seed":key.with_phase(RngPhase::Measurement).seed(),
+            "dt":config.beta / config.beads as f64,
+            "estimator":"Carlo series::diagnose; tau_int in stored samples",
+        }),
+        key,
+    ))
 }
 
 fn sweep_count(config: &PimcConfig, samples: usize) -> Result<usize, String> {
@@ -84,9 +94,8 @@ fn sweep_count(config: &PimcConfig, samples: usize) -> Result<usize, String> {
 
 impl Chain {
     pub fn new(system: &System, config: PimcConfig, initial: &[f64]) -> Result<Self, String> {
-        let metadata = provenance(system, &config)?;
         let mut sampler = Sampler::new(system, &config, initial)?;
-        let key = stream(&config);
+        let (metadata, key) = provenance(system, &config, initial)?;
         let mut warmup: Xoshiro256PlusPlus = key.with_phase(RngPhase::Thermalization).seeded();
         for _ in 0..config.warmup {
             sampler.sweep(system, &config, &mut warmup)?;
@@ -127,7 +136,7 @@ impl Chain {
 
     fn compatible(&self, system: &System, config: &PimcConfig) -> Result<(), String> {
         if self.config != *config
-            || self.metadata != provenance(system, config)?
+            || self.metadata != provenance(system, config, &self.initial)?.0
             || self.names != system.names()
         {
             return Err(
@@ -253,9 +262,13 @@ pub struct ScanPoint<'a> {
 
 impl ScanPoint<'_> {
     pub fn id(&self) -> Result<String, String> {
-        let metadata = provenance(self.system, &self.config)?;
+        Ok(self.plan()?.0)
+    }
+
+    fn plan(&self) -> Result<(String, RngStreamKey), String> {
         Sampler::new(self.system, &self.config, self.initial)?;
-        Ok(digest(&json!([metadata, self.initial])))
+        let (metadata, key) = provenance(self.system, &self.config, self.initial)?;
+        Ok((digest(&json!([metadata, self.initial])), key))
     }
 }
 
@@ -265,9 +278,11 @@ fn preflight(points: &[ScanPoint<'_>], samples: usize) -> Result<Vec<String>, St
         .iter()
         .map(|point| {
             sweep_count(&point.config, samples)?;
-            let id = point.id()?;
-            if !seen.insert(id.clone()) {
-                return Err("duplicate PIMC scan point and stream".into());
+            let (id, key) = point.plan()?;
+            for phase in [RngPhase::Thermalization, RngPhase::Measurement] {
+                if !seen.insert(key.with_phase(phase).seed()) {
+                    return Err("duplicate PIMC scan point or random stream".into());
+                }
             }
             Ok(id)
         })
