@@ -150,6 +150,12 @@ impl Metadata {
             Analysis::Histogram(r) if self.beta != r.target_betas => {
                 Err("beta must list histogram targets in order".into())
             }
+            Analysis::Limits(r) => match &r.axis {
+                controlled_limits::Axis::ContinuousTime { beta, .. } if self.beta != [*beta] => {
+                    Err("continuous-time extrapolation requires the fixed beta in metadata".into())
+                }
+                _ => Ok(()),
+            },
             Analysis::Sampling(r) => self.validate_sampling(r),
             Analysis::Spectral(r)
                 if matches!(r.data, spectral_analysis::Data::Bins { .. })
