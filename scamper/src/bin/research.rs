@@ -867,24 +867,28 @@ fn dispatch_analysis(command: &std::ffi::OsStr, input: &Path) -> Fallible<Value>
     Ok(result)
 }
 
+fn dispatch_single_input(command: &str, input: &std::ffi::OsStr) -> Fallible<Value> {
+    match command {
+        "physics" => {
+            let data = kernel_input(Path::new(input))?;
+            Ok(serde_json::to_value(scamper::physics::analyze(data)?)?)
+        }
+        "records" => {
+            let records = scamper::carlo_rs::job::stored::read_records(Path::new(input))?;
+            Ok(serde_json::to_value(records)?)
+        }
+        "slurm-status" => research::scheduler_status(input.to_str().ok_or(USAGE)?),
+        _ => dispatch_kernel(command, Path::new(input)),
+    }
+}
+
 fn dispatch(args: &[std::ffi::OsString]) -> Fallible<Value> {
     match args {
         [command] => dispatch_info(command.to_str().ok_or(USAGE)?),
         [command, input] | [command, input, _] if command == "analyze" || command == "fit" => {
             dispatch_analysis(command, Path::new(input))
         }
-        [command, input] if command == "physics" => {
-            let data = kernel_input(Path::new(input))?;
-            Ok(serde_json::to_value(scamper::physics::analyze(data)?)?)
-        }
-        [command, path] if command == "records" => {
-            let records = scamper::carlo_rs::job::stored::read_records(Path::new(path))?;
-            Ok(serde_json::to_value(records)?)
-        }
-        [command, id] if command == "slurm-status" => {
-            research::scheduler_status(id.to_str().ok_or(USAGE)?)
-        }
-        [command, input] => dispatch_kernel(command.to_str().ok_or(USAGE)?, Path::new(input)),
+        [command, input] => dispatch_single_input(command.to_str().ok_or(USAGE)?, input),
         [command, input, root, flags @ ..] => {
             let command = command.to_str().unwrap_or_default();
             execute(command, Path::new(input), Path::new(root), flags)
