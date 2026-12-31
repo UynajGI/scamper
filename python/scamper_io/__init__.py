@@ -1,6 +1,6 @@
 from .analysis import Analysis, Diagnostics, analyze
 from .jobs import Job
-from .physics import physics
+from .physics import PhysicsReport, physics
 from .query import Selection
 from .reader import (
     iter_archive,
@@ -25,6 +25,7 @@ __all__ = [
     "Diagnostics",
     "analyze",
     "physics",
+    "PhysicsReport",
     "iter_archive",
     "ReaderError",
     "read_analysis",

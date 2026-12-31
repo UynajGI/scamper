@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 mod archive;
-pub use archive::SignedArchive;
+pub use archive::{Sign, SignedArchive};
+mod continuation;
+pub use continuation::{Continuation, Input};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,7 @@ pub enum Analysis {
     SignedArchive(SignedArchive),
     Limits(controlled_limits::Request),
     Spectral(spectral_analysis::Request),
+    Continuation(Box<Continuation>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +57,11 @@ pub enum Outcome {
     Sampling(Box<sampling_analysis::Report>),
     Limits(Box<controlled_limits::Report>),
     Spectral(Box<spectral_analysis::Report>),
+    Continuation {
+        sampling: Box<sampling_analysis::Report>,
+        spectral: Option<Box<spectral_analysis::Report>>,
+        failure: Option<String>,
+    },
     Unavailable {
         missing: Vec<String>,
         reason: String,
@@ -77,7 +85,8 @@ impl Analysis {
             Self::Critical(r) => r.components(),
             Self::Geometry(r) => r.components(),
             Self::Sampling(r) => r.components(),
-            Self::SignedArchive(r) => r.numerators.clone(),
+            Self::SignedArchive(r) => r.components(),
+            Self::Continuation(r) => r.input.components(),
             Self::Limits(r) => r.components(),
             Self::Spectral(r) => r.components(),
         }
@@ -166,11 +175,14 @@ impl Metadata {
                 Err("live chain design, beta or lattice mismatch".into())
             }
             Source::Signed { sampling, .. }
-                if !matches!(
-                    (sampling, self.sampling),
-                    (Design::IndependentChain, Sampling::IndependentChain)
-                        | (Design::Correlated, Sampling::Correlated)
-                ) =>
+            | Source::Replay {
+                state: sampling_analysis::ReplayState { sampling, .. },
+                ..
+            } if !matches!(
+                (sampling, self.sampling),
+                (Design::IndependentChain, Sampling::IndependentChain)
+                    | (Design::Correlated, Sampling::Correlated)
+            ) =>
             {
                 Err("signed samples require matching chain design".into())
             }
@@ -180,7 +192,7 @@ impl Metadata {
 }
 
 pub fn analyze(request: Request) -> Result<Report, String> {
-    let digest = input_digest(&serde_json::to_value(&request).map_err(|e| e.to_string())?)
+    let mut digest = input_digest(&serde_json::to_value(&request).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let Request { metadata, analysis } = request;
     metadata.validate(&analysis)?;
@@ -190,7 +202,8 @@ pub fn analyze(request: Request) -> Result<Report, String> {
         Analysis::Critical(r) => Outcome::Critical(Box::new(critical::run(r)?)),
         Analysis::Geometry(r) => Outcome::Geometry(Box::new(geometry_analysis::run(r)?)),
         Analysis::Sampling(r) => Outcome::Sampling(Box::new(sampling_analysis::run(r)?)),
-        Analysis::SignedArchive(r) => r.run(&metadata, &mut records)?,
+        Analysis::SignedArchive(r) => r.run(&metadata, &mut records, &mut digest)?,
+        Analysis::Continuation(r) => r.run(&metadata, &mut records, &mut digest)?,
         Analysis::Limits(r) => Outcome::Limits(Box::new(controlled_limits::run(r)?)),
         Analysis::Spectral(r) => Outcome::Spectral(Box::new(spectral_analysis::run(r)?)),
     };

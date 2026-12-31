@@ -4,6 +4,8 @@
 
 mod kernel;
 mod live;
+mod replay;
+pub use replay::{Effective, Original, Recompute, ReplayState};
 
 use carlo_rs::diagnostics::analysis::{self, Chain, Input, Method, Remainder, Sampling};
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,11 @@ pub enum Source {
         sampling: Sampling,
         chains: Vec<Chain>,
     },
+    Replay {
+        state: ReplayState,
+        #[serde(default)]
+        events: Vec<Recompute>,
+    },
     Live {
         simulation: Simulation,
     },
@@ -49,6 +56,7 @@ impl Request {
     pub fn components(&self) -> Vec<String> {
         match &self.source {
             Source::Signed { components, .. } => components.clone(),
+            Source::Replay { state, .. } => state.components.clone(),
             Source::Live { simulation } => simulation.algorithm.components(),
             Source::Spectrum {} => self.kernel.as_ref().map_or_else(Vec::new, Grid::components),
         }
@@ -58,6 +66,15 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub components: Vec<String>,
+    /// Joint ratio estimates in Carlo block order, excluding the full estimate.
+    pub delete_one: Option<Vec<Vec<f64>>>,
+    pub state: Option<ReplayState>,
+    pub effective: Option<Vec<Effective>>,
+    pub effective_count: Option<usize>,
+    /// Per-component sum of observables before multiplying by the sign.
+    pub effective_sum: Option<Vec<f64>>,
+    pub event_count: Option<usize>,
+    pub diagnostics: Option<Vec<String>>,
     pub estimate: Option<Vec<f64>>,
     pub stderr: Option<Vec<f64>>,
     pub covariance: Option<Vec<Vec<f64>>>,
@@ -82,6 +99,13 @@ pub fn run(request: &Request) -> Result<Report, String> {
     let kernel = request.kernel.as_ref().map(Grid::transform).transpose()?;
     let mut report = Report {
         components,
+        delete_one: None,
+        state: None,
+        effective: None,
+        effective_count: None,
+        effective_sum: None,
+        event_count: None,
+        diagnostics: None,
         estimate: None,
         stderr: None,
         covariance: None,
@@ -121,17 +145,27 @@ pub fn run(request: &Request) -> Result<Report, String> {
             }
             report.scope = simulation.algorithm.scope().into();
             report.simulation = Some(simulation.clone());
-            let (chains, records) = simulation.collect()?;
-            let failed = records.iter().any(|r| r.failure.is_some());
+            let records = simulation.collect()?;
+            let state = ReplayState::from_records(report.components.clone(), &records)?;
             report.records = Some(records);
-            if failed {
-                report.failure =
-                    Some("incomplete live run; see failed intervals, inference withheld".into());
-                return Ok(report);
+            replay::resolve(state, &[], &mut report)?
+        }
+        Source::Replay { state, events } => {
+            if request
+                .kernel
+                .as_ref()
+                .is_some_and(|g| state.live || g.tau.len() != report.components.len())
+            {
+                return Err("kernel requires one time per component and non-live data".into());
             }
-            (Sampling::IndependentChain, chains)
+            report.scope =
+                "Measurement replay, original signs retained. No sampler steps repeated.".into();
+            replay::resolve(state.clone(), events, &mut report)?
         }
     };
+    if report.failure.is_some() {
+        return Ok(report);
+    }
     let width = report.components.len();
     let mut seen = std::collections::HashSet::new();
     if width == 0
@@ -189,6 +223,8 @@ pub fn run(request: &Request) -> Result<Report, String> {
     report.paired = Some(serde_json::to_value(raw).map_err(|e| e.to_string())?);
     // Reuse the same seed and block partition. Sign reversals across resamples
     // expose a pole even if neither sampled endpoint is close to zero.
+    // Carlo calls the estimator on the full vector first, then once per block.
+    let draws = (method == Method::Jackknife).then(|| std::cell::RefCell::new(Vec::new()));
     let ratio = analysis::estimate_with(&input, report.components.clone(), "signed_mean_v1", |x| {
         let d = x[width];
         if d.abs() <= request.sign_floor || d.signum() != sign.signum() {
@@ -200,7 +236,11 @@ pub fn run(request: &Request) -> Result<Report, String> {
                 ),
             });
         }
-        Ok(x[..width].iter().map(|v| v / d).collect())
+        let values: Vec<_> = x[..width].iter().map(|v| v / d).collect();
+        if let Some(rows) = &draws {
+            rows.borrow_mut().push(values.clone());
+        }
+        Ok(values)
     });
     match ratio {
         Err(e) => report.failure = Some(e.to_string()),
@@ -208,6 +248,7 @@ pub fn run(request: &Request) -> Result<Report, String> {
             report.failure = Some("average sign unresolved within one standard error".into())
         }
         Ok(result) => {
+            report.delete_one = draws.map(|rows| rows.into_inner().into_iter().skip(1).collect());
             report.estimate = Some(result.mean);
             report.stderr = Some(result.stderr);
             report.covariance = Some(result.covariance);

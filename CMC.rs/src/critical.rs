@@ -4,7 +4,9 @@
 use crate::observables::scaling::{self, Point};
 use serde::{Deserialize, Serialize};
 
+mod batch;
 mod fits;
+pub use batch::{CrossingRequest, CrossingRow, CrossingStatus};
 pub use fits::{Estimate, Fit, Grid, Noise, ScalingFit, WindowFit};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,12 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Analysis {
+    /// Independent pairs. Tolerance is absolute in observable units.
+    BatchCrossings {
+        requests: Vec<CrossingRequest>,
+        #[serde(default = "batch::default_tolerance")]
+        tolerance: f64,
+    },
     /// Pair every size on a common beta grid. Optional independent standard errors
     /// are in curve-major order, then increasing beta.
     Crossings {
@@ -59,6 +67,7 @@ impl Request {
     pub fn components(&self) -> Vec<String> {
         let name = &self.observable;
         match &self.analysis {
+            Analysis::BatchCrossings { .. } => vec![self.observable.clone()],
             Analysis::Crossings { curves, .. } | Analysis::Scaling { curves, .. } => curves
                 .iter()
                 .flat_map(|c| {
@@ -91,6 +100,10 @@ pub struct Report {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum Outcome {
+    BatchCrossings {
+        rows: Vec<CrossingRow>,
+        tolerance: f64,
+    },
     Crossings {
         pairs: Vec<Pair>,
     },
@@ -284,6 +297,7 @@ pub fn run(request: &Request) -> Result<Report, String> {
         return Err("missing observable".into());
     }
     let (result, applicability) = match &request.analysis {
+        Analysis::BatchCrossings { requests, tolerance } => (batch::analyze(requests, *tolerance)?, "Comparable dimensionless observables near a continuous transition. Piecewise linear on the closed common domain, without extrapolation. Absolute tolerance applies to differences at clipped grid knots. Finite-size roots can drift."),
         Analysis::Crossings { curves, stderr } => (crossings(curves,stderr.as_deref())?, "Comparable dimensionless observables near a continuous transition. Finite-size roots can drift. Independent errors propagate only inside fixed sign-changing brackets."),
         Analysis::Scaling { curves, noise, windows, grid } => (fits::scan(&points(curves)?,noise,windows,grid)?, "Local continuous scaling only. Grid profiles are conditional on the model and covariance. Compare windows for systematic drift. Coefficient errors hold grid parameters fixed."),
         Analysis::Coexistence { size,beta,centers,counts } => (histogram(*size,*beta,centers,counts)?, "First-order diagnostic for equilibrated histograms resolving both phases near equal weight. Check tunneling, binning and size dependence. Peak indices are inclusive. No sampling errors from counts alone."),

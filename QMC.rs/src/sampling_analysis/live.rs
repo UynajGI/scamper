@@ -1,6 +1,5 @@
 use crate::fermion::{CtintLatticeSampler, HubbardModel, ThermalDqmcError, ThermalDqmcSampler};
 use crate::graph::CsrGraph;
-use carlo_rs::diagnostics::analysis::Chain;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -82,6 +81,7 @@ pub struct Record {
     pub stabilizations: Option<usize>,
     pub reset_slices: Option<Vec<usize>>,
     pub recomputations: Option<usize>,
+    pub event_id: Option<String>,
     pub original_measurement_id: Option<usize>,
     pub replaced: Option<bool>,
     pub max_green_drift: Option<f64>,
@@ -198,6 +198,7 @@ impl Record {
         self.replaced = Some(false);
         self.measure(read(sampler), false);
         if scheduled || self.values.is_none() {
+            self.event_id = self.measurement_id.map(|id| format!("live:{id}"));
             self.original_measurement_id = self.measurement_id;
             self.recomputations = Some(1);
             match ThermalDqmcSampler::from_fields(model.clone(), sampler.fields().to_vec()) {
@@ -297,14 +298,13 @@ impl Simulation {
         HubbardModel::new(graph, self.hopping, self.interaction, mu, self.beta, slices)
     }
 
-    pub(super) fn collect(&self) -> Result<(Vec<Chain>, Vec<Record>), String> {
+    pub(super) fn collect(&self) -> Result<Vec<Record>, String> {
         let total = self
             .warmup
             .checked_add(self.draws)
             .ok_or("sweep count overflow")?;
         let model = self.model()?;
         let mut records = Vec::new();
-        let mut chains = Vec::new();
         for &seed in &self.seeds {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
             let id = seed.to_string();
@@ -340,7 +340,6 @@ impl Simulation {
                 )?)),
             };
             records.push(init);
-            let mut values = Vec::new();
             for start in 0..total {
                 let measurement_id = start.checked_sub(self.warmup);
                 let mut row = Record {
@@ -383,26 +382,12 @@ impl Simulation {
                     Sampler::Interaction(s) => row.ct_step(s, &mut rng),
                 }
                 let failed = row.failure.is_some();
-                if !failed {
-                    if let (Some(observables), Some(sign)) = (&row.values, row.sign) {
-                        let mut pair: Vec<_> = observables.iter().map(|o| o * sign).collect();
-                        pair.push(sign);
-                        values.push(pair);
-                    }
-                }
                 records.push(row);
                 if failed {
                     break;
                 }
             }
-            chains.push(Chain {
-                id,
-                start: 0,
-                stride: 1,
-                values,
-                weights: None,
-            });
         }
-        Ok((chains, records))
+        Ok(records)
     }
 }
