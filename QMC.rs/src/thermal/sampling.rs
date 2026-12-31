@@ -1,27 +1,7 @@
-use super::chain::Chain;
 use super::*;
 use carlo_rs::evaluable::paired_ratio;
-use carlo_rs::{Context, MonteCarlo, RngPhase, RngStreamKey, Run, RunConfig, RunId, TaskId};
-use rand_xoshiro::Xoshiro256PlusPlus as Rng;
+use carlo_rs::{RngPhase, RngStreamKey};
 use std::path::Path;
-
-struct Walker<'a> {
-    chain: Chain,
-    plan: &'a Plan,
-    integration_rng: Rng,
-    updates: (u64, u64),
-    sample: Option<Outcome<Sample>>,
-}
-
-impl MonteCarlo for Walker<'_> {
-    type Rng = Rng;
-    fn sweep(&mut self, ctx: &mut Context<Rng>) {
-        self.updates = self.chain.sweep(&mut ctx.rng);
-    }
-    fn measure(&mut self, _ctx: &mut Context<Rng>) {
-        self.sample = Some(self.chain.measure(self.plan, &mut self.integration_rng));
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
@@ -233,38 +213,13 @@ impl Study {
         history: Option<&Archive>,
     ) -> Outcome<Archive> {
         let count = sampling.count()?;
-        let key = RngStreamKey::new(sampling.seed);
-        let mut rng: Rng = key.seeded();
-        let walker = Walker {
-            chain: Chain::new(&plan, &mut rng)?,
-            plan: &plan,
-            integration_rng: key.with_phase(RngPhase::Measurement).seeded(),
-            updates: (0, 0),
-            sample: None,
-        };
-        let config = RunConfig {
-            thermalization_sweeps: sampling.warmup as u64,
-            measurement_sweeps: count as u64,
-            binsize: sampling.bin_size,
-            base_seed: sampling.seed,
-            ..RunConfig::default()
-        };
-        let ctx = Context::new_with_binsize(rng, config.thermalization_sweeps, config.binsize);
-        let mut run = Run::from_parts(ctx, walker, TaskId::new(0), RunId::new(0), config);
-        run.try_run(sampling.warmup as u64).map_err(text)?;
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(text)?;
         // Deterministic replay reconstructs all private solver caches without serializing an ABI.
-        for index in 0..count {
+        let production = adapters::carlo::production(&plan, sampling, count)?;
+        for (index, measurement) in production.enumerate() {
             let sweep = sampling.warmup + index + 1;
-            run.try_step().map_err(text)?;
-            let (accepted, proposed) = run.mc().updates;
-            let sample = run
-                .mc_mut()
-                .sample
-                .take()
-                .ok_or("missing Carlo measurement")?
-                .map_err(|reason| format!("sweep {sweep}: {reason}"))?;
+            let (accepted, proposed, sample) = measurement?;
             let mut custom = BTreeMap::new();
             for obs in &self.custom {
                 let value = obs

@@ -6,6 +6,9 @@ use carlo_rs::topology::Topology;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod adapters {
+    pub(super) mod carlo;
+}
 mod chain;
 mod sampling;
 pub use sampling::{Archive, Comparison, Estimate, Provenance, Record, Sampling};
