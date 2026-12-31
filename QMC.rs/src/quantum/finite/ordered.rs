@@ -6,23 +6,36 @@ struct Product {
     matrix: Matrix,
     log_scale: f64,
     log_min_bound: f64,
-    underflow: bool,
 }
 
-// Preserve small diagonal contributions when larger terms cancel.
-fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
-    let mut sum: f64 = 0.0;
-    let mut correction = 0.0;
-    for x in values {
-        let next = sum + x;
-        correction += if sum.abs() >= x.abs() {
-            (sum - next) + x
+#[derive(Clone, Default)]
+struct Sum {
+    value: f64,
+    correction: f64,
+}
+
+impl Sum {
+    fn add(&mut self, x: f64) {
+        let next = self.value + x;
+        self.correction += if self.value.abs() >= x.abs() {
+            (self.value - next) + x
         } else {
-            (x - next) + sum
+            (x - next) + self.value
         };
-        sum = next;
+        self.value = next;
     }
-    sum + correction
+
+    fn total(&self) -> f64 {
+        self.value + self.correction
+    }
+}
+
+fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = Sum::default();
+    for x in values {
+        sum.add(x);
+    }
+    sum.total()
 }
 
 fn compensated_trace(matrix: &Matrix) -> C {
@@ -36,17 +49,29 @@ fn compensated_trace(matrix: &Matrix) -> C {
 impl Product {
     fn trace(&self) -> Result<C, String> {
         let z = compensated_trace(&self.matrix);
-        let reason = if !finite(&z) {
-            "non-finite ordered trace"
-        } else if z == C::default() && self.underflow {
-            "zero ordered trace unresolved after propagator underflow"
-        } else {
+        if finite(&z) {
             return Ok(z);
-        };
+        }
         Err(Model::trace_error(
-            reason,
+            "non-finite ordered trace",
             Some((z.re, z.im, self.log_scale)),
         ))
+    }
+
+    fn set_diagonal(&mut self, logs: &[Sum]) -> Result<(), String> {
+        if logs.iter().any(|x| !x.total().is_finite()) {
+            return Err("non-finite diagonal propagator exponent".into());
+        }
+        self.log_scale = logs
+            .iter()
+            .map(Sum::total)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (i, log) in logs.iter().enumerate() {
+            let exponent = log.total() - self.log_scale;
+            self.log_min_bound = self.log_min_bound.min(exponent);
+            self.matrix[(i, i)] = C::new(exponent.exp(), 0.0);
+        }
+        Ok(())
     }
 
     fn push(&mut self, factor: &Matrix, shift: f64) -> Result<(), String> {
@@ -58,11 +83,11 @@ impl Product {
         if scale == 0.0 {
             return Err("ordered propagator underflow or loss of numerical rank".into());
         }
-        // Singular values can underflow over many individually safe slices.
-        // Track the lower bound before and after normalization. Only an
-        // otherwise zero trace needs this conservative ambiguity check.
+        // A lost component can dominate later even when the final trace is positive.
         let log_scale = scale.ln();
-        self.underflow |= self.log_min_bound - log_scale.max(0.0) < f64::MIN_POSITIVE.ln();
+        if self.log_min_bound - log_scale.max(0.0) < f64::MIN_POSITIVE.ln() {
+            return Err("ordered propagator underflow risk before or after normalization".into());
+        }
         self.log_min_bound -= log_scale;
         self.matrix.apply(|z| *z /= scale);
         self.log_scale += shift + log_scale;
@@ -120,15 +145,31 @@ impl Model {
             matrix: Matrix::identity(basis.size, basis.size),
             log_scale: 0.0,
             log_min_bound: 0.0,
-            underflow: false,
         };
+        let mut diagonal = Some(vec![Sum::default(); basis.size]);
         for (t, x) in path.chunks_exact(d).enumerate() {
             if !x.iter().all(|v| v.is_finite()) {
                 return Err(format!("slice {t}: non-finite coordinate"));
             }
-            let (energies, vectors) = self
-                .eigensystem(x, limit)
+            let h = self
+                .matrix(x, limit)
                 .map_err(|e| format!("slice {t}: {e}"))?;
+            if let Some(logs) = &mut diagonal {
+                if (0..basis.size)
+                    .all(|i| (0..basis.size).all(|j| i == j || h[(i, j)] == C::default()))
+                {
+                    for (i, log) in logs.iter_mut().enumerate() {
+                        log.add(-dt * h[(i, i)].re);
+                    }
+                    continue;
+                }
+                product
+                    .set_diagonal(logs)
+                    .map_err(|e| format!("slice {t}: {e}"))?;
+                diagonal = None;
+            }
+            let (energies, vectors) =
+                Self::diagonalize(h).map_err(|e| format!("slice {t}: {e}"))?;
             let ground = energies.iter().copied().fold(f64::INFINITY, f64::min);
             let mut weighted = vectors.clone();
             let mut min_exponent = 0.0_f64;
@@ -147,11 +188,16 @@ impl Model {
                 min_exponent = min_exponent.min(exponent);
                 v.scale_mut(exponent.exp());
             }
-            product.underflow |= min_exponent < f64::MIN_POSITIVE.ln();
+            if min_exponent < f64::MIN_POSITIVE.ln() {
+                return Err(format!("slice {t}: ordered propagator exponent underflow"));
+            }
             product.log_min_bound += min_exponent;
             product
                 .push(&(weighted * vectors.adjoint()), -dt * ground)
                 .map_err(|e| format!("slice {t}: {e}"))?;
+        }
+        if let Some(logs) = diagonal {
+            product.set_diagonal(&logs)?;
         }
         Ok(product)
     }

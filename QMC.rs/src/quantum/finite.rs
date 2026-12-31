@@ -517,7 +517,9 @@ impl Model {
         self.thermal_at(&[], beta, limit)
     }
     fn eigensystem(&self, x: &[f64], limit: usize) -> Result<(Vec<f64>, Matrix), String> {
-        let h = self.matrix(x, limit)?;
+        Self::diagonalize(self.matrix(x, limit)?)
+    }
+    fn diagonalize(h: Matrix) -> Result<(Vec<f64>, Matrix), String> {
         let n = h.nrows();
         let (values, vectors) = if n == 1 {
             (vec![h[(0, 0)].re], Matrix::identity(1, 1))

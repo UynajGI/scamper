@@ -197,7 +197,7 @@ impl System {
                         .and_then(|m| m.remove("observables"))
                         .ok_or("missing matrix observable definitions")?,
                 );
-                json!({"ordered_trace":finite,"dimension_limit":limit,"order":"latest-left","kinetic":"free links","phase_tolerance":Model::PHASE_TOLERANCE,"algorithm":"scaled Hermitian propagators with compensated trace/v2"})
+                json!({"ordered_trace":finite,"dimension_limit":limit,"order":"latest-left","kinetic":"free links","phase_tolerance":Model::PHASE_TOLERANCE,"algorithm":"diagonal log sums and scaled Hermitian propagators with compensated trace/v3"})
             }
             Target::Full(a) => json!({"full_action":identity(a.identity(),a.weight())?}),
         };
