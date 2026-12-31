@@ -1,7 +1,7 @@
 //! Finite-temperature paths of distinguishable coordinates, with hbar = 1.
 //! Paths are bead-major, with no duplicate endpoint. Callbacks must be pure and
 //! identify all captured physical parameters, including external data revisions.
-use super::{Axis, Boundary, Identity, PimcConfig};
+use super::{Axis, Boundary, Identity, Model, PimcConfig};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,12 +37,19 @@ pub trait Observable {
     fn identity(&self) -> Identity;
 }
 
+pub trait PathObservable {
+    fn value(&self, path: &[f64], axes: &[Axis], config: &PimcConfig) -> Result<f64, String>;
+    fn identity(&self) -> Identity;
+}
+
 enum Target {
+    Ordered(Model, usize),
     Primitive(Box<dyn JointPotential>),
     Full(Box<dyn Action>),
 }
 
 enum Measurement {
+    Path(Box<dyn PathObservable>),
     Mean(Box<dyn Observable>),
     Correlation(Box<dyn Observable>, Box<dyn Observable>, usize),
 }
@@ -73,6 +80,30 @@ impl System {
             additions: vec![],
             measurements: vec![],
         }
+    }
+
+    /// The model supplies V(x) including all discrete terms. The path supplies kinetic links.
+    pub fn from_matrix(model: Model, limit: usize) -> Result<Self, String> {
+        let errors = model.path_rejections(limit);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(Self {
+            axes: model.axes.clone(),
+            target: Target::Ordered(model, limit),
+            additions: vec![],
+            measurements: vec![],
+        })
+    }
+
+    pub fn with_path_observable(
+        mut self,
+        name: impl Into<String>,
+        observable: impl PathObservable + 'static,
+    ) -> Self {
+        self.measurements
+            .push((name.into(), Measurement::Path(Box::new(observable))));
+        self
     }
 
     /// Replace the entire action, including kinetic links. No potential estimator is inferred.
@@ -126,6 +157,11 @@ impl System {
             names.push("potential".into());
         }
         names.extend(self.measurements.iter().map(|(name, _)| name.clone()));
+        if let Target::Ordered(model, _) = &self.target {
+            for (name, _) in &model.observables {
+                names.extend([format!("re:{name}"), format!("im:{name}")]);
+            }
+        }
         names
     }
 
@@ -148,6 +184,9 @@ impl System {
             Target::Primitive(p) => {
                 json!({"primitive_potential":identity(p.identity(),p.weight())?})
             }
+            Target::Ordered(model, limit) => {
+                json!({"ordered_trace":model.metadata()?,"dimension_limit":limit,"order":"latest-left","estimator":"insertion at bead zero","kinetic":"free links","phase_tolerance":1e-12,"algorithm":"scaled Hermitian propagators/v1"})
+            }
             Target::Full(a) => json!({"full_action":identity(a.identity(),a.weight())?}),
         };
         let additions = self
@@ -163,6 +202,7 @@ impl System {
         let mut measurements = vec![];
         for (name, m) in &self.measurements {
             measurements.push(match m {
+                Measurement::Path(o) => json!({"name":name,"path":identity(o.identity(),Weight::Real)?}),
                 Measurement::Mean(o) => json!({"name":name,"bead_mean":identity(o.identity(),Weight::Real)?}),
                 Measurement::Correlation(a,b,lag) => json!({"name":name,"periodic_product":[identity(a.identity(),Weight::Real)?,identity(b.identity(),Weight::Real)?],"lag_beads":lag}),
             });
@@ -178,7 +218,7 @@ impl System {
     }
 
     fn bridge_enabled(&self, c: &PimcConfig) -> bool {
-        c.beads > 1 && matches!(self.target, Target::Primitive(_))
+        c.beads > 1 && !matches!(self.target, Target::Full(_))
     }
 
     fn layout(&self, c: &PimcConfig) -> Result<usize, String> {
@@ -188,7 +228,7 @@ impl System {
             .checked_mul(self.axes.len())
             .filter(|&n| n > 0 && n <= isize::MAX as usize / std::mem::size_of::<f64>())
             .ok_or("invalid path dimensions")?;
-        if matches!(self.target, Target::Primitive(_)) {
+        if !matches!(self.target, Target::Full(_)) {
             let dt = c.beta / c.beads as f64;
             for axis in &self.axes {
                 let variance = dt / axis.mass;
@@ -235,10 +275,11 @@ enum Proposal {
 
 impl System {
     fn extra(&self, path: &[f64], c: &PimcConfig) -> Result<f64, String> {
-        let mut sum = 0.0;
-        if let Target::Full(a) = &self.target {
-            sum = finite(a.value(path, &self.axes, c), "full action")?;
-        }
+        let mut sum = match &self.target {
+            Target::Full(a) => finite(a.value(path, &self.axes, c), "full action")?,
+            Target::Ordered(model, limit) => -model.ordered_log_weight(path, c.beta, *limit)?,
+            Target::Primitive(_) => 0.0,
+        };
         for a in &self.additions {
             sum = finite(sum + a.value(path, &self.axes, c), "additive action")?;
         }
@@ -255,7 +296,7 @@ impl System {
         proposal: Proposal,
     ) -> Result<f64, String> {
         let mut ds = self.extra(new, c)? - self.extra(old, c)?;
-        if let Target::Primitive(p) = &self.target {
+        if !matches!(self.target, Target::Full(_)) {
             let d = self.axes.len();
             let dt = c.beta / c.beads as f64;
             let range = match proposal {
@@ -277,6 +318,9 @@ impl System {
             };
             // Translation preserves the links. For a free bridge their ratio
             // cancels the reverse/forward proposal density exactly.
+            let Target::Primitive(p) = &self.target else {
+                return finite(ds, "ordered action difference");
+            };
             for time in range {
                 let t = time % c.beads;
                 let v = finite(p.value(bead(new, d, t)), "proposed potential")?;
@@ -346,6 +390,7 @@ impl Sampler {
             return Err("path length mismatch".into());
         }
         let weight = match &s.target {
+            Target::Ordered(..) => Weight::Real,
             Target::Primitive(p) => p.weight(),
             Target::Full(a) => a.weight(),
         };
@@ -365,7 +410,7 @@ impl Sampler {
                 if !x[j].is_finite() || !axis.contains(x[j]) {
                     return Err(format!("invalid coordinate {} at bead {t}", axis.id));
                 }
-                if matches!(s.target, Target::Primitive(_)) {
+                if !matches!(s.target, Target::Full(_)) {
                     let z =
                         (x[j] - self.path[((t + 1) % c.beads) * d + j]) / (dt / axis.mass).sqrt();
                     total += 0.5 * z * z;
@@ -401,6 +446,7 @@ impl Sampler {
             }
             for (out, (_, m)) in values[k..].iter_mut().zip(&system.measurements) {
                 let v = match m {
+                    Measurement::Path(_) => continue,
                     Measurement::Mean(o) => o.value(x),
                     Measurement::Correlation(a, b, lag) => {
                         a.value(x) * b.value(bead(&self.path, d, (t + lag % n) % n))
@@ -408,6 +454,15 @@ impl Sampler {
                 };
                 *out += v / n as f64;
             }
+        }
+        let start = values.len() - system.measurements.len();
+        for (out, (_, measurement)) in values[start..].iter_mut().zip(&system.measurements) {
+            if let Measurement::Path(o) = measurement {
+                *out = o.value(&self.path, &system.axes, config)?;
+            }
+        }
+        if let Target::Ordered(model, limit) = &system.target {
+            model.insertions(&self.path, config.beta, *limit, &mut values)?;
         }
         for &v in &values {
             finite(v, "measurement")?;

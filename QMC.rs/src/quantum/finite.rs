@@ -9,6 +9,8 @@ use std::{
     sync::Arc,
 };
 
+mod ordered;
+
 type C = Complex<f64>;
 type Matrix = DMatrix<C>;
 type Callback = dyn Fn(&[f64]) -> Result<C, String> + Send + Sync;
@@ -72,6 +74,7 @@ enum Expr {
     Unit(usize, usize, usize),
     Sum(Operator, Operator),
     Product(Operator, Operator),
+    ProjectedSquare(Operator),
 }
 
 /// Products act on kets from right to left. Local matrices and matrix units
@@ -121,8 +124,14 @@ impl Operator {
     pub fn projected_position_squared(site: usize) -> Self {
         Self::new(Expr::Mode(site, Kind::ProjectedPositionSquared))
     }
+    /// Supply P D² P independently of the projected dipole P D P.
+    /// For (P D P)², use the product of two projected dipoles.
+    pub fn projected_square(square: Operator) -> Self {
+        Self::new(Expr::ProjectedSquare(square))
+    }
     pub fn dagger(&self) -> Self {
         match self.0.as_ref() {
+            Expr::ProjectedSquare(a) => Self::projected_square(a.dagger()),
             Expr::Scalar(c) => Self::scalar(c.conj()),
             Expr::Coefficient(id, f, conj) => {
                 Self::new(Expr::Coefficient(id.clone(), f.clone(), !*conj))
@@ -138,6 +147,7 @@ impl Operator {
     }
     fn metadata(&self) -> Value {
         match self.0.as_ref() {
+            Expr::ProjectedSquare(a) => json!({"project_after_square":a.metadata()}),
             Expr::Scalar(c) => json!({"scalar":[c.re,c.im]}),
             Expr::Coefficient(id, _, conj) => json!({"coefficient":id,"conjugate":conj}),
             Expr::Mode(s, k) => json!({"mode":k,"site":s}),
@@ -196,6 +206,7 @@ fn finite(c: &C) -> bool {
 impl Operator {
     fn diagnose(&self, sites: &[Site], path: &str, errors: &mut Vec<String>) {
         let problem = match self.0.as_ref() {
+            Expr::ProjectedSquare(a) => return a.diagnose(sites, path, errors),
             Expr::Sum(a, b) | Expr::Product(a, b) => {
                 a.diagnose(sites, &format!("{path}.left"), errors);
                 b.diagnose(sites, &format!("{path}.right"), errors);
@@ -314,6 +325,7 @@ impl Basis<'_> {
     }
     fn eval(&self, op: &Operator, x: &[f64]) -> Result<Matrix, String> {
         let m = match op.0.as_ref() {
+            Expr::ProjectedSquare(a) => self.eval(a, x)?,
             Expr::Scalar(c) => Matrix::from_diagonal_element(self.size, self.size, *c),
             Expr::Coefficient(id, f, conj) => {
                 let c = f(x).map_err(|e| format!("{}: {e}", id.name))?;
@@ -497,7 +509,10 @@ impl Model {
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
-        let h = self.matrix(&[], limit)?;
+        self.thermal_at(&[], beta, limit)
+    }
+    fn eigensystem(&self, x: &[f64], limit: usize) -> Result<(Vec<f64>, Matrix), String> {
+        let h = self.matrix(x, limit)?;
         let n = h.nrows();
         let (values, vectors) = if n == 1 {
             (vec![h[(0, 0)].re], Matrix::identity(1, 1))
@@ -509,6 +524,15 @@ impl Model {
         if !values.iter().all(|v| v.is_finite()) || !vectors.iter().all(finite) {
             return Err("non-finite eigensystem".into());
         }
+        Ok((values, vectors))
+    }
+    /// Trace over the finite sites at fixed continuous coordinates.
+    pub fn thermal_at(&self, x: &[f64], beta: f64, limit: usize) -> Result<ThermalResult, String> {
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err("beta must be finite and positive".into());
+        }
+        let (values, vectors) = self.eigensystem(x, limit)?;
+        let n = values.len();
         let mut order: Vec<_> = (0..n).collect();
         order.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
         let eigenvalues: Vec<_> = order.iter().map(|&i| values[i]).collect();
@@ -541,7 +565,7 @@ impl Model {
         let mut observables = BTreeMap::new();
         for (name, op) in &self.observables {
             let a = self
-                .operator_matrix(op, &[], limit)
+                .operator_matrix(op, x, limit)
                 .map_err(|e| format!("observable {name}: {e}"))?;
             let mut mean = C::default();
             for (&i, &p) in order.iter().zip(&probabilities) {
