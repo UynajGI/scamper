@@ -1,7 +1,7 @@
 use carlo_rs::compute::{ComputeConfig, ComputeContext, ComputeError};
 use carlo_rs::job::resume::{
-    execution_metadata, recovery_plan, result_report, Action, Recovery, RecoveryPolicy, Session,
-    Spec,
+    execution_metadata, recovery_plan, result_report, Action, Measurements, Recovery,
+    RecoveryPolicy, Session, Spec,
 };
 use carlo_rs::output::archive::{Observable, Stream};
 use carlo_rs::{FromParams, MonteCarlo, Params};
@@ -124,16 +124,19 @@ impl Config {
     }
 }
 
-fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
+pub fn simulate<M: FromParams<Rng = <SseTfim as MonteCarlo>::Rng>>(
     root: &Path,
     spec: &Spec,
     action: Action,
     interval: u64,
     compute: &ComputeContext,
     mut pause: bool,
-    observe: fn(&M) -> f64,
+    measurements: Measurements<M>,
 ) -> Fallible<()> {
-    let mut job = Session::open_with_compute(root, spec, action, observe, compute.clone())?;
+    if interval == 0 {
+        return Err("checkpoint interval must be positive".into());
+    }
+    let mut job = Session::open_many(root, spec, action, measurements, compute.clone())?;
     while !job.run().is_complete() {
         if job.step()?.is_none() {
             continue;
@@ -163,16 +166,24 @@ impl Config {
         pause: bool,
     ) -> Fallible<()> {
         match self.model {
-            Model::Cmc => {
-                simulate::<Chain>(root, spec, action, self.interval, compute, pause, |mc| {
-                    mc.system.energy
-                })
-            }
-            Model::Sse => {
-                simulate::<SseTfim>(root, spec, action, self.interval, compute, pause, |mc| {
-                    mc.sampler().energy()
-                })
-            }
+            Model::Cmc => simulate::<Chain>(
+                root,
+                spec,
+                action,
+                self.interval,
+                compute,
+                pause,
+                Measurements::new(|mc| mc.system.energy),
+            ),
+            Model::Sse => simulate::<SseTfim>(
+                root,
+                spec,
+                action,
+                self.interval,
+                compute,
+                pause,
+                Measurements::new(|mc| mc.sampler().energy()),
+            ),
         }
     }
 }
