@@ -27,7 +27,7 @@ struct Replay {
 }
 
 impl Replay {
-    fn new(step: &Step<'_>, params: &Params) -> Outcome<Self> {
+    fn new(step: &Step<'_>, params: &Params, inputs: &super::super::Fields) -> Outcome<Self> {
         let plan = step.plan;
         let p = &plan.point;
         // Keep exact JSON number spellings across checkpoint decoding and order
@@ -41,7 +41,7 @@ impl Replay {
             p.id,
             &p.model,
             &p.update,
-            &p.parameters,
+            inputs,
             native,
             p.seed,
             p.thermalization,
@@ -102,9 +102,13 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> NativeState<M> {
         self.run.mc()
     }
 
-    fn open(step: &Step<'_>, params: Params, checkpoint: Option<&[u8]>) -> Outcome<Self> {
+    fn open(
+        step: &Step<'_>,
+        (params, inputs): (Params, super::super::Fields),
+        checkpoint: Option<&[u8]>,
+    ) -> Outcome<Self> {
         let p = &step.plan.point;
-        let replay = Replay::new(step, &params)?;
+        let replay = Replay::new(step, &params, &inputs)?;
         if let Some(bytes) = checkpoint {
             replay.verify(bytes)?;
         }
@@ -160,6 +164,12 @@ pub fn native_model<M>(
 where
     M: FromParams<Rng = Xoshiro256PlusPlus> + Send + 'static,
 {
+    let inputs: std::collections::BTreeSet<_> = component
+        .parameters
+        .keys()
+        .chain(update.parameters.keys())
+        .cloned()
+        .collect();
     let prepare = Arc::new(move |point: &Point| {
         if !point.definition.is_null()
             && !point.definition.as_object().is_some_and(|v| v.is_empty())
@@ -169,9 +179,11 @@ where
         if usize::try_from(point.id).is_err() {
             return Err("invalid native task id".to_owned());
         }
-        let values = params(point)?;
+        let mut sampling = point.clone();
+        sampling.parameters.retain(|key, _| inputs.contains(key));
+        let values = params(&sampling)?;
         M::validate_params(&values).map_err(|e| format!("native parameters: {e}"))?;
-        Ok(values)
+        Ok((values, sampling.parameters))
     });
     let create = Arc::clone(&prepare);
     let restore = Arc::clone(&prepare);

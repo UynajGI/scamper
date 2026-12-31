@@ -295,6 +295,18 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
         })
     }
 
+    fn measurement_parameter(&self, point: &Point, name: &str, key: &str) -> bool {
+        !self.component.parameters.contains_key(key)
+            && self
+                .updates
+                .get(&point.update)
+                .is_some_and(|op| !op.component.parameters.contains_key(key))
+            && self
+                .observables
+                .get(name)
+                .is_some_and(|op| op.component.parameters.contains_key(key))
+    }
+
     fn plan(&self, point: Point) -> Outcome<Plan> {
         let mut plan = self.describe_point(point)?;
         self.updates[&plan.point.update].select(&mut plan, "update")?;

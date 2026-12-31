@@ -102,5 +102,14 @@ pub trait State: Send {
 pub trait Model: Send + Sync {
     fn declaration(&self) -> Value;
     fn plan(&self, point: Point) -> Outcome<Plan>;
+
+    fn requested_definition(&self, plan: &Plan) -> Outcome<Value> {
+        Ok(plan.point.definition.clone())
+    }
+
+    fn measurement_parameter(&self, _point: &Point, _name: &str, _key: &str) -> bool {
+        false
+    }
+
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>>;
 }

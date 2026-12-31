@@ -295,6 +295,12 @@ fn bind(component: &Component, fields: &mut Fields, allowed: &mut BTreeSet<Strin
 }
 
 impl Model for ExtendedModel {
+    fn measurement_parameter(&self, _point: &Point, name: &str, key: &str) -> bool {
+        self.observables
+            .get(name)
+            .is_some_and(|o| o.component.parameters.contains_key(key))
+    }
+
     fn declaration(&self) -> Value {
         let mut updates = BTreeMap::new();
         for component in [builtin("metropolis"), builtin("heat_bath")]

@@ -416,23 +416,33 @@ impl Model for QuantumModel {
             .map_err(|e| format!("point {id}: {e}"))
     }
 
-    fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
-        let point = &step.plan.point;
-        let mut request = point.clone();
-        if let Some(c) = step.plan.metadata.get("correlations") {
-            request.definition["correlations"] = c.clone();
+    fn requested_definition(&self, plan: &Plan) -> Outcome<Value> {
+        let mut definition = plan.point.definition.clone();
+        if let Some(c) = plan.metadata.get("correlations") {
+            definition
+                .as_object_mut()
+                .ok_or("missing quantum definition")?
+                .insert("correlations".into(), c.clone());
         }
-        if let Some(extra) = step
-            .plan
+        if let Some(extra) = plan
             .metadata
             .get("measurement_operators")
             .and_then(Value::as_object)
         {
-            request.definition["hamiltonian"]["operators"]
-                .as_object_mut()
+            definition
+                .get_mut("hamiltonian")
+                .and_then(|h| h.get_mut("operators"))
+                .and_then(Value::as_object_mut)
                 .ok_or("missing spin operators")?
                 .extend(extra.clone());
         }
+        Ok(definition)
+    }
+
+    fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
+        let point = &step.plan.point;
+        let mut request = point.clone();
+        request.definition = self.requested_definition(step.plan)?;
         let prepared = prepare(&request)?;
         if &plan_for(request, &prepared)? != step.plan {
             return Err("quantum plan or version changed".into());

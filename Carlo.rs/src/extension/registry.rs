@@ -34,7 +34,7 @@ impl Registry {
         json!({"models": models})
     }
 
-    fn model(&self, id: &str) -> Outcome<&dyn Model> {
+    pub(super) fn model(&self, id: &str) -> Outcome<&dyn Model> {
         self.models
             .get(id)
             .map(Box::as_ref)
@@ -54,7 +54,11 @@ impl Registry {
         let model = self.model(&point.model)?;
         let plan = model.plan(point.clone())?;
         // Models may supply defaults, but cannot rewrite the request.
+        if model.requested_definition(&plan)? != point.definition {
+            return Err("model changed the requested definition".into());
+        }
         let mut expected = point;
+        expected.definition = plan.point.definition.clone();
         for (key, value) in &plan.point.parameters {
             expected
                 .parameters

@@ -199,7 +199,7 @@ fn seed(p: &Point, chain: usize) -> u64 {
         .seed()
 }
 
-fn compatible(command: &str, old: &Plan, new: &Plan) -> Outcome<()> {
+fn compatible(registry: &Registry, command: &str, old: &Plan, new: &Plan) -> Outcome<()> {
     let a = &old.point;
     let b = &new.point;
     macro_rules! unchanged {
@@ -207,15 +207,26 @@ fn compatible(command: &str, old: &Plan, new: &Plan) -> Outcome<()> {
             if a.$field != b.$field { return Err(concat!(stringify!($field), " conflict").into()); }
         )+};
     }
-    unchanged!(
-        model,
-        update,
-        parameters,
-        definition,
-        seed,
-        thermalization,
-        interval
-    );
+    unchanged!(model, update, definition, seed, thermalization, interval);
+    let model = registry.model(&b.model)?;
+    for (key, value) in &a.parameters {
+        if b.parameters.get(key) != Some(value) {
+            return Err(format!("parameters.{key} conflict"));
+        }
+    }
+    for key in b
+        .parameters
+        .keys()
+        .filter(|k| !a.parameters.contains_key(*k))
+    {
+        if !b
+            .observables
+            .iter()
+            .any(|name| !a.observables.contains(name) && model.measurement_parameter(b, name, key))
+        {
+            return Err(format!("parameters.{key} is not bound to a new observable"));
+        }
+    }
     if old.schema != new.schema {
         return Err("checkpoint schema conflict".into());
     }
@@ -263,9 +274,8 @@ fn prepare(
             ("run", None) => (),
             ("run", Some(_)) => return Err(format!("point {id}: already exists")),
             (_, None) => return Err(format!("point {id}: missing checkpoint")),
-            (_, Some(old)) => {
-                compatible(command, &old.plan, plan).map_err(|e| format!("point {id}: {e}"))?
-            }
+            (_, Some(old)) => compatible(registry, command, &old.plan, plan)
+                .map_err(|e| format!("point {id}: {e}"))?,
         }
         let existing = archive.points.get(&id).map_or(0, |r| r.chains.len());
         for i in existing..plan.point.chains {
