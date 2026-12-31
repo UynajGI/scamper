@@ -15,15 +15,22 @@
     job.export('experiment.json')
     results = ExtensionJob.load('experiment.json').statistics()
 
+    offline = ExtensionJob.load(output_directory)  # native extension-v1.json
+    paired = offline.statistics(block=8)
+    distributed = ExtensionJob(executable, output_directory,
+                               mpi_prefix=['mpiexec', '-n', '4'], ranks_per_chain=1)
+
 Point IDs are stable archive keys. Use new IDs for changed physics. The CLI
 owns model validation and effective plans. Save/export is an explicit snapshot,
 including the latest complete chain records returned for each submitted ID.
 """
 
 from copy import deepcopy
+import hashlib
 from itertools import product
 import json
 import math
+import os
 from pathlib import Path
 import statistics as stats
 import subprocess
@@ -77,16 +84,41 @@ def point(model, update, observables, *, definition=None, lattice=None, paramete
 
 def _specs(request, models):
     model = models.get(request['model'], {})
-    components = [model]
+    catalog = model.get('parameters', {})
+    specs = dict(catalog)
     for group, names in [('updates', [request['update']]),
                          ('observables', request['observables'])]:
         entries = model.get(group, {})
-        if isinstance(entries, dict):
-            components.extend(entries.get(name) for name in names)
-    specs = {}
-    for component in components:
-        if isinstance(component, dict) and isinstance(component.get('parameters'), dict):
-            specs.update(component['parameters'])
+        if not isinstance(entries, dict):
+            continue
+        for name in names:
+            component = entries.get(name, {})
+            params = component.get('parameters', {}) if isinstance(component, dict) else {}
+            if isinstance(params, list):
+                # Some updates select a subset of the model's parameter catalog.
+                if group == 'updates':
+                    specs.clear()
+                specs.update((k, catalog[k]) for k in params if k in catalog)
+            elif isinstance(params, dict):
+                specs.update(params)
+
+    coupling = model.get('couplings')
+    definition = request.get('definition')
+    if isinstance(coupling, dict) and isinstance(definition, dict):
+        source = coupling.get('source')
+        refs = []
+        if source == 'string references in hamiltonian':
+            definition = definition.get('hamiltonian', {})
+            if isinstance(definition, dict):
+                refs.extend(definition.get(k) for k in ('hopping', 'interaction', 'chemical_potential'))
+        if source in ('string references in hamiltonian',
+                      'string references in definition.terms[].coefficient'):
+            terms = definition.get('terms') if isinstance(definition, dict) else None
+            if isinstance(terms, list):
+                refs.extend(t.get('coefficient') for t in terms if isinstance(t, dict))
+        for ref in refs:
+            if isinstance(ref, str):
+                specs.setdefault(ref, coupling)
     return specs
 
 
@@ -99,7 +131,7 @@ def _normalize(request, models):
             continue
         if spec.get('kind') == 'integer' and type(value) is float and value.is_integer():
             request['parameters'][name] = int(value)
-        elif spec.get('kind') == 'number' and type(value) is int and abs(value) <= 2**53:
+        elif spec.get('kind') == 'float' and type(value) is int and abs(value) <= 2**53:
             request['parameters'][name] = float(value)
     return specs
 
@@ -151,11 +183,48 @@ def _json(value):
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
 
+def _native_records(raw, snapshot):
+    # Rust hashes the compact serde_json bytes of Archive, including checkpoints.
+    # Re-encoding Python floats can change exponent spelling and break the digest.
+    digest = snapshot.get('sha256')
+    prefix = b'{"sha256":' + json.dumps(digest).encode('ascii') + b',"archive":'
+    raw = raw.strip()
+    if (not raw.startswith(prefix) or not raw.endswith(b'}')
+            or hashlib.sha256(memoryview(raw)[len(prefix):-1]).hexdigest() != digest):
+        raise ExtensionError('extension-v1.json: checksum mismatch or invalid archive envelope')
+    archive = snapshot['archive']
+    records = []
+    for key, row in archive['points'].items():
+        point = row['plan']['point']
+        if str(row['id']) != key or row['id'] != point['id'] or len(row['chains']) != point['chains']:
+            raise ExtensionError(f'extension-v1.json: point {key} identity or chain count conflict')
+        row['archive'] = dict(generation=archive['generation'], sha256=digest)
+        for index, chain in enumerate(row['chains']):
+            if chain['chain'] != index or len(chain['samples']) != point['target']:
+                raise ExtensionError(f'point {key} chain {index}: inconsistent archive coverage')
+            chain.pop('checkpoint', None)
+            chain['rng'] = 'RngStreamKey/v1'
+        records.append(row)
+    return _index(records)
+
+
 class ExtensionJob:
     """Editable requests, execution history and portable data for one output root."""
 
-    def __init__(self, binary, root, points=()):
-        self.binary = str(binary)
+    def __init__(self, binary, root, points=(), *, mpi_prefix=(), chain_mode=None,
+                 ranks_per_chain=None):
+        if isinstance(mpi_prefix, (str, bytes)):
+            raise TypeError('mpi_prefix must be an argument sequence, e.g. ["mpiexec", "-n", "4"]')
+        self.mpi_prefix = tuple(map(str, mpi_prefix))
+        if chain_mode is None and self.mpi_prefix:
+            chain_mode = 'mpi'
+        if chain_mode not in (None, 'serial', 'rayon', 'mpi'):
+            raise ValueError('chain_mode must be serial, rayon or mpi')
+        if ranks_per_chain is not None and (type(ranks_per_chain) is not int or ranks_per_chain < 1):
+            raise ValueError('ranks_per_chain must be a positive integer')
+        self.chain_mode = chain_mode
+        self.ranks_per_chain = ranks_per_chain
+        self.binary = None if binary is None else str(binary)
         self.root = Path(root)
         self.points = deepcopy(list(points))
         self.models = {}
@@ -164,9 +233,21 @@ class ExtensionJob:
         self.selection = None
         self.analysis = {}
 
+    def _launch(self):
+        return dict(mpi_prefix=list(self.mpi_prefix), chain_mode=self.chain_mode,
+                    ranks_per_chain=self.ranks_per_chain)
+
     def _call(self, command, points):
-        args = [self.binary, 'extensions', command, str(self.root)]
-        proc = subprocess.run(args, input=_json({'points': points}),
+        if self.binary is None:
+            raise ExtensionError(f'{command}: offline job requires an application executable')
+        env = os.environ.copy()
+        if self.chain_mode is not None:
+            env['SCAMPER_CHAIN_MODE'] = self.chain_mode
+        if self.ranks_per_chain is not None:
+            env['SCAMPER_RANKS_PER_CHAIN'] = str(self.ranks_per_chain)
+        # The CLI forwards rank 0's request and emits one response for the world.
+        args = [*self.mpi_prefix, self.binary, 'extensions', command, str(self.root)]
+        proc = subprocess.run(args, input=_json({'points': points}), env=env, shell=False,
                               capture_output=True, encoding='utf-8')
         try:
             result = json.loads(proc.stdout)
@@ -208,6 +289,12 @@ class ExtensionJob:
         for request in points:
             key = request['id']
             row = replies[key]
+            unknown = request['parameters'].keys() - specs[key].keys()
+            if unknown and request['model'] in self.models:
+                fields = ', '.join(f'parameters.{k}' for k in sorted(unknown))
+                reason = f'point {key}: undeclared or inactive {fields}'
+                row['error'] = reason + (f"; {row['error']}" if row.get('error') else '')
+                row['plan'] = None
             if not row.get('error') and row.get('plan') is None:
                 row['error'] = 'missing preview plan'
             rows.append(dict(row, request=request, parameters=specs[key],
@@ -226,7 +313,7 @@ class ExtensionJob:
         if not ids or any(type(i) is not int or i not in requests for i in ids) or len(set(ids)) != len(ids):
             raise ExtensionError(f'expected nonempty distinct known point IDs, got {ids!r}')
         chosen = set(ids)
-        candidate = ExtensionJob(self.binary, self.root, self.points)
+        candidate = ExtensionJob(self.binary, self.root, self.points, **self._launch())
         for item in candidate.points:
             if item['id'] in chosen:
                 item.update({k: v for k, v in changes.items() if v is not None})
@@ -249,7 +336,7 @@ class ExtensionJob:
         self.data.update(deepcopy(_index(result['points'])))
         self.history.append(dict(command=command, binary=self.binary, root=str(self.root),
                                  selected=ids, excluded=excluded, preview=report,
-                                 models=self.models))
+                                 models=self.models, launch=self._launch()))
         result['excluded'] = deepcopy(excluded)
         return result
 
@@ -266,24 +353,39 @@ class ExtensionJob:
         return self._execute('append', select, chains=chains)
 
     def records(self, *, select=None):
-        """Read by ID without planning. A job with no points reads the whole root."""
+        """Read by ID without planning. With binary=None use the native archive offline."""
         requests = _index(self.points)
         ids = self.selection if select is None else list(select)
         if ids is None:
             ids = list(requests)
-        elif not ids or any(i not in requests for i in ids) or len(set(ids)) != len(ids):
+        elif (not ids or any(type(i) is not int or (requests and i not in requests) for i in ids)
+              or len(set(ids)) != len(ids)):
             raise ExtensionError(f'invalid record selection: {ids!r}')
-        result = self._call('records', [requests[i] for i in ids])
+        if self.binary is None:
+            records = self.data
+            if not records or any(i not in records for i in ids):
+                records = self.load(self.root).data
+            if any(i not in records for i in ids):
+                raise ExtensionError(f'invalid record selection: {ids!r}')
+            result = dict(points=[records[i] for i in ids or records])
+        else:
+            if ids and not requests:
+                raise ExtensionError('online record selection requires point requests')
+            result = self._call('records', [requests[i] for i in ids])
         self.data.update(deepcopy(_index(result['points'])))
         if not requests:
             self.points = [deepcopy(row['plan']['point']) for row in self.data.values()]
         return result
 
-    def statistics(self, names=None, *, joint=False, block=1):
+    def statistics(self, names=None, *, joint=False, block=1, derived=None):
         """Offline means and standard errors of non-overlapping block means.
 
         Blocks never cross chain boundaries. Block 1 assumes independent draws.
-        With joint=True use only coordinates containing all requested observables.
+        With joint=True align all requested observables that have archived values.
+        Missing quantities receive individual diagnostics and do not mask other results.
+        Signed numerators use the paired ratio of sums and delete-block jackknife.
+        Optional derived={name: 'package.estimator'} identifies custom dependencies
+        for unarchived quantities. No extension code is imported during analysis.
         Arrays and objects are summarized component by component. Rerun the saved
         configuration with job.statistics(**job.analysis) after loading.
         """
@@ -294,6 +396,8 @@ class ExtensionJob:
             if not names or len(set(names)) != len(names):
                 raise ValueError('expected distinct observable names')
         config = dict(names=names, joint=joint, block=block)
+        if derived:
+            config['derived'] = dict(derived)
         rows = [_summarize(row, **config) for row in self.data.values()]
         self.analysis = config
         return dict(config=deepcopy(config), points=rows)
@@ -305,7 +409,8 @@ class ExtensionJob:
     def save(self, path):
         """Save definitions and any acquired data, with no executable code."""
         snapshot = dict(format='scamper-extensions/1', binary=self.binary, root=str(self.root),
-                        models=self.models, points=self.points, selection=self.selection,
+                        launch=self._launch(), models=self.models, points=self.points,
+                        selection=self.selection,
                         history=self.history, records=list(self.data.values()), analysis=self.analysis)
         Path(path).write_text(_json(snapshot), encoding='utf-8')
 
@@ -313,12 +418,26 @@ class ExtensionJob:
 
     @classmethod
     def load(cls, path, *, binary=None, root=None):
-        """Load offline. Only invoke execution methods on trusted applications."""
-        snapshot = json.loads(Path(path).read_text(encoding='utf-8'))
-        if snapshot['format'] != 'scamper-extensions/1':
+        """Read a Python snapshot, native extension-v1.json or its directory offline.
+
+        Only invoke execution methods with trusted binaries and launch prefixes.
+        """
+        path = Path(path)
+        if path.is_dir():
+            path = path / 'extension-v1.json'
+        raw = path.read_bytes()
+        snapshot = json.loads(raw)
+        if 'archive' in snapshot:
+            records = _native_records(raw, snapshot)
+            job = cls(binary, path.parent if root is None else root,
+                      (row['plan']['point'] for row in records.values()))
+            job.data = records
+            return job
+        if snapshot.get('format') != 'scamper-extensions/1':
             raise ValueError('unsupported extension snapshot')
         job = cls(binary if binary is not None else snapshot['binary'],
-                  root if root is not None else snapshot['root'], snapshot['points'])
+                  root if root is not None else snapshot['root'], snapshot['points'],
+                  **snapshot.get('launch', {}))
         job.models = snapshot['models']
         job.selection = snapshot['selection']
         job.history = snapshot['history']
@@ -327,7 +446,23 @@ class ExtensionJob:
         return job
 
 
-def _estimate(groups, path):
+def _sign_blocks(groups, path, result):
+    if any(type(v) not in (float, int) or not math.isfinite(v) for g in groups for v in g):
+        raise ExtensionError(f'{path}: expected finite scalar sign at each paired sweep')
+    sums = [math.fsum(group) for group in groups]
+    total = math.fsum(sums)
+    result.update(sign_sum=total, mean_sign=total / result['count'])
+    if not total:
+        raise ExtensionError(f'{path}: zero sign denominator')
+    omitted = [total - value for value in sums]
+    if len(sums) < 2:
+        result['error'] = f'{path}: jackknife requires at least two complete blocks'
+    elif 0 in omitted:
+        result['error'] = f'{path}: zero sign denominator omitting jackknife block {omitted.index(0)}'
+    return total, None if 'error' in result else omitted
+
+
+def _estimate(groups, path, signs=None):
     """Reduce equally sized blocks, preserving observable component structure."""
     first = groups[0][0]
     if isinstance(first, (dict, list)):
@@ -339,21 +474,35 @@ def _estimate(groups, path):
                     raise ExtensionError(f'{path}: component shape changed')
         keys = first if mapping else range(len(first))
         estimates = [_estimate([[value[k] for value in group] for group in groups],
-                               f'{path}[{k!r}]') for k in keys]
+                               f'{path}[{k!r}]', signs) for k in keys]
         result = {field: [e[field] for e in estimates] for field in ('mean', 'stderr')}
         if mapping:
             return {field: dict(zip(first, values)) for field, values in result.items()}
         return result
     if any(type(v) not in (float, int) or not math.isfinite(v) for g in groups for v in g):
         raise ExtensionError(f'{path}: nonnumeric data require a custom estimator')
+    if signs is not None:
+        denominator, omitted = signs
+        sums = [math.fsum(group) for group in groups]
+        total = math.fsum(sums)
+        error = None
+        if omitted is not None:
+            ratios = [(total - value) / weight for value, weight in zip(sums, omitted)]
+            error = stats.pstdev(ratios) * math.sqrt(len(ratios) - 1)
+        return dict(mean=total / denominator, stderr=error)
     means = [stats.fmean(group) for group in groups]
     error = stats.stdev(means) / math.sqrt(len(means)) if len(means) > 1 else None
     return dict(mean=stats.fmean(means), stderr=error)
 
 
-def _summarize(row, names, joint, block):
+def _summarize(row, names, joint, block, derived=None):
     chains = {}
-    available = dict.fromkeys(row['plan'].get('observables', {}))
+    derived = derived or {}
+    specs = row['plan'].get('observables', {})
+    signed = {name for name, spec in specs.items() if name != 'sign'
+              and isinstance(spec, dict) and spec.get('signed_numerator') is True}
+    available = dict.fromkeys(specs)
+    measured = set()
     for chain in row['chains']:
         key = chain['chain']
         if key in chains:
@@ -367,35 +516,61 @@ def _summarize(row, names, joint, block):
                     raise ExtensionError(f"point {row['id']} chain {key} sweep {sweep}: duplicate {name}")
                 values[name] = value
                 available[name] = None
+                if value is not None:
+                    measured.add(name)
     if names is None:
-        names = list(available)
+        names = list(dict.fromkeys([*available, *derived]))
+    shared = measured.intersection(names) if joint else set()
+    if shared & signed:
+        shared.add('sign')
     results = {}
     for name in names:
-        groups, coverage = [], []
+        path = f"point {row['id']} {name}"
+        required = shared | ({'sign'} if name in signed else set())
+        groups, sign_groups, coverage = [], [], []
         for key, samples in chains.items():
             present = [s for s in sorted(samples) if samples[s].get(name) is not None]
-            aligned = [s for s in present if not joint or
-                       all(samples[s].get(n) is not None for n in names)]
+            aligned = [s for s in present if all(samples[s].get(n) is not None for n in required)]
             count = len(aligned) // block * block
             used = aligned[:count]
             coverage.append(dict(chain=key, sweeps=used, missing=len(samples) - len(present),
                                  unpaired=len(present) - len(aligned), tail=len(aligned) - count,
                                  excluded=len(samples) - count))
             for i in range(0, count, block):
-                groups.append([samples[s][name] for s in used[i:i + block]])
+                sweeps = used[i:i + block]
+                groups.append([samples[s][name] for s in sweeps])
+                if name in signed:
+                    sign_groups.append([samples[s]['sign'] for s in sweeps])
         result = dict(count=len(groups) * block, blocks=len(groups), coverage=coverage,
                       mean=None, stderr=None)
+        if name in signed:
+            result.update(estimator='signed_ratio', denominator='sign', error_method='block_jackknife')
         if groups:
             try:
-                result.update(_estimate(groups, f"point {row['id']} {name}"))
-            except ExtensionError as exc:
+                signs = _sign_blocks(sign_groups, path, result) if sign_groups else None
+                result.update(_estimate(groups, path, signs))
+            except (ExtensionError, ArithmeticError) as exc:
                 result['error'] = str(exc)
-        elif name not in available:
-            result['error'] = f'{name}: not archived, requires an external estimator or new measurements'
+        elif name not in measured:
+            spec = specs.get(name, {})
+            dependency = derived.get(name)
+            if isinstance(spec, dict):
+                dependency = dependency or spec.get('requires') or spec.get('estimator')
+            model = row['plan']['point']['model']
+            result['error'] = (f'{path}: not archived, missing custom estimator {dependency}'
+                               if dependency else f'{path}: no archived values for model {model}, '
+                               'requires new measurements or the model’s custom estimator')
+        elif 'sign' in required and not any(c['tail'] for c in coverage):
+            result['error'] = f'{path}: no matching sign at the required chain and sweep coordinates'
+        else:
+            result['error'] = f'{path}: no complete aligned block of size {block}'
         results[name] = result
     sources = []
     for chain in row['chains']:
         source = {k: deepcopy(v) for k, v in chain.items() if k != 'samples'}
         source.setdefault('intervals', None)  # Unrecorded on older archives.
         sources.append(source)
-    return dict(id=row['id'], plan=deepcopy(row['plan']), chains=sources, observables=results)
+    summary = dict(id=row['id'], plan=deepcopy(row['plan']), chains=sources, observables=results)
+    if 'archive' in row:
+        summary['archive'] = deepcopy(row['archive'])
+    return summary
