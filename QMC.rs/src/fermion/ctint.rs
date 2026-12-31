@@ -4,7 +4,7 @@
 //! `(-U)^n det[G0(site_i, tau_i; site_j, tau_j)]^2`. The sign is `(-1)^n`.
 //! The expansion order is the interaction-energy estimator
 //! `<n>_signed = -beta U <sum_i n_i_up n_i_down>`, so the double occupancy per site is
-//! `order / (beta U sites)` after sign correction.
+//! `-<order>_signed / (beta U sites)` after sign correction.
 //!
 //! `det[G0]^2` (rather than `det[G0^up] det[G0^dn]`) is exact because the
 //! [`HubbardModel`] API exposes a single `t` and `mu`, so both spin sectors
@@ -112,7 +112,7 @@ impl<M: std::ops::Deref<Target = HubbardKernel>> CtintLatticeSampler<M> {
         }
     }
 
-    /// Double occupancy per site implied by the expansion order.
+    /// Unsigned order estimator. Multiply by minus the configuration sign for the numerator.
     pub fn double_occupancy(&self) -> f64 {
         self.vertices.len() as f64
             / (self.model.beta() * self.model.interaction() * self.model.site_count() as f64)

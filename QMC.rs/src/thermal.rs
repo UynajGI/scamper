@@ -8,7 +8,13 @@ use std::collections::BTreeMap;
 
 mod chain;
 mod sampling;
-pub use sampling::{Archive, Comparison, Estimate, Record, Sampling};
+pub use sampling::{Archive, Comparison, Estimate, Provenance, Record, Sampling};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub solver: Solver,
+    pub compatibility: Result<Plan, String>,
+}
 
 type Outcome<T> = Result<T, String>;
 fn text(error: impl std::fmt::Display) -> String {
@@ -138,6 +144,7 @@ impl Hamiltonian {
         else {
             return Err("SIAM has no lattice hopping graph".into());
         };
+        // The one-body matrix assigns each pair once, so repeated periodic bonds scale t.
         let mut pairs = BTreeMap::new();
         for &[i, j] in bonds {
             *pairs.entry((i.min(j), i.max(j))).or_insert(0usize) += 1;
@@ -264,6 +271,8 @@ pub enum Origin {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
+    pub error_sources: Vec<String>,
+    pub representation: String,
     pub model: String,
     pub physical: Hamiltonian,
     pub parameters: Parameters,
@@ -299,7 +308,28 @@ impl Study {
         self.custom.push(Box::new(observable));
         self
     }
+    pub fn candidates(
+        &self,
+        solvers: impl IntoIterator<Item = Solver>,
+        backend: &str,
+    ) -> Vec<Candidate> {
+        solvers
+            .into_iter()
+            .map(|solver| Candidate {
+                solver,
+                compatibility: self.plan_on(solver, solver.update(), backend),
+            })
+            .collect()
+    }
+
     pub fn compatibility(&self, solver: Solver, update: Update) -> Outcome<Plan> {
+        self.plan_on(solver, update, "cpu")
+    }
+
+    pub fn plan_on(&self, solver: Solver, update: Update, backend: &str) -> Outcome<Plan> {
+        if backend != "cpu" {
+            return Err(format!("{solver:?} thermal update and measurement support cpu/f64 only, requested {backend}"));
+        }
         if update != solver.update() {
             return Err(format!(
                 "{solver:?} requires {:?}, got {update:?}",
@@ -410,6 +440,7 @@ impl Study {
                 {
                     return Err("SIAM requires a finite bath with nonzero hybridization".into());
                 }
+                SiamModel::validate_parameters(*impurity_energy, u, beta).map_err(text)?;
                 let aux = matches!(solver, Solver::CtAux { .. });
                 let energy = if aux {
                     impurity_energy + u / 2.0
@@ -447,6 +478,11 @@ impl Study {
         for obs in &self.custom {
             if obs.name().trim().is_empty()
                 || obs.definition().trim().is_empty()
+                || obs.name().starts_with("green[")
+                || matches!(
+                    obs.name(),
+                    "energy_per_site" | "order" | "sign" | "acceptance"
+                )
                 || observables.contains_key(obs.name())
             {
                 return Err(format!(
@@ -458,7 +494,18 @@ impl Study {
                 .map_err(|e| format!("{}: {e}", obs.name()))?;
             observables.insert(obs.name().into(), Origin::Derived(obs.definition().into()));
         }
+        let mut error_sources = vec!["finite correlated samples, paired-bin jackknife".into()];
+        if params.delta_tau.is_some() {
+            error_sources
+                .push("finite Trotter step, systematic error not included in sampling error".into())
+        }
+        if matches!(self.grid, Some(Grid::BinEdges(_))) {
+            error_sources.push("uniform random quadrature in each interval".into())
+        }
         Ok(Plan {
+            error_sources,
+            representation: "fermion Fock basis |0>, |up>, |down>, |up down>, grand canonical"
+                .into(),
             model: self.model.clone(),
             physical: physical.clone(),
             parameters: params,

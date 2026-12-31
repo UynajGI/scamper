@@ -1,8 +1,75 @@
 use super::chain::Chain;
 use super::*;
 use carlo_rs::evaluable::paired_ratio;
-use rand::SeedableRng;
+use carlo_rs::{Context, MonteCarlo, RngPhase, RngStreamKey, Run, RunConfig, RunId, TaskId};
 use rand_xoshiro::Xoshiro256PlusPlus as Rng;
+use std::path::Path;
+
+struct Walker<'a> {
+    chain: Chain,
+    plan: &'a Plan,
+    integration_rng: Rng,
+    updates: (u64, u64),
+    sample: Option<Outcome<Sample>>,
+}
+
+impl MonteCarlo for Walker<'_> {
+    type Rng = Rng;
+    fn sweep(&mut self, ctx: &mut Context<Rng>) {
+        self.updates = self.chain.sweep(&mut ctx.rng);
+    }
+    fn measure(&mut self, _ctx: &mut Context<Rng>) {
+        self.sample = Some(self.chain.measure(self.plan, &mut self.integration_rng));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub version: String,
+    pub checkpoint: String,
+    pub estimator: String,
+    pub rng: String,
+    pub update_seed: u64,
+    pub integration_seed: u64,
+    pub requested_backend: String,
+    pub operations: BTreeMap<String, carlo_rs::extension::Implementation>,
+    pub ensemble: String,
+    pub units: String,
+    pub weighting: String,
+}
+
+impl Provenance {
+    fn new(sampling: Sampling) -> Self {
+        let key = RngStreamKey::new(sampling.seed);
+        let operations = ["update", "measure", "paired_jackknife"]
+            .into_iter()
+            .map(|op| {
+                (
+                    op.to_owned(),
+                    carlo_rs::extension::Implementation {
+                        name: op.to_owned(),
+                        device: "cpu".into(),
+                        precision: "f64".into(),
+                        workers: 1,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            version: env!("CARGO_PKG_VERSION").into(),
+            checkpoint: "thermal-replay-v1".into(),
+            estimator: "thermal-v1".into(),
+            rng: "Carlo RngStreamKey, Xoshiro256PlusPlus".into(),
+            update_seed: key.seed(),
+            integration_seed: key.with_phase(RngPhase::Measurement).seed(),
+            requested_backend: "cpu".into(),
+            operations,
+            ensemble: "grand canonical".into(),
+            units: "k_B=hbar=1, beta and tau in inverse energy, occupations dimensionless".into(),
+            weighting: "sum(sign * estimator) / sum(sign), paired delete-one-bin jackknife".into(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sampling {
@@ -58,6 +125,7 @@ impl Record {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Archive {
     pub plan: Plan,
+    pub provenance: Provenance,
     pub sampling: Sampling,
     pub records: Vec<Record>,
     pub resumed_at: Vec<usize>,
@@ -86,13 +154,30 @@ pub struct Comparison {
 
 impl Study {
     pub fn run(&self, solver: Solver, sampling: Sampling) -> Outcome<Archive> {
-        let plan = self.compatibility(solver, solver.update())?;
+        self.run_on(solver, solver.update(), "cpu", sampling)
+    }
+
+    pub fn run_on(
+        &self,
+        solver: Solver,
+        update: Update,
+        backend: &str,
+        sampling: Sampling,
+    ) -> Outcome<Archive> {
+        let plan = self.plan_on(solver, update, backend)?;
         self.execute(plan, sampling, None)
     }
 
     pub fn scan<'a>(
         points: impl IntoIterator<Item = (&'a Self, Solver, Sampling)>,
     ) -> Outcome<Vec<Archive>> {
+        let points: Vec<_> = points.into_iter().collect();
+        for (index, (study, solver, sampling)) in points.iter().enumerate() {
+            sampling
+                .count()
+                .and_then(|_| study.compatibility(*solver, solver.update()))
+                .map_err(|reason| format!("scan point {index}: {reason}"))?;
+        }
         points
             .into_iter()
             .enumerate()
@@ -105,7 +190,22 @@ impl Study {
     }
 
     pub fn resume(&self, archive: &Archive, additional_bins: usize) -> Outcome<Archive> {
+        self.resume_with(archive, archive.plan.parameters.solver, additional_bins)
+    }
+
+    pub fn resume_with(
+        &self,
+        archive: &Archive,
+        solver: Solver,
+        additional_bins: usize,
+    ) -> Outcome<Archive> {
         let p = &archive.plan.parameters;
+        if solver != p.solver {
+            return Err(format!(
+                "checkpoint requires {:?}, requested {solver:?}",
+                p.solver
+            ));
+        }
         let plan = self.compatibility(p.solver, p.update)?;
         if archive.plan != plan {
             return Err("checkpoint physical inputs, effective parameters, grid or observable definitions changed".into());
@@ -126,21 +226,37 @@ impl Study {
         history: Option<&Archive>,
     ) -> Outcome<Archive> {
         let count = sampling.count()?;
-        let mut rng = Rng::seed_from_u64(sampling.seed);
-        let mut integration_rng = rng.clone();
-        integration_rng.jump();
-        let mut chain = Chain::new(&plan, &mut rng)?;
-        for _ in 0..sampling.warmup {
-            chain.sweep(&mut rng);
-        }
+        let key = RngStreamKey::new(sampling.seed);
+        let mut rng: Rng = key.seeded();
+        let walker = Walker {
+            chain: Chain::new(&plan, &mut rng)?,
+            plan: &plan,
+            integration_rng: key.with_phase(RngPhase::Measurement).seeded(),
+            updates: (0, 0),
+            sample: None,
+        };
+        let config = RunConfig {
+            thermalization_sweeps: sampling.warmup as u64,
+            measurement_sweeps: count as u64,
+            binsize: sampling.bin_size,
+            base_seed: sampling.seed,
+            ..RunConfig::default()
+        };
+        let ctx = Context::new_with_binsize(rng, config.thermalization_sweeps, config.binsize);
+        let mut run = Run::from_parts(ctx, walker, TaskId::new(0), RunId::new(0), config);
+        run.try_run(sampling.warmup as u64).map_err(text)?;
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(text)?;
         // Deterministic replay reconstructs all private solver caches without serializing an ABI.
         for index in 0..count {
             let sweep = sampling.warmup + index + 1;
-            let (accepted, proposed) = chain.sweep(&mut rng);
-            let sample = chain
-                .measure(&plan, &mut integration_rng)
+            run.try_step().map_err(text)?;
+            let (accepted, proposed) = run.mc().updates;
+            let sample = run
+                .mc_mut()
+                .sample
+                .take()
+                .ok_or("missing Carlo measurement")?
                 .map_err(|reason| format!("sweep {sweep}: {reason}"))?;
             let mut custom = BTreeMap::new();
             for obs in &self.custom {
@@ -172,6 +288,7 @@ impl Study {
             resumed_at.push(old.records.len());
         }
         Ok(Archive {
+            provenance: Provenance::new(sampling),
             plan,
             sampling,
             records,
@@ -181,7 +298,42 @@ impl Study {
 }
 
 impl Archive {
-    fn validate(&self) -> Outcome<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> Outcome<()> {
+        self.validate()?;
+        let path = path.as_ref();
+        let target = if path.parent() == Some(Path::new("")) {
+            Path::new(".").join(path)
+        } else {
+            path.to_owned()
+        };
+        carlo_rs::job::scan::publish(&target, &serde_json::to_value(self).map_err(text)?)
+            .map_err(text)
+    }
+    pub fn load(path: impl AsRef<Path>) -> Outcome<Self> {
+        let archive: Self = serde_json::from_reader(std::io::BufReader::new(
+            std::fs::File::open(path).map_err(text)?,
+        ))
+        .map_err(text)?;
+        archive.validate()?;
+        Ok(archive)
+    }
+    pub fn validate(&self) -> Outcome<()> {
+        if self.provenance != Provenance::new(self.sampling) {
+            return Err("checkpoint schema, version, backend or random stream mismatch".into());
+        }
+        let p = &self.plan.parameters;
+        let mut study = Study::new(self.plan.model.clone(), &self.plan.physical)?;
+        study.grid = self.plan.grid.clone();
+        let baseline = study.compatibility(p.solver, p.update)?;
+        if p != &baseline.parameters
+            || baseline
+                .observables
+                .iter()
+                .any(|(k, v)| self.plan.observables.get(k) != Some(v))
+        {
+            return Err("invalid effective parameters or estimator definition".into());
+        }
+
         if self.records.len() != self.sampling.count()?
             || self.records.iter().enumerate().any(|(i, r)| {
                 r.sweep != self.sampling.warmup + i + 1
@@ -191,7 +343,9 @@ impl Archive {
                     || r.sample.green.len() != self.plan.grid.as_ref().map_or(0, Grid::len)
             })
         {
-            return Err("inconsistent checkpoint coordinates, sign, grid or update counters".into());
+            return Err(
+                "inconsistent checkpoint coordinates, sign, grid or update counters".into(),
+            );
         }
         if let Some(grid) = &self.plan.grid {
             grid.validate(self.plan.physical.beta(), self.plan.parameters.solver)?;
