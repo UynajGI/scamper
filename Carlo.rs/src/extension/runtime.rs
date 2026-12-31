@@ -322,6 +322,14 @@ fn sample(
     };
     for sweep in first..=stop {
         step.sweep = sweep;
+        step.seed = RngStreamKey::new(chain.seed)
+            .with_phase(if sweep <= p.thermalization {
+                crate::RngPhase::Thermalization
+            } else {
+                crate::RngPhase::Measurement
+            })
+            .with_substream(sweep)
+            .seed();
         state
             .update(&step)
             .map_err(|e| format!("update sweep {sweep}: {e}"))?;

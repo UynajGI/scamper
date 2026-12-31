@@ -1,0 +1,89 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+mod registry;
+mod runtime;
+pub use registry::*;
+pub use runtime::*;
+
+pub type Outcome<T> = Result<T, String>;
+pub type Fields = BTreeMap<String, Value>;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Parameter {
+    pub kind: String,
+    pub unit: String,
+    pub role: String,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub default: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Component {
+    pub id: String,
+    pub version: String,
+    pub parameters: BTreeMap<String, Parameter>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    pub id: u64,
+    pub model: String,
+    pub update: String,
+    pub observables: Vec<String>,
+    pub parameters: Fields,
+    pub definition: Value,
+    #[serde(default)]
+    pub labels: Fields,
+    pub seed: u64,
+    pub thermalization: u64,
+    pub target: u64,
+    pub interval: u64,
+    pub chains: usize,
+    pub device: String,
+    #[serde(default)]
+    pub devices: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Implementation {
+    pub name: String,
+    pub device: String,
+    pub precision: String,
+    pub workers: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Plan {
+    pub point: Point,
+    pub schema: String,
+    pub versions: BTreeMap<String, String>,
+    pub operations: BTreeMap<String, Implementation>,
+    pub reasons: BTreeMap<String, String>,
+    pub metadata: Value,
+    pub observables: BTreeMap<String, Value>,
+}
+
+pub struct Step<'a> {
+    pub plan: &'a Plan,
+    pub chain: usize,
+    pub sweep: u64,
+    pub seed: u64,
+}
+
+pub trait State: Send {
+    fn update(&mut self, step: &Step<'_>) -> Outcome<()>;
+    fn measure(&mut self, step: &Step<'_>, name: &str) -> Outcome<Value>;
+    fn checkpoint(&self) -> Outcome<Vec<u8>>;
+}
+
+pub trait Model: Send + Sync {
+    fn declaration(&self) -> Value;
+    fn plan(&self, point: Point) -> Outcome<Plan>;
+    fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>>;
+}

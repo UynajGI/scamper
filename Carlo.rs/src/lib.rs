@@ -162,6 +162,7 @@ pub mod diagnostics;
 mod error;
 mod estimate;
 pub mod evaluable;
+pub mod extension;
 pub mod job;
 pub mod lattice;
 mod measurements;
