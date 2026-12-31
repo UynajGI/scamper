@@ -52,7 +52,7 @@ impl Grid {
             .collect()
     }
 
-    pub(super) fn transform(&self) -> Result<Transform, String> {
+    fn validate_grid(&self) -> Result<(), String> {
         let n = self.omega.len();
         if !self.beta.is_finite()
             || self.beta <= 0.0
@@ -68,6 +68,11 @@ impl Grid {
         {
             return Err("need beta > 0, increasing tau in [0,beta], increasing frequencies, matching positive widths and finite spectrum".into());
         }
+        Ok(())
+    }
+
+    pub(super) fn transform(&self) -> Result<Transform, String> {
+        self.validate_grid()?;
         let (endpoints, normalization) = match self.convention {
             Convention::FermionGreen => (
                 "0+, beta-; antiperiodic extension; G(0+) + G(beta-) = -integral A",

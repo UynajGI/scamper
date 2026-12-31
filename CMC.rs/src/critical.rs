@@ -228,6 +228,22 @@ fn crossings(curves: &[Curve], stderr: Option<&[f64]>) -> Result<Outcome, String
     Ok(Outcome::Crossings { pairs })
 }
 
+fn interior_peaks(h: &[f64]) -> Vec<[usize; 2]> {
+    let mut peaks = Vec::new();
+    let mut i = 1;
+    while i + 1 < h.len() {
+        let start = i;
+        while i + 1 < h.len() && h[i + 1] == h[start] {
+            i += 1;
+        }
+        if i + 1 < h.len() && h[start] > h[start - 1] && h[i] > h[i + 1] {
+            peaks.push([start, i]);
+        }
+        i += 1;
+    }
+    peaks
+}
+
 fn histogram(size: usize, beta: f64, x: &[f64], h: &[f64]) -> Result<Outcome, String> {
     if size == 0
         || !beta.is_finite()
@@ -246,18 +262,7 @@ fn histogram(size: usize, beta: f64, x: &[f64], h: &[f64]) -> Result<Outcome, St
     {
         return Err("coexistence requires equally spaced bin centers".into());
     }
-    let mut peaks = Vec::new();
-    let mut i = 1;
-    while i + 1 < h.len() {
-        let start = i;
-        while i + 1 < h.len() && h[i + 1] == h[start] {
-            i += 1;
-        }
-        if i + 1 < h.len() && h[start] > h[start - 1] && h[i] > h[i + 1] {
-            peaks.push([start, i]);
-        }
-        i += 1;
-    }
+    let peaks = interior_peaks(h);
     let (double_peak, reason) = if let &[[a, b], [c, d]] = peaks.as_slice() {
         let centers = [x[a].midpoint(x[b]), x[c].midpoint(x[d])];
         let valley_index = (b + 1..c)

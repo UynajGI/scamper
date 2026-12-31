@@ -146,12 +146,7 @@ pub fn run(request: &Request) -> Result<Report, String> {
                 return Err("require min_overlap in [0,1] and finite min_ess >= 0".into());
             }
             let rows = block_rows(blocks, betas.len(), energies.len())?;
-            let mut totals = vec![0.; rows[0].len()];
-            for row in &rows {
-                for (total, count) in totals.iter_mut().zip(row) {
-                    *total += count;
-                }
-            }
+            let totals = block_totals(&rows);
             let fit = Fit {
                 axis: &axis,
                 betas,
@@ -181,6 +176,16 @@ pub fn run(request: &Request) -> Result<Report, String> {
             })
         }
     }
+}
+
+fn block_totals(rows: &[Vec<f64>]) -> Vec<f64> {
+    let mut totals = vec![0.; rows[0].len()];
+    for row in rows {
+        for (total, count) in totals.iter_mut().zip(row) {
+            *total += count;
+        }
+    }
+    totals
 }
 
 fn block_rows(

@@ -183,6 +183,25 @@ impl ThermalDqmcSampler {
         self.sweep_observed::<false>(rng, |_, _, _| {})
     }
 
+    fn build_suffixes<const CHECK: bool>(
+        &self,
+        fields: &[i8],
+        block_fields: usize,
+        identity: &LogScaleProduct,
+        observe: &mut impl FnMut(&'static str, usize, Option<usize>),
+    ) -> Result<Vec<LogScaleProduct>, ThermalDqmcError> {
+        let mut suffix = identity.clone();
+        let mut suffixes = Vec::with_capacity(fields.len().div_ceil(block_fields) - 1);
+        for (index, block) in fields.chunks(block_fields).enumerate().skip(1).rev() {
+            let slice = index * BLOCK_SLICES;
+            observe("suffix", slice, None);
+            let product = self.kinetic.sweep_block::<CHECK>(block, slice)?;
+            suffix.push(&product.transpose())?;
+            suffixes.push(suffix.clone());
+        }
+        Ok(suffixes)
+    }
+
     // Keep the ordinary sweep free of extra dense scans. The observer sees
     // the last operation even when a fallible solve aborts before commit.
     pub(crate) fn sweep_observed<const CHECK: bool>(
@@ -194,29 +213,21 @@ impl ThermalDqmcSampler {
         let block_fields = BLOCK_SLICES * sites;
         let mut fields = self.fields.clone();
         let mut green = self.green.clone();
-        let mut accepted = 0;
         let mut max_green_drift = 0.0_f64;
         let mut max_log_weight_drift = 0.0_f64;
         let lambda = self.model.lambda();
-        let mut field_sum = field_sum(&fields);
-        let mut carried_log_weight = self.log_abs_weight;
+        let mut flips = FlipState {
+            accepted: 0,
+            field_sum: field_sum(&fields),
+            carried_log_weight: self.log_abs_weight,
+        };
 
         // Build the transpose of each unvisited suffix, so both checkpoint
         // chains can use left-multiplication in the log-scale factorization.
         // The first block starts from the stabilized G already in the sampler.
         let identity = LogScaleProduct::new(sites);
-        let mut suffix = identity.clone();
-        let mut suffixes = Vec::with_capacity(fields.len().div_ceil(block_fields) - 1);
-        for (index, block) in fields.chunks(block_fields).enumerate().skip(1).rev() {
-            let slice = index * BLOCK_SLICES;
-            observe("suffix", slice, None);
-            let product = self.kinetic.block(block);
-            if CHECK && !product.iter().all(|v| v.is_finite()) {
-                return Err(ThermalDqmcError::NonFinite { slice });
-            }
-            suffix.push(&product.transpose())?;
-            suffixes.push(suffix.clone());
-        }
+        let mut suffixes =
+            self.build_suffixes::<CHECK>(&fields, block_fields, &identity, &mut observe)?;
 
         let mut prefix = LogScaleProduct::new(sites);
         for (block_index, block) in fields.chunks_mut(block_fields).enumerate() {
@@ -227,13 +238,14 @@ impl ThermalDqmcSampler {
                 let (fresh, _, spin_log_det) = prefix.cyclic_equal_time(&suffix)?;
                 max_green_drift = max_green_drift.max(green_drift(&green, &fresh, first_slice)?);
                 green = fresh;
-                let fresh_log_weight = log_weight(lambda, field_sum, spin_log_det, first_slice)?;
+                let fresh_log_weight =
+                    log_weight(lambda, flips.field_sum, spin_log_det, first_slice)?;
                 max_log_weight_drift =
-                    max_log_weight_drift.max((carried_log_weight - fresh_log_weight).abs());
+                    max_log_weight_drift.max((flips.carried_log_weight - fresh_log_weight).abs());
                 if CHECK && !max_log_weight_drift.is_finite() {
                     return Err(ThermalDqmcError::NonFinite { slice: first_slice });
                 }
-                carried_log_weight = fresh_log_weight;
+                flips.carried_log_weight = fresh_log_weight;
                 observe("rebuilt", first_slice, None);
             }
             for (offset, slice_fields) in block.chunks_mut(sites).enumerate() {
@@ -243,40 +255,17 @@ impl ThermalDqmcSampler {
                 if CHECK && !green.iter().all(|v| v.is_finite()) {
                     return Err(ThermalDqmcError::NonFinite { slice });
                 }
-                for (site, field) in slice_fields.iter_mut().enumerate() {
-                    observe("ratio", slice, Some(site));
-                    let exponent = -2.0 * lambda * f64::from(*field);
-                    let delta = exponent.exp_m1();
-                    let ratio = flip_ratio(&green, site, delta);
-                    if !ratio.is_finite() {
-                        return Err(ThermalDqmcError::NonFinite { slice });
-                    }
-                    // det(I + P_down) = det(I + P_up) / det(P_up).
-                    // The signed up-spin ratio can cross zero. Squaring it
-                    // gives the positive two-spin ratio, with det(P_up)'s
-                    // field multiplier removed in log space.
-                    let log_ratio = 2.0 * ratio.abs().ln() - exponent;
-                    if rng.random::<f64>().ln() < log_ratio.min(0.0) {
-                        observe("flip", slice, Some(site));
-                        apply_flip(&mut green, site, delta, ratio);
-                        field_sum -= 2 * i64::from(*field);
-                        *field = -*field;
-                        carried_log_weight += log_ratio;
-                        if CHECK
-                            && (!carried_log_weight.is_finite()
-                                || !green.iter().all(|v| v.is_finite()))
-                        {
-                            return Err(ThermalDqmcError::NonFinite { slice });
-                        }
-                        accepted += 1;
-                    }
-                }
+                flips.update_slice::<CHECK>(
+                    &mut green,
+                    slice_fields,
+                    slice,
+                    lambda,
+                    rng,
+                    &mut observe,
+                )?;
             }
             observe("prefix", first_slice, None);
-            let product = self.kinetic.block(block);
-            if CHECK && !product.iter().all(|v| v.is_finite()) {
-                return Err(ThermalDqmcError::NonFinite { slice: first_slice });
-            }
+            let product = self.kinetic.sweep_block::<CHECK>(block, first_slice)?;
             prefix.push(&product)?;
         }
 
@@ -285,9 +274,10 @@ impl ThermalDqmcSampler {
         observe("reset", self.model.slices(), None);
         let (fresh, _, spin_log_det) = prefix.cyclic_equal_time(&identity)?;
         max_green_drift = max_green_drift.max(green_drift(&green, &fresh, self.model.slices())?);
-        let log_abs_weight = log_weight(lambda, field_sum, spin_log_det, self.model.slices())?;
+        let log_abs_weight =
+            log_weight(lambda, flips.field_sum, spin_log_det, self.model.slices())?;
         max_log_weight_drift =
-            max_log_weight_drift.max((carried_log_weight - log_abs_weight).abs());
+            max_log_weight_drift.max((flips.carried_log_weight - log_abs_weight).abs());
         if CHECK && !max_log_weight_drift.is_finite() {
             return Err(ThermalDqmcError::NonFinite {
                 slice: self.model.slices(),
@@ -298,13 +288,61 @@ impl ThermalDqmcSampler {
         self.fields = fields;
         self.log_abs_weight = log_abs_weight;
         Ok(ThermalDqmcSweepReport {
-            accepted,
+            accepted: flips.accepted,
             proposed: self.fields.len() as u64,
             log_abs_weight,
             rebuilds: self.fields.len().div_ceil(block_fields),
             max_green_drift,
             max_log_weight_drift,
         })
+    }
+}
+
+struct FlipState {
+    accepted: u64,
+    field_sum: i64,
+    carried_log_weight: f64,
+}
+
+impl FlipState {
+    fn update_slice<const CHECK: bool>(
+        &mut self,
+        green: &mut DMatrix<f64>,
+        slice_fields: &mut [i8],
+        slice: usize,
+        lambda: f64,
+        rng: &mut impl Rng,
+        observe: &mut impl FnMut(&'static str, usize, Option<usize>),
+    ) -> Result<(), ThermalDqmcError> {
+        for (site, field) in slice_fields.iter_mut().enumerate() {
+            observe("ratio", slice, Some(site));
+            let exponent = -2.0 * lambda * f64::from(*field);
+            let delta = exponent.exp_m1();
+            let ratio = flip_ratio(green, site, delta);
+            if !ratio.is_finite() {
+                return Err(ThermalDqmcError::NonFinite { slice });
+            }
+            // det(I + P_down) = det(I + P_up) / det(P_up).
+            // The signed up-spin ratio can cross zero. Squaring it
+            // gives the positive two-spin ratio, with det(P_up)'s
+            // field multiplier removed in log space.
+            let log_ratio = 2.0 * ratio.abs().ln() - exponent;
+            if rng.random::<f64>().ln() < log_ratio.min(0.0) {
+                observe("flip", slice, Some(site));
+                apply_flip(green, site, delta, ratio);
+                self.field_sum -= 2 * i64::from(*field);
+                *field = -*field;
+                self.carried_log_weight += log_ratio;
+                if CHECK
+                    && (!self.carried_log_weight.is_finite()
+                        || !green.iter().all(|v| v.is_finite()))
+                {
+                    return Err(ThermalDqmcError::NonFinite { slice });
+                }
+                self.accepted += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -343,6 +381,18 @@ impl KineticFactors {
     // The moving basis uses B = D H^2 = H^-1 (H D H) H, where H is half a hop.
     // Left-multiplying by the newest slice puts its D at the left of the
     // cyclic product, allowing a diagonal row update at the changed site.
+    fn sweep_block<const CHECK: bool>(
+        &self,
+        fields: &[i8],
+        slice: usize,
+    ) -> Result<DMatrix<f64>, ThermalDqmcError> {
+        let product = self.block(fields);
+        if CHECK && !product.iter().all(|v| v.is_finite()) {
+            return Err(ThermalDqmcError::NonFinite { slice });
+        }
+        Ok(product)
+    }
+
     fn block(&self, fields: &[i8]) -> DMatrix<f64> {
         let sites = self.hop.nrows();
         let mut slices = fields.chunks(sites);

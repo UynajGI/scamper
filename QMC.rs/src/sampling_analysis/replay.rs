@@ -150,20 +150,9 @@ fn apply<'a>(
     Ok(true)
 }
 
-pub(super) fn resolve(
-    mut state: ReplayState,
-    events: &[Recompute],
-    report: &mut Report,
-) -> Result<(Sampling, Vec<Chain>), String> {
-    let sampling = state.sampling;
-    if matches!(sampling, Sampling::FixedBatch | Sampling::Summary)
-        || (state.live && sampling != Sampling::IndependentChain)
-    {
-        return Err("replay requires indexed draws with the original chain design".into());
-    }
-    let width = state.components.len();
+fn original_slots(originals: &[Original], width: usize) -> Result<Slots<'_>, String> {
     let mut slots = Slots::new();
-    for row in &state.originals {
+    for row in originals {
         if row.chain.trim().is_empty()
             || row.values.len() != width
             || !row.sign.is_finite()
@@ -191,6 +180,22 @@ pub(super) fn resolve(
             ));
         }
     }
+    Ok(slots)
+}
+
+pub(super) fn resolve(
+    mut state: ReplayState,
+    events: &[Recompute],
+    report: &mut Report,
+) -> Result<(Sampling, Vec<Chain>), String> {
+    let sampling = state.sampling;
+    if matches!(sampling, Sampling::FixedBatch | Sampling::Summary)
+        || (state.live && sampling != Sampling::IndependentChain)
+    {
+        return Err("replay requires indexed draws with the original chain design".into());
+    }
+    let width = state.components.len();
+    let mut slots = original_slots(&state.originals, width)?;
     let prior = std::mem::take(&mut state.events);
     let mut seen = HashMap::new();
     let mut diagnostics = Vec::new();

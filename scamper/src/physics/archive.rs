@@ -33,6 +33,25 @@ pub struct SignedArchive {
     pub kernel: Option<Grid>,
 }
 
+struct SeriesSelection<'a> {
+    names: BTreeSet<&'a String>,
+    ids: Vec<SeriesId>,
+    sign_name: Option<&'a String>,
+}
+
+fn check_stream(reference: &Record, record: &Record) -> Result<(), String> {
+    if reference.stride != record.stride
+        || reference.stream != record.stream
+        || reference.parameters != record.parameters
+        || reference.thermalization != record.thermalization
+        || reference.derived_seed != record.derived_seed
+        || reference.versions != record.versions
+    {
+        return Err("incompatible paired archive streams".into());
+    }
+    Ok(())
+}
+
 impl SignedArchive {
     fn id(&self, name: &str) -> SeriesId {
         SeriesId {
@@ -58,12 +77,7 @@ impl SignedArchive {
             .collect()
     }
 
-    pub(super) fn run(
-        &self,
-        metadata: &Metadata,
-        records: &mut Vec<Record>,
-        digest: &mut String,
-    ) -> Result<Outcome, String> {
+    fn select_series(&self, metadata: &Metadata) -> Result<SeriesSelection<'_>, String> {
         let mut names: BTreeSet<_> = self.numerators.iter().collect();
         if self.experiment.trim().is_empty()
             || self.point.trim().is_empty()
@@ -94,12 +108,25 @@ impl SignedArchive {
             Sign::Constant { constant } if *constant == 1.0 => None,
             _ => return Err("require distinct sign column or explicit constant +1".into()),
         };
+        Ok(SeriesSelection {
+            names,
+            ids,
+            sign_name,
+        })
+    }
+
+    fn read_index(
+        &self,
+        metadata: &Metadata,
+        records: &mut Vec<Record>,
+        selection: &SeriesSelection<'_>,
+    ) -> Result<(SampleIndex, Vec<String>), String> {
         let mut index = SampleIndex::default();
         let mut missing = Vec::new();
         let mut prior: Option<Record> = None;
         for row in read_records(&self.path).map_err(|e| e.to_string())? {
             let record = row.record;
-            if !names.contains(&row.observable)
+            if !selection.names.contains(&row.observable)
                 || record
                     .id
                     .as_ref()
@@ -130,7 +157,7 @@ impl SignedArchive {
                 continue;
             };
             if record.sampling != metadata.sampling
-                || (Some(&row.observable) != sign_name
+                || (Some(&row.observable) != selection.sign_name
                     && (record.unit.as_ref() != Some(&metadata.unit)
                         || row.normalization.as_ref() != Some(&metadata.normalization)))
             {
@@ -139,16 +166,7 @@ impl SignedArchive {
                     row.observable
                 ));
             }
-            let reference = prior.get_or_insert_with(|| record.clone());
-            if reference.stride != record.stride
-                || reference.stream != record.stream
-                || reference.parameters != record.parameters
-                || reference.thermalization != record.thermalization
-                || reference.derived_seed != record.derived_seed
-                || reference.versions != record.versions
-            {
-                return Err("incompatible paired archive streams".into());
-            }
+            check_stream(prior.get_or_insert_with(|| record.clone()), &record)?;
             let labels = self.labels(&row.observable);
             let complex = row.statistics.get("re").is_some() && row.statistics.get("im").is_some();
             if complex != (labels.len() == 2) || row.statistics.get("shape").is_some() {
@@ -172,6 +190,18 @@ impl SignedArchive {
             }
             records.push(record);
         }
+        Ok((index, missing))
+    }
+
+    pub(super) fn run(
+        &self,
+        metadata: &Metadata,
+        records: &mut Vec<Record>,
+        digest: &mut String,
+    ) -> Result<Outcome, String> {
+        let selection = self.select_series(metadata)?;
+        let (index, mut missing) = self.read_index(metadata, records, &selection)?;
+        let SeriesSelection { ids, sign_name, .. } = selection;
         let mut columns = Vec::new();
         for id in &ids {
             match index.samples(id) {

@@ -166,17 +166,21 @@ pub fn run(request: &Request) -> Result<Report, String> {
     if report.failure.is_some() {
         return Ok(report);
     }
-    let width = report.components.len();
+    validate_chains(&report.components, &chains)?;
+    estimate_signed(request, report, sampling, chains)
+}
+
+fn validate_chains(components: &[String], chains: &[Chain]) -> Result<(), String> {
+    let width = components.len();
     let mut seen = std::collections::HashSet::new();
     if width == 0
-        || report
-            .components
+        || components
             .iter()
             .any(|s| s.trim().is_empty() || !seen.insert(s))
     {
         return Err("need unique ordered component labels".into());
     }
-    for chain in &chains {
+    for chain in chains {
         if chain.weights.is_some()
             || chain.values.iter().any(|row| {
                 row.len() != width + 1
@@ -189,6 +193,16 @@ pub fn run(request: &Request) -> Result<Report, String> {
             );
         }
     }
+    Ok(())
+}
+
+fn estimate_signed(
+    request: &Request,
+    mut report: Report,
+    sampling: Sampling,
+    chains: Vec<Chain>,
+) -> Result<Report, String> {
+    let width = report.components.len();
     let mut labels: Vec<_> = report.components.iter().map(|s| format!("s*{s}")).collect();
     labels.push("sign".into());
     let (method, replicates, seed) = request

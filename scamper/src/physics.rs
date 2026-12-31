@@ -94,7 +94,7 @@ impl Analysis {
 }
 
 impl Metadata {
-    fn validate(&self, analysis: &Analysis) -> Result<(), String> {
+    fn validate_fields(&self) -> Result<(), String> {
         let mut missing = Vec::new();
         for (name, field) in [
             ("observable", &self.observable),
@@ -131,6 +131,11 @@ impl Metadata {
                 missing.join(", ")
             ));
         }
+        Ok(())
+    }
+
+    fn validate(&self, analysis: &Analysis) -> Result<(), String> {
+        self.validate_fields()?;
         let expected = analysis.components();
         if self.components != expected {
             return Err(format!("component order mismatch, expected {expected:?}"));
