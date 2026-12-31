@@ -1,0 +1,32 @@
+name: QMC consumer
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .github/tests/qmc-consumer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --features hdf5
+      - run: cargo test --locked --features mpi
+      - run: cargo test --locked --all-features
+      - name: Verify two MPI ranks
+        run: |
+          exe=$(cargo test --locked --all-features --test mpi --no-run --message-format=json | jq -er 'select(.target.name == "mpi" and .executable != null) | .executable')
+          QMC_EXPECT_MPI_SIZE=2 mpirun --oversubscribe -np 2 "$exe" --test-threads=1

@@ -1,3 +1,9 @@
+set dotenv-path := ".env/test"
+set dotenv-required := false
+
+tool_bin := env('SCAMPER_TOOL_BIN', '')
+export PATH := if tool_bin == '' { env('PATH') } else { tool_bin + ':' + env('PATH') }
+
 # Install lefthook git hooks (pre-commit, commit-msg, pre-push)
 hooks:
     lefthook install
@@ -12,12 +18,13 @@ hooks-disable:
     lefthook uninstall
     @echo "lefthook hooks uninstalled"
 
-# Quick feedback (format + lint + test). Lint level is set in
+# Quick feedback (format + lint + parallel quick tests). Lint level is set in
 # [workspace.lints] (Cargo.toml) — clippy here picks it up automatically.
 check:
     cargo fmt --check
     cargo clippy --all-targets --workspace
-    cargo test --workspace
+    just complexity
+    just test-fast
 
 # Format code
 fmt:
@@ -31,9 +38,77 @@ build:
 build-mpi:
     cargo build --release --features mpi
 
-# Test all
-test:
-    cargo test --workspace
+# Submit the default-feature workspace suite and return the run ID.
+test: test-bg
+
+# Optimized native tests with debug assertions. TEST_JOBS limits parallel binaries.
+[positional-arguments]
+test-fast *args:
+    if [ "$#" -eq 0 ]; then set -- --workspace; fi; python3 .github/scripts/test-parallel.py --profile test-fast "$@"
+
+# Release regression for production packages, with optional Cargo target selection.
+[positional-arguments]
+test-release *args:
+    if [ "$#" -eq 0 ]; then set -- -p carlo-rs -p cmc-rs -p qmc-rs -p scamper; fi; python3 .github/scripts/test-parallel.py --release --all-features "$@"
+
+# Inspect local changes against HEAD, or give explicit paths or --base REF.
+[positional-arguments]
+test-plan *args:
+    @python3 -B .github/scripts/test-changed.py --plan "$@"
+
+# Type-check affected targets without linking or executing tests.
+[positional-arguments]
+check-changed *args:
+    @python3 -B .github/scripts/test-changed.py --check-only "$@"
+
+# Submit checks and related tests without waiting for compilation.
+[positional-arguments]
+test-changed *args:
+    @python3 -B .github/scripts/test-background.py changed "$@"
+
+# Submit changes since the last successful incremental run, initially against HEAD.
+[positional-arguments]
+test-incremental *args:
+    @python3 -B .github/scripts/test-background.py changed --incremental "$@"
+
+# Explicit foreground selection for callers requiring a synchronous exit code.
+[positional-arguments]
+test-changed-sync *args:
+    @python3 -B .github/scripts/test-changed.py "$@"
+
+# Optional per-test process isolation. Native tests only. Use test-fast for doctests.
+[positional-arguments]
+test-nextest *args:
+    if [ "$#" -eq 0 ]; then set -- --workspace; fi; RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-4}" cargo nextest run --locked --cargo-profile test-fast --no-fail-fast --test-threads "${TEST_JOBS:-8}" "$@"
+
+# Launch an isolated regression. Modes are fast, all, release and long.
+[positional-arguments]
+test-bg mode="fast" *args:
+    @python3 -B .github/scripts/test-background.py "$@"
+
+# Show the latest regression or a previous run by ID.
+[positional-arguments]
+test-status *args:
+    @python3 -B .github/scripts/test-background.py status "$@"
+
+# Wait for a regression and reject failed, interrupted or outdated results.
+[positional-arguments]
+test-wait *args:
+    @python3 -B .github/scripts/test-background.py wait "$@"
+
+# Exercise the test infrastructure with offline Cargo fixtures.
+test-system:
+    @python3 -B -m unittest discover -s .github/tests -v
+
+# Long #[ignore] physics tests (release, all features). CI runs these in
+# nightly.yml; locally they need libhdf5/libopenmpi (`just install-deps`).
+test-long:
+    cargo test --release --workspace --all-features --no-fail-fast -- --ignored --nocapture
+
+# Quick tests with every optional feature enabled (hdf5, mpi, allocation
+# probe). Requires the system libraries installed by `just install-deps`.
+test-all:
+    python3 .github/scripts/test-parallel.py --profile test-fast --workspace --all-features
 
 # Test unit tests only
 test-unit:
@@ -90,9 +165,9 @@ mpi-test np="2":
 # `zscore-monitor` job (P2.8). Raises the seed count of every z-score test
 # via SCUTTLE_ZSCORE_SEEDS. Usage: just nightly-zscore [seeds=64]
 nightly-zscore seeds="64":
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p cmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p qmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
-    SCUTTLE_ZSCORE_SEEDS={{seeds}} cargo test --release -p qmc-rs --all-features --test suite ergodicity_multi_seed -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p cmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p qmc-rs --all-features --test suite zscore -- --nocapture --include-ignored
+    SCUTTLE_ZSCORE_SEEDS={{ seeds }} cargo test --release -p qmc-rs --all-features --test suite ergodicity_multi_seed -- --nocapture --include-ignored
 
 # Generate docs
 doc:
@@ -113,9 +188,38 @@ deny:
     cargo deny --all-features check advisories licenses
 
 # Spelling check (config: .typos.toml). Requires typos:
-#   cargo install typos-cli
+# cargo install typos-cli
 typos:
     typos
+
+# Install the pinned complexity analyzer (Lizard) into the project venv.
+complexity-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -x .venv/bin/python ]; then
+        python3 -m venv .venv
+    fi
+    .venv/bin/python -m ensurepip --upgrade >/dev/null
+    .venv/bin/python -m pip install --quiet --upgrade 'lizard==1.24.1'
+    .venv/bin/lizard --version
+
+# Code complexity gate (Lizard). Ratchet thresholds: CCN 20, function NLOC 150,
+# parameters 10. The tree is clean at these thresholds, so any new warning
+# fails; tighten the thresholds further when refactoring. Skips when lizard is
+# absent (CI runs the authoritative gate). Install: just complexity-setup
+complexity:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -x .venv/bin/lizard ]; then
+        LIZARD=.venv/bin/lizard
+    elif command -v lizard >/dev/null 2>&1; then
+        LIZARD=lizard
+    else
+        echo "lizard not installed; skipping (CI runs it). Install: just complexity-setup" >&2
+        exit 0
+    fi
+    "$LIZARD" -l rust -C 20 -L 150 -a 10 -w -i 0 -t 4 \
+        Carlo.rs/src CMC.rs/src QMC.rs/src StatMC.rs/src scamper/src
 
 # Cargo rewrites workspace paths to registry dependencies during packaging, so
 # dependent dev versions cannot be packaged until carlo-rs has landed. The tag

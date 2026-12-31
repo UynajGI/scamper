@@ -13,7 +13,6 @@ extend-exclude = [
     "target",
     ".jj",
     "Carlo.jl",          # Julia baseline (if present)
-    ".trellis",
     "uv.lock",
     "Cargo.lock",
     "skills-lock.json",

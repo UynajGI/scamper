@@ -30,6 +30,11 @@ __pycache__/
 *.pyc
 .pyvenv/
 
+# Reference library: PDFs and converted markdown are local-only.
+docs/ref/*.pdf
+docs/ref/md/
+docs/ref/.converted.txt
+
 # HDF5 outputs (user data)
 *.h5
 *.hdf5

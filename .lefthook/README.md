@@ -29,6 +29,8 @@ regex). All are plain bash, executable, and testable standalone.
 Carlo.rs/* → -p carlo-rs
 QMC.rs/*   → -p qmc-rs
 CMC.rs/*   → -p cmc-rs
+StatMC.rs/*  → -p statmc-rs
+scamper/*  → -p scamper
 ```
 
 Files outside these dirs (or no Rust files staged) fall back to `--workspace`.
@@ -45,6 +47,21 @@ Files outside these dirs (or no Rust files staged) fall back to `--workspace`.
 ./.lefthook/pre-push-test.sh                                  # runs cargo test on push range
 ./.lefthook/deny-check.sh                                     # runs cargo deny (exit 0 if missing)
 ```
+
+## Test flow
+
+| Command | Scope | Where |
+| --- | --- | --- |
+| `just test-fast` | non-ignored workspace tests, parallel across crates | local default |
+| `just test-changed` | same, scoped to crates touched since the upstream merge base | local pre-push |
+| `just test-all` | every feature (hdf5, mpi, allocation probe) | needs `just install-deps` |
+| `just test-long` | `#[ignore]` physics tests (release) | local opt-in / CI nightly |
+| `just complexity` | pinned Lizard ratchet (CCN 20 / NLOC 150 / params 10) | local / CI |
+| `just complexity-setup` | install `lizard==1.24.1` into `.venv` | one-time |
+
+CI runs the quick suites as a per-crate matrix (`cargo test -p <crate>
+--all-features --no-fail-fast`); long `#[ignore]` suites and the multi-seed
+z-score monitor live in `nightly.yml`.
 
 ## See also
 

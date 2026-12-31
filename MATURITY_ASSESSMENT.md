@@ -1,20 +1,20 @@
 # Maturity Assessment — Physics Validation Coverage
 
-> Updated 2026-08-19. Covers all 4 crates: Carlo.rs, CMC.rs, QMC.rs, MCMC.rs.
+> Updated 2026-10-08. Covers all 4 crates: Carlo.rs, CMC.rs, QMC.rs, StatMC.rs.
 > Per-solver assessment against 8 production-readiness criteria.
-> All four crates' physics validation complete (tracker 22/22).
-> CMC.rs production hardening complete 2026-08-19: named residues closed,
-> input validation audited for all 19 solvers (criterion G evidence in
-> `CMC.rs/tests/physics/input_validation.rs`, per-solver domains in
-> `CMC.rs/VALIDATION.md`). Second hardening pass (same date): **all 19 solver
-> rows production-ready** — multi-component worm implemented, over-relaxation
-> validated in composition, every offered hybrid composition validated,
-> MultiSpinIsing cross-solver + multi-seed coverage, SW continuous-spin
-> cluster updates validated (item 20 closed). QMC.rs production hardening
-> complete 2026-08-19: **all 4 solvers production-ready** — generic-S
-> scattering identities, occupation per-update DB + update-graph
-> connectivity, cluster ergodicity and multi-mode baths validated,
-> input-validation audit with a silent free-spin fallback fixed in source
+> The 2026-08-19 hardening tracker completed its original 22/22 scope.
+> CMC.rs production hardening covered the original 19 assessed solvers:
+> criterion-G input validation and per-solver domains are recorded in
+> `CMC.rs/tests/physics/input_validation.rs` and `CMC.rs/VALIDATION.md`.
+> All 19 rows in that assessment remain production-ready. New capabilities are
+> assessed separately and do not inherit that status; the percolation static
+> family passed all its family-specific production gates (F1-F4, independently
+> reviewed, production availability conditioned on the `dev` merge).
+> The [percolation matrix](CMC.rs/PERCOLATION.md) tracks subsequent reviews by family.
+> QMC.rs production hardening completed 2026-08-19: **all 4 assessed solvers
+> production-ready** — generic-S scattering identities, occupation per-update
+> DB + update-graph connectivity, cluster ergodicity and multi-mode baths,
+> and input-validation audit with a silent free-spin fallback fixed in source
 > (`QMC.rs/tests/input_validation.rs`, `QMC.rs/VALIDATION.md`).
 
 ## Maturity levels
@@ -91,8 +91,6 @@ must not inherit this status.
 | Percolation platform (static family, uniform + heterogeneous) | **production-ready (on `dev` merge)** | F1-F4 complete and independently reviewed: topology views, activity/law, reusable zero-allocation component analysis, and the `StaticPercolationMC` adapter with every validation asset migrated; static site/bond/mixed on arbitrary undirected graphs is Validated per `CMC.rs/PERCOLATION.md`. Heterogeneous per-vertex/per-edge laws are Validated (N1, independently reviewed; on the `dev` merge). See the [family matrix](CMC.rs/PERCOLATION.md) for additional validated domains. |
 | Percolation extensions | **family-specific** | D1–D3 and W2 are Validated. Invasion is Integrator-verified. Versioned network I/O, ordered cascades, global mutual connectivity, hypergraph and simplicial components, and scheduled contact dynamics remain Experimental. The [family matrix](CMC.rs/PERCOLATION.md) records the December checks following the [v3 audit](docs/reviews/2026-10-30-v3-final-audit.md). |
 
-Run `bash CMC.rs/check-library.sh` to validate this library without archived trajectories. The scientific decisions below describe the original experiments and have no bearing on package acceptance.
-
 The [December CMC checks](CMC.rs/VALIDATION.md) assess the new capabilities separately. The round 7 evidence below applies to the indicated finite systems. Round 8 verified the combined CMC and Carlo runtime changes in isolation from unrelated development. Both the custom candidate process and the scheduled contact adapter require `MonteCarlo::check_runtime`, including error propagation through the scheduler and MPI workers. The original Carlo revision `0e9333a` lacks that hook. The audits reject the round 6 coexistence extrapolation and finite-size crossing estimates. The [round 9 replication](CMC.rs/VALIDATION.md#round-9-independent-samples) also fails the joint release criteria. The liquid fit has p = 0.17463, but the leave-one-size-out shift reaches 2.038 SE and one vapor ESS is 25.69. For the Edwards–Anderson model, 18 of 48 matched short-versus-long checks exceed 3 SE. For correlated percolation, the large-window peak fits pass in the replication and pooled samples. The pooled crossing quantile fails the goodness-of-fit criterion, so the effective exponents remain observable-dependent.
 
 The [round 10 checks](CMC.rs/VALIDATION.md#round-10-matched-samples-and-larger-lattices) retain the finite-system ratings. Gibbs passed the ESS, fit and size-deletion tests. An initial-box difference of 3.135 SE failed in the original batch. The targeted follow-up passed, with zero natural reversals across all 56 chains. In the Edwards–Anderson replication, all 48 thermal comparisons passed. Joint crossing frequencies reached 3.45% and 8.35% against a 95% requirement. The correlated percolation fits through L = 4096 failed the common-exponent goodness-of-fit test in both windows. All three physical inferences remain research-grade.
@@ -147,7 +145,7 @@ closed by validating multi-mode baths rather than documenting it.
 | Occupation (cavity-QED) | **production-ready** | ⟨σz⟩,⟨σx⟩,E,⟨n⟩ vs ED (Rabi+JC); cross-solver vs wormhole; machine-precision heat-bath-kernel DB + empirical flow balance with stationary marginal; update graph strongly connected + multi-init vs ED |
 | Cluster (longitudinal SB) | **production-ready** | ⟨σz⟩,⟨σx⟩,C(τ) vs ED; cross-solver vs wormhole; multi-init convergence to ED + spin/kink sector visits; **multi-mode baths validated** (mass-weighted kernel identity + 3-observable ED match) |
 
-### MCMC.rs (6 kernels + 3 combinators)
+### StatMC.rs (6 kernels + 3 combinators)
 
 | Solver | Status | Key gap |
 |--------|--------|---------|
@@ -254,7 +252,7 @@ closed by validating multi-mode baths rather than documenting it.
 | G | ✅ PASS | Invalid β/model/bath parameters rejected (`input_validation.rs`) |
 | H | ✅ PASS | Multi-mode baths validated: retarded kernel equals the mass-weighted single-mode sum (`multimode_kernel_equals_mass_weighted_single_mode_sum`); MC vs multi-mode ED on ≥3 observables (`multimode_cluster_matches_ed_three_observables`); README documents the validated domain |
 
-### MCMC.rs — NUTS
+### StatMC.rs — NUTS
 
 | # | Criterion | Status | Evidence |
 |---|-----------|--------|----------|
@@ -267,11 +265,11 @@ closed by validating multi-mode baths rather than documenting it.
 | G | ✅ PASS | NaN, dim mismatch, non-PD mass matrix, bad configs |
 | H | ✅ PASS | VALIDATION.md documents validated targets (Gaussian, Student-t, bimodal) |
 
-### MCMC.rs — Static HMC
+### StatMC.rs — Static HMC
 
 Same as NUTS minus U-turn tests.
 
-### MCMC.rs — Random-walk Metropolis
+### StatMC.rs — Random-walk Metropolis
 
 | # | Criterion | Status | Evidence |
 |---|-----------|--------|----------|
@@ -393,6 +391,6 @@ Same as NUTS minus U-turn tests.
 **Repository: research-grade overall (MCMC physics complete); CMC.rs, QMC.rs and the Carlo.rs framework core reached their target maturity on 2026-08-19.**
 
 - **Carlo.rs**: stable framework core; HDF5 checkpoint, MPI backend, and PT exchange now **production-ready** (analytic exchange-acceptance validation, np 1/2/4 exact fan-out, loud legacy fallback; nightly `carlo-framework` regression job) — 302 suite tests (297 + 5 MPI-ignored); error analysis/merge still research-grade
-- **CMC.rs**: 292 suite tests (277 + 15 long) + 73 lib. **All 19 solvers production-ready (2026-08-19, after the second hardening pass)**: physics A–F + audited input validation G + documented domains H for every solver. First pass: Potts q=3/4 vs full enumeration, molecule dipolar external field vs Langevin/von Mises, WL `UnreachableBins` loud termination, criterion-G audit (3 panic paths fixed). Second pass (item 20): the multi-component worm is **implemented** (per-component two-defect worms on domain-separated streams, validated vs full enumeration + partition identity + cross-solver on a disconnected geometry, v1/v2 checkpoints); microcanonical over-relaxation is production-validated **in composition** (machine-precision reflection identities + deterministic DB, exact-quadrature equilibrium, Wolff cross-solver, analytic limits); **every offered hybrid composition** is validated (all six Ising pairings vs enumeration, boundary semantics bit-exact, continuous pairings vs Wolff); MultiSpinIsing has cross-solver (vs scalar Metropolis) and multi-seed z coverage; SW continuous-spin cluster updates validated vs quadrature and Wolff
+- **CMC.rs**: the original 19-solver assessment remains production-ready against physics A–F, audited input validation G, and documented domains H. Current test counts and per-solver evidence live in `CMC.rs/VALIDATION.md`. New capabilities do not inherit the 2026-08-19 assessment: the percolation F1-F4 foundation (topology views, activity/law, reusable component analysis, boundary queries, observables, `StaticPercolationMC`) passed its own gates and independent review — the static site/bond/mixed family (uniform and heterogeneous) is Validated, production-ready on the `dev` merge. Later tracks have separate [validation records](CMC.rs/PERCOLATION.md).
 - **QMC.rs**: 202 tests (195 + 7 long). **Production hardening complete (2026-08-19)**: all 4 solvers **production-ready** — generic-S scattering identities (S ∈ {1/2…5/2}, both policies, 1e-12); occupation machine-precision heat-bath-kernel DB + empirical flow balance + strongly-connected update graph; cluster multi-init/sector ergodicity and **multi-mode baths validated** (kernel identity + 3-obs ED); criterion-G audit with a silent free-spin fallback on unknown model names fixed in source
-- **MCMC.rs**: 72 tests (69 + 3 long). All 6 kernels research-grade: detailed balance (machine-precision + statistical), ESS calibrated on AR(1), 6-solver posterior agreement, non-Gaussian recovery; nightly z-score monitoring covers CMC/QMC at 64 seeds
+- **StatMC.rs**: 72 tests (69 + 3 long). All 6 kernels research-grade: detailed balance (machine-precision + statistical), ESS calibrated on AR(1), 6-solver posterior agreement, non-Gaussian recovery; nightly z-score monitoring covers CMC/QMC at 64 seeds

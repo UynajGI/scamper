@@ -1076,21 +1076,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcmc-rs"
-version = "0.5.0"
-dependencies = [
- "carlo-rs",
- "hdf5",
- "rand 0.10.2",
- "rand_core 0.10.0",
- "rand_xoshiro 0.8.0",
- "rayon",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1865,6 +1850,21 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "statmc-rs"
+version = "0.5.0"
+dependencies = [
+ "carlo-rs",
+ "hdf5",
+ "rand 0.10.2",
+ "rand_core 0.10.0",
+ "rand_xoshiro 0.8.0",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "strsim"
