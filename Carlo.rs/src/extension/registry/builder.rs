@@ -114,7 +114,6 @@ impl<S, T> Operation<S, T> {
             .get(&selected.device)
             .filter(|k| k.implementation == *selected)
             .ok_or_else(|| format!("unregistered implementation for {key}: {selected:?}"))?;
-        (kernel.probe)(&plan.point).map_err(|e| format!("devices.{key}: {e}"))?;
         Ok(Arc::clone(&kernel.run))
     }
 }
@@ -128,6 +127,7 @@ pub struct ModelBuilder<S> {
     factory: Box<Factory<S>>,
     restore: Box<Restore<S>>,
     save: Arc<Save<S>>,
+    updates_locked: bool,
     preview: Box<Preview>,
     updates: Operations<S, ()>,
     observables: Operations<S, Value>,
@@ -152,10 +152,16 @@ impl<S: Send + 'static> ModelBuilder<S> {
             factory: Box::new(factory),
             restore: Box::new(restore),
             save: Arc::new(checkpoint),
+            updates_locked: false,
             preview: Box::new(|_| Ok(json!({}))),
             updates: BTreeMap::new(),
             observables: BTreeMap::new(),
         })
+    }
+
+    // Replay must use the same update path as live execution.
+    pub(super) fn lock_updates(&mut self) {
+        self.updates_locked = true;
     }
 
     /// Validate the resolved combination and return plan metadata. This callback
@@ -176,6 +182,9 @@ impl<S: Send + 'static> ModelBuilder<S> {
         probe: impl Fn(&Point) -> Outcome<()> + Send + Sync + 'static,
         run: impl Fn(&mut S, &Step<'_>) -> Outcome<()> + Send + Sync + 'static,
     ) -> Outcome<()> {
+        if self.updates_locked {
+            return Err("replay adapter has a fixed update".into());
+        }
         Operation::register(
             &mut self.updates,
             component,
@@ -296,9 +305,13 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
     }
 
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
+        validate_step(step, checkpoint)?;
         let plan = step.plan;
-        let current = self.describe_point(plan.point.clone())?;
-        validate_operations(plan)?;
+        // Re-run selection, including probes, before binding any callbacks.
+        let current = self.plan(plan.point.clone())?;
+        if current.operations != plan.operations || current.reasons != plan.reasons {
+            return Err("operation selection changed, replan before opening".into());
+        }
         if plan.schema != self.schema {
             return Err(format!(
                 "expected state schema {}, got {}",
@@ -310,6 +323,9 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
                 "component versions changed: {:?} -> {:?}",
                 plan.versions, current.versions
             ));
+        }
+        if current.metadata != plan.metadata {
+            return Err("preflight metadata changed".into());
         }
         if current.observables != plan.observables
             || current.point.parameters != plan.point.parameters

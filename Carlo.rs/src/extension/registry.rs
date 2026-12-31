@@ -3,7 +3,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod builder;
+mod native;
 pub use builder::ModelBuilder;
+pub use native::{native_model, NativeState};
 
 #[derive(Default)]
 pub struct Registry {
@@ -51,15 +53,18 @@ impl Registry {
         validate_request(&point)?;
         let model = self.model(&point.model)?;
         let plan = model.plan(point.clone())?;
-        if plan.point.model != point.model
-            || plan.point.id != point.id
-            || plan.point.update != point.update
-            || plan.point.observables != point.observables
-            || plan.point.device != point.device
-            || plan.point.devices != point.devices
-        {
-            return Err("model changed the requested point identity, operations or devices".into());
+        // Models may supply defaults, but cannot rewrite the request.
+        let mut expected = point;
+        for (key, value) in &plan.point.parameters {
+            expected
+                .parameters
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
+        if plan.point != expected {
+            return Err("model changed the requested point".into());
+        }
+        validate_labels(&plan.point)?;
         validate_operations(&plan)?;
         Ok(plan)
     }
@@ -67,17 +72,51 @@ impl Registry {
     pub fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
         let point = &step.plan.point;
         validate_request(point)?;
+        validate_step(step, checkpoint)?;
         validate_operations(step.plan)?;
         self.model(&point.model)?.open(step, checkpoint)
     }
+}
+
+fn validate_labels(point: &Point) -> Outcome<()> {
+    for key in point.labels.keys() {
+        if point.parameters.contains_key(key) {
+            return Err(format!("labels.{key} conflicts with parameters.{key}"));
+        }
+    }
+    Ok(())
+}
+
+fn schedule_end(point: &Point) -> Outcome<u64> {
+    if point.interval == 0 || point.chains == 0 || point.target == 0 {
+        return Err("interval, chains and target must be positive".into());
+    }
+    point
+        .target
+        .checked_mul(point.interval)
+        .and_then(|n| n.checked_add(point.thermalization))
+        .ok_or_else(|| "thermalization + target * interval overflows".into())
+}
+
+fn validate_step(step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<()> {
+    let point = &step.plan.point;
+    if step.chain >= point.chains || step.sweep > schedule_end(point)? {
+        return Err("chain or sweep outside the planned schedule".into());
+    }
+    if step.sweep != 0 && checkpoint.is_none() {
+        return Err("nonzero sweep requires a checkpoint".into());
+    }
+    Ok(())
 }
 
 fn validate_request(point: &Point) -> Outcome<()> {
     if point.update.trim().is_empty() {
         return Err("missing update".into());
     }
-    if point.interval == 0 || point.chains == 0 {
-        return Err("interval and chains must be positive".into());
+    schedule_end(point)?;
+    validate_labels(point)?;
+    if point.observables.is_empty() {
+        return Err("observables must be nonempty".into());
     }
     let mut keys = BTreeSet::from(["update"]);
     for name in &point.observables {
@@ -115,6 +154,23 @@ fn validate_implementation(implementation: &Implementation) -> Outcome<()> {
 
 fn validate_operations(plan: &Plan) -> Outcome<()> {
     let point = &plan.point;
+    if plan.schema.trim().is_empty()
+        || plan.versions.is_empty()
+        || plan
+            .versions
+            .iter()
+            .any(|(id, version)| id.trim().is_empty() || version.trim().is_empty())
+    {
+        return Err("missing state schema or component versions".into());
+    }
+    if plan.observables.len() != point.observables.len()
+        || point
+            .observables
+            .iter()
+            .any(|name| !plan.observables.contains_key(name))
+    {
+        return Err("observable definitions do not match the request".into());
+    }
     for key in std::iter::once("update").chain(point.observables.iter().map(String::as_str)) {
         let implementation = plan
             .operations
@@ -215,6 +271,12 @@ pub fn resolve_parameters(point: &mut Point, components: &[&Component]) -> Outco
     }
     let mut defaults = Vec::new();
     for (key, spec) in specs {
+        if point.labels.contains_key(key) {
+            return Err(format!(
+                "point {}: labels.{key} conflicts with parameters.{key}",
+                point.id
+            ));
+        }
         if let Some(value) = point.parameters.get(key) {
             validate_value(spec, value)
                 .map_err(|e| format!("point {} parameters.{key}: {e}", point.id))?;
