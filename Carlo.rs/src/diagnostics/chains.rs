@@ -182,18 +182,13 @@ fn split_length<T>(chains: &[Vec<T>]) -> Result<usize, ChainError> {
     Ok(n)
 }
 
-fn diagnose_component<T: Sync>(
+fn prepare_chains<T: Sync>(
     context: &ComputeContext,
     chains: &[Vec<T>],
     n: usize,
     value: impl Fn(&T) -> f64 + Sync,
-) -> Result<Diagnostics, ChainError> {
-    let len = chains
-        .len()
-        .checked_mul(2 * n)
-        .ok_or(ComputeError::ShapeOverflow)?;
-    let _raw = context.reserve::<f64>(len)?;
-    let mut raw = vec![0.; len];
+    raw: &mut [f64],
+) -> Result<Vec<Trend>, ChainError> {
     let prepare = |(chain, kept): (usize, &mut [f64])| {
         let values = &chains[chain];
         // Check discarded draws too, without materializing a vector column.
@@ -231,6 +226,22 @@ fn diagnose_component<T: Sync>(
             trends.push(result?);
         }
     }
+    Ok(trends)
+}
+
+fn diagnose_component<T: Sync>(
+    context: &ComputeContext,
+    chains: &[Vec<T>],
+    n: usize,
+    value: impl Fn(&T) -> f64 + Sync,
+) -> Result<Diagnostics, ChainError> {
+    let len = chains
+        .len()
+        .checked_mul(2 * n)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    let _raw = context.reserve::<f64>(len)?;
+    let mut raw = vec![0.; len];
+    let trends = prepare_chains(context, chains, n, &value, &mut raw)?;
     // Bulk scores, each tail indicator and folded scores live one at a time.
     let _scores = context.reserve::<f64>(len)?;
     let rank = |x: &[f64]| -> Result<_, ChainError> {

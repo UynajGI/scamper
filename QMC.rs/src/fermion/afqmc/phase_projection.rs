@@ -335,6 +335,10 @@ impl AfqmcSampler {
             return Err("independent bra population became extinct".into());
         }
         left.phase_walkers.shuffle(rng);
+        self.finish_bra_projection(&left, count)
+    }
+
+    fn finish_bra_projection(&self, left: &Self, count: usize) -> Result<PhaseProjection, String> {
         let balanced = self.model.site_count() == 4
             && self.occupied_up == 2
             && self.occupied_down == 2
@@ -344,9 +348,9 @@ impl AfqmcSampler {
                 .chain(&left.phase_walkers)
                 .all(|w| w.up == w.down);
         let [overlap, magnitude, kinetic, density, double] = if balanced {
-            four_site_sums(&left, self)
+            four_site_sums(left, self)
         } else {
-            self.matched_sums(&left)
+            self.matched_sums(left)
         };
         if overlap.abs() <= f64::EPSILON * magnitude || !magnitude.is_finite() || magnitude <= 0. {
             return Err("unresolved independent Phase overlap".into());

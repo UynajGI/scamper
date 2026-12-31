@@ -82,6 +82,67 @@ impl MolecularNqs {
         })
     }
 
+    fn scaled_block(
+        orbitals: &[NeuralOrbital],
+        offset: usize,
+        position: impl Fn(usize) -> Point,
+        log: &mut f64,
+    ) -> Option<(Block, [f64; CAP])> {
+        let mut block = Block::identity();
+        let mut scales = [f64::NEG_INFINITY; CAP];
+        for i in 0..orbitals.len() {
+            let r = position(offset + i);
+            // LU roundoff can leave a nonzero pivot for identical same-spin rows.
+            if (offset..offset + i).any(|j| position(j) == r) {
+                return None;
+            }
+            for o in orbitals {
+                scales[i] = scales[i].max(o.features(r).1);
+            }
+            *log += scales[i];
+            for (j, o) in orbitals.iter().enumerate() {
+                let (_, g, t) = o.features(r);
+                block[(i, j)] = (g - scales[i]).exp() * t;
+            }
+        }
+        Some((block, scales))
+    }
+
+    fn add_pairs(
+        &self,
+        position: impl Fn(usize) -> Point,
+        mut grad: Option<&mut [f64]>,
+        mut params: Option<&mut [f64]>,
+        mut log: f64,
+        mut lap: f64,
+    ) -> (f64, f64) {
+        let n = self.orbitals.len();
+        let [u, v, b] = self.pair;
+        for i in 0..n {
+            for j in 0..i {
+                let d = difference(position(i), position(j));
+                let r2 = squared(d);
+                let t = (v * r2 + b).tanh();
+                let dt = 1. - t * t;
+                log += u * t;
+                lap += u * v * dt * (12. - 16. * v * r2 * t);
+                if let Some(out) = grad.as_deref_mut() {
+                    for k in 0..3 {
+                        let value = 2. * u * v * dt * d[k];
+                        out[3 * i + k] += value;
+                        out[3 * j + k] -= value;
+                    }
+                }
+                if let Some(out) = params.as_deref_mut() {
+                    out[4 * n] += t;
+                    out[4 * n + 1] += u * dt * r2;
+                    out[4 * n + 2] += u * dt;
+                }
+            }
+        }
+        (log, lap)
+    }
+
     // The row scale cancels against the inverse in derivative contractions.
     // Differentiate the original orbitals, treating the numerical scale as fixed.
     fn evaluate(
@@ -109,23 +170,10 @@ impl MolecularNqs {
             }
             let offset = range.start;
             let orbitals = &self.orbitals[range];
-            let mut block = Block::identity();
-            let mut scales = [f64::NEG_INFINITY; CAP];
-            for i in 0..orbitals.len() {
-                let r = position(offset + i);
-                // LU roundoff can leave a nonzero pivot for identical same-spin rows.
-                if (offset..offset + i).any(|j| position(j) == r) {
-                    return (0., f64::NEG_INFINITY, f64::NAN);
-                }
-                for o in orbitals {
-                    scales[i] = scales[i].max(o.features(r).1);
-                }
-                log += scales[i];
-                for (j, o) in orbitals.iter().enumerate() {
-                    let (_, g, t) = o.features(r);
-                    block[(i, j)] = (g - scales[i]).exp() * t;
-                }
-            }
+            let Some((block, scales)) = Self::scaled_block(orbitals, offset, position, &mut log)
+            else {
+                return (0., f64::NEG_INFINITY, f64::NAN);
+            };
             let lu = block.lu();
             sign *= lu.p().determinant::<f64>();
             for d in lu.lu_internal().diagonal().iter() {
@@ -169,29 +217,7 @@ impl MolecularNqs {
                 }
             }
         }
-        let [u, v, b] = self.pair;
-        for i in 0..n {
-            for j in 0..i {
-                let d = difference(position(i), position(j));
-                let r2 = squared(d);
-                let t = (v * r2 + b).tanh();
-                let dt = 1. - t * t;
-                log += u * t;
-                lap += u * v * dt * (12. - 16. * v * r2 * t);
-                if let Some(out) = grad.as_deref_mut() {
-                    for k in 0..3 {
-                        let value = 2. * u * v * dt * d[k];
-                        out[3 * i + k] += value;
-                        out[3 * j + k] -= value;
-                    }
-                }
-                if let Some(out) = params.as_deref_mut() {
-                    out[4 * n] += t;
-                    out[4 * n + 1] += u * dt * r2;
-                    out[4 * n + 2] += u * dt;
-                }
-            }
-        }
+        let (log, lap) = self.add_pairs(position, grad, params, log, lap);
         (sign, log, lap)
     }
 }

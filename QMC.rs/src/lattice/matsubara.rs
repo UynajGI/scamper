@@ -22,21 +22,14 @@ pub fn matsubara_z_with_backend(
 ) -> Result<Vec<Complex64>, ComputeError> {
     let sites = model.graph().site_count();
     let samples = configurations.len();
-    if sites == 0 || samples == 0 || modes.is_empty() {
-        return Err(ComputeError::InvalidInput("empty Matsubara batch"));
-    }
-    let beta = configurations[0].beta();
-    if !beta.is_finite() || beta <= 0.0 || configurations.iter().any(|c| c.beta() != beta) {
-        return Err(ComputeError::InvalidInput("inconsistent Matsubara beta"));
-    }
-    let mul = |a: usize, b| a.checked_mul(b).ok_or(ComputeError::ShapeOverflow);
-    let width = mul(modes.len(), sites)?;
-    let input = mul(width, samples)?;
-    let output = mul(width, sites)?;
-    let total = input
-        .checked_add(output)
-        .ok_or(ComputeError::ShapeOverflow)?;
-    let mut session = ctx.resident(backend, mul(total, 2)?)?;
+    let BatchLayout {
+        beta,
+        width,
+        input,
+        output,
+        capacity,
+    } = batch_layout(sites, configurations, modes)?;
+    let mut session = ctx.resident(backend, capacity)?;
     let src = session.allocate_complex(input)?;
     let dst = session.allocate_complex(output)?;
     {
@@ -96,6 +89,43 @@ pub fn matsubara_z_with_backend(
         }
     }
     Ok(values)
+}
+
+struct BatchLayout {
+    beta: f64,
+    width: usize,
+    input: usize,
+    output: usize,
+    capacity: usize,
+}
+
+fn batch_layout(
+    sites: usize,
+    configurations: &[LatticeConfiguration],
+    modes: &[i32],
+) -> Result<BatchLayout, ComputeError> {
+    let samples = configurations.len();
+    if sites == 0 || samples == 0 || modes.is_empty() {
+        return Err(ComputeError::InvalidInput("empty Matsubara batch"));
+    }
+    let beta = configurations[0].beta();
+    if !beta.is_finite() || beta <= 0.0 || configurations.iter().any(|c| c.beta() != beta) {
+        return Err(ComputeError::InvalidInput("inconsistent Matsubara beta"));
+    }
+    let mul = |a: usize, b| a.checked_mul(b).ok_or(ComputeError::ShapeOverflow);
+    let width = mul(modes.len(), sites)?;
+    let input = mul(width, samples)?;
+    let output = mul(width, sites)?;
+    let total = input
+        .checked_add(output)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    Ok(BatchLayout {
+        beta,
+        width,
+        input,
+        output,
+        capacity: mul(total, 2)?,
+    })
 }
 
 fn amplitude(

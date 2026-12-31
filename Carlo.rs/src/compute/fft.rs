@@ -279,21 +279,7 @@ pub struct FftPlan {
 }
 
 impl FftPlan {
-    /// Axes must be distinct and are executed in the supplied order.
-    pub fn new(
-        context: &ComputeContext,
-        shape: &[usize],
-        axes: &[usize],
-    ) -> Result<Self, ComputeError> {
-        if shape.is_empty() || shape.contains(&0) || axes.is_empty() {
-            return Err(ComputeError::InvalidInput("empty FFT shape or axes"));
-        }
-        let volume = shape.iter().try_fold(1usize, |n, &length| {
-            n.checked_mul(length).ok_or(ComputeError::ShapeOverflow)
-        })?;
-        if volume > isize::MAX as usize / size_of::<Complex64>() {
-            return Err(ComputeError::ShapeOverflow);
-        }
+    fn axis_storage_bytes(shape: &[usize], axes: &[usize]) -> Result<usize, ComputeError> {
         let mut bytes = 0usize;
         for (i, &axis) in axes.iter().enumerate() {
             if axis >= shape.len() || axes[..i].contains(&axis) {
@@ -322,6 +308,25 @@ impl FftPlan {
                 .and_then(|value| value.checked_add(extra))
                 .ok_or(ComputeError::ShapeOverflow)?;
         }
+        Ok(bytes)
+    }
+
+    /// Axes must be distinct and are executed in the supplied order.
+    pub fn new(
+        context: &ComputeContext,
+        shape: &[usize],
+        axes: &[usize],
+    ) -> Result<Self, ComputeError> {
+        if shape.is_empty() || shape.contains(&0) || axes.is_empty() {
+            return Err(ComputeError::InvalidInput("empty FFT shape or axes"));
+        }
+        let volume = shape.iter().try_fold(1usize, |n, &length| {
+            n.checked_mul(length).ok_or(ComputeError::ShapeOverflow)
+        })?;
+        if volume > isize::MAX as usize / size_of::<Complex64>() {
+            return Err(ComputeError::ShapeOverflow);
+        }
+        let bytes = Self::axis_storage_bytes(shape, axes)?;
         let storage = context.reserve_bytes(bytes)?;
         let mut line_len = 0;
         let mut temp_len = 0;

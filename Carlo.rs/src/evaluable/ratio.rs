@@ -32,6 +32,15 @@ pub fn paired_ratio_with_compute(
     paired_ratio_impl(Some(context), bins, floor)
 }
 
+fn divide_ratio([a, b, c, d]: [f64; 4], count: f64, floor: f64) -> Result<[f64; 2], &'static str> {
+    let scale = c.hypot(d);
+    if !scale.is_finite() || scale / count <= floor {
+        return Err("unresolved full or leave-one-out denominator");
+    }
+    let (u, v) = (c / scale, d / scale);
+    Ok([(a * u + b * v) / scale, (b * u - a * v) / scale])
+}
+
 fn paired_ratio_impl(
     context: Option<&ComputeContext>,
     bins: &[[f64; 4]],
@@ -52,14 +61,7 @@ fn paired_ratio_impl(
     }
     let n = bins.len() as f64;
     let sum: [f64; 4] = std::array::from_fn(|i| bins.iter().map(|b| b[i]).sum());
-    let divide = |[a, b, c, d]: [f64; 4], count: f64| {
-        let scale = c.hypot(d);
-        if !scale.is_finite() || scale / count <= floor {
-            return Err("unresolved full or leave-one-out denominator");
-        }
-        let (u, v) = (c / scale, d / scale);
-        Ok([(a * u + b * v) / scale, (b * u - a * v) / scale])
-    };
+    let divide = |sum, count| divide_ratio(sum, count, floor);
     let mean = divide(sum, n).map_err(error)?;
     let denominator = [sum[2] / n, sum[3] / n];
     let deletion = |k: usize| divide(std::array::from_fn(|i| sum[i] - bins[k][i]), n - 1.);

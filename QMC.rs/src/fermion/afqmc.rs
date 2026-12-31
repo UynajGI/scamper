@@ -1047,6 +1047,15 @@ impl AfqmcSampler {
                 *slot += project(correlation(&up, &down, left, right));
             }
         }
+        self.normalize_back_propagated(total, norm, dropped)
+    }
+
+    fn normalize_back_propagated(
+        &self,
+        mut total: AfqmcObservables,
+        norm: f64,
+        dropped: usize,
+    ) -> Result<AfqmcObservables, String> {
         // A walker whose back-propagated contraction is exactly singular carries
         // no usable pure estimator. The mixed estimator skips those walkers too,
         // so the two stay comparable, but an estimate dominated by dropouts is

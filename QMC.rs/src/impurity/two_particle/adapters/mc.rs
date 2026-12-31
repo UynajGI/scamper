@@ -143,46 +143,8 @@ impl G4Sampler {
         let mut sum = [0.; 10];
         let mut internal_width = None;
         for run in runs {
-            let mc = run.mc();
-            if let Some(reason) = &mc.failure {
-                return Err(invalid(reason));
-            }
-            if !run.is_complete()
-                || run.sweeps_done() != runs[0].sweeps_done()
-                || mc.legs != model.legs
-                || mc.atom.beta() != model.atom.beta()
-                || mc.atom.hamiltonian() != model.atom.hamiltonian()
-            {
-                return Err(invalid("incomplete or incompatible runs"));
-            }
-            let samples = run
-                .context()
-                .measurements()
-                .observables()
-                .get("MatsubaraG4")
-                .ok_or_else(|| invalid("missing samples"))?;
-            let width = samples.bin_capacity();
-            let count = samples.num_bins();
-            if internal_width.replace(width).is_some_and(|n| n != width)
-                || count == 0
-                || width == 0
-                || width.checked_mul(count) != Some(samples.total_count())
-                || samples.total_count() as u64 != run.sweeps_done()
-            {
-                return Err(invalid("partial or mismatched bins"));
-            }
-            let raw = samples
-                .finalize_array()
-                .ok_or_else(|| invalid("missing samples"))?;
-            if !matches!(samples.shape(), [10] | [11])
-                || raw
-                    .elements
-                    .iter()
-                    .any(|e| !e.mean.is_finite() || e.n_bins != count)
-            {
-                return Err(invalid("invalid measurements"));
-            }
-            let values: [f64; 10] = std::array::from_fn(|i| raw.elements[i].mean);
+            model.validate_run(run, &runs[0])?;
+            let values = Self::run_means(run, &mut internal_width)?;
             for (s, v) in sum.iter_mut().zip(values) {
                 *s += v;
             }
@@ -214,6 +176,60 @@ impl G4Sampler {
                 .ok_or_else(|| invalid("missing estimates"))?,
             covariance: std::array::from_fn(|i| std::array::from_fn(|j| cov[[i, j]])),
         })
+    }
+
+    fn run_means(
+        run: &Run<Self, Xoshiro256PlusPlus>,
+        internal_width: &mut Option<usize>,
+    ) -> Result<[f64; 10], CarloError> {
+        let samples = run
+            .context()
+            .measurements()
+            .observables()
+            .get("MatsubaraG4")
+            .ok_or_else(|| invalid("missing samples"))?;
+        let width = samples.bin_capacity();
+        let count = samples.num_bins();
+        if internal_width.replace(width).is_some_and(|n| n != width)
+            || count == 0
+            || width == 0
+            || width.checked_mul(count) != Some(samples.total_count())
+            || samples.total_count() as u64 != run.sweeps_done()
+        {
+            return Err(invalid("partial or mismatched bins"));
+        }
+        let raw = samples
+            .finalize_array()
+            .ok_or_else(|| invalid("missing samples"))?;
+        if !matches!(samples.shape(), [10] | [11])
+            || raw
+                .elements
+                .iter()
+                .any(|e| !e.mean.is_finite() || e.n_bins != count)
+        {
+            return Err(invalid("invalid measurements"));
+        }
+        Ok(std::array::from_fn(|i| raw.elements[i].mean))
+    }
+
+    fn validate_run(
+        &self,
+        run: &Run<Self, Xoshiro256PlusPlus>,
+        first: &Run<Self, Xoshiro256PlusPlus>,
+    ) -> Result<(), CarloError> {
+        let mc = run.mc();
+        if let Some(reason) = &mc.failure {
+            return Err(invalid(reason));
+        }
+        if !run.is_complete()
+            || run.sweeps_done() != first.sweeps_done()
+            || mc.legs != self.legs
+            || mc.atom.beta() != self.atom.beta()
+            || mc.atom.hamiltonian() != self.atom.hamiltonian()
+        {
+            return Err(invalid("incomplete or incompatible runs"));
+        }
+        Ok(())
     }
 }
 

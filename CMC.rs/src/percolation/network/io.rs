@@ -403,57 +403,7 @@ impl NetworkDocument {
                 continue;
             }
             if let Some(directive) = raw_line.trim_start().strip_prefix('#') {
-                let tokens: Vec<&str> = directive.split_whitespace().collect();
-                match tokens.as_slice() {
-                    ["nodes", ..] if tokens.len() != 2 => {
-                        return Err(NetworkIoError::EdgeListLine {
-                            line,
-                            reason: "`# nodes` expects exactly one integer",
-                        });
-                    }
-                    ["layer", ..] if tokens.len() != 2 => {
-                        return Err(NetworkIoError::EdgeListLine {
-                            line,
-                            reason: "`# layer` expects exactly one name",
-                        });
-                    }
-                    ["nodes", value] => {
-                        if nodes.is_some() {
-                            return Err(NetworkIoError::DuplicateDirective {
-                                line,
-                                name: "nodes",
-                            });
-                        }
-                        nodes = Some(value.parse::<usize>().map_err(|_| {
-                            NetworkIoError::EdgeListLine {
-                                line,
-                                reason: "`# nodes` expects a non-negative integer",
-                            }
-                        })?);
-                    }
-                    ["layer", name] => {
-                        if !layer_names.insert(*name) {
-                            return Err(NetworkIoError::DuplicateDirective {
-                                line,
-                                name: "layer",
-                            });
-                        }
-                        // Only the first separator belongs to the directive.
-                        // Check the untrimmed suffix so a name cannot be silently shortened.
-                        if directive.trim_start().split_once(char::is_whitespace)
-                            != Some(("layer", *name))
-                        {
-                            return Err(NetworkIoError::EdgeListLine {
-                                line,
-                                reason: "edge-list v1 layer names cannot contain whitespace",
-                            });
-                        }
-                        layers.push((*name).to_owned());
-                    }
-                    _ => {
-                        // Plain comment line.
-                    }
-                }
+                Self::parse_directive(directive, line, &mut nodes, &mut layers, &mut layer_names)?;
                 continue;
             }
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -531,6 +481,69 @@ impl NetworkDocument {
         };
         document.validate()?;
         Ok(document)
+    }
+
+    fn parse_directive<'a>(
+        directive: &'a str,
+        line: usize,
+        nodes: &mut Option<usize>,
+        layers: &mut Vec<String>,
+        layer_names: &mut HashSet<&'a str>,
+    ) -> Result<(), NetworkIoError> {
+        let tokens: Vec<&str> = directive.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["nodes", ..] if tokens.len() != 2 => {
+                return Err(NetworkIoError::EdgeListLine {
+                    line,
+                    reason: "`# nodes` expects exactly one integer",
+                });
+            }
+            ["layer", ..] if tokens.len() != 2 => {
+                return Err(NetworkIoError::EdgeListLine {
+                    line,
+                    reason: "`# layer` expects exactly one name",
+                });
+            }
+            ["nodes", value] => {
+                if nodes.is_some() {
+                    return Err(NetworkIoError::DuplicateDirective {
+                        line,
+                        name: "nodes",
+                    });
+                }
+                *nodes =
+                    Some(
+                        value
+                            .parse::<usize>()
+                            .map_err(|_| NetworkIoError::EdgeListLine {
+                                line,
+                                reason: "`# nodes` expects a non-negative integer",
+                            })?,
+                    );
+            }
+            ["layer", name] => {
+                if !layer_names.insert(*name) {
+                    return Err(NetworkIoError::DuplicateDirective {
+                        line,
+                        name: "layer",
+                    });
+                }
+                // Only the first separator belongs to the directive.
+                // Check the untrimmed suffix so a name cannot be silently shortened.
+                if directive.trim_start().split_once(char::is_whitespace) != Some(("layer", *name))
+                {
+                    return Err(NetworkIoError::EdgeListLine {
+                        line,
+                        reason: "edge-list v1 layer names cannot contain whitespace",
+                    });
+                }
+                layers.push((*name).to_owned());
+            }
+            _ => {
+                // Plain comment line.
+            }
+        }
+        Ok(())
     }
 
     /// Project one layer into an owned CSR topology.
@@ -659,6 +672,20 @@ pub enum NetworkIoError {
     Csr(NetworkInputError),
 }
 
+impl NetworkIoError {
+    fn fmt_node_count(nodes: usize, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match nodes {
+            0 => {
+                write!(formatter, "node count must be at least 1, got 0")
+            }
+            nodes if !CsrLattice::valid_site_count(nodes) => {
+                write!(formatter, "node count {nodes} exceeds CSR offset capacity")
+            }
+            nodes => write!(formatter, "cannot allocate CSR for {nodes} nodes"),
+        }
+    }
+}
+
 impl core::fmt::Display for NetworkIoError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -674,13 +701,7 @@ impl core::fmt::Display for NetworkIoError {
                     "unsupported network schema version {actual} (supported {supported})"
                 )
             }
-            Self::NodeCount { nodes: 0 } => {
-                write!(formatter, "node count must be at least 1, got 0")
-            }
-            Self::NodeCount { nodes } if !CsrLattice::valid_site_count(*nodes) => {
-                write!(formatter, "node count {nodes} exceeds CSR offset capacity")
-            }
-            Self::NodeCount { nodes } => write!(formatter, "cannot allocate CSR for {nodes} nodes"),
+            Self::NodeCount { nodes } => Self::fmt_node_count(*nodes, formatter),
             Self::NoLayers => write!(formatter, "a network document needs at least one layer"),
             Self::EmptyLayerName { layer } => write!(formatter, "layer {layer} has an empty name"),
             Self::DuplicateLayerName { name } => write!(formatter, "duplicate layer name {name:?}"),
@@ -729,8 +750,9 @@ impl core::fmt::Display for NetworkIoError {
             Self::DuplicateDirective { line, name } => {
                 write!(formatter, "line {line}: duplicate `# {name}` directive")
             }
-            Self::EdgeListHeader { line, reason } => write!(formatter, "line {line}: {reason}"),
-            Self::EdgeListLine { line, reason } => write!(formatter, "line {line}: {reason}"),
+            Self::EdgeListHeader { line, reason } | Self::EdgeListLine { line, reason } => {
+                write!(formatter, "line {line}: {reason}")
+            }
             Self::Json(reason) => write!(formatter, "invalid network JSON: {reason}"),
             Self::Csr(source) => write!(formatter, "cannot build topology: {source}"),
         }

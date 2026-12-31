@@ -76,18 +76,7 @@ pub fn deac_jackknife(
     options: DeacOptions,
 ) -> Result<DeacJackknife, AnalysisError> {
     let count = bins.len();
-    let m = bins.first().map_or(0, Vec::len);
-    if count < 3
-        || m == 0
-        || bins
-            .iter()
-            .any(|row| row.len() != m || row.iter().any(|x| !x.is_finite()))
-    {
-        return Err(AnalysisError::invalid(
-            "bins",
-            "expected at least three finite, equally sized nonempty bins",
-        ));
-    }
+    let m = validate_bins(bins)?;
     let mut input = template.clone();
     input.values.resize(m, 0.);
     input.values.fill(0.);
@@ -149,6 +138,23 @@ pub fn deac_jackknife(
         solution,
         spectral_errors,
     })
+}
+
+fn validate_bins(bins: &[Vec<f64>]) -> Result<usize, AnalysisError> {
+    let count = bins.len();
+    let m = bins.first().map_or(0, Vec::len);
+    if count < 3
+        || m == 0
+        || bins
+            .iter()
+            .any(|row| row.len() != m || row.iter().any(|x| !x.is_finite()))
+    {
+        return Err(AnalysisError::invalid(
+            "bins",
+            "expected at least three finite, equally sized nonempty bins",
+        ));
+    }
+    Ok(m)
 }
 
 fn validate_data(input: &MaxEntInput) -> Result<(), AnalysisError> {
@@ -272,6 +278,23 @@ impl Individual {
     }
 }
 
+fn validate_deac_options(options: &DeacOptions, sum: f64) -> Result<(), AnalysisError> {
+    if options.population < 4
+        || options.generations == 0
+        || !(options.crossover > 0.0 && options.crossover <= 1.0)
+        || !(options.weight > 0.0 && options.weight <= 2.0)
+        || !(0.0..=1.0).contains(&options.adaptation)
+        || !sum.is_finite()
+        || sum <= 0.0
+    {
+        return Err(AnalysisError::invalid(
+            "options",
+            "invalid population, generation budget, control parameters or integral",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_fit(input: &MaxEntInput) -> Result<f64, AnalysisError> {
     validate_data(input)?;
     let n = input.omega.len();
@@ -314,19 +337,7 @@ pub fn deac(input: &MaxEntInput, options: DeacOptions) -> Result<DeacSolution, A
     let step = validate_fit(input)?;
     let n = input.omega.len();
     let sum = options.integral / step;
-    if options.population < 4
-        || options.generations == 0
-        || !(options.crossover > 0.0 && options.crossover <= 1.0)
-        || !(options.weight > 0.0 && options.weight <= 2.0)
-        || !(0.0..=1.0).contains(&options.adaptation)
-        || !sum.is_finite()
-        || sum <= 0.0
-    {
-        return Err(AnalysisError::invalid(
-            "options",
-            "invalid population, generation budget, control parameters or integral",
-        ));
-    }
+    validate_deac_options(&options, sum)?;
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(options.seed);
     let mut population = Vec::new();
     population

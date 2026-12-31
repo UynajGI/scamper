@@ -448,12 +448,7 @@ impl SseHeisenbergSampler {
             return Err(ComputeError::NonFinite("structure factor phase"));
         }
         let rows = tile_rows(self.spins.len(), sites);
-        let basis_len = sites.checked_mul(2).ok_or(ComputeError::ShapeOverflow)?;
-        let panel_len = rows.checked_mul(sites).ok_or(ComputeError::ShapeOverflow)?;
-        let capacity = basis_len
-            .checked_add(panel_len)
-            .and_then(|n| n.checked_add(2 * rows + 1))
-            .ok_or(ComputeError::ShapeOverflow)?;
+        let (basis_len, panel_len, capacity) = Self::structure_factor_layout(sites, rows)?;
         let mut session = ctx.resident(backend, capacity)?;
         let packed_len = basis_len.max(panel_len);
         let _scratch = ctx.reserve::<f64>(packed_len + 1)?;
@@ -486,6 +481,19 @@ impl SseHeisenbergSampler {
             session.release(spins)?;
         }
         Ok(sum / (self.spins.len() as f64 * sites as f64))
+    }
+
+    fn structure_factor_layout(
+        sites: usize,
+        rows: usize,
+    ) -> Result<(usize, usize, usize), ComputeError> {
+        let basis_len = sites.checked_mul(2).ok_or(ComputeError::ShapeOverflow)?;
+        let panel_len = rows.checked_mul(sites).ok_or(ComputeError::ShapeOverflow)?;
+        let capacity = basis_len
+            .checked_add(panel_len)
+            .and_then(|n| n.checked_add(2 * rows + 1))
+            .ok_or(ComputeError::ShapeOverflow)?;
+        Ok((basis_len, panel_len, capacity))
     }
 
     fn slice_structure_factor(spins: &[i8], wave_vector: f64) -> f64 {

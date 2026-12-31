@@ -29,20 +29,7 @@ pub fn stabilized_configuration_batch_with_mpi_checkpoint(
     configurations: &[impl AsRef<[i8]>],
     checkpoint: DqmcCheckpoint<'_>,
 ) -> Result<Option<Vec<ConfigurationResult>>, CarloError> {
-    // Fingerprinting invokes caller-provided AsRef outside Carlo's callbacks.
-    // A panic on one rank must not strand peers in open_logical_batch.
-    let mut identity = String::new();
-    backend.agree_logical_result(if checkpoint.max_new == 0 {
-        Err(ComputeError::InvalidInput("zero DQMC commit limit"))
-    } else {
-        catch_unwind(AssertUnwindSafe(|| {
-            identity = fingerprint(model, configurations);
-        }))
-        .map_err(|_| ComputeError::InvalidInput("DQMC input fingerprint panicked"))
-    })?;
-    // Compare the exact per-call limit before clipping it to the pending suffix.
-    // Keep it out of the persistent identity so a restart can use a new limit.
-    backend.prepare_logical_batch("dqmc-commit-limit", 0..checkpoint.max_new, || Ok(None))?;
+    let identity = agree_input(backend, model, configurations, &checkpoint)?;
     let total = configurations.len() as u64;
     let (mut batch, saved) = backend.open_logical_batch::<Vec<Entry>>(
         checkpoint.path,
@@ -69,15 +56,7 @@ pub fn stabilized_configuration_batch_with_mpi_checkpoint(
                     .collect();
                 Ok((checkpoint.generation, rows))
             },
-            |id, fields: Vec<i8>| {
-                if fields.len() != model.field_count() {
-                    return Err(ComputeError::InvalidInput("invalid DQMC field count"));
-                }
-                if fields != configurations[id as usize].as_ref() {
-                    return Err(ComputeError::InvalidInput("inconsistent DQMC fields"));
-                }
-                Ok(fields)
-            },
+            |id, fields: Vec<i8>| validate_shard(model, configurations, id, fields),
         )?
         .into_iter();
 
@@ -131,4 +110,42 @@ pub fn stabilized_configuration_batch_with_mpi_checkpoint(
         root.then_some(&state),
     )?;
     Ok(root.then_some(values))
+}
+
+fn agree_input(
+    backend: &MpiBackend,
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]>],
+    checkpoint: &DqmcCheckpoint<'_>,
+) -> Result<String, CarloError> {
+    // Fingerprinting invokes caller-provided AsRef outside Carlo's callbacks.
+    // A panic on one rank must not strand peers in open_logical_batch.
+    let mut identity = String::new();
+    backend.agree_logical_result(if checkpoint.max_new == 0 {
+        Err(ComputeError::InvalidInput("zero DQMC commit limit"))
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            identity = fingerprint(model, configurations);
+        }))
+        .map_err(|_| ComputeError::InvalidInput("DQMC input fingerprint panicked"))
+    })?;
+    // Compare the exact per-call limit before clipping it to the pending suffix.
+    // Keep it out of the persistent identity so a restart can use a new limit.
+    backend.prepare_logical_batch("dqmc-commit-limit", 0..checkpoint.max_new, || Ok(None))?;
+    Ok(identity)
+}
+
+fn validate_shard(
+    model: &HubbardModel,
+    configurations: &[impl AsRef<[i8]>],
+    id: u64,
+    fields: Vec<i8>,
+) -> Result<Vec<i8>, ComputeError> {
+    if fields.len() != model.field_count() {
+        return Err(ComputeError::InvalidInput("invalid DQMC field count"));
+    }
+    if fields != configurations[id as usize].as_ref() {
+        return Err(ComputeError::InvalidInput("inconsistent DQMC fields"));
+    }
+    Ok(fields)
 }

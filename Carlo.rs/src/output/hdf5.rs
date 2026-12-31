@@ -20,13 +20,7 @@ pub fn save_hdf5(results: &Results, path: &Path) -> Result<(), CarloError> {
 }
 
 #[cfg(feature = "hdf5")]
-fn write_observables(file: &hdf5::File, results: &Results) -> Result<(), CarloError> {
-    let obs_group = file.create_group("observables")?;
-    for (name, est) in results.estimates() {
-        let obs = obs_group.create_group(name)?;
-
-        write_estimate(&obs, est)?;
-    }
+fn write_array_observables(file: &hdf5::File, results: &Results) -> Result<(), CarloError> {
     if !results.array_estimates().is_empty() {
         let arrays = file.create_group("array_observables")?;
         for (name, array) in results.array_estimates() {
@@ -48,6 +42,18 @@ fn write_observables(file: &hdf5::File, results: &Results) -> Result<(), CarloEr
                 .write_raw(&counts)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn write_observables(file: &hdf5::File, results: &Results) -> Result<(), CarloError> {
+    let obs_group = file.create_group("observables")?;
+    for (name, est) in results.estimates() {
+        let obs = obs_group.create_group(name)?;
+
+        write_estimate(&obs, est)?;
+    }
+    write_array_observables(file, results)?;
     if !results.complex_estimates().is_empty() {
         let complex = file.create_group("complex_observables")?;
         for (name, z) in results.complex_estimates() {

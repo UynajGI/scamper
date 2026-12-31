@@ -238,6 +238,40 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
+    fn compatible_gpus(job: &Job, ordinal: Option<usize>) -> Vec<DeviceInfo> {
+        devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|info| {
+                info.f64
+                    && info.ordinal.is_some()
+                    && (ordinal.is_none() || info.ordinal == ordinal)
+                    && info.cuda.as_ref().is_some_and(|cuda| {
+                        cuda.resident && (matches!(job, Job::IsingBatch { .. }) || cuda.solver)
+                    })
+            })
+            .collect()
+    }
+
+    fn check_workspace(job: &Job, memory_limit_bytes: usize) -> Result<()> {
+        // Reject an impossible workspace before constructing dense Hubbard matrices.
+        // Carlo enforces the full shared budget during actual resident allocations.
+        if let Job::DqmcBatch { sites, .. } = job {
+            let scratch = sites
+                .checked_mul(*sites)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<[f64; 18]>()))
+                .ok_or("DQMC scratch size overflow")?;
+            if scratch > memory_limit_bytes {
+                return Err(ComputeError::BudgetExceeded {
+                    requested: scratch,
+                    available: memory_limit_bytes,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn new(
         job: &'a Job,
         compute: ComputeConfig,
@@ -259,18 +293,7 @@ impl<'a> Planner<'a> {
         };
         let mut gpus = Vec::new();
         if compute.device != Device::Cpu && fallback.is_none() {
-            gpus = devices()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|info| {
-                    info.f64
-                        && info.ordinal.is_some()
-                        && (ordinal.is_none() || info.ordinal == ordinal)
-                        && info.cuda.as_ref().is_some_and(|cuda| {
-                            cuda.resident && (matches!(job, Job::IsingBatch { .. }) || cuda.solver)
-                        })
-                })
-                .collect();
+            gpus = Self::compatible_gpus(job, ordinal);
         }
         if compute.device == Device::Gpu && gpus.is_empty() {
             return Err(ComputeError::Unsupported(
@@ -283,22 +306,7 @@ impl<'a> Planner<'a> {
         } else {
             table
         };
-        let memory_limit_bytes = compute.memory_limit_bytes;
-        // Reject an impossible workspace before constructing dense Hubbard matrices.
-        // Carlo enforces the full shared budget during actual resident allocations.
-        if let Job::DqmcBatch { sites, .. } = job {
-            let scratch = sites
-                .checked_mul(*sites)
-                .and_then(|n| n.checked_mul(std::mem::size_of::<[f64; 18]>()))
-                .ok_or("DQMC scratch size overflow")?;
-            if scratch > memory_limit_bytes {
-                return Err(ComputeError::BudgetExceeded {
-                    requested: scratch,
-                    available: memory_limit_bytes,
-                }
-                .into());
-            }
-        }
+        Self::check_workspace(job, compute.memory_limit_bytes)?;
 
         let host = ComputeConfig {
             device: Device::Cpu,
@@ -499,9 +507,17 @@ impl Committed {
     }
 }
 
-/// Execute an ordered batch in a dedicated job root. Only execution controls
-/// may change on resume. Reads never require the original accelerator.
-pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
+struct BatchRequest {
+    compute: ComputeConfig,
+    ordinal: Option<usize>,
+    profile: PathBuf,
+    pairs: usize,
+    generation: u64,
+    max_new: Option<NonZeroUsize>,
+    job: Job,
+}
+
+fn parse_request(mut input: Value, root: &Path) -> Result<BatchRequest> {
     let fields = input.as_object_mut().ok_or("expected a batch object")?;
     let compute: ComputeConfig = fields
         .remove("compute")
@@ -532,6 +548,156 @@ pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
         .map(serde_json::from_value)
         .transpose()?;
     let job: Job = serde_json::from_value(input)?;
+    Ok(BatchRequest {
+        compute,
+        ordinal,
+        profile,
+        pairs,
+        generation,
+        max_new,
+        job,
+    })
+}
+
+struct BatchCheckpoint<'a> {
+    root: &'a Path,
+    path: PathBuf,
+    identity: String,
+    total: usize,
+    generation: u64,
+    mode: CheckpointMode,
+}
+
+impl BatchCheckpoint<'_> {
+    fn open(&self) -> Result<(Batch, Option<Committed>)> {
+        Ok(Batch::open_checkpoint::<Committed>(
+            &self.path,
+            &self.identity,
+            0..self.total as u64,
+            self.generation,
+            self.mode,
+        )?)
+    }
+
+    fn lock(&self, next: usize) -> Result<File> {
+        if self.mode == CheckpointMode::New {
+            fs::create_dir_all(self.root)?;
+        }
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("research_batch.lock"))?;
+        file.try_lock()
+            .map_err(|e| format!("cannot lock research batch: {e}"))?;
+        let (current, _) = self.open()?;
+        if current.checkpoint().next != next as u64 {
+            return Err("batch changed during preparation".into());
+        }
+        Ok(file)
+    }
+
+    fn run(
+        &self,
+        planner: &Planner<'_>,
+        batch: &mut Batch,
+        state: &mut Committed,
+        range: Range<usize>,
+        writing: bool,
+        output: &mut Value,
+    ) -> Result<usize> {
+        let mut next = range.start;
+        let stop = range.end;
+        let (mut lanes, mut plan) = planner.select(stop - next);
+        output["compute"] = plan.clone();
+        output["planned_items"] = json!(stop - next);
+        if writing && next < stop {
+            let hubbard = planner.job.prepare()?;
+            let batch_start = next;
+            let mut writer = None;
+            while next < stop {
+                let end = next.saturating_add(COMMIT_ITEMS).min(stop);
+                let (rows, schedule, mut work) = planner.evaluate_chunk(
+                    hubbard.as_ref(),
+                    next..end,
+                    &mut lanes,
+                    &mut plan,
+                    (next == batch_start).then_some(&mut *output),
+                )?;
+                let count = (end - next) as u64;
+                if rows.len() != end - next || schedule.committed != count {
+                    return Err("incomplete device pool batch".into());
+                }
+                work["schedule"] = json!(schedule);
+                // Even lazy GPU initialization must succeed before creating anything.
+                // Recheck the optimistic read under the stable lock before publishing.
+                if writer.is_none() {
+                    writer = Some(self.lock(next)?);
+                }
+                state.rows.extend(rows);
+                state
+                    .executions
+                    .push(json!({"start":next,"end":end,"compute":plan,"work":work,
+                    "scamper_version":env!("CARGO_PKG_VERSION")}));
+                batch.advance_chain(count, &Default::default(), |_| {
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                batch.save_checkpoint(&self.path, self.generation, state)?;
+                next = end;
+                if next < stop && stop - next < COMMIT_ITEMS {
+                    (lanes, plan) = planner.select(stop - next);
+                }
+            }
+        }
+        Ok(next)
+    }
+}
+
+impl Planner<'_> {
+    fn evaluate_chunk(
+        &self,
+        hubbard: Option<&HubbardModel>,
+        ids: Range<usize>,
+        lanes: &mut Vec<DeviceSpec>,
+        plan: &mut Value,
+        first_output: Option<&mut Value>,
+    ) -> Result<(Vec<Value>, AdaptiveReport, Value)> {
+        let evaluate = |layout: &[DeviceSpec]| {
+            let pool = DevicePool::new(&self.host, layout)?;
+            self.job.evaluate(&pool, hubbard, ids.clone())
+        };
+        match evaluate(lanes) {
+            Err(error) if self.compute.device == Device::Auto && plan["device"] == "gpu" => {
+                *lanes = cpu_layout(&self.host, ids.len());
+                plan["failed_layout"] = plan["lanes"].take();
+                plan["failure"] = json!(error.to_string());
+                plan["device"] = json!("cpu");
+                plan["lanes"] = json!(lanes);
+                plan["hardware"] = Value::Null;
+                plan["median_ns"] = Value::Null;
+                plan["reason"] = json!("selected_layout_failed");
+                if let Some(output) = first_output {
+                    output["compute"] = plan.clone();
+                }
+                evaluate(lanes)
+            }
+            result => result,
+        }
+    }
+}
+
+/// Execute an ordered batch in a dedicated job root. Only execution controls
+/// may change on resume. Reads never require the original accelerator.
+pub fn execute(command: &str, input: Value, root: &Path) -> Result<Value> {
+    let BatchRequest {
+        compute,
+        ordinal,
+        profile,
+        pairs,
+        generation,
+        max_new,
+        job,
+    } = parse_request(input, root)?;
     let total = job.validate()?;
     let host = ComputeConfig {
         device: Device::Cpu,
@@ -553,12 +719,7 @@ pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
         output["valid"] = json!(true);
         return Ok(output);
     }
-    let mode = match command {
-        "run" => CheckpointMode::New,
-        "resume" | "results" => CheckpointMode::Required,
-        "status" | "preview" => CheckpointMode::Auto,
-        _ => return Err(format!("unknown batch command {command}").into()),
-    };
+    let mode = checkpoint_mode(command)?;
     let writing = matches!(command, "run" | "resume");
     let path = root.join("research_batch.chk");
     let planner = matches!(command, "run" | "resume" | "preview")
@@ -567,90 +728,62 @@ pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
     // The canonical typed request preserves parameter order and signed zero.
     // Keep placement and per-invocation limits outside the logical identity.
     let identity = serde_json::to_string(&(solver, &job))?;
-    let (mut batch, saved) =
-        Batch::open_checkpoint::<Committed>(&path, &identity, 0..total as u64, generation, mode)?;
+    let checkpoint = BatchCheckpoint {
+        root,
+        path,
+        identity,
+        total,
+        generation,
+        mode,
+    };
+    let (mut batch, saved) = checkpoint.open()?;
     let existed = saved.is_some();
     let mut state = saved.unwrap_or_default();
     let mut next = batch.checkpoint().next as usize;
     state.check(next)?;
     let stop = next + max_new.map_or(total - next, |n| n.get().min(total - next));
     if let Some(planner) = planner {
-        let (mut lanes, mut plan) = planner.select(stop - next);
-        output["compute"] = plan.clone();
-        output["planned_items"] = json!(stop - next);
-        if writing && next < stop {
-            let hubbard = job.prepare()?;
-            let batch_start = next;
-            let mut writer = None;
-            while next < stop {
-                let end = next.saturating_add(COMMIT_ITEMS).min(stop);
-                let evaluate = |layout: &[DeviceSpec]| {
-                    let pool = DevicePool::new(&planner.host, layout)?;
-                    job.evaluate(&pool, hubbard.as_ref(), next..end)
-                };
-                let (rows, schedule, mut work) = match evaluate(&lanes) {
-                    Err(error) if compute.device == Device::Auto && plan["device"] == "gpu" => {
-                        lanes = cpu_layout(&planner.host, end - next);
-                        plan["failed_layout"] = plan["lanes"].take();
-                        plan["failure"] = json!(error.to_string());
-                        plan["device"] = json!("cpu");
-                        plan["lanes"] = json!(lanes);
-                        plan["hardware"] = Value::Null;
-                        plan["median_ns"] = Value::Null;
-                        plan["reason"] = json!("selected_layout_failed");
-                        if next == batch_start {
-                            output["compute"] = plan.clone();
-                        }
-                        evaluate(&lanes)?
-                    }
-                    result => result?,
-                };
-                let count = (end - next) as u64;
-                if rows.len() != end - next || schedule.committed != count {
-                    return Err("incomplete device pool batch".into());
-                }
-                work["schedule"] = json!(schedule);
-                // Even lazy GPU initialization must succeed before creating anything.
-                // Recheck the optimistic read under the stable lock before publishing.
-                if writer.is_none() {
-                    if command == "run" {
-                        fs::create_dir_all(root)?;
-                    }
-                    let file = File::options()
-                        .create(true)
-                        .truncate(false)
-                        .write(true)
-                        .open(root.join("research_batch.lock"))?;
-                    file.try_lock()
-                        .map_err(|e| format!("cannot lock research batch: {e}"))?;
-                    let (current, _) = Batch::open_checkpoint::<Committed>(
-                        &path,
-                        &identity,
-                        0..total as u64,
-                        generation,
-                        mode,
-                    )?;
-                    if current.checkpoint().next != next as u64 {
-                        return Err("batch changed during preparation".into());
-                    }
-                    writer = Some(file);
-                }
-                state.rows.extend(rows);
-                state
-                    .executions
-                    .push(json!({"start":next,"end":end,"compute":plan,"work":work,
-                    "scamper_version":env!("CARGO_PKG_VERSION")}));
-                batch.advance_chain(count, &Default::default(), |_| {
-                    Ok(ControlFlow::Continue(()))
-                })?;
-                batch.save_checkpoint(&path, generation, &state)?;
-                next = end;
-                if next < stop && stop - next < COMMIT_ITEMS {
-                    (lanes, plan) = planner.select(stop - next);
-                }
-            }
-        }
+        next = checkpoint.run(
+            &planner,
+            &mut batch,
+            &mut state,
+            next..stop,
+            writing,
+            &mut output,
+        )?;
     }
+    add_progress(&mut output, next, total, existed, writing, &state);
+    output["executions"] = Value::Array(state.executions);
+    if command == "results" {
+        add_results(
+            &mut output,
+            &job,
+            solver,
+            parameters,
+            state.rows,
+            &checkpoint.path,
+        );
+    }
+    Ok(output)
+}
+
+fn checkpoint_mode(command: &str) -> Result<CheckpointMode> {
+    Ok(match command {
+        "run" => CheckpointMode::New,
+        "resume" | "results" => CheckpointMode::Required,
+        "status" | "preview" => CheckpointMode::Auto,
+        _ => return Err(format!("unknown batch command {command}").into()),
+    })
+}
+
+fn add_progress(
+    output: &mut Value,
+    next: usize,
+    total: usize,
+    existed: bool,
+    writing: bool,
+    state: &Committed,
+) {
     output["completed_items"] = json!(next);
     output["complete"] = json!(next == total);
     output["action"] = json!(if next == total {
@@ -665,21 +798,27 @@ pub fn execute(command: &str, mut input: Value, root: &Path) -> Result<Value> {
         .iter()
         .filter(|row| row.get("error").is_some())
         .count());
-    output["executions"] = Value::Array(state.executions);
-    if command == "results" {
-        output["versions"] = json!({"solver":solver,"scamper":env!("CARGO_PKG_VERSION")});
-        output["observables"] = match &job {
-            Job::IsingBatch { .. } => {
-                json!({"energy_total":{"unit":"energy","normalization":"total"},"magnetization_per_site":{"unit":"1","normalization":"per_site"}})
-            }
-            Job::DqmcBatch { .. } => {
-                json!({"sign":{"unit":"1","normalization":"configuration"},"log_abs_weight":{"unit":"1","normalization":"configuration"},"density_per_site":{"unit":"1","normalization":"per_site"},"double_occupancy_per_site":{"unit":"1","normalization":"per_site"}})
-            }
-        };
-        output["parameters"] = parameters;
-        output["results"] = Value::Array(state.rows);
-        output["checkpoint"] = json!(path);
-        output["archives"] = json!([]);
-    }
-    Ok(output)
+}
+
+fn add_results(
+    output: &mut Value,
+    job: &Job,
+    solver: &str,
+    parameters: Value,
+    rows: Vec<Value>,
+    path: &Path,
+) {
+    output["versions"] = json!({"solver":solver,"scamper":env!("CARGO_PKG_VERSION")});
+    output["observables"] = match job {
+        Job::IsingBatch { .. } => {
+            json!({"energy_total":{"unit":"energy","normalization":"total"},"magnetization_per_site":{"unit":"1","normalization":"per_site"}})
+        }
+        Job::DqmcBatch { .. } => {
+            json!({"sign":{"unit":"1","normalization":"configuration"},"log_abs_weight":{"unit":"1","normalization":"configuration"},"density_per_site":{"unit":"1","normalization":"per_site"},"double_occupancy_per_site":{"unit":"1","normalization":"per_site"}})
+        }
+    };
+    output["parameters"] = parameters;
+    output["results"] = Value::Array(rows);
+    output["checkpoint"] = json!(path);
+    output["archives"] = json!([]);
 }

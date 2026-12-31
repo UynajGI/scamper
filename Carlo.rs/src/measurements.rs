@@ -850,6 +850,72 @@ impl Accumulator {
         Self::read_bins(group, bin_capacity, "bins", Some(total))
     }
 
+    fn read_complete_bins(
+        group: &Group,
+        dataset: &str,
+        shape: &[usize],
+        flat_size: usize,
+    ) -> Result<Vec<Array1<f64>>, crate::CarloError> {
+        let bins: Vec<Array1<f64>> = if group.link_exists(dataset) {
+            let ds = group.dataset(dataset)?;
+            let data: Vec<f64> = ds
+                .read_1d::<f64>()
+                .map_err(|e| crate::CarloError::InvalidConfig {
+                    field: "checkpoint".into(),
+                    reason: format!("Cannot parse bins: {}", e),
+                })?
+                .to_vec();
+
+            if shape.is_empty() {
+                // Scalar observable: `write_checkpoint_hdf5` stores the bin
+                // means back to back, so every element is one bin. Chunking by
+                // `data.len()` here would collapse all bins into a single
+                // many-element bin and silently destroy the bin structure the
+                // error estimate depends on.
+                data.iter()
+                    .map(|value| Array1::from_vec(vec![*value]))
+                    .collect()
+            } else if flat_size == 0 {
+                Vec::new()
+            } else {
+                data.chunks(flat_size)
+                    .map(|chunk| Array1::from_vec(chunk.to_vec()))
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(bins)
+    }
+
+    fn read_partial_bin(
+        group: &Group,
+        flat_size: usize,
+    ) -> Result<(Array1<f64>, usize), crate::CarloError> {
+        let (current_bin, current_filling) = if group.link_exists("partial_bin_mean") {
+            let ds = group.dataset("partial_bin_mean")?;
+            let partial_mean: Vec<f64> = ds
+                .read_1d::<f64>()
+                .map_err(|e| crate::CarloError::InvalidConfig {
+                    field: "checkpoint".into(),
+                    reason: format!("Cannot parse partial_bin_mean: {}", e),
+                })?
+                .to_vec();
+
+            let filling = checkpoint_count(group, "partial_bin_filling")?;
+
+            let sum = if group.link_exists("partial_bin_sum") {
+                Array1::from_vec(group.dataset("partial_bin_sum")?.read_1d::<f64>()?.to_vec())
+            } else {
+                Array1::from_iter(partial_mean.iter().map(|x| x * filling as f64))
+            };
+            (sum, filling)
+        } else {
+            (Array1::zeros(flat_size), 0)
+        };
+        Ok((current_bin, current_filling))
+    }
+
     fn read_bins(
         group: &Group,
         bin_capacity: usize,
@@ -880,58 +946,8 @@ impl Accumulator {
             })?;
         let flat_size = if shape.is_empty() { 0 } else { width };
 
-        let bins: Vec<Array1<f64>> = if group.link_exists(dataset) {
-            let ds = group.dataset(dataset)?;
-            let data: Vec<f64> = ds
-                .read_1d::<f64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "checkpoint".into(),
-                    reason: format!("Cannot parse bins: {}", e),
-                })?
-                .to_vec();
-
-            if shape.is_empty() {
-                // Scalar observable: `write_checkpoint_hdf5` stores the bin
-                // means back to back, so every element is one bin. Chunking by
-                // `data.len()` here would collapse all bins into a single
-                // many-element bin and silently destroy the bin structure the
-                // error estimate depends on.
-                data.iter()
-                    .map(|value| Array1::from_vec(vec![*value]))
-                    .collect()
-            } else if flat_size == 0 {
-                Vec::new()
-            } else {
-                data.chunks(flat_size)
-                    .map(|chunk| Array1::from_vec(chunk.to_vec()))
-                    .collect()
-            }
-        } else {
-            Vec::new()
-        };
-
-        // Restore partial bin if present
-        let (current_bin, current_filling) = if group.link_exists("partial_bin_mean") {
-            let ds = group.dataset("partial_bin_mean")?;
-            let partial_mean: Vec<f64> = ds
-                .read_1d::<f64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "checkpoint".into(),
-                    reason: format!("Cannot parse partial_bin_mean: {}", e),
-                })?
-                .to_vec();
-
-            let filling = checkpoint_count(group, "partial_bin_filling")?;
-
-            let sum = if group.link_exists("partial_bin_sum") {
-                Array1::from_vec(group.dataset("partial_bin_sum")?.read_1d::<f64>()?.to_vec())
-            } else {
-                Array1::from_iter(partial_mean.iter().map(|x| x * filling as f64))
-            };
-            (sum, filling)
-        } else {
-            (Array1::zeros(flat_size), 0)
-        };
+        let bins = Self::read_complete_bins(group, dataset, &shape, flat_size)?;
+        let (current_bin, current_filling) = Self::read_partial_bin(group, flat_size)?;
         let total_count = bins
             .len()
             .checked_mul(bin_capacity)

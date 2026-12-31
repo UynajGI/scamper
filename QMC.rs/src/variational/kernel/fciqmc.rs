@@ -377,6 +377,15 @@ impl<H: FockHamiltonian> FciqmcKernel<H> {
             deposit(&mut incoming, source, survivors, &mut stats)?;
         }
 
+        self.finish_step(incoming, dt)?;
+        Ok(stats)
+    }
+
+    fn finish_step(
+        &mut self,
+        incoming: BTreeMap<FockState, i128>,
+        dt: f64,
+    ) -> Result<(), FciqmcError> {
         let mut population = 0_u64;
         let mut walkers = BTreeMap::new();
         for (state, count) in incoming {
@@ -408,7 +417,7 @@ impl<H: FockHamiltonian> FciqmcKernel<H> {
         self.population = population;
         self.shift = shift;
         self.projected = projected;
-        Ok(stats)
+        Ok(())
     }
 }
 

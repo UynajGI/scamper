@@ -48,10 +48,17 @@ const FIRST_BINARY: u8 = 14;
 
 impl KernelOp {
     fn encode(self) -> (u8, f64) {
-        let opcode = match self {
-            Self::X => 0,
-            Self::Y => 1,
-            Self::Const(value) => return (2, value),
+        match self {
+            Self::X => (0, 0.0),
+            Self::Y => (1, 0.0),
+            Self::Const(value) => (2, value),
+            op => (op.operator_code(), 0.0),
+        }
+    }
+
+    fn operator_code(self) -> u8 {
+        match self {
+            Self::X | Self::Y | Self::Const(_) => unreachable!("operand encoded separately"),
             Self::Neg => 3,
             Self::Abs => 4,
             Self::Square => 5,
@@ -70,8 +77,7 @@ impl KernelOp {
             Self::Pow => 18,
             Self::Min => 19,
             Self::Max => 20,
-        };
-        (opcode, 0.0)
+        }
     }
 }
 
@@ -184,31 +190,43 @@ fn evaluate(words: &[f64], x: f64, y: f64) -> f64 {
         let rhs = stack[depth - 1];
         if op >= FIRST_BINARY {
             depth -= 1;
+            let lhs = stack[depth - 1];
+            stack[depth - 1] = evaluate_binary(op, lhs, rhs);
+        } else {
+            stack[depth - 1] = evaluate_unary(op, rhs);
         }
-        let lhs = stack[depth - 1];
-        stack[depth - 1] = match op {
-            3 => -rhs,
-            4 => rhs.abs(),
-            5 => rhs * rhs,
-            6 => rhs.sqrt(),
-            7 => rhs.exp(),
-            8 => rhs.ln(),
-            9 => rhs.sin(),
-            10 => rhs.cos(),
-            11 => rhs.tanh(),
-            12 => rhs.exp_m1(),
-            13 => rhs.ln_1p(),
-            14 => lhs + rhs,
-            15 => lhs - rhs,
-            16 => lhs * rhs,
-            17 => lhs / rhs,
-            18 => lhs.powf(rhs),
-            19 => lhs.min(rhs),
-            20 => lhs.max(rhs),
-            _ => unreachable!("validated resident kernel opcode"),
-        };
     }
     stack[0]
+}
+
+fn evaluate_unary(op: u8, rhs: f64) -> f64 {
+    match op {
+        3 => -rhs,
+        4 => rhs.abs(),
+        5 => rhs * rhs,
+        6 => rhs.sqrt(),
+        7 => rhs.exp(),
+        8 => rhs.ln(),
+        9 => rhs.sin(),
+        10 => rhs.cos(),
+        11 => rhs.tanh(),
+        12 => rhs.exp_m1(),
+        13 => rhs.ln_1p(),
+        _ => unreachable!("validated resident kernel opcode"),
+    }
+}
+
+fn evaluate_binary(op: u8, lhs: f64, rhs: f64) -> f64 {
+    match op {
+        14 => lhs + rhs,
+        15 => lhs - rhs,
+        16 => lhs * rhs,
+        17 => lhs / rhs,
+        18 => lhs.powf(rhs),
+        19 => lhs.min(rhs),
+        20 => lhs.max(rhs),
+        _ => unreachable!("validated resident kernel opcode"),
+    }
 }
 
 impl ResidentSession {

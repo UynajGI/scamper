@@ -8,6 +8,32 @@ use crate::lattice::mc::to_carlo_error;
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 
 impl Segmented {
+    #[cfg(feature = "hdf5")]
+    fn validate_sector_counts(
+        &self,
+        warmup: SectorCounts,
+        production: SectorCounts,
+        remaining: usize,
+        open: bool,
+    ) -> Result<(), CarloError> {
+        let budget = |counts: SectorCounts, left: usize| {
+            u128::from(counts.closed) + u128::from(counts.open) + left as u128
+        };
+        let ready = remaining == 0 && warmup.switches >= 2;
+        // After local burn-in, extra host thermalization or a failed round trip
+        // can advance the path while both counters are frozen.
+        let burn_in = budget(warmup, remaining);
+        if burn_in != budget(self.warmup, self.remaining)
+            || burn_in + budget(production, 0) > u128::from(u64::MAX)
+            || (!ready && production != SectorCounts::default())
+            || !production.can_end_in(open)
+            || !(warmup.can_end_in(open) || (remaining == 0 && warmup.can_end_in(!open)))
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
     fn params(p: &Params) -> Result<(Model, usize, bool, bool), CarloError> {
         let model = Model::params(p)?;
         model.validate().map_err(to_carlo_error)?;
@@ -152,21 +178,7 @@ impl MonteCarlo for Segmented {
         let (path, potential, accepted) = self.worm.decode(record)?;
         let warmup = SectorCounts::decode(warmup)?;
         let production = SectorCounts::decode(production)?;
-        let budget = |counts: SectorCounts, left: usize| {
-            u128::from(counts.closed) + u128::from(counts.open) + left as u128
-        };
-        let ready = remaining == 0 && warmup.switches >= 2;
-        // After local burn-in, extra host thermalization or a failed round trip
-        // can advance the path while both counters are frozen.
-        let burn_in = budget(warmup, remaining);
-        if burn_in != budget(self.warmup, self.remaining)
-            || burn_in + budget(production, 0) > u128::from(u64::MAX)
-            || (!ready && production != SectorCounts::default())
-            || !production.can_end_in(path.open)
-            || !(warmup.can_end_in(path.open) || (remaining == 0 && warmup.can_end_in(!path.open)))
-        {
-            return Err(bad());
-        }
+        self.validate_sector_counts(warmup, production, remaining, path.open)?;
         let d = self.worm.model.dimensions;
         // Images must survive conversion to f64. With at most 1024 particles
         // this bound also keeps winding sums safe in any permutation order.

@@ -167,33 +167,15 @@ impl BoseHubbardModel {
         beta: f64,
         slices: usize,
     ) -> Result<Self, LatticeQmcError> {
-        if !hopping.is_finite() || hopping < 0.0 {
-            return Err(LatticeQmcError::parameter(
-                "t",
-                "must be finite and non-negative",
-            ));
-        }
-        if !interaction.is_finite() {
-            return Err(LatticeQmcError::parameter("U", "must be finite"));
-        }
-        if !chemical_potential.is_finite() {
-            return Err(LatticeQmcError::parameter("mu", "must be finite"));
-        }
-        if !nearest_neighbor.is_finite() {
-            return Err(LatticeQmcError::parameter("V", "must be finite"));
-        }
-        if !(1..=3).contains(&max_occupation) {
-            return Err(LatticeQmcError::parameter(
-                "max_occupation",
-                "must be between 1 and 3",
-            ));
-        }
-        if !beta.is_finite() || beta <= 0.0 {
-            return Err(LatticeQmcError::parameter("beta", "must be positive"));
-        }
-        if slices == 0 {
-            return Err(LatticeQmcError::parameter("slices", "must be at least 1"));
-        }
+        Self::validate_parameters(
+            hopping,
+            interaction,
+            chemical_potential,
+            nearest_neighbor,
+            max_occupation,
+            beta,
+            slices,
+        )?;
         if graph.edge_count() == 0 {
             return Err(LatticeQmcError::parameter(
                 "topology",
@@ -316,6 +298,45 @@ impl BoseHubbardModel {
             kernel,
             energy_kernel,
         })
+    }
+
+    fn validate_parameters(
+        hopping: f64,
+        interaction: f64,
+        chemical_potential: f64,
+        nearest_neighbor: f64,
+        max_occupation: usize,
+        beta: f64,
+        slices: usize,
+    ) -> Result<(), LatticeQmcError> {
+        if !hopping.is_finite() || hopping < 0.0 {
+            return Err(LatticeQmcError::parameter(
+                "t",
+                "must be finite and non-negative",
+            ));
+        }
+        if !interaction.is_finite() {
+            return Err(LatticeQmcError::parameter("U", "must be finite"));
+        }
+        if !chemical_potential.is_finite() {
+            return Err(LatticeQmcError::parameter("mu", "must be finite"));
+        }
+        if !nearest_neighbor.is_finite() {
+            return Err(LatticeQmcError::parameter("V", "must be finite"));
+        }
+        if !(1..=3).contains(&max_occupation) {
+            return Err(LatticeQmcError::parameter(
+                "max_occupation",
+                "must be between 1 and 3",
+            ));
+        }
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(LatticeQmcError::parameter("beta", "must be positive"));
+        }
+        if slices == 0 {
+            return Err(LatticeQmcError::parameter("slices", "must be at least 1"));
+        }
+        Ok(())
     }
 
     /// Underlying lattice geometry.

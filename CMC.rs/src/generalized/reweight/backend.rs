@@ -188,26 +188,7 @@ fn reduce(
     let right = session.allocate(table_len)?;
     let output = session.allocate(output_len)?;
     let mut table = vec![0.0; table_len];
-    let mut scales = Vec::with_capacity(shape.cols);
-    for (j, (column, &values)) in table.chunks_exact_mut(bins).zip(observables).enumerate() {
-        if let Err(error) = validate_observable(values, bins) {
-            scales.push(Err(GeneralizedError::new(format!(
-                "observable[{j}]: {error}"
-            ))));
-            continue;
-        }
-        // Give the normalized dot product headroom near MAX: the resident
-        // download rejects the entire matrix if even one cell overflows.
-        let scale = if values.iter().any(|v| v.abs() > f64::MAX / 2.0) {
-            0.5
-        } else {
-            1.0
-        };
-        for (dst, &value) in column.iter_mut().zip(values) {
-            *dst = value * scale;
-        }
-        scales.push(Ok(scale));
-    }
+    let scales = fill_observable_table(&mut table, bins, observables);
     session.upload(left, probabilities)?;
     session.upload(right, &table)?;
     session.gemm(output, left, right, shape, false, true)?;
@@ -231,4 +212,32 @@ fn reduce(
                 .collect()
         })
         .collect())
+}
+
+fn fill_observable_table(
+    table: &mut [f64],
+    bins: usize,
+    observables: &[&[f64]],
+) -> Vec<Result<f64, GeneralizedError>> {
+    let mut scales = Vec::with_capacity(observables.len());
+    for (j, (column, &values)) in table.chunks_exact_mut(bins).zip(observables).enumerate() {
+        if let Err(error) = validate_observable(values, bins) {
+            scales.push(Err(GeneralizedError::new(format!(
+                "observable[{j}]: {error}"
+            ))));
+            continue;
+        }
+        // Give the normalized dot product headroom near MAX: the resident
+        // download rejects the entire matrix if even one cell overflows.
+        let scale = if values.iter().any(|v| v.abs() > f64::MAX / 2.0) {
+            0.5
+        } else {
+            1.0
+        };
+        for (dst, &value) in column.iter_mut().zip(values) {
+            *dst = value * scale;
+        }
+        scales.push(Ok(scale));
+    }
+    scales
 }

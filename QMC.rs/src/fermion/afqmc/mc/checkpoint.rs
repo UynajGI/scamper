@@ -129,6 +129,53 @@ impl AfqmcWindows {
     }
 
     pub(super) fn restore(&mut self, bytes: &[u8]) -> Result<(), InvalidState> {
+        let ((state, bra_rng, diagnostics), growth) = self.decode_snapshot(bytes)?;
+        let (config, c, rows, last) = state;
+        if let Some(g) = &growth {
+            let started = if self.is_independent_phase() {
+                bra_rng.is_some()
+            } else {
+                c[3] != 0
+            };
+            g.validate(started, last.is_some())?;
+        }
+        let diagnostics = diagnostics.map(|row| row.map(f64::from_bits));
+        self.validate_diagnostics(
+            growth.is_some(),
+            bra_rng.is_some(),
+            last.is_some(),
+            c[3],
+            diagnostics,
+        )?;
+        let s = &self.sampler;
+        let n = s.model.site_count();
+        let phase = s.constraint == Constraint::Phase;
+        let width = 1
+            + 2 * usize::from(s.released_phase)
+            + n * (s.occupied_up + s.occupied_down) * if phase { 2 } else { 1 };
+        let mid_period = self.validate_population(&config, rows.len(), &c, last.as_ref())?;
+        let (real, complex) = self.decode_walkers(rows, n, width, phase, mid_period)?;
+        let s = &mut self.sampler;
+        s.walkers = real;
+        s.phase_walkers = complex;
+        s.cos_phase_sum = f64::from_bits(c[0]);
+        s.cos_phase_steps = c[1];
+        s.effective_sum = f64::from_bits(c[2]);
+        s.effective_count = c[3];
+        s.path_attempts = c[4];
+        s.path_rejections = c[5];
+        self.growth = growth;
+        self.bra_rng = bra_rng;
+        self.phase_diagnostics = diagnostics;
+        self.last = last.map(|[e, d]| (f64::from_bits(e), f64::from_bits(d)));
+        self.error = None;
+        Ok(())
+    }
+
+    fn decode_snapshot(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(PhaseState, Option<super::Growth>), InvalidState> {
         let mut growth = None;
         let (state, bra_rng, diagnostics): PhaseState = if self.growth.is_some() {
             // The configuration comparison below distinguishes kinetic selection and tracking.
@@ -151,51 +198,66 @@ impl AfqmcWindows {
                 None,
             )
         };
-        let (config, c, rows, last) = state;
-        if let Some(g) = &growth {
-            let started = if self.is_independent_phase() {
-                bra_rng.is_some()
-            } else {
-                c[3] != 0
-            };
-            g.validate(started, last.is_some())?;
-        }
-        let diagnostics = diagnostics.map(|row| row.map(f64::from_bits));
+        Ok(((state, bra_rng, diagnostics), growth))
+    }
+
+    fn validate_diagnostics(
+        &self,
+        tracking: bool,
+        has_rng: bool,
+        measured: bool,
+        steps: u64,
+        diagnostics: Option<[f64; 3]>,
+    ) -> Result<(), InvalidState> {
         if !self.is_independent_phase()
-            && growth.is_some()
-            && (bra_rng.is_some()
-                || last.is_some() != diagnostics.is_some()
-                || (last.is_some() && c[3] == 0)
+            && tracking
+            && (has_rng
+                || measured != diagnostics.is_some()
+                || (measured && steps == 0)
                 || diagnostics.is_some_and(|[density, signal, overlap]| {
                     density != 1. || signal != 1. || !overlap.is_finite() || overlap <= 0.
                 }))
         {
             return Err(InvalidState);
         }
+        self.validate_phase_diagnostics(has_rng, measured, steps, diagnostics)
+    }
+
+    fn validate_phase_diagnostics(
+        &self,
+        has_rng: bool,
+        measured: bool,
+        steps: u64,
+        diagnostics: Option<[f64; 3]>,
+    ) -> Result<(), InvalidState> {
         if self.is_independent_phase()
-            && (last.is_some() != diagnostics.is_some()
-                || (bra_rng.is_none() && (c[3] != 0 || last.is_some()))
+            && (measured != diagnostics.is_some()
+                || (!has_rng && (steps != 0 || measured))
                 || diagnostics.is_some_and(|row| {
                     !row.iter().all(|x| x.is_finite()) || row[1].abs() > 1. + 1e-12 || row[2] == 0.
                 }))
         {
             return Err(InvalidState);
         }
+        Ok(())
+    }
+
+    fn validate_population(
+        &self,
+        config: &[u64],
+        count: usize,
+        c: &[u64; 6],
+        last: Option<&[u64; 2]>,
+    ) -> Result<bool, InvalidState> {
         let s = &self.sampler;
-        let n = s.model.site_count();
-        let phase = s.constraint == Constraint::Phase;
-        let width = 1
-            + 2 * usize::from(s.released_phase)
-            + n * (s.occupied_up + s.occupied_down) * if phase { 2 } else { 1 };
         let finite = |v: &u64| f64::from_bits(*v).is_finite();
         if config != self.configuration()
-            || rows.is_empty()
-            || (s.population_control == PopulationControl::Resample
-                && rows.len() != s.population_target)
+            || count == 0
+            || (s.population_control == PopulationControl::Resample && count != s.population_target)
             || !finite(&c[0])
             || !finite(&c[2])
             || c[5] > c[4]
-            || last.iter().flatten().any(|x| !finite(x))
+            || last.into_iter().flatten().any(|x| !finite(x))
         {
             return Err(InvalidState);
         }
@@ -208,6 +270,19 @@ impl AfqmcWindows {
         {
             return Err(InvalidState);
         }
+        Ok(mid_period)
+    }
+
+    fn decode_walkers(
+        &self,
+        rows: Vec<Vec<u64>>,
+        n: usize,
+        width: usize,
+        phase: bool,
+        mid_period: bool,
+    ) -> Result<(Vec<Walker>, Vec<PhaseWalker>), InvalidState> {
+        let s = &self.sampler;
+        let finite = |v: &u64| f64::from_bits(*v).is_finite();
         let mut real = Vec::new();
         let mut complex = Vec::new();
         for row in rows {
@@ -215,17 +290,7 @@ impl AfqmcWindows {
                 return Err(InvalidState);
             }
             let weight = f64::from_bits(row[0]);
-            if mid_period {
-                if weight <= 0.0 {
-                    return Err(InvalidState);
-                }
-            } else if self.ket_ess_fraction.is_some() || self.guide.is_some() {
-                if weight < 0. || !weight.is_finite() {
-                    return Err(InvalidState);
-                }
-            } else if weight != 1.0 && !(s.free_projection && weight == -1.0) {
-                return Err(InvalidState);
-            }
+            self.validate_weight(weight, mid_period)?;
             let mut values = row[1..].iter().map(|x| f64::from_bits(*x));
             if phase {
                 let mut z = std::iter::from_fn(|| Some(C::new(values.next()?, values.next()?)));
@@ -268,20 +333,21 @@ impl AfqmcWindows {
                 return Err(InvalidState);
             }
         }
-        let s = &mut self.sampler;
-        s.walkers = real;
-        s.phase_walkers = complex;
-        s.cos_phase_sum = f64::from_bits(c[0]);
-        s.cos_phase_steps = c[1];
-        s.effective_sum = f64::from_bits(c[2]);
-        s.effective_count = c[3];
-        s.path_attempts = c[4];
-        s.path_rejections = c[5];
-        self.growth = growth;
-        self.bra_rng = bra_rng;
-        self.phase_diagnostics = diagnostics;
-        self.last = last.map(|[e, d]| (f64::from_bits(e), f64::from_bits(d)));
-        self.error = None;
+        Ok((real, complex))
+    }
+
+    fn validate_weight(&self, weight: f64, mid_period: bool) -> Result<(), InvalidState> {
+        if mid_period {
+            if weight <= 0.0 {
+                return Err(InvalidState);
+            }
+        } else if self.ket_ess_fraction.is_some() || self.guide.is_some() {
+            if weight < 0. || !weight.is_finite() {
+                return Err(InvalidState);
+            }
+        } else if weight != 1.0 && !(self.sampler.free_projection && weight == -1.0) {
+            return Err(InvalidState);
+        }
         Ok(())
     }
 }

@@ -186,12 +186,7 @@ impl AfqmcSampler {
         // spin blocks gives [up down]^T, so multiply on the right by H^T and
         // then (H D)^T, without conjugation or an intermediate readback.
         let mut packed = Vec::with_capacity(hops.max(orbitals));
-        for (walker, draw) in self.phase_walkers[start..].iter().zip(draws) {
-            if draw.is_some() {
-                packed.extend_from_slice(walker.up.as_slice());
-                packed.extend_from_slice(walker.down.as_slice());
-            }
-        }
+        self.pack_phase_walkers(&mut packed, start, draws);
         session.upload_complex(phi, &packed)?;
         packed.clear();
         for _ in 0..plan.batch {
@@ -200,6 +195,23 @@ impl AfqmcSampler {
         session.upload_complex(hop, &packed)?;
         session.complex_gemm_batch(work, phi, hop, plan)?;
 
+        self.apply_phase_fields(&mut packed, sites, draws);
+        session.upload_complex(hop, &packed)?;
+        drop(packed);
+        session.complex_gemm_batch(phi, work, hop, plan)?;
+        Ok((session.download_complex(phi)?, host))
+    }
+
+    fn pack_phase_walkers(&self, packed: &mut Vec<C>, start: usize, draws: &[Option<Draw>]) {
+        for (walker, draw) in self.phase_walkers[start..].iter().zip(draws) {
+            if draw.is_some() {
+                packed.extend_from_slice(walker.up.as_slice());
+                packed.extend_from_slice(walker.down.as_slice());
+            }
+        }
+    }
+
+    fn apply_phase_fields(&self, packed: &mut [C], sites: usize, draws: &[Option<Draw>]) {
         let matrices = packed.chunks_exact_mut(self.half_hop.len());
         for (matrix, draw) in matrices.zip(draws.iter().flatten()) {
             for (column, &field) in matrix.chunks_exact_mut(sites).zip(draw.fields()) {
@@ -209,9 +221,5 @@ impl AfqmcSampler {
                 }
             }
         }
-        session.upload_complex(hop, &packed)?;
-        drop(packed);
-        session.complex_gemm_batch(phi, work, hop, plan)?;
-        Ok((session.download_complex(phi)?, host))
     }
 }

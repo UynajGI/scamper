@@ -60,25 +60,7 @@ pub fn ising_colored_sweeps_with_mpi_checkpoint<R>(
 where
     R: Rng + Clone + Serialize + DeserializeOwned,
 {
-    // Fingerprinting invokes user serialization outside Carlo's callback guards.
-    let mut identity = String::new();
-    let ready = catch_unwind(AssertUnwindSafe(|| {
-        validate_batch(systems, models, rngs, sweeps)?;
-        if max_new == 0 {
-            return Err(ComputeError::InvalidInput("zero Ising commit limit"));
-        }
-        identity = format!(
-            "mpi-v1:{}",
-            fingerprint(systems, models, groups, rngs, sweeps)?
-        );
-        Ok(())
-    }))
-    .unwrap_or(Err(ComputeError::InvalidInput(
-        "Ising preparation panicked",
-    )));
-    backend.agree_logical_result(ready)?;
-    // Agree on this invocation's budget without making it part of job identity.
-    backend.prepare_logical_batch("ising-commit-limit", 0..max_new, || Ok(None))?;
+    let identity = prepare_mpi_batch(backend, systems, models, groups, rngs, sweeps, max_new)?;
 
     let IsingCheckpoint {
         path,
@@ -101,56 +83,19 @@ where
             generation,
             window,
             || {
-                if snapshot.committed.len() as u64 != start {
-                    return Err(ComputeError::InvalidInput(
-                        "Ising checkpoint prefix mismatch",
-                    ));
-                }
-                for (i, result) in snapshot.committed.iter().enumerate() {
-                    validate_result(i, result, &systems[i], &models[i], sweeps)?;
-                }
-                if fresh {
-                    for (i, (system, rng)) in systems.iter().zip(rngs.iter()).enumerate() {
-                        let initial = Initial {
-                            spins: system.spins.clone(),
-                            energy: system.energy,
-                            rng: rng.clone(),
-                        };
-                        snapshot.pending.push_back((i as u64, initial));
-                    }
-                }
-                if !snapshot.pending.iter().map(|row| row.0).eq(start..end) {
-                    return Err(ComputeError::InvalidInput(
-                        "Ising checkpoint suffix mismatch",
-                    ));
-                }
-                snapshot
-                    .committed
-                    .try_reserve_exact((stop - start) as usize)
-                    .map_err(|_| ComputeError::ShapeOverflow)?;
+                snapshot.prepare_pending(systems, models, rngs, sweeps, fresh, start..stop)?;
                 Ok((generation, snapshot.pending.iter().cloned().collect()))
             },
             |id, initial: Initial<R>| {
-                let i = id as usize;
-                let system = &systems[i];
-                let encode = |rng: &R| {
-                    serde_json::to_vec(rng).map_err(|e| ComputeError::Execution(e.to_string()))
-                };
-                if initial.spins != system.spins
-                    || initial.energy.to_bits() != system.energy.to_bits()
-                    || encode(&initial.rng)? != encode(&rngs[i])?
-                {
-                    return Err(ComputeError::InvalidInput("invalid pending Ising chain"));
-                }
-                system
-                    .n_sites()
-                    .checked_mul(sweeps)
-                    .ok_or(ComputeError::ShapeOverflow)?;
-                let _groups = context.reserve::<&[usize]>(groups.len())?;
-                let sites: Vec<_> = groups.iter().map(AsRef::as_ref).collect();
-                IsingBatch::validate_inputs(context, system, &models[i], &sites, true)?;
-                check_energy(system, &models[i])?;
-                Ok(initial)
+                validate_pending(
+                    context,
+                    systems,
+                    models,
+                    groups,
+                    rngs,
+                    sweeps,
+                    (id, initial),
+                )
             },
         )?
         .into_iter();
@@ -204,16 +149,7 @@ where
         },
     )?;
     let next = batch.checkpoint().next;
-    let ready = if next != stop
-        || (backend.is_controller()
-            && (snapshot.committed.len() as u64 != stop
-                || snapshot.pending.len() as u64 != end - stop))
-    {
-        Err(ComputeError::InvalidInput("Ising progress mismatch"))
-    } else {
-        Ok(())
-    };
-    backend.agree_logical_result(ready)?;
+    snapshot.check_progress(backend, next, stop, end)?;
     backend.save_logical_batch(
         path,
         &batch,
@@ -231,4 +167,126 @@ where
         }
     }
     Ok(IsingMpiReport { next, reports })
+}
+
+fn prepare_mpi_batch<R: Serialize>(
+    backend: &MpiBackend,
+    systems: &[System],
+    models: &[IsingModel],
+    groups: &[impl AsRef<[usize]>],
+    rngs: &[R],
+    sweeps: usize,
+    max_new: u64,
+) -> Result<String, CarloError> {
+    // Fingerprinting invokes user serialization outside Carlo's callback guards.
+    let mut identity = String::new();
+    let ready = catch_unwind(AssertUnwindSafe(|| {
+        validate_batch(systems, models, rngs, sweeps)?;
+        if max_new == 0 {
+            return Err(ComputeError::InvalidInput("zero Ising commit limit"));
+        }
+        identity = format!(
+            "mpi-v1:{}",
+            fingerprint(systems, models, groups, rngs, sweeps)?
+        );
+        Ok(())
+    }))
+    .unwrap_or(Err(ComputeError::InvalidInput(
+        "Ising preparation panicked",
+    )));
+    backend.agree_logical_result(ready)?;
+    // Agree on this invocation's budget without making it part of job identity.
+    backend.prepare_logical_batch("ising-commit-limit", 0..max_new, || Ok(None))?;
+    Ok(identity)
+}
+
+impl<R: Clone> Snapshot<R> {
+    fn prepare_pending(
+        &mut self,
+        systems: &[System],
+        models: &[IsingModel],
+        rngs: &[R],
+        sweeps: usize,
+        fresh: bool,
+        commits: std::ops::Range<u64>,
+    ) -> Result<(), ComputeError> {
+        let start = commits.start;
+        let stop = commits.end;
+        let end = systems.len() as u64;
+        if self.committed.len() as u64 != start {
+            return Err(ComputeError::InvalidInput(
+                "Ising checkpoint prefix mismatch",
+            ));
+        }
+        for (i, result) in self.committed.iter().enumerate() {
+            validate_result(i, result, &systems[i], &models[i], sweeps)?;
+        }
+        if fresh {
+            for (i, (system, rng)) in systems.iter().zip(rngs.iter()).enumerate() {
+                let initial = Initial {
+                    spins: system.spins.clone(),
+                    energy: system.energy,
+                    rng: rng.clone(),
+                };
+                self.pending.push_back((i as u64, initial));
+            }
+        }
+        if !self.pending.iter().map(|row| row.0).eq(start..end) {
+            return Err(ComputeError::InvalidInput(
+                "Ising checkpoint suffix mismatch",
+            ));
+        }
+        self.committed
+            .try_reserve_exact((stop - start) as usize)
+            .map_err(|_| ComputeError::ShapeOverflow)?;
+        Ok(())
+    }
+
+    fn check_progress(
+        &self,
+        backend: &MpiBackend,
+        next: u64,
+        stop: u64,
+        end: u64,
+    ) -> Result<(), CarloError> {
+        let ready = if next != stop
+            || (backend.is_controller()
+                && (self.committed.len() as u64 != stop || self.pending.len() as u64 != end - stop))
+        {
+            Err(ComputeError::InvalidInput("Ising progress mismatch"))
+        } else {
+            Ok(())
+        };
+        backend.agree_logical_result(ready)
+    }
+}
+
+fn validate_pending<R: Serialize>(
+    context: &ComputeContext,
+    systems: &[System],
+    models: &[IsingModel],
+    groups: &[impl AsRef<[usize]>],
+    rngs: &[R],
+    sweeps: usize,
+    (id, initial): (u64, Initial<R>),
+) -> Result<Initial<R>, ComputeError> {
+    let i = id as usize;
+    let system = &systems[i];
+    let encode =
+        |rng: &R| serde_json::to_vec(rng).map_err(|e| ComputeError::Execution(e.to_string()));
+    if initial.spins != system.spins
+        || initial.energy.to_bits() != system.energy.to_bits()
+        || encode(&initial.rng)? != encode(&rngs[i])?
+    {
+        return Err(ComputeError::InvalidInput("invalid pending Ising chain"));
+    }
+    system
+        .n_sites()
+        .checked_mul(sweeps)
+        .ok_or(ComputeError::ShapeOverflow)?;
+    let _groups = context.reserve::<&[usize]>(groups.len())?;
+    let sites: Vec<_> = groups.iter().map(AsRef::as_ref).collect();
+    IsingBatch::validate_inputs(context, system, &models[i], &sites, true)?;
+    check_energy(system, &models[i])?;
+    Ok(initial)
 }

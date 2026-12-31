@@ -247,17 +247,26 @@ impl<const D: usize> ParticlePairWorkspace<D> {
                     batch,
                 )?;
                 let projected = self.session.download(self.projected)?;
-                for (&(i, j), vector) in pairs.iter().zip(projected.as_chunks::<D>().0) {
-                    for (axis, &component) in vector.iter().enumerate() {
-                        forces[i][axis] += component;
-                        forces[j][axis] -= component;
-                        if !forces[i][axis].is_finite() || !forces[j][axis].is_finite() {
-                            return Err(ComputeError::NonFinite("particle net force"));
-                        }
-                    }
-                }
+                Self::accumulate_forces(pairs, &projected, forces)?;
             }
         }
         Ok((energy, pair_count))
+    }
+
+    fn accumulate_forces(
+        pairs: &[(usize, usize)],
+        projected: &[f64],
+        forces: &mut [[f64; D]],
+    ) -> Result<(), ComputeError> {
+        for (&(i, j), vector) in pairs.iter().zip(projected.as_chunks::<D>().0) {
+            for (axis, &component) in vector.iter().enumerate() {
+                forces[i][axis] += component;
+                forces[j][axis] -= component;
+                if !forces[i][axis].is_finite() || !forces[j][axis].is_finite() {
+                    return Err(ComputeError::NonFinite("particle net force"));
+                }
+            }
+        }
+        Ok(())
     }
 }

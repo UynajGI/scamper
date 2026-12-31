@@ -977,23 +977,13 @@ impl DqmcSampler {
                         greens,
                         scratch,
                     );
-                    if ratio.abs() <= f64::MIN_POSITIVE {
-                        continue;
-                    }
-                    if rng.random::<f64>() >= ratio.abs().min(1.0) {
-                        continue;
-                    }
-                    fields[index] = -fields[index];
-                    let up_ok = greens[SPIN_UP]
-                        .rank_one_update(&scratch.u[SPIN_UP], &scratch.v[SPIN_UP])
-                        .is_ok();
-                    let down_ok = greens[SPIN_DOWN]
-                        .rank_one_update(&scratch.u[SPIN_DOWN], &scratch.v[SPIN_DOWN])
-                        .is_ok();
-                    if !up_ok || !down_ok {
-                        fields[index] = -fields[index];
-                        recover_full(model, fields, up, down, greens, *stabilize, counters);
-                        continue;
+                    match apply_flip(ratio, rng, &mut fields[index], greens, scratch) {
+                        FlipOutcome::Accepted => {}
+                        FlipOutcome::Rejected => continue,
+                        FlipOutcome::Recover => {
+                            recover_full(model, fields, up, down, greens, *stabilize, counters);
+                            continue;
+                        }
                     }
                     up.refresh(model, 1.0, fields);
                     down.refresh(model, -1.0, fields);
@@ -1004,24 +994,7 @@ impl DqmcSampler {
                     counters.local_updates += 1;
                     *updates_since_rebuild += 1;
                     if *updates_since_rebuild >= *rebuild_interval {
-                        up.rebuild_green(
-                            &mut greens[SPIN_UP],
-                            model,
-                            1.0,
-                            fields,
-                            *stabilize,
-                            counters,
-                        )
-                        .ok();
-                        down.rebuild_green(
-                            &mut greens[SPIN_DOWN],
-                            model,
-                            -1.0,
-                            fields,
-                            *stabilize,
-                            counters,
-                        )
-                        .ok();
+                        rebuild_full_greens(model, fields, up, down, greens, *stabilize, counters);
                         *updates_since_rebuild = 0;
                         *rebuild_interval =
                             adapt_rebuild_interval(*rebuild_interval, counters.last_green_drift);
@@ -1049,26 +1022,16 @@ impl DqmcSampler {
                             scratch,
                         );
                         counters.cache_hits += 1;
-                        if ratio.abs() <= f64::MIN_POSITIVE {
-                            continue;
-                        }
-                        if rng.random::<f64>() >= ratio.abs().min(1.0) {
-                            continue;
-                        }
-                        fields[index] = -fields[index];
-                        let up_ok = greens[SPIN_UP]
-                            .rank_one_update(&scratch.u[SPIN_UP], &scratch.v[SPIN_UP])
-                            .is_ok();
-                        let down_ok = greens[SPIN_DOWN]
-                            .rank_one_update(&scratch.u[SPIN_DOWN], &scratch.v[SPIN_DOWN])
-                            .is_ok();
-                        if !up_ok || !down_ok {
-                            fields[index] = -fields[index];
-                            recover_cached(
-                                model, fields, up, down, greens, slice, *stabilize, counters,
-                            );
-                            slice_dirty = false;
-                            continue;
+                        match apply_flip(ratio, rng, &mut fields[index], greens, scratch) {
+                            FlipOutcome::Accepted => {}
+                            FlipOutcome::Rejected => continue,
+                            FlipOutcome::Recover => {
+                                recover_cached(
+                                    model, fields, up, down, greens, slice, *stabilize, counters,
+                                );
+                                slice_dirty = false;
+                                continue;
+                            }
                         }
                         // Delayed block update: only the slice matrix changed;
                         // the prefix and suffix products stay valid until the
@@ -1141,6 +1104,68 @@ impl DqmcSampler {
         let delta = if site_a == site_b { 1.0 } else { 0.0 };
         delta - green.inverse()[(site_b, site_a)]
     }
+}
+
+fn rebuild_full_greens(
+    model: &HubbardModel,
+    fields: &[i8],
+    up: &mut FullProducts,
+    down: &mut FullProducts,
+    greens: &mut [InverseMatrix; 2],
+    stabilize: bool,
+    counters: &mut DqmcUpdateCounters,
+) {
+    up.rebuild_green(
+        &mut greens[SPIN_UP],
+        model,
+        1.0,
+        fields,
+        stabilize,
+        counters,
+    )
+    .ok();
+    down.rebuild_green(
+        &mut greens[SPIN_DOWN],
+        model,
+        -1.0,
+        fields,
+        stabilize,
+        counters,
+    )
+    .ok();
+}
+
+enum FlipOutcome {
+    Accepted,
+    Rejected,
+    Recover,
+}
+
+fn apply_flip(
+    ratio: f64,
+    rng: &mut impl Rng,
+    field: &mut i8,
+    greens: &mut [InverseMatrix; 2],
+    scratch: &FlipScratch,
+) -> FlipOutcome {
+    if ratio.abs() <= f64::MIN_POSITIVE {
+        return FlipOutcome::Rejected;
+    }
+    if rng.random::<f64>() >= ratio.abs().min(1.0) {
+        return FlipOutcome::Rejected;
+    }
+    *field = -*field;
+    let up_ok = greens[SPIN_UP]
+        .rank_one_update(&scratch.u[SPIN_UP], &scratch.v[SPIN_UP])
+        .is_ok();
+    let down_ok = greens[SPIN_DOWN]
+        .rank_one_update(&scratch.u[SPIN_DOWN], &scratch.v[SPIN_DOWN])
+        .is_ok();
+    if !up_ok || !down_ok {
+        *field = -*field;
+        return FlipOutcome::Recover;
+    }
+    FlipOutcome::Accepted
 }
 
 /// Ratio for a proposed flip, staging `u` and `v` in `scratch`.

@@ -472,60 +472,7 @@ pub fn merge_results_from_files(
     let obs_types: HashMap<String, ObservableType<f64>> = iterate_measfile_observables(
         filenames,
         |name, group, state: Option<ObservableType<f64>>| {
-            let lengths = group.dataset("bin_length")?.read_raw::<u64>()?;
-            let &[bin_length] = lengths.as_slice() else {
-                return Err(crate::CarloError::InvalidConfig {
-                    field: name.into(),
-                    reason: "expected a single bin length".into(),
-                });
-            };
-
-            let samples =
-                group
-                    .dataset("samples")
-                    .map_err(|e| crate::CarloError::InvalidConfig {
-                        field: "hdf5".into(),
-                        reason: format!("Cannot read samples for {}: {}", name, e),
-                    })?;
-
-            let dimensions = samples.shape();
-            let invalid = || crate::CarloError::InvalidConfig {
-                field: name.into(),
-                reason: "inconsistent measurement shape or bin length".into(),
-            };
-            let (&length, axes) = dimensions.split_last().ok_or_else(invalid)?;
-            let (shape, sample_count) = if axes.is_empty() && group.link_exists("shape") {
-                let shape = group.dataset("shape")?.read_raw::<usize>()?;
-                let size = shape
-                    .iter()
-                    .try_fold(1usize, |a, &b| a.checked_mul(b))
-                    .ok_or_else(invalid)?;
-                if size == 0 || !length.is_multiple_of(size) {
-                    return Err(invalid());
-                }
-                (shape, (length / size) as u64)
-            } else {
-                (axes.to_vec(), length as u64)
-            };
-            if bin_length == 0
-                || state.as_ref().is_some_and(|prev| {
-                    prev.shape != shape || prev.internal_bin_length != bin_length
-                })
-            {
-                return Err(invalid());
-            }
-
-            Ok(match state {
-                Some(mut t) => {
-                    t.total_sample_count += sample_count.saturating_sub(options.sample_skip);
-                    t
-                }
-                None => ObservableType::new(
-                    bin_length,
-                    shape,
-                    sample_count.saturating_sub(options.sample_skip),
-                ),
-            })
+            collect_observable_type(name, group, state, options.sample_skip)
         },
     )?;
 
@@ -538,6 +485,136 @@ pub fn merge_results_from_files(
             Ok((name, result))
         })
         .collect()
+}
+
+#[cfg(feature = "hdf5")]
+fn collect_observable_type(
+    name: &str,
+    group: &hdf5::Group,
+    state: Option<ObservableType<f64>>,
+    sample_skip: u64,
+) -> Result<ObservableType<f64>, crate::CarloError> {
+    let lengths = group.dataset("bin_length")?.read_raw::<u64>()?;
+    let &[bin_length] = lengths.as_slice() else {
+        return Err(crate::CarloError::InvalidConfig {
+            field: name.into(),
+            reason: "expected a single bin length".into(),
+        });
+    };
+
+    let samples = group
+        .dataset("samples")
+        .map_err(|e| crate::CarloError::InvalidConfig {
+            field: "hdf5".into(),
+            reason: format!("Cannot read samples for {}: {}", name, e),
+        })?;
+
+    let dimensions = samples.shape();
+    let invalid = || crate::CarloError::InvalidConfig {
+        field: name.into(),
+        reason: "inconsistent measurement shape or bin length".into(),
+    };
+    let (&length, axes) = dimensions.split_last().ok_or_else(invalid)?;
+    let (shape, sample_count) = if axes.is_empty() && group.link_exists("shape") {
+        let shape = group.dataset("shape")?.read_raw::<usize>()?;
+        let size = shape
+            .iter()
+            .try_fold(1usize, |a, &b| a.checked_mul(b))
+            .ok_or_else(invalid)?;
+        if size == 0 || !length.is_multiple_of(size) {
+            return Err(invalid());
+        }
+        (shape, (length / size) as u64)
+    } else {
+        (axes.to_vec(), length as u64)
+    };
+    if bin_length == 0
+        || state
+            .as_ref()
+            .is_some_and(|prev| prev.shape != shape || prev.internal_bin_length != bin_length)
+    {
+        return Err(invalid());
+    }
+
+    Ok(match state {
+        Some(mut t) => {
+            t.total_sample_count += sample_count.saturating_sub(sample_skip);
+            t
+        }
+        None => ObservableType::new(bin_length, shape, sample_count.saturating_sub(sample_skip)),
+    })
+}
+
+#[cfg(feature = "hdf5")]
+fn accumulate_file(
+    state: &mut AddSamplesState<f64>,
+    filename: &std::path::Path,
+    name: &str,
+    obs_type: &ObservableType<f64>,
+    sample_skip: u64,
+    rebin_length: u64,
+) -> Result<(), crate::CarloError> {
+    let file = Hdf5File::open(filename).map_err(|e| crate::CarloError::InvalidConfig {
+        field: "hdf5".into(),
+        reason: format!("Cannot open {}: {}", filename.display(), e),
+    })?;
+
+    let obs = file
+        .group("observables")
+        .map_err(|_| crate::CarloError::InvalidConfig {
+            field: "observables".into(),
+            reason: "No observables group".into(),
+        })?
+        .group(name)
+        .map_err(|_| crate::CarloError::InvalidConfig {
+            field: name.into(),
+            reason: format!("Observable {} not found", name),
+        })?;
+
+    let ds = obs
+        .dataset("samples")
+        .map_err(|e| crate::CarloError::InvalidConfig {
+            field: "hdf5".into(),
+            reason: format!("Cannot open samples dataset for {}: {}", name, e),
+        })?;
+    let shape: Vec<usize> = ds.shape();
+    let data: Vec<f64> = ds
+        .read_raw::<f64>()
+        .map_err(|e| crate::CarloError::InvalidConfig {
+            field: "hdf5".into(),
+            reason: format!("Cannot read samples for {}: {}", name, e),
+        })?;
+    // Carlo's flat encoding stores whole bins contiguously. Native tensor
+    // datasets already have a trailing bin axis.
+    let flat = shape.len() == 1 && !obs_type.shape.is_empty();
+    let layout = if flat {
+        let count = data.len() / obs_type.shape.iter().product::<usize>();
+        let mut layout = vec![count];
+        layout.extend_from_slice(&obs_type.shape);
+        layout
+    } else {
+        shape
+    };
+    let mut samples =
+        ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&layout), data).map_err(|e| {
+            crate::CarloError::InvalidConfig {
+                field: "hdf5".into(),
+                reason: format!("Cannot reconstruct samples array for {}: {}", name, e),
+            }
+        })?;
+
+    if flat {
+        let mut axes: Vec<_> = (0..samples.ndim()).collect();
+        axes.rotate_left(1);
+        samples = samples.permuted_axes(axes);
+    }
+    let n_samples = samples.shape().last().copied().unwrap_or(0);
+    let offset = sample_skip as usize;
+    let width = rebin_length as usize;
+    for k in 0..n_samples.saturating_sub(offset) / width {
+        state.add_rebin_bin(&samples, offset + k * width);
+    }
+    Ok(())
 }
 
 /// Accumulate samples from files and compute statistics for a single observable.
@@ -558,66 +635,14 @@ fn accumulate_and_compute(
 
     // Read samples from all files and accumulate rebin bins
     for filename in filenames {
-        let file = Hdf5File::open(filename).map_err(|e| crate::CarloError::InvalidConfig {
-            field: "hdf5".into(),
-            reason: format!("Cannot open {}: {}", filename.display(), e),
-        })?;
-
-        let obs = file
-            .group("observables")
-            .map_err(|_| crate::CarloError::InvalidConfig {
-                field: "observables".into(),
-                reason: "No observables group".into(),
-            })?
-            .group(name)
-            .map_err(|_| crate::CarloError::InvalidConfig {
-                field: name.into(),
-                reason: format!("Observable {} not found", name),
-            })?;
-
-        let ds = obs
-            .dataset("samples")
-            .map_err(|e| crate::CarloError::InvalidConfig {
-                field: "hdf5".into(),
-                reason: format!("Cannot open samples dataset for {}: {}", name, e),
-            })?;
-        let shape: Vec<usize> = ds.shape();
-        let data: Vec<f64> =
-            ds.read_raw::<f64>()
-                .map_err(|e| crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot read samples for {}: {}", name, e),
-                })?;
-        // Carlo's flat encoding stores whole bins contiguously. Native tensor
-        // datasets already have a trailing bin axis.
-        let flat = shape.len() == 1 && !obs_type.shape.is_empty();
-        let layout = if flat {
-            let count = data.len() / obs_type.shape.iter().product::<usize>();
-            let mut layout = vec![count];
-            layout.extend_from_slice(&obs_type.shape);
-            layout
-        } else {
-            shape
-        };
-        let mut samples =
-            ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&layout), data).map_err(|e| {
-                crate::CarloError::InvalidConfig {
-                    field: "hdf5".into(),
-                    reason: format!("Cannot reconstruct samples array for {}: {}", name, e),
-                }
-            })?;
-
-        if flat {
-            let mut axes: Vec<_> = (0..samples.ndim()).collect();
-            axes.rotate_left(1);
-            samples = samples.permuted_axes(axes);
-        }
-        let n_samples = samples.shape().last().copied().unwrap_or(0);
-        let offset = options.sample_skip as usize;
-        let width = rebin_length as usize;
-        for k in 0..n_samples.saturating_sub(offset) / width {
-            state.add_rebin_bin(&samples, offset + k * width);
-        }
+        accumulate_file(
+            &mut state,
+            filename,
+            name,
+            obs_type,
+            options.sample_skip,
+            rebin_length,
+        )?;
     }
 
     if state.bin_count() == 0 {

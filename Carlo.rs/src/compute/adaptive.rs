@@ -130,6 +130,26 @@ fn plan<T>(
     (next - start) as usize
 }
 
+impl AdaptiveReport {
+    fn quarantine_failures<T>(
+        &mut self,
+        lanes: &mut [Lane<T>],
+        active: &[usize],
+        policy: RetryPolicy,
+    ) {
+        // Quarantine all execution failures before assigning any holes.
+        for &i in active {
+            let lane = &mut lanes[i];
+            if policy == RetryPolicy::Reassign
+                && matches!(lane.output, Some(Err(ComputeError::Execution(_))))
+            {
+                lane.disabled = true;
+                self.failed_slots.push(i);
+            }
+        }
+    }
+}
+
 impl Batch {
     pub fn run_adaptive<W: Send, T: Send>(
         &mut self,
@@ -198,17 +218,8 @@ impl Batch {
                     lane.dispatch(slot, &evaluate);
                 })?;
 
-                // Quarantine all execution failures before assigning any holes.
+                report.quarantine_failures(&mut lanes, &active, policy);
                 // Retain successful suffixes and errors in logical order.
-                for &i in &active {
-                    let lane = &mut lanes[i];
-                    if policy == RetryPolicy::Reassign
-                        && matches!(lane.output, Some(Err(ComputeError::Execution(_))))
-                    {
-                        lane.disabled = true;
-                        report.failed_slots.push(i);
-                    }
-                }
                 for &i in active.iter().rev() {
                     let lane = &mut lanes[i];
                     let result = lane.output.take().expect("one result per active shard");

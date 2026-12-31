@@ -111,41 +111,7 @@ impl CudaDense {
             let features = read_u32(output)?;
             let mut devices = Vec::new();
             for ordinal in 0..count {
-                expect_tag(output, b"PROP")?;
-                let name = read_text::<256>(output)?;
-                let total = read_u64(output)?;
-                let compute_capability = [read_u32(output)?, read_u32(output)?];
-                let multiprocessors = read_u32(output)?;
-                let max_threads_per_block = read_u32(output)?;
-                let warp_size = read_u32(output)?;
-                if name.is_empty()
-                    || total == 0
-                    || compute_capability[0] == 0
-                    || multiprocessors == 0
-                    || max_threads_per_block == 0
-                    || warp_size == 0
-                {
-                    return Err(io::Error::other("invalid CUDA device properties"));
-                }
-                let f64 = compute_capability >= [1, 3];
-                devices.push(DeviceInfo {
-                    device: Device::Gpu,
-                    ordinal: Some(ordinal as usize),
-                    name,
-                    f64,
-                    complex64: f64,
-                    max_threads: None,
-                    available_parallelism: None,
-                    total_memory_bytes: Some(total),
-                    cuda: Some(CudaCapabilities {
-                        compute_capability,
-                        multiprocessors,
-                        max_threads_per_block,
-                        warp_size,
-                        resident: features & 1 != 0,
-                        solver: features & 2 != 0,
-                    }),
-                });
+                devices.push(read_device_info(output, ordinal, features)?);
             }
             Ok(devices)
         })
@@ -566,6 +532,48 @@ fn read_payload<T: Wire>(output: &mut ChildStdout, len: usize) -> io::Result<Vec
         result.extend(chunk.chunks_exact(T::WIDTH).map(T::decode));
     }
     Ok(result)
+}
+
+fn read_device_info(
+    output: &mut ChildStdout,
+    ordinal: u32,
+    features: u32,
+) -> io::Result<DeviceInfo> {
+    expect_tag(output, b"PROP")?;
+    let name = read_text::<256>(output)?;
+    let total = read_u64(output)?;
+    let compute_capability = [read_u32(output)?, read_u32(output)?];
+    let multiprocessors = read_u32(output)?;
+    let max_threads_per_block = read_u32(output)?;
+    let warp_size = read_u32(output)?;
+    if name.is_empty()
+        || total == 0
+        || compute_capability[0] == 0
+        || multiprocessors == 0
+        || max_threads_per_block == 0
+        || warp_size == 0
+    {
+        return Err(io::Error::other("invalid CUDA device properties"));
+    }
+    let f64 = compute_capability >= [1, 3];
+    Ok(DeviceInfo {
+        device: Device::Gpu,
+        ordinal: Some(ordinal as usize),
+        name,
+        f64,
+        complex64: f64,
+        max_threads: None,
+        available_parallelism: None,
+        total_memory_bytes: Some(total),
+        cuda: Some(CudaCapabilities {
+            compute_capability,
+            multiprocessors,
+            max_threads_per_block,
+            warp_size,
+            resident: features & 1 != 0,
+            solver: features & 2 != 0,
+        }),
+    })
 }
 
 fn read_u32(output: &mut ChildStdout) -> io::Result<u32> {

@@ -120,17 +120,13 @@ pub(super) fn chains(
     )
 }
 
-pub(super) fn batch(command: &str, input: Value, root: &Path, opts: &Options) -> Fallible<Value> {
-    let defaults = SlurmOptions::default();
-    let settings = opts.slurm.as_ref().unwrap_or(&defaults);
-    let compute: ComputeConfig = input
-        .get("compute")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    let mut report = crate::research_batch::execute("status", input.clone(), root)?;
-    let pending = report["action"] != "complete";
+fn batch_uses_gpu(
+    input: &Value,
+    root: &Path,
+    compute: ComputeConfig,
+    pending: bool,
+    report: &mut Value,
+) -> Fallible<bool> {
     let mut gpu = compute.device == Device::Gpu;
     if compute.device == Device::Auto && pending {
         let preview = crate::research_batch::execute("preview", input.clone(), root)?;
@@ -143,6 +139,21 @@ pub(super) fn batch(command: &str, input: Value, root: &Path, opts: &Options) ->
     if !gpu && compute.device == Device::Cpu && input.get("cuda_ordinal").is_some() {
         return Err("CPU jobs do not take a CUDA ordinal".into());
     }
+    Ok(gpu)
+}
+
+pub(super) fn batch(command: &str, input: Value, root: &Path, opts: &Options) -> Fallible<Value> {
+    let defaults = SlurmOptions::default();
+    let settings = opts.slurm.as_ref().unwrap_or(&defaults);
+    let compute: ComputeConfig = input
+        .get("compute")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let mut report = crate::research_batch::execute("status", input.clone(), root)?;
+    let pending = report["action"] != "complete";
+    let gpu = batch_uses_gpu(&input, root, compute, pending, &mut report)?;
     let host = ComputeConfig {
         device: Device::Cpu,
         ..compute

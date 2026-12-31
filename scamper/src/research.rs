@@ -256,9 +256,12 @@ impl Config {
     }
 }
 
-pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> Fallible<Value> {
-    let cluster = matches!(command, "slurm-preview" | "slurm-submit");
-    let writing = matches!(command, "run" | "resume");
+fn validate_options(
+    command: &str,
+    options: &Options,
+    cluster: bool,
+    writing: bool,
+) -> Fallible<()> {
     if !cluster
         && !writing
         && !matches!(
@@ -283,6 +286,13 @@ pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> F
     {
         return Err("recovery options require resume or preview".into());
     }
+    Ok(())
+}
+
+pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> Fallible<Value> {
+    let cluster = matches!(command, "slurm-preview" | "slurm-submit");
+    let writing = matches!(command, "run" | "resume");
+    validate_options(command, options, cluster, writing)?;
     if matches!(input["model"].as_str(), Some("ising_batch" | "dqmc_batch")) {
         if options.chain.is_some()
             || options.strict
@@ -299,7 +309,24 @@ pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> F
     if command == "calibrate" {
         return Err("calibrate requires ising_batch or dqmc_batch".into());
     }
-    let config: Config = serde_json::from_value(input)?;
+    execute_chains(
+        command,
+        serde_json::from_value(input)?,
+        root,
+        options,
+        cluster,
+        writing,
+    )
+}
+
+fn execute_chains(
+    command: &str,
+    config: Config,
+    root: &Path,
+    options: &Options,
+    cluster: bool,
+    writing: bool,
+) -> Fallible<Value> {
     let compute = config.compute.unwrap_or_default();
     if command == "validate" {
         config.spec()?;
@@ -331,28 +358,47 @@ pub fn execute(command: &str, input: Value, root: &Path, options: &Options) -> F
         return cluster::chains(command, &config, root, options, &specs, &plan);
     }
     if command == "preview" {
-        let execution = compute.plan()?;
-        let count = specs.len();
-        let pending = plan.iter().filter(|r| r.action.is_some()).count();
-        let mut preview = json!({"model":config.model,"workload":"chain","compute":execution_metadata(execution)?,
-            "requested":compute,"available":[carlo_rs::compute::Capabilities::cpu()],"precision":"f64",
-            "chains":count,"recovery":plan,"pending":pending,"blocked":plan.iter().any(|r|r.blocked),
-            "operator_threads":execution.threads,"thermalization":config.thermalization,"target":config.target,
-            "observable":{"name":specs[0].name,"unit":specs[0].observable.unit,"normalization":specs[0].observable.normalization},
-            "streams":specs.iter().map(|s|json!({"stream":s.stream,"derived_seed":s.seed()})).collect::<Vec<_>>()});
-        if count > 1 {
-            preview["thread_scope"] = json!("chains_and_operators");
-            preview["max_concurrent_chains"] = json!(count.min(execution.threads));
-        }
-        return Ok(preview);
+        return preview_chains(&config, compute, &specs, &plan);
     }
     if writing {
         compute.plan()?;
         config.run_pending(root, &specs, &plan, options.pause_after_commit)?;
         plan = recovery_plan(root, &specs, None);
     }
+    chain_report(command, root, &config, &specs, &plan)
+}
+
+fn preview_chains(
+    config: &Config,
+    compute: ComputeConfig,
+    specs: &[Spec],
+    plan: &[Recovery],
+) -> Fallible<Value> {
+    let execution = compute.plan()?;
+    let count = specs.len();
+    let pending = plan.iter().filter(|r| r.action.is_some()).count();
+    let mut preview = json!({"model":config.model,"workload":"chain","compute":execution_metadata(execution)?,
+            "requested":compute,"available":[carlo_rs::compute::Capabilities::cpu()],"precision":"f64",
+            "chains":count,"recovery":plan,"pending":pending,"blocked":plan.iter().any(|r|r.blocked),
+            "operator_threads":execution.threads,"thermalization":config.thermalization,"target":config.target,
+            "observable":{"name":specs[0].name,"unit":specs[0].observable.unit,"normalization":specs[0].observable.normalization},
+            "streams":specs.iter().map(|s|json!({"stream":s.stream,"derived_seed":s.seed()})).collect::<Vec<_>>()});
+    if count > 1 {
+        preview["thread_scope"] = json!("chains_and_operators");
+        preview["max_concurrent_chains"] = json!(count.min(execution.threads));
+    }
+    Ok(preview)
+}
+
+fn chain_report(
+    command: &str,
+    root: &Path,
+    config: &Config,
+    specs: &[Spec],
+    plan: &[Recovery],
+) -> Fallible<Value> {
     let mut states = Vec::with_capacity(specs.len());
-    for (spec, item) in specs.iter().zip(&plan) {
+    for (spec, item) in specs.iter().zip(plan) {
         states.push(
             read_chain(command, root, spec, config.model, item).map_err(|error| ChainError {
                 stream: spec.stream,
