@@ -3,7 +3,7 @@ resolver = "2"
 members = ["Carlo.rs", "QMC.rs", "CMC.rs", "StatMC.rs", "scamper"]
 
 [workspace.package]
-version = "0.1.0-dev7"
+version = "0.1.0-dev9"
 edition = "2021"
 authors = ["Scamper Team"]
 license = "Apache-2.0"
@@ -16,9 +16,9 @@ opt-level = 2
 debug = 0
 
 [workspace.dependencies]
-carlo-rs = { path = "Carlo.rs", version = "0.1.0-dev7" }
-cmc-rs = { path = "CMC.rs", version = "0.1.0-dev7" }
-qmc-rs = { path = "QMC.rs", version = "0.1.0-dev7" }
+carlo-rs = { path = "Carlo.rs", version = "0.1.0-dev9" }
+cmc-rs = { path = "CMC.rs", version = "0.1.0-dev9" }
+qmc-rs = { path = "QMC.rs", version = "0.1.0-dev9" }
 rand = "0.10"
 rand_core = "0.10"
 rand_xoshiro = { version = "0.8", features = ["serde"] }

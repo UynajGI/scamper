@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "carlo-rs"
-version = "0.1.0-dev7"
+version = "0.1.0-dev9"
 dependencies = [
  "clap",
  "criterion",
@@ -405,7 +405,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cmc-rs"
-version = "0.1.0-dev7"
+version = "0.1.0-dev9"
 dependencies = [
  "allocation-counter",
  "approx",
@@ -1469,7 +1469,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "qmc-rs"
-version = "0.1.0-dev7"
+version = "0.1.0-dev9"
 dependencies = [
  "approx",
  "argmin",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "scamper"
-version = "0.1.0-dev7"
+version = "0.1.0-dev9"
 dependencies = [
  "carlo-rs",
  "cmc-rs",
