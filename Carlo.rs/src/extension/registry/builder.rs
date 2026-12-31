@@ -5,6 +5,9 @@ type Factory<S> = dyn Fn(&Step<'_>) -> Outcome<S> + Send + Sync;
 type Restore<S> = dyn Fn(&Step<'_>, &[u8]) -> Outcome<S> + Send + Sync;
 type Save<S> = dyn Fn(&S) -> Outcome<Vec<u8>> + Send + Sync;
 type Callback<S, T> = dyn Fn(&mut S, &Step<'_>) -> Outcome<T> + Send + Sync;
+#[cfg(feature = "mpi")]
+type Collective<S> =
+    dyn Fn(&mut S, &Step<'_>, &crate::extension::SimpleCommunicator) -> Outcome<()> + Send + Sync;
 type Probe = dyn Fn(&Point) -> Outcome<()> + Send + Sync;
 type Preview = dyn Fn(&Point) -> Outcome<Value> + Send + Sync;
 
@@ -128,6 +131,8 @@ pub struct ModelBuilder<S> {
     restore: Box<Restore<S>>,
     save: Arc<Save<S>>,
     updates_locked: bool,
+    #[cfg(feature = "mpi")]
+    collective: BTreeMap<(String, String), Arc<Collective<S>>>,
     preview: Box<Preview>,
     updates: Operations<S, ()>,
     observables: Operations<S, Value>,
@@ -153,6 +158,8 @@ impl<S: Send + 'static> ModelBuilder<S> {
             restore: Box::new(restore),
             save: Arc::new(checkpoint),
             updates_locked: false,
+            #[cfg(feature = "mpi")]
+            collective: BTreeMap::new(),
             preview: Box::new(|_| Ok(json!({}))),
             updates: BTreeMap::new(),
             observables: BTreeMap::new(),
@@ -195,6 +202,46 @@ impl<S: Send + 'static> ModelBuilder<S> {
                 run: Arc::new(run),
             },
         )
+    }
+
+    #[cfg(feature = "mpi")]
+    pub fn register_group_update(
+        &mut self,
+        update: &str,
+        device: &str,
+        run: impl Fn(&mut S, &Step<'_>, &crate::extension::SimpleCommunicator) -> Outcome<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Outcome<()> {
+        if self.updates_locked
+            || !self
+                .updates
+                .get(update)
+                .is_some_and(|op| op.kernels.contains_key(device))
+        {
+            return Err(format!("no extensible update {update} on {device}"));
+        }
+        let key = (update.to_owned(), device.to_owned());
+        if self.collective.contains_key(&key) {
+            return Err(format!("duplicate cooperative update {update} on {device}"));
+        }
+        self.collective.insert(key, Arc::new(run));
+        Ok(())
+    }
+
+    fn group_updates(&self) -> Vec<(&str, &str)> {
+        #[cfg(feature = "mpi")]
+        {
+            self.collective
+                .keys()
+                .map(|(id, device)| (id.as_str(), device.as_str()))
+                .collect()
+        }
+        #[cfg(not(feature = "mpi"))]
+        {
+            Vec::new()
+        }
     }
 
     /// `definition` is the archived measurement description (units, axes,
@@ -290,6 +337,9 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
             "version": self.component.version,
             "parameters": self.component.parameters,
             "schema": self.schema,
+            "independent_chains": true,
+            "intra_chain_parallel": !self.group_updates().is_empty(),
+            "group_updates": self.group_updates(),
             "updates": updates,
             "observables": observables,
         })
@@ -310,6 +360,16 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
     fn plan(&self, point: Point) -> Outcome<Plan> {
         let mut plan = self.describe_point(point)?;
         self.updates[&plan.point.update].select(&mut plan, "update")?;
+        let cooperative = self.group_updates().contains(&(
+            plan.point.update.as_str(),
+            plan.operations["update"].device.as_str(),
+        ));
+        if let Some(metadata) = plan.metadata.as_object_mut() {
+            metadata.insert("independent_chains".into(), json!(true));
+            metadata.insert("intra_chain_parallel".into(), json!(cooperative));
+        } else if cooperative {
+            return Err("cooperative updates require an object for preflight metadata".into());
+        }
         for name in plan.point.observables.clone() {
             self.observables[&name].select(&mut plan, &name)?;
         }
@@ -358,6 +418,14 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
             update,
             measurements,
             save: Arc::clone(&self.save),
+            #[cfg(feature = "mpi")]
+            collective: self
+                .collective
+                .get(&(
+                    plan.point.update.clone(),
+                    plan.operations["update"].device.clone(),
+                ))
+                .cloned(),
         }))
     }
 }
@@ -365,6 +433,8 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
 struct Chain<S> {
     state: S,
     update: Arc<Callback<S, ()>>,
+    #[cfg(feature = "mpi")]
+    collective: Option<Arc<Collective<S>>>,
     measurements: BTreeMap<String, Arc<Callback<S, Value>>>,
     save: Arc<Save<S>>,
 }
@@ -372,6 +442,24 @@ struct Chain<S> {
 impl<S: Send> State for Chain<S> {
     fn update(&mut self, step: &Step<'_>) -> Outcome<()> {
         (self.update)(&mut self.state, step)
+    }
+
+    #[cfg(feature = "mpi")]
+    fn supports_group(&self) -> bool {
+        self.collective.is_some()
+    }
+
+    #[cfg(feature = "mpi")]
+    fn update_group(
+        &mut self,
+        step: &Step<'_>,
+        comm: &crate::extension::SimpleCommunicator,
+    ) -> Outcome<()> {
+        let run = self
+            .collective
+            .as_ref()
+            .ok_or("no cooperative update registered")?;
+        run(&mut self.state, step, comm)
     }
 
     fn measure(&mut self, step: &Step<'_>, name: &str) -> Outcome<Value> {

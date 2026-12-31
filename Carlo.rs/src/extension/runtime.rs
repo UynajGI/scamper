@@ -28,8 +28,12 @@ pub fn with_cli_input(f: impl FnOnce(&[u8]) -> Outcome<Value>) -> Outcome<Option
             .map_err(|e| e.to_string())?;
         Ok(bytes)
     })?;
-    let result = group.agree(f(&input))?;
-    Ok((group.rank == 0).then_some(result))
+    let result = group.agree(f(&input));
+    if group.rank == 0 {
+        result.map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// `target` and `chains` are totals. Resume extends the measurement budget,
@@ -77,13 +81,25 @@ pub fn execute(
         (id, result)
     });
     if command == "preview" {
-        let rows: Vec<_> = planned
-            .map(|(id, result)| (id, group.agree(result)))
-            .map(|(id, result)| match result {
-                Ok(plan) => json!({"id":id,"plan":plan,"error":null}),
-                Err(error) => json!({"id":id,"plan":null,"error":error}),
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(points.len());
+        for ((id, result), request) in planned.zip(&points) {
+            let result = group.agree(result).and_then(|plan| {
+                let ranks = group.rank_plans(&plan)?;
+                Ok((plan, ranks))
+            });
+            let mut row = json!({"id": id, "request": request, "actual": null,
+                "status": "not_executed", "plan": null, "error": null,
+                "schedule": {"mode": group.mode, "world_size": group.size,
+                    "ranks_per_chain": group.width, "chains": request.chains}});
+            match result {
+                Ok((plan, ranks)) => {
+                    row["plan"] = json!(plan);
+                    row["rank_plans"] = json!(ranks);
+                }
+                Err(error) => row["error"] = json!(error),
+            }
+            rows.push(row);
+        }
         return Ok(json!({"points":rows}));
     }
     if !matches!(command, "run" | "resume" | "append") {
@@ -112,6 +128,13 @@ pub fn execute(
             .map(|p| json!([p.point, p.schema, p.versions, p.observables]))
             .collect::<Vec<_>>();
         group.same_request(command, &identities)?;
+        if group.width > 1 {
+            for plan in &plans {
+                group
+                    .rank_plans(plan)
+                    .map_err(|e| format!("point {}: {e}", plan.point.id))?;
+            }
+        }
     }
     let mut archive = group.primary(|| Archive::load(root))?;
     let jobs = group.agree(prepare(registry, command, &plans, &archive, &group))?;

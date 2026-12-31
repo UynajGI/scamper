@@ -236,6 +236,35 @@ impl Group {
         })
     }
 
+    pub fn rank_plans(&self, plan: &super::Plan) -> Outcome<Vec<serde_json::Value>> {
+        if self.size == 1 {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::with_capacity(self.size);
+        for rank in 0..self.size {
+            let row = (rank == self.rank).then(|| {
+                Ok(serde_json::json!({
+                    "rank": rank, "group": rank / self.width, "leader": self.leader(),
+                    "operations": plan.operations, "reasons": plan.reasons,
+                }))
+            });
+            rows.push(self.broadcast(rank, row)?);
+        }
+        for team in rows.chunks(self.width) {
+            let update = &team[0]["operations"]["update"];
+            if team.iter().any(|row| {
+                let other = &row["operations"]["update"];
+                other["device"] != update["device"] || other["precision"] != update["precision"]
+            }) {
+                return Err(format!(
+                    "incompatible cooperative update in group {}",
+                    team[0]["group"]
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn collect(&self, local: Outcome<Vec<Chain>>) -> Outcome<Vec<Chain>> {
         if self.size == 1 {
             return local;

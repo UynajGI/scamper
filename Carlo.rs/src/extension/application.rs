@@ -44,8 +44,8 @@ fn preview(registry: &Registry, raw: &[Value], root: &Path) -> Outcome<Value> {
             .filter(|p| p.len() == slots.len())
             .ok_or("invalid preview result count")?;
         for (index, item) in slots.into_iter().zip(planned) {
-            rows[index]["plan"] = item["plan"].clone();
-            rows[index]["error"] = item["error"].clone();
+            rows[index] = item.clone();
+            rows[index]["request"] = raw[index].clone();
         }
     }
     Ok(json!({"points":rows}))
