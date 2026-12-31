@@ -16,7 +16,7 @@ fn decode(index: usize, raw: &Value) -> Outcome<Point> {
         .map_err(|error| format!("points[{index}] id={}: {error}", raw["id"]))
 }
 
-fn preview(registry: &Registry, raw: &[Value], root: &Path) -> Outcome<Value> {
+fn preview(registry: &Registry, command: &str, raw: &[Value], root: &Path) -> Outcome<Value> {
     let mut valid = Vec::new();
     let mut slots = Vec::new();
     let mut rows = Vec::new();
@@ -38,7 +38,7 @@ fn preview(registry: &Registry, raw: &[Value], root: &Path) -> Outcome<Value> {
         rows.push(row);
     }
     if !valid.is_empty() {
-        let report = execute(registry, "preview", valid, root)?;
+        let report = execute(registry, command, valid, root)?;
         let planned = report["points"]
             .as_array()
             .filter(|p| p.len() == slots.len())
@@ -56,8 +56,8 @@ pub fn request(registry: &Registry, command: &str, root: &Path, input: &[u8]) ->
         return Ok(registry.declaration());
     }
     let data: Request = serde_json::from_slice(input).map_err(|e| format!("request: {e}"))?;
-    if command == "preview" {
-        return preview(registry, &data.points, root);
+    if matches!(command, "preview" | "preview_remote") {
+        return preview(registry, command, &data.points, root);
     }
     let points = data
         .points
@@ -70,7 +70,10 @@ pub fn request(registry: &Registry, command: &str, root: &Path, input: &[u8]) ->
 
 fn invoke(registry: &Registry, args: &[OsString]) -> Outcome<Option<Value>> {
     let [prefix, command, root] = args else {
-        return Err("usage: extensions <describe|preview|run|resume|append|records> <root>".into());
+        return Err(
+            "usage: extensions <describe|preview|preview_remote|run|resume|append|records> <root>"
+                .into(),
+        );
     };
     if prefix != "extensions" {
         return Err("expected extensions command".into());

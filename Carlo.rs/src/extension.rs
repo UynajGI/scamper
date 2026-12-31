@@ -103,6 +103,10 @@ pub trait Model: Send + Sync {
     fn declaration(&self) -> Value;
     fn plan(&self, point: Point) -> Outcome<Plan>;
 
+    fn remote_plan(&self, point: Point) -> Outcome<Plan> {
+        self.plan(point)
+    }
+
     fn requested_definition(&self, plan: &Plan) -> Outcome<Value> {
         Ok(plan.point.definition.clone())
     }

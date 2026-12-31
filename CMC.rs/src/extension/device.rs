@@ -77,6 +77,7 @@ pub(super) fn select(
     operation: &str,
     kernel: &str,
     request: &str,
+    remote: bool,
 ) -> Outcome<(Implementation, String, Option<DenseMatrix>)> {
     check(request)?;
     let mut implementation = Implementation {
@@ -87,6 +88,15 @@ pub(super) fn select(
     };
     if request == "cpu" {
         return Ok((implementation, "requested cpu".into(), None));
+    }
+    if remote && matches!(operation, "energy" | "magnetization") {
+        implementation.device = "gpu".into();
+        implementation.name = format!("cmc.{kernel}.dense_dot");
+        return Ok((
+            implementation,
+            "GPU f64 availability pending launch".into(),
+            None,
+        ));
     }
     let device = match operation {
         "energy" => prepare(&h.weights()),

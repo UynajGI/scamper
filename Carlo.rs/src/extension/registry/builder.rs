@@ -68,7 +68,7 @@ impl<S, T> Operation<S, T> {
         })
     }
 
-    fn select(&self, plan: &mut Plan, key: &str) -> Outcome<()> {
+    fn select(&self, plan: &mut Plan, key: &str, remote: bool) -> Outcome<()> {
         let request = requested(&plan.point, key);
         let candidates: &[&str] = match request {
             "auto" => &["gpu", "cpu"],
@@ -82,6 +82,15 @@ impl<S, T> Operation<S, T> {
                 rejected.push(format!("{device} not registered"));
                 continue;
             };
+            if remote {
+                plan.reasons.insert(
+                    key.to_owned(),
+                    format!("{device} availability pending launch"),
+                );
+                plan.operations
+                    .insert(key.to_owned(), kernel.implementation.clone());
+                return Ok(());
+            }
             if let Err(error) = (kernel.probe)(&plan.point) {
                 rejected.push(format!("{device}: {error}"));
                 continue;
@@ -288,6 +297,25 @@ impl<S: Send + 'static> ModelBuilder<S> {
         Ok(())
     }
 
+    fn select_plan(&self, point: Point, remote: bool) -> Outcome<Plan> {
+        let mut plan = self.describe_point(point)?;
+        self.updates[&plan.point.update].select(&mut plan, "update", remote)?;
+        let cooperative = self.group_updates().contains(&(
+            plan.point.update.as_str(),
+            plan.operations["update"].device.as_str(),
+        ));
+        if let Some(metadata) = plan.metadata.as_object_mut() {
+            metadata.insert("independent_chains".into(), json!(true));
+            metadata.insert("intra_chain_parallel".into(), json!(cooperative));
+        } else if cooperative {
+            return Err("cooperative updates require an object for preflight metadata".into());
+        }
+        for name in plan.point.observables.clone() {
+            self.observables[&name].select(&mut plan, &name, remote)?;
+        }
+        Ok(plan)
+    }
+
     fn describe_point(&self, mut point: Point) -> Outcome<Plan> {
         self.check_point(&point)?;
         let update = &self.updates[&point.update];
@@ -358,22 +386,11 @@ impl<S: Send + 'static> Model for ModelBuilder<S> {
     }
 
     fn plan(&self, point: Point) -> Outcome<Plan> {
-        let mut plan = self.describe_point(point)?;
-        self.updates[&plan.point.update].select(&mut plan, "update")?;
-        let cooperative = self.group_updates().contains(&(
-            plan.point.update.as_str(),
-            plan.operations["update"].device.as_str(),
-        ));
-        if let Some(metadata) = plan.metadata.as_object_mut() {
-            metadata.insert("independent_chains".into(), json!(true));
-            metadata.insert("intra_chain_parallel".into(), json!(cooperative));
-        } else if cooperative {
-            return Err("cooperative updates require an object for preflight metadata".into());
-        }
-        for name in plan.point.observables.clone() {
-            self.observables[&name].select(&mut plan, &name)?;
-        }
-        Ok(plan)
+        self.select_plan(point, false)
+    }
+
+    fn remote_plan(&self, point: Point) -> Outcome<Plan> {
+        self.select_plan(point, true)
     }
 
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {

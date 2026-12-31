@@ -86,6 +86,9 @@ impl Model for ClassicalModel {
     fn plan(&self, point: Point) -> Outcome<Plan> {
         ExtendedModel::default().plan(point)
     }
+    fn remote_plan(&self, point: Point) -> Outcome<Plan> {
+        ExtendedModel::default().remote_plan(point)
+    }
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
         ExtendedModel::default().open(step, checkpoint)
     }
@@ -169,7 +172,7 @@ impl ExtendedModel {
         Ok((component, info))
     }
 
-    fn prepare(&self, mut point: Point) -> Outcome<Prepared> {
+    fn prepare(&self, mut point: Point, remote: bool) -> Outcome<Prepared> {
         if point.model != "classical" {
             return Err(format!("model: expected classical, got {}", point.model));
         }
@@ -234,7 +237,7 @@ impl ExtendedModel {
             } else {
                 op
             };
-            let (implementation, reason, matrix) = device::select(&h, op, kernel, request)
+            let (implementation, reason, matrix) = device::select(&h, op, kernel, request, remote)
                 .map_err(|e| format!("devices.{op}: {e}"))?;
             operations.insert(op.into(), implementation);
             reasons.insert(op.into(), reason);
@@ -345,12 +348,15 @@ impl Model for ExtendedModel {
     }
     fn plan(&self, point: Point) -> Outcome<Plan> {
         let id = point.id;
-        self.prepare(point)
+        self.prepare(point, false)
             .map(|p| p.plan)
             .map_err(|e| format!("point {id}: {e}"))
     }
+    fn remote_plan(&self, point: Point) -> Outcome<Plan> {
+        self.prepare(point, true).map(|p| p.plan)
+    }
     fn open(&self, step: &Step<'_>, checkpoint: Option<&[u8]>) -> Outcome<Box<dyn State>> {
-        let prepared = self.prepare(step.plan.point.clone())?;
+        let prepared = self.prepare(step.plan.point.clone(), false)?;
         if &prepared.plan != step.plan {
             return Err("classical plan or hardware changed, replan before opening".into());
         }

@@ -131,7 +131,7 @@ def _normalize(request, models):
             continue
         if spec.get('kind') == 'integer' and type(value) is float and value.is_integer():
             request['parameters'][name] = int(value)
-        elif spec.get('kind') == 'float' and type(value) is int and abs(value) <= 2**53:
+        elif spec.get('kind') in ('float', 'number') and type(value) is int and abs(value) <= 2**53:
             request['parameters'][name] = float(value)
     return specs
 
@@ -186,6 +186,9 @@ def _json(value):
 def _restore_request(row):
     plan = row['plan']
     request = deepcopy(plan['point'])
+    if row.get('request') is not None:
+        request['definition'] = deepcopy(row['request']['definition'])
+        return request
     # The effective definition excludes measurement-only operators.
     if request['model'] == 'quantum':
         metadata = plan['metadata']
@@ -283,21 +286,29 @@ class ExtensionJob:
         self.models = deepcopy(result['models'])
         return result
 
-    def preview(self):
+    def preview(self, *, remote=False):
         """Return all diagnostics without submitting jobs or dropping invalid rows."""
+        if remote and (self.mpi_prefix or self.chain_mode == 'mpi'):
+            local = ExtensionJob(self.binary, self.root, self.points, chain_mode='serial', ranks_per_chain=1)
+            result = local.preview(remote=True)
+            self.models = local.models
+            for row in result['points']:
+                row['schedule'] = dict(self._launch(), world_size=None, chains=row['request']['chains'])
+            return result
+        command = 'preview_remote' if remote else 'preview'
         _index(self.points)
         self.describe()
         points = deepcopy(self.points)
         specs = {p['id']: _normalize(p, self.models) for p in points}
         try:
-            replies = _index(self._call('preview', points)['points'])
+            replies = _index(self._call(command, points)['points'])
         except (ValueError, TypeError, OverflowError):
             # A malformed Rust Point can fail deserialization of the entire batch.
             replies = {}
             for request in points:
                 key = request['id']
                 try:
-                    replies[key] = self._call('preview', [request])['points'][0]
+                    replies[key] = self._call(command, [request])['points'][0]
                 except (ValueError, TypeError, OverflowError) as exc:
                     replies[key] = dict(id=key, plan=None, error=str(exc))
         rows = []
@@ -447,6 +458,8 @@ class ExtensionJob:
             job = cls(binary, path.parent if root is None else root,
                       (_restore_request(row) for row in records.values()))
             job.data = records
+            job.models = {row['plan']['point']['model']: deepcopy(row['declaration'])
+                          for row in records.values() if row.get('declaration') is not None}
             return job
         if snapshot.get('format') != 'scamper-extensions/1':
             raise ValueError('unsupported extension snapshot')
@@ -586,6 +599,7 @@ def _summarize(row, names, joint, block, derived=None):
         source.setdefault('intervals', None)  # Unrecorded on older archives.
         sources.append(source)
     summary = dict(id=row['id'], plan=deepcopy(row['plan']), chains=sources, observables=results)
-    if 'archive' in row:
-        summary['archive'] = deepcopy(row['archive'])
+    for key in ('archive', 'request', 'declaration'):
+        if key in row:
+            summary[key] = deepcopy(row[key])
     return summary

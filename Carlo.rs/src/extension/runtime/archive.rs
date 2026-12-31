@@ -20,6 +20,10 @@ pub(super) struct Archive {
 pub(super) struct Record {
     pub id: u64,
     pub plan: Plan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<Value>,
     pub chains: Vec<Chain>,
 }
 
@@ -269,7 +273,8 @@ impl Archive {
                     })
                 })
                 .collect();
-            points.push(json!({"id":id,"plan":record.plan,"chains":chains}));
+            points.push(json!({"id":id,"plan":record.plan,"chains":chains,
+                "request":record.request, "declaration":record.declaration}));
         }
         Ok(json!({"points":points}))
     }

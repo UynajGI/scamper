@@ -46,13 +46,22 @@ impl Registry {
             "point {} model {:?} update {:?}",
             point.id, point.model, point.update
         );
-        self.prepare(point).map_err(|e| format!("{context}: {e}"))
+        self.prepare(point, false)
+            .map_err(|e| format!("{context}: {e}"))
     }
 
-    fn prepare(&self, point: Point) -> Outcome<Plan> {
+    pub fn remote_plan(&self, point: Point) -> Outcome<Plan> {
+        self.prepare(point, true)
+    }
+
+    fn prepare(&self, point: Point, remote: bool) -> Outcome<Plan> {
         validate_request(&point)?;
         let model = self.model(&point.model)?;
-        let plan = model.plan(point.clone())?;
+        let plan = if remote {
+            model.remote_plan(point.clone())?
+        } else {
+            model.plan(point.clone())?
+        };
         // Models may supply defaults, but cannot rewrite the request.
         if model.requested_definition(&plan)? != point.definition {
             return Err("model changed the requested definition".into());

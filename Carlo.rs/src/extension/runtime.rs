@@ -66,12 +66,13 @@ pub fn execute(
     for point in &points {
         *counts.entry(point.id).or_insert(0usize) += 1;
     }
+    let remote = command == "preview_remote";
     let planned = points.iter().cloned().map(|point| {
         let id = point.id;
         let result = if counts[&id] != 1 {
             Err("duplicate point id".into())
         } else {
-            plan(registry, point).and_then(|plan| {
+            plan(registry, point, remote).and_then(|plan| {
                 if group.width > 1 && plan.metadata.get("intra_chain_parallel").and_then(Value::as_bool) != Some(true) {
                     return Err(format!("point {id} update {} does not declare cooperative MPI support; set SCAMPER_RANKS_PER_CHAIN=1",plan.point.update));
                 }
@@ -80,7 +81,7 @@ pub fn execute(
         };
         (id, result)
     });
-    if command == "preview" {
+    if remote || command == "preview" {
         let mut rows = Vec::with_capacity(points.len());
         for ((id, result), request) in planned.zip(&points) {
             let result = group.agree(result).and_then(|plan| {
@@ -93,6 +94,7 @@ pub fn execute(
                     "ranks_per_chain": group.width, "chains": request.chains}});
             match result {
                 Ok((plan, ranks)) => {
+                    row["resource_check"] = json!(if remote { "pending_launch" } else { "local" });
                     row["plan"] = json!(plan);
                     row["rank_plans"] = json!(ranks);
                 }
@@ -166,17 +168,21 @@ pub fn execute(
         changes.push(chains);
     }
     let plans = group.primary(|| Ok(plans))?;
-    for (plan, mut chains) in plans.into_iter().zip(changes) {
+    for ((plan, mut chains), request) in plans.into_iter().zip(changes).zip(points) {
         let id = plan.point.id;
         let mut record = archive.points.remove(&id).unwrap_or_else(|| Record {
             id,
             plan: plan.clone(),
+            request: None,
+            declaration: None,
             chains: Vec::new(),
         });
         if command != "append" {
             record.chains.clear();
         }
         record.chains.append(&mut chains);
+        record.declaration = Some(registry.model(&request.model)?.declaration());
+        record.request = Some(request);
         record.plan = plan;
         archive.points.insert(id, record);
     }
@@ -185,10 +191,14 @@ pub fn execute(
     archive.report(ids)
 }
 
-fn plan(registry: &Registry, point: Point) -> Outcome<Plan> {
+fn plan(registry: &Registry, point: Point, remote: bool) -> Outcome<Plan> {
     let id = point.id;
     validate_schedule(&point)?;
-    let plan = registry.plan(point)?;
+    let plan = if remote {
+        registry.remote_plan(point)?
+    } else {
+        registry.plan(point)?
+    };
     if plan.point.id != id {
         return Err("plan changed point id".into());
     }
