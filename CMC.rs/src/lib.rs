@@ -84,6 +84,7 @@ pub mod algorithms;
 pub mod audit;
 pub mod core;
 pub mod dynamics;
+pub mod extension;
 pub mod generalized;
 pub mod lattice;
 pub mod observables;

@@ -23,6 +23,14 @@ pub use carlo_rs::compute;
 pub use cmc_rs;
 pub use qmc_rs;
 
+pub fn extensions() -> carlo_rs::extension::Outcome<carlo_rs::extension::Registry> {
+    let mut registry = carlo_rs::extension::Registry::new();
+    registry.register("classical", cmc_rs::extension::ClassicalModel)?;
+    registry.register("quantum", qmc_rs::extension::QuantumModel)?;
+    research::native::register(&mut registry)?;
+    Ok(registry)
+}
+
 pub mod physics;
 pub mod research;
 pub mod research_batch;

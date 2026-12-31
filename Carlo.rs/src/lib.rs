@@ -162,6 +162,7 @@ pub mod diagnostics;
 mod error;
 mod estimate;
 pub mod evaluable;
+pub mod extension;
 pub mod job;
 pub mod lattice;
 mod measurements;
@@ -178,6 +179,7 @@ pub mod rng_stream;
 pub mod run;
 mod run_control;
 mod scheduler;
+pub mod topology;
 mod version;
 
 pub use acceptance::accept_log_probability;

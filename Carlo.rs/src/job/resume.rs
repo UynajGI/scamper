@@ -1,10 +1,13 @@
-//! Serial, deterministic replay for one scalar per measurement sweep.
+//! Serial, deterministic replay for named observables on a shared measurement sweep.
 //! Each numbered directory is an atomic checkpoint and a B03 JSON archive
 //! (empty during warmup). Unpublished staging directories are never inputs.
 //! Reopening reconstructs the model and accumulators by running the committed
 //! prefix again. Requires deterministic hooks, identical builds and a pure
 //! observable. Timing measurements are excluded from the replay contract.
 
+mod measurements;
+use measurements::matches_samples;
+pub use measurements::Measurements;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
@@ -111,6 +114,8 @@ struct Checkpoint {
     seed: u64,
     #[serde(default)]
     compute_execution_plan: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    observables: BTreeMap<String, Observable>,
     previous: Option<u64>,
     boundary: Boundary,
     start: u64,
@@ -238,8 +243,12 @@ fn segment_disagrees(s: &Segment, spec: &Spec, cp: &Checkpoint) -> bool {
         || s.versions.get("solver") != Some(&spec.schema)
         || s.retention != Retention::Series
         || s.observables.get(&spec.name) != Some(&spec.observable)
-        || s.samples.len() != 1
-        || !s.samples.contains_key(&spec.name)
+        || !s.samples.keys().eq(s.observables.keys())
+        || if cp.observables.is_empty() {
+            s.samples.len() != 1
+        } else {
+            s.observables != cp.observables
+        }
         || cp.compute_execution_plan.as_ref().is_some_and(|plan| {
             s.results.attribute("compute_execution_plan") != Some(plan)
                 || s.results.attribute("derived_seed").and_then(Value::as_u64) != Some(cp.seed)
@@ -451,6 +460,10 @@ pub fn result_report(root: &Path, spec: &Spec) -> Result<Value, CarloError> {
         row["samples"] = serde_json::to_value(samples(segment, &stored.name))?;
         row["statistics"] =
             serde_json::to_value(segment.and_then(|s| s.results.get(&stored.name)))?;
+        if let Some(segment) = segment {
+            row["observables"] = serde_json::to_value(&segment.observables)?;
+            row["series"] = serde_json::to_value(&segment.samples)?;
+        }
         row["stride"] = 1.into();
         let record = super::record::Record::from_generation(
             &row,
@@ -484,9 +497,9 @@ pub struct Session<M: FromParams<Rng = Xoshiro256PlusPlus>> {
     root: PathBuf,
     spec: Spec,
     run: Run<M, Xoshiro256PlusPlus>,
-    observe: fn(&M) -> f64,
+    measurements: Measurements<M>,
     head: Head,
-    samples: Vec<f64>,
+    samples: BTreeMap<String, Vec<f64>>,
     poisoned: bool,
     /// Caller-owned state at the current boundary, persisted verbatim.
     pub controller: Vec<u8>,
@@ -499,7 +512,13 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         action: Action,
         observe: fn(&M) -> f64,
     ) -> Result<Self, CarloError> {
-        Self::open_inner(root, spec, action, observe, None)
+        Self::open_many(
+            root,
+            spec,
+            action,
+            Measurements::new(observe),
+            ComputeContext::serial(),
+        )
     }
 
     /// Bind execution resources before the first phase hook and any replay.
@@ -511,17 +530,18 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         observe: fn(&M) -> f64,
         compute: ComputeContext,
     ) -> Result<Self, CarloError> {
-        Self::open_inner(root, spec, action, observe, Some(compute))
+        Self::open_many(root, spec, action, Measurements::new(observe), compute)
     }
 
-    fn open_inner(
+    pub fn open_many(
         root: &Path,
         spec: &Spec,
         action: Action,
-        observe: fn(&M) -> f64,
-        compute: Option<ComputeContext>,
+        mut measurements: Measurements<M>,
+        compute: ComputeContext,
     ) -> Result<Self, CarloError> {
         spec.validate()?;
+        measurements.bind(spec)?;
         M::validate_params(&spec.params)?;
         let config = RunConfig {
             thermalization_sweeps: spec.thermalization,
@@ -537,21 +557,21 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             RunId::new(spec.stream.chain),
             &config,
             spec.seed(),
-            compute.unwrap_or_else(ComputeContext::serial),
+            compute,
         )?;
         let mut session = Self {
             root: root.into(),
             spec: spec.clone(),
             run,
-            observe,
+            measurements,
             head: Head::default(),
-            samples: Vec::new(),
+            samples: BTreeMap::new(),
             poisoned: false,
             controller: Vec::new(),
         };
         let mut head = Head::default();
         scan(root, spec, &mut head, |cp, segment| {
-            session.replay(cp, samples(segment.as_ref(), &spec.name))
+            session.replay(cp, segment.as_ref())
         })?;
         match (action, head.last) {
             (Action::Retry, None) => {}
@@ -564,15 +584,16 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         Ok(session)
     }
 
-    fn replay(&mut self, cp: Checkpoint, samples: &[f64]) -> Result<(), CarloError> {
+    fn replay(&mut self, cp: Checkpoint, segment: Option<&Segment>) -> Result<(), CarloError> {
         if cp.model != std::any::type_name::<M>() {
             return Err(invalid("model type changed"));
         }
+        self.measurements.verify(&cp.observables)?;
         while self.run.sweep_count() < cp.boundary.sweeps {
-            self.step()?;
+            self.step_inner(segment)?;
         }
         let ctx = self.run.context();
-        if self.samples != samples
+        if !matches_samples(segment, &self.samples)
             || ctx.rng != cp.rng
             || self.run.sweeps_done() != cp.boundary.measurements
             || serde_json::to_vec(&ctx.checkpoint_state())? != serde_json::to_vec(&cp.context)?
@@ -590,17 +611,27 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
 
     /// Returns the zero-based absolute sweep index and value after warmup.
     pub fn step(&mut self) -> Result<Option<(u64, f64)>, CarloError> {
+        self.step_inner(None)
+    }
+
+    fn step_inner(
+        &mut self,
+        historical: Option<&Segment>,
+    ) -> Result<Option<(u64, f64)>, CarloError> {
         if self.poisoned || self.run.is_complete() {
             return Err(invalid("failed or completed run"));
         }
         self.poisoned = true;
         let index = self.run.sweep_count();
         let row = if self.run.try_step()? == 1 {
-            let value = (self.observe)(self.run.mc());
-            if !value.is_finite() {
-                return Err(invalid("non-finite observation"));
-            }
-            self.samples.push(value);
+            self.measurements
+                .record(self.run.mc(), &mut self.samples, historical)?;
+            let value = self
+                .samples
+                .get(&self.spec.name)
+                .and_then(|values| values.last())
+                .copied()
+                .ok_or_else(|| invalid("missing primary observation"))?;
             Some((index, value))
         } else {
             None
@@ -642,8 +673,11 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         let manifest = if self.samples.is_empty() {
             None
         } else {
-            let estimates =
-                HashMap::from([(spec.name.clone(), Estimate::from_bins(&self.samples))]);
+            let estimates: HashMap<_, _> = self
+                .samples
+                .iter()
+                .map(|(name, values)| (name.clone(), Estimate::from_bins(values)))
+                .collect();
             let mut results = Results::from_measurements(&estimates);
             let mut metadata = results.metadata().clone();
             metadata.base_seed = spec.stream.base_seed;
@@ -660,10 +694,9 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             s.parameters = spec.parameters();
             s.versions.insert("solver".into(), spec.schema.clone());
             s.thermalization_end = Some(spec.thermalization);
-            s.observables
-                .insert(spec.name.clone(), spec.observable.clone());
+            s.observables = self.measurements.definitions().clone();
             s.retention = Retention::Series;
-            s.samples.insert(spec.name.clone(), self.samples.clone());
+            s.samples.clone_from(&self.samples);
             archive::append(&dir, Format::Json, &s)?;
             Some(checksum(&read(&dir.join("0.manifest.json"))?))
         };
@@ -674,6 +707,7 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
             spec: spec.clone(),
             seed: spec.seed(),
             compute_execution_plan: Some(plan),
+            observables: self.measurements.definitions().clone(),
             previous: self.head.hash,
             boundary,
             start,
@@ -686,9 +720,7 @@ impl<M: FromParams<Rng = Xoshiro256PlusPlus>> Session<M> {
         write(&dir.join("checkpoint.json"), &bytes)?;
         write(&dir.join("checksum"), &checksum(&bytes).to_le_bytes())?;
         let (_, hash, segment) = load(&dir, spec, self.head)?;
-        if samples(segment.as_ref(), &spec.name) != self.samples.as_slice()
-            || hash != checksum(&bytes)
-        {
+        if !matches_samples(segment.as_ref(), &self.samples) || hash != checksum(&bytes) {
             return Err(invalid("staging read-back mismatch"));
         }
         Ok(Pending {

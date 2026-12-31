@@ -135,7 +135,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-carlo-rs = "0.1.0-dev6"
+carlo-rs = "0.1.0-dev7"
 rand_xoshiro = "0.8"
 ```
 

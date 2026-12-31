@@ -2,6 +2,7 @@ from .analysis import Analysis, Diagnostics, analyze
 from .jobs import Job
 from .physics import PhysicsReport, physics
 from .query import Selection
+from .extensions import ExtensionError, ExtensionJob, bond, lattice, point, scan
 from .reader import (
     iter_archive,
     ReaderError,
@@ -14,7 +15,7 @@ from .reader import (
 )
 from .stored import read_records
 
-__version__ = "0.1.0.dev6"
+__version__ = "0.1.0.dev7"
 
 __all__ = [
     "__version__",
@@ -27,6 +28,12 @@ __all__ = [
     "physics",
     "PhysicsReport",
     "iter_archive",
+    "ExtensionError",
+    "ExtensionJob",
+    "bond",
+    "lattice",
+    "point",
+    "scan",
     "ReaderError",
     "read_analysis",
     "read_archive",

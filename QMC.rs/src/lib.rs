@@ -68,6 +68,7 @@ pub mod analysis;
 pub mod capabilities;
 pub mod controlled_limits;
 pub mod diagrammatic;
+pub mod extension;
 pub mod fermion;
 pub mod graph;
 pub mod impurity;

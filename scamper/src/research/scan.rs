@@ -55,7 +55,10 @@ fn scalar(name: &str, x: f64) -> Result<Scalar, String> {
     if !x.is_finite() {
         return Err(format!("nonfinite {name}"));
     }
-    if matches!(name, "L" | "slices") {
+    if super::native::PARAMETERS
+        .get(name)
+        .is_some_and(|p| p.kind == "integer")
+    {
         if x.fract() != 0.0 || !(1.0..=9_007_199_254_740_991.0).contains(&x) {
             return Err(format!("invalid positive integer {name}"));
         }
@@ -423,7 +426,7 @@ impl Reservation {
 }
 
 fn is_model_input(key: &str) -> bool {
-    matches!(key, "L" | "J" | "beta" | "h" | "slices")
+    super::native::PARAMETERS.contains_key(key)
 }
 
 impl Point {
