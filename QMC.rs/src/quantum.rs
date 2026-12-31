@@ -1,5 +1,7 @@
 mod finite;
+mod path;
 pub use finite::*;
+pub use path::*;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
