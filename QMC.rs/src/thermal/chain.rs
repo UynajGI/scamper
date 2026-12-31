@@ -51,23 +51,27 @@ impl Chain {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(text)?;
                 let model = SiamModel::new(*impurity_energy, u, beta, levels).map_err(text)?;
-                match p.solver {
-                    Solver::CtInt { proposals } => Ok(Self::ImpurityInt(Box::new(
-                        CtiSampler::new(model, proposals).map_err(text)?,
-                    ))),
-                    Solver::CtAux { k, proposals } => {
-                        let aux = CauxSampler::new(&model, k, proposals).map_err(text)?;
-                        if Some(aux.model().impurity_energy()) != p.effective_impurity_energy {
-                            return Err("CT-AUX impurity shift mismatch".into());
-                        }
-                        Ok(Self::ImpurityAux(Box::new(aux)))
-                    }
-                    Solver::CtHyb { proposals } => Ok(Self::Hyb(Box::new(
-                        CthybSampler::new(model, proposals).map_err(text)?,
-                    ))),
-                    _ => Err("unsupported impurity solver".into()),
-                }
+                Self::impurity(model, p)
             }
+        }
+    }
+
+    fn impurity(model: SiamModel, p: &Parameters) -> Outcome<Self> {
+        match p.solver {
+            Solver::CtInt { proposals } => Ok(Self::ImpurityInt(Box::new(
+                CtiSampler::new(model, proposals).map_err(text)?,
+            ))),
+            Solver::CtAux { k, proposals } => {
+                let aux = CauxSampler::new(&model, k, proposals).map_err(text)?;
+                if Some(aux.model().impurity_energy()) != p.effective_impurity_energy {
+                    return Err("CT-AUX impurity shift mismatch".into());
+                }
+                Ok(Self::ImpurityAux(Box::new(aux)))
+            }
+            Solver::CtHyb { proposals } => Ok(Self::Hyb(Box::new(
+                CthybSampler::new(model, proposals).map_err(text)?,
+            ))),
+            _ => Err("unsupported impurity solver".into()),
         }
     }
 
@@ -88,9 +92,8 @@ impl Chain {
         }
     }
 
-    pub(super) fn measure(&self, plan: &Plan, rng: &mut Rng) -> Outcome<Sample> {
-        let n = plan.physical.site_count() as f64;
-        let times = match &plan.grid {
+    fn measurement_times(grid: Option<&Grid>, rng: &mut Rng) -> Outcome<Vec<f64>> {
+        Ok(match grid {
             None => Vec::new(),
             Some(Grid::Points(points)) => points.clone(),
             Some(Grid::BinEdges(edges)) => edges
@@ -104,8 +107,36 @@ impl Chain {
                     Ok(t)
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-        };
-        let mut sample = match self {
+        })
+    }
+
+    pub(super) fn measure(&self, plan: &Plan, rng: &mut Rng) -> Outcome<Sample> {
+        let n = plan.physical.site_count() as f64;
+        let times = Self::measurement_times(plan.grid.as_ref(), rng)?;
+        let mut sample = self.measure_at(plan, n, times)?;
+        if matches!(plan.observables.get("density"), Some(Origin::Symmetry(_))) {
+            sample.density = 1.0;
+        }
+        if sample.sign.abs() != 1.0
+            || !sample.raw_density.is_finite()
+            || !sample.raw_double.is_finite()
+            || sample.raw_energy.is_some_and(|v| !v.is_finite())
+        {
+            return Err("singular or nonfinite measurement".into());
+        }
+        Ok(sample)
+    }
+
+    fn hyb_green(s: &CthybSampler, grid: Option<&Grid>, times: &[f64]) -> Outcome<Vec<f64>> {
+        match grid {
+            Some(Grid::BinEdges(edges)) => s.green_bin_averages(edges, times).map_err(text),
+            None => Ok(Vec::new()),
+            Some(Grid::Points(_)) => Err("CT-HYB needs bin edges".into()),
+        }
+    }
+
+    fn measure_at(&self, plan: &Plan, n: f64, times: Vec<f64>) -> Outcome<Sample> {
+        Ok(match self {
             Self::Dqmc(s) => {
                 let x = s.try_measure().map_err(text)?;
                 Sample {
@@ -193,13 +224,7 @@ impl Chain {
                 }
             }
             Self::Hyb(s) => {
-                let green = match &plan.grid {
-                    Some(Grid::BinEdges(edges)) => {
-                        s.green_bin_averages(edges, &times).map_err(text)?
-                    }
-                    None => Vec::new(),
-                    Some(Grid::Points(_)) => return Err("CT-HYB needs bin edges".into()),
-                };
+                let green = Self::hyb_green(s, plan.grid.as_ref(), &times)?;
                 Sample {
                     sign: s.sign(),
                     density: s.density(0) + s.density(1),
@@ -213,17 +238,6 @@ impl Chain {
                     measurement_times: times,
                 }
             }
-        };
-        if matches!(plan.observables.get("density"), Some(Origin::Symmetry(_))) {
-            sample.density = 1.0;
-        }
-        if sample.sign.abs() != 1.0
-            || !sample.raw_density.is_finite()
-            || !sample.raw_double.is_finite()
-            || sample.raw_energy.is_some_and(|v| !v.is_finite())
-        {
-            return Err("singular or nonfinite measurement".into());
-        }
-        Ok(sample)
+        })
     }
 }

@@ -280,6 +280,29 @@ impl Archive {
         Ok(archive)
     }
     pub fn validate(&self) -> Outcome<()> {
+        let baseline = self.validate_plan()?;
+        self.validate_sweeps()?;
+        let custom: Vec<_> = self
+            .plan
+            .observables
+            .keys()
+            .filter(|k| !baseline.observables.contains_key(*k))
+            .collect();
+        for record in &self.records {
+            self.validate_measurement(record, &custom)?;
+        }
+        if self.resumed_at.windows(2).any(|v| v[0] > v[1])
+            || self
+                .resumed_at
+                .iter()
+                .any(|&v| v > self.records.len() || v % self.sampling.bin_size != 0)
+        {
+            return Err("invalid checkpoint history boundary".into());
+        }
+        Ok(())
+    }
+
+    fn validate_plan(&self) -> Outcome<Plan> {
         if self.provenance != Provenance::new(self.sampling) {
             return Err("checkpoint schema, version, backend or random stream mismatch".into());
         }
@@ -298,6 +321,10 @@ impl Archive {
             return Err("invalid effective parameters or estimator definition".into());
         }
 
+        Ok(baseline)
+    }
+
+    fn validate_sweeps(&self) -> Outcome<()> {
         if self.records.len() != self.sampling.count()?
             || self.records.iter().enumerate().any(|(i, r)| {
                 r.sweep != self.sampling.warmup + i + 1
@@ -311,55 +338,47 @@ impl Archive {
                 "inconsistent checkpoint coordinates, sign, grid or update counters".into(),
             );
         }
-        let custom: Vec<_> = self
-            .plan
-            .observables
-            .keys()
-            .filter(|k| !baseline.observables.contains_key(*k))
-            .collect();
-        for record in &self.records {
-            let sample = &record.sample;
-            let times = &sample.measurement_times;
-            let valid = match &self.plan.grid {
-                None => times.is_empty(),
-                Some(Grid::Points(x)) => times == x,
-                Some(Grid::BinEdges(edges)) => {
-                    times.len() == sample.green.len()
-                        && times
-                            .iter()
-                            .zip(edges.windows(2))
-                            .all(|(&t, w)| w[0] < t && t < w[1])
-                }
-            };
-            if !valid
-                || record.custom.len() != custom.len()
-                || custom.iter().any(|k| !record.custom.contains_key(*k))
-            {
-                return Err(format!(
-                    "measurement coordinates or observable set changed at sweep {}",
-                    record.sweep
-                ));
-            }
-            if !sample.raw_density.is_finite()
-                || !sample.raw_double.is_finite()
-                || sample.raw_energy.is_some_and(|x| !x.is_finite())
-                || sample.energy_per_site.is_some() != p.effective_mu.is_some()
-                || sample.raw_energy.is_some() != p.effective_mu.is_some()
-                || sample.order.is_none() != matches!(p.solver, Solver::Dqmc { .. })
-            {
-                return Err(format!("invalid raw estimator at sweep {}", record.sweep));
-            }
-            for name in self.plan.observables.keys() {
-                record.value(name)?;
+        Ok(())
+    }
+
+    fn valid_measurement_times(&self, sample: &Sample) -> bool {
+        let times = &sample.measurement_times;
+        match &self.plan.grid {
+            None => times.is_empty(),
+            Some(Grid::Points(x)) => times == x,
+            Some(Grid::BinEdges(edges)) => {
+                times.len() == sample.green.len()
+                    && times
+                        .iter()
+                        .zip(edges.windows(2))
+                        .all(|(&t, w)| w[0] < t && t < w[1])
             }
         }
-        if self.resumed_at.windows(2).any(|v| v[0] > v[1])
-            || self
-                .resumed_at
-                .iter()
-                .any(|&v| v > self.records.len() || v % self.sampling.bin_size != 0)
+    }
+
+    fn validate_measurement(&self, record: &Record, custom: &[&String]) -> Outcome<()> {
+        let sample = &record.sample;
+        let p = &self.plan.parameters;
+        if !self.valid_measurement_times(sample)
+            || record.custom.len() != custom.len()
+            || custom.iter().any(|k| !record.custom.contains_key(*k))
         {
-            return Err("invalid checkpoint history boundary".into());
+            return Err(format!(
+                "measurement coordinates or observable set changed at sweep {}",
+                record.sweep
+            ));
+        }
+        if !sample.raw_density.is_finite()
+            || !sample.raw_double.is_finite()
+            || sample.raw_energy.is_some_and(|x| !x.is_finite())
+            || sample.energy_per_site.is_some() != p.effective_mu.is_some()
+            || sample.raw_energy.is_some() != p.effective_mu.is_some()
+            || sample.order.is_none() != matches!(p.solver, Solver::Dqmc { .. })
+        {
+            return Err(format!("invalid raw estimator at sweep {}", record.sweep));
+        }
+        for name in self.plan.observables.keys() {
+            record.value(name)?;
         }
         Ok(())
     }
