@@ -183,6 +183,21 @@ def _json(value):
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
 
+def _restore_request(row):
+    plan = row['plan']
+    request = deepcopy(plan['point'])
+    # The effective definition excludes measurement-only operators.
+    if request['model'] == 'quantum':
+        metadata = plan['metadata']
+        definition = request['definition']
+        if 'correlations' in metadata:
+            definition['correlations'] = deepcopy(metadata['correlations'])
+        if 'measurement_operators' in metadata:
+            operators = definition['hamiltonian'].setdefault('operators', {})
+            operators.update(deepcopy(metadata['measurement_operators']))
+    return request
+
+
 def _native_records(raw, snapshot):
     # Rust hashes the compact serde_json bytes of Archive, including checkpoints.
     # Re-encoding Python floats can change exponent spelling and break the digest.
@@ -374,7 +389,7 @@ class ExtensionJob:
             result = self._call('records', [requests[i] for i in ids])
         self.data.update(deepcopy(_index(result['points'])))
         if not requests:
-            self.points = [deepcopy(row['plan']['point']) for row in self.data.values()]
+            self.points = [_restore_request(row) for row in self.data.values()]
         return result
 
     def statistics(self, names=None, *, joint=False, block=1, derived=None):
@@ -430,7 +445,7 @@ class ExtensionJob:
         if 'archive' in snapshot:
             records = _native_records(raw, snapshot)
             job = cls(binary, path.parent if root is None else root,
-                      (row['plan']['point'] for row in records.values()))
+                      (_restore_request(row) for row in records.values()))
             job.data = records
             return job
         if snapshot.get('format') != 'scamper-extensions/1':

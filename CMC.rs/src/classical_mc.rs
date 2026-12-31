@@ -459,10 +459,11 @@ fn validate_compact_dimensions(lattice_type: &str, lx: usize, ly: usize) -> Resu
     }
 }
 
-impl<H, A> FromParams for ClassicalMC<H, A, DefaultObservableSet<H>>
+impl<H, A, O> FromParams for ClassicalMC<H, A, O>
 where
-    H: Hamiltonian + Initializable + Measurable + FromHamiltonianParams,
+    H: Hamiltonian + Initializable + FromHamiltonianParams,
     A: Algorithm<H> + Default,
+    O: ObservableSet<H> + Default,
 {
     fn validate_params(params: &Params) -> Result<(), CarloError> {
         let beta = parse_param::<f64>(params, "beta")?.unwrap_or(1.0);
@@ -519,7 +520,7 @@ where
             system,
             model,
             algorithm: A::default(),
-            observables: DefaultObservableSet::new(),
+            observables: O::default(),
         })
     }
 }

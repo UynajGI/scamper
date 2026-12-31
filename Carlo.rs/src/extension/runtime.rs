@@ -34,8 +34,7 @@ pub fn with_cli_input(f: impl FnOnce(&[u8]) -> Outcome<Value>) -> Outcome<Option
 
 /// `target` and `chains` are totals. Resume extends the measurement budget,
 /// append increases the chain count at the same budget. Records selects by ID
-/// only (empty selects all). Preview never touches storage. Cooperative preview
-/// opens a fresh state to query support, without updating or measuring.
+/// only (empty selects all). Preview never opens model state or storage.
 ///
 /// SCAMPER_RANKS_PER_CHAIN defaults to 1. Larger values require MPI, must
 /// divide world size and select collective updates within contiguous groups.
@@ -68,28 +67,18 @@ pub fn execute(
         let result = if counts[&id] != 1 {
             Err("duplicate point id".into())
         } else {
-            plan(registry, point)
+            plan(registry, point).and_then(|plan| {
+                if group.width > 1 && plan.metadata.get("intra_chain_parallel").and_then(Value::as_bool) != Some(true) {
+                    return Err(format!("point {id} update {} does not declare cooperative MPI support; set SCAMPER_RANKS_PER_CHAIN=1",plan.point.update));
+                }
+                Ok(plan)
+            })
         };
         (id, result)
     });
     if command == "preview" {
         let rows: Vec<_> = planned
-            .map(|(id, result)| {
-                let result = result.and_then(|plan| {
-                    if group.width > 1 {
-                        let step = Step {
-                            plan: &plan,
-                            chain: 0,
-                            sweep: 0,
-                            seed: seed(&plan.point, 0),
-                        };
-                        let state = registry.open(&step, None)?;
-                        group.check_state(state.as_ref())?;
-                    }
-                    Ok(plan)
-                });
-                (id, group.agree(result))
-            })
+            .map(|(id, result)| (id, group.agree(result)))
             .map(|(id, result)| match result {
                 Ok(plan) => json!({"id":id,"plan":plan,"error":null}),
                 Err(error) => json!({"id":id,"plan":null,"error":error}),
@@ -100,7 +89,6 @@ pub fn execute(
     if !matches!(command, "run" | "resume" | "append") {
         return Err(format!("unknown extension command {command}"));
     }
-    group.split()?;
     let mut plans = Vec::new();
     let mut errors = Vec::new();
     for (id, result) in planned {
@@ -117,14 +105,23 @@ pub fn execute(
     } else {
         Err(errors.join("\n"))
     })?;
-    group.same_request(command, &plans)?;
+    group.split()?;
+    if group.size > 1 {
+        let identities = plans
+            .iter()
+            .map(|p| json!([p.point, p.schema, p.versions, p.observables]))
+            .collect::<Vec<_>>();
+        group.same_request(command, &identities)?;
+    }
     let mut archive = group.primary(|| Archive::load(root))?;
     let jobs = group.agree(prepare(registry, command, &plans, &archive, &group))?;
     let ids: Vec<_> = plans.iter().map(|p| p.point.id).collect();
     if command == "resume"
-        && plans
-            .iter()
-            .all(|plan| archive.points[&plan.point.id].plan == *plan)
+        && group.primary(|| {
+            Ok(plans
+                .iter()
+                .all(|plan| archive.points[&plan.point.id].plan == *plan))
+        })?
     {
         return archive.report(ids);
     }
@@ -145,6 +142,7 @@ pub fn execute(
         }
         changes.push(chains);
     }
+    let plans = group.primary(|| Ok(plans))?;
     for (plan, mut chains) in plans.into_iter().zip(changes) {
         let id = plan.point.id;
         let mut record = archive.points.remove(&id).unwrap_or_else(|| Record {

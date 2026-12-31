@@ -2,7 +2,6 @@ use super::{execute, Outcome, Point, Registry};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -77,13 +76,10 @@ fn invoke(registry: &Registry, args: &[OsString]) -> Outcome<Option<Value>> {
         return Err("expected extensions command".into());
     }
     let command = command.to_str().ok_or("invalid command encoding")?;
-    let mut input = Vec::new();
-    if command != "describe" {
-        std::io::stdin()
-            .read_to_end(&mut input)
-            .map_err(|e| e.to_string())?;
+    if command == "describe" && std::env::var("SCAMPER_CHAIN_MODE").as_deref() != Ok("mpi") {
+        return Ok(Some(registry.declaration()));
     }
-    request(registry, command, Path::new(root), &input).map(Some)
+    super::with_cli_input(|input| request(registry, command, Path::new(root), input))
 }
 
 pub fn cli(registry: &Registry, args: &[OsString]) -> ExitCode {
