@@ -899,6 +899,15 @@ fn main() -> ExitCode {
     if structured {
         args.pop();
     }
+    if args.first().is_some_and(|arg| arg == "extensions") {
+        return match scamper::extensions() {
+            Ok(registry) => scamper::carlo_rs::extension::cli(&registry, &args),
+            Err(error) => {
+                println!("{}", json!({"error":error}));
+                ExitCode::from(2)
+            }
+        };
+    }
     match dispatch(&args) {
         Ok(value) => {
             println!("{value}");
