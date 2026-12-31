@@ -15,6 +15,38 @@ fn ratio(left: &Sector, paths: &[(Sector, Sector)]) -> f64 {
     d / z
 }
 
+fn future_windows(transfer: &[f64], mut z: Sector, doubles: &Sector) -> Vec<(Sector, Sector)> {
+    let transfer = SMatrix::<f64, 36, 36>::from_column_slice(transfer);
+    let mut future = Vec::new();
+    let mut d = doubles.component_mul(&z);
+    for _ in 0..=1680 {
+        future.push((z, d));
+        let evolve = |x: &Sector| {
+            Sector::from_column_slice(
+                (transfer * nalgebra::SVector::<f64, 36>::from_column_slice(x.as_slice()))
+                    .as_slice(),
+            )
+        };
+        let next = evolve(&z);
+        d = evolve(&d) / next.norm();
+        z = next.normalize();
+    }
+    future
+}
+
+fn field_layers(model: &HubbardModel) -> Vec<(Sector, Sector)> {
+    (0..16)
+        .map(|bits| {
+            let f: Vec<_> = (0..4)
+                .map(|i| if bits & (1 << i) == 0 { -1 } else { 1 })
+                .collect();
+            let matrix =
+                |spin| Sector::from_column_slice(wedge(&slice_matrix(model, spin, &f)).as_slice());
+            (matrix(1.0), matrix(-1.0).transpose())
+        })
+        .collect()
+}
+
 fn split(seed: u64, norm: bool) -> [f64; 7] {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut s = if norm {
@@ -32,35 +64,10 @@ fn split(seed: u64, norm: bool) -> [f64; 7] {
         bra = (&transfer * bra).normalize();
     }
     let guide = |x: &Sector| if norm { x.norm() } else { left[0].dot(x) };
-    let layers: Vec<_> = (0..16)
-        .map(|bits| {
-            let f: Vec<_> = (0..4)
-                .map(|i| if bits & (1 << i) == 0 { -1 } else { 1 })
-                .collect();
-            let matrix = |spin| {
-                Sector::from_column_slice(wedge(&slice_matrix(&s.model, spin, &f)).as_slice())
-            };
-            (matrix(1.0), matrix(-1.0).transpose())
-        })
-        .collect();
+    let layers = field_layers(&s.model);
     // Also resolve the bias *before* insertion. Evaluate every future
     // window on the same summed 36-vector using its exact remaining bra.
-    let mut future = Vec::new();
-    let mut z = left[96];
-    let mut d = doubles.component_mul(&z);
-    let transfer = SMatrix::<f64, 36, 36>::from_column_slice(transfer.as_slice());
-    for _ in 0..=1680 {
-        future.push((z, d));
-        let evolve = |x: &Sector| {
-            Sector::from_column_slice(
-                (transfer * nalgebra::SVector::<f64, 36>::from_column_slice(x.as_slice()))
-                    .as_slice(),
-            )
-        };
-        let next = evolve(&z);
-        d = evolve(&d) / next.norm();
-        z = next.normalize();
-    }
+    let future = future_windows(transfer.as_slice(), left[96], &doubles);
     let times = windows(1);
     let mut forward = s.clone();
     let mut stream = rng.clone();
