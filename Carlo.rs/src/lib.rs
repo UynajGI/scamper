@@ -164,7 +164,6 @@ mod estimate;
 pub mod evaluable;
 pub mod job;
 pub mod lattice;
-pub mod topology;
 mod measurements;
 pub mod merge;
 mod monte_carlo;
@@ -179,6 +178,7 @@ pub mod rng_stream;
 pub mod run;
 mod run_control;
 mod scheduler;
+pub mod topology;
 mod version;
 
 pub use acceptance::accept_log_probability;

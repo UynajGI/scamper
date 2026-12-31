@@ -43,31 +43,42 @@ impl Lattice {
             return Err("lattice: inconsistent shape, vectors or periodic axes".into());
         }
         if self.basis.is_empty()
-            || self.vectors.iter().chain(&self.basis).any(|v| {
-                v.len() != dim || v.iter().any(|x| !x.is_finite())
-            })
+            || self
+                .vectors
+                .iter()
+                .chain(&self.basis)
+                .any(|v| v.len() != dim || v.iter().any(|x| !x.is_finite()))
         {
             return Err("lattice: expected finite Cartesian basis and primitive vectors".into());
         }
         for (index, bond) in self.bonds.iter().enumerate() {
-            if bond.offset.len() != rank || bond.from >= self.basis.len()
-                || bond.to >= self.basis.len() || bond.kind.trim().is_empty()
+            if bond.offset.len() != rank
+                || bond.from >= self.basis.len()
+                || bond.to >= self.basis.len()
+                || bond.kind.trim().is_empty()
             {
-                return Err(format!("lattice.bonds[{index}]: invalid basis index, kind or offset"));
+                return Err(format!(
+                    "lattice.bonds[{index}]: invalid basis index, kind or offset"
+                ));
             }
         }
         self.shape.iter().try_fold(1usize, |count, &length| {
-            count.checked_mul(length).filter(|&n| n > 0 && n <= isize::MAX as usize)
+            count
+                .checked_mul(length)
+                .filter(|&n| n > 0 && n <= isize::MAX as usize)
                 .ok_or_else(|| "lattice.shape: zero extent or size overflow".to_owned())
         })
     }
 
     fn cell(&self, mut index: usize) -> Vec<usize> {
-        self.shape.iter().map(|&length| {
-            let coordinate = index % length;
-            index /= length;
-            coordinate
-        }).collect()
+        self.shape
+            .iter()
+            .map(|&length| {
+                let coordinate = index % length;
+                index /= length;
+                coordinate
+            })
+            .collect()
     }
 
     fn edge(&self, index: usize, cell: &[usize], bond: &Bond) -> Option<Edge> {
@@ -95,7 +106,12 @@ impl Lattice {
         let cells = self.cells()?;
         let mut sites = Vec::new();
         let mut edges = Vec::new();
-        sites.try_reserve_exact(cells.checked_mul(self.basis.len()).ok_or("site count overflow")?)
+        sites
+            .try_reserve_exact(
+                cells
+                    .checked_mul(self.basis.len())
+                    .ok_or("site count overflow")?,
+            )
             .map_err(|e| format!("lattice.sites: {e}"))?;
         for index in 0..cells {
             let cell = self.cell(index);
@@ -111,9 +127,15 @@ impl Lattice {
                 }
                 sites.push(position);
             }
-            edges.try_reserve(self.bonds.len()).map_err(|e| format!("lattice.edges: {e}"))?;
+            edges
+                .try_reserve(self.bonds.len())
+                .map_err(|e| format!("lattice.edges: {e}"))?;
             // Keep parallel bonds and winding numbers even when endpoint pairs coincide.
-            edges.extend(self.bonds.iter().filter_map(|bond| self.edge(index, &cell, bond)));
+            edges.extend(
+                self.bonds
+                    .iter()
+                    .filter_map(|bond| self.edge(index, &cell, bond)),
+            );
         }
         Ok(Topology { sites, edges })
     }
