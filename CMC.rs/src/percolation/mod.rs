@@ -167,17 +167,18 @@ pub use potts_phase::{
 };
 pub use probability::{Probability, ProbabilityError, ProbabilityField};
 pub use process::{
-    invasion_run, invasion_run_with_priority, kcore_decompose, kcore_decompose_with_clock,
-    AchlioptasError, AchlioptasGrid, AchlioptasProcessMC, AchlioptasRule, AchlioptasScore,
-    AchlioptasStepRecord, AchlioptasTie, BootstrapDynamics, BootstrapError, BootstrapOutcome,
-    BootstrapPercolationMC, BootstrapSeedRule, BootstrapSeeds, BootstrapThreshold,
-    BootstrapThresholdRule, BootstrapWorkspace, CandidateSampling, CoreThresholdRule,
-    CoreThresholds, EdgeUniverse, IncrementalError, IncrementalSummary, IncrementalUnionWorkspace,
-    InvasionCandidate, InvasionError, InvasionMode, InvasionOutcome, InvasionPercolationMC,
-    InvasionPriorityRule, InvasionStop, InvasionStopReason, InvasionStopRule, InvasionTrapping,
-    InvasionTrappingRule, InvasionWorkspace, KCoreError, KCoreMC, KCoreSummary, KCoreWorkspace,
-    NeighborCounters, ProcessError, ProcessQueue, ProcessTrajectory, StampFlags, TiePolicy,
-    UpdateClock, UpdateClockError, UpdateStep,
+    drive_firefighter, drive_firefighter_with_budget, invasion_run, invasion_run_with_priority,
+    kcore_decompose, kcore_decompose_with_clock, AchlioptasError, AchlioptasGrid,
+    AchlioptasProcessMC, AchlioptasRule, AchlioptasScore, AchlioptasStepRecord, AchlioptasTie,
+    BootstrapDynamics, BootstrapError, BootstrapOutcome, BootstrapPercolationMC, BootstrapSeedRule,
+    BootstrapSeeds, BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace,
+    CandidateSampling, CoreThresholdRule, CoreThresholds, EdgeUniverse, Firefighter,
+    FirefighterError, FirefighterModel, FirefighterRound, FirefighterState, IncrementalError,
+    IncrementalSummary, IncrementalUnionWorkspace, InvasionCandidate, InvasionError, InvasionMode,
+    InvasionOutcome, InvasionPercolationMC, InvasionPriorityRule, InvasionStop, InvasionStopReason,
+    InvasionStopRule, InvasionTrapping, InvasionTrappingRule, InvasionWorkspace, KCoreError,
+    KCoreMC, KCoreSummary, KCoreWorkspace, NeighborCounters, ProcessError, ProcessQueue,
+    ProcessTrajectory, StampFlags, TiePolicy, UpdateClock, UpdateClockError, UpdateStep,
 };
 pub use query::{BoundaryQuery, BoundaryQueryError};
 pub use random_cluster::{ClusterQ, RandomClusterError, RandomClusterMC};

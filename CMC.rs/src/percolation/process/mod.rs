@@ -11,6 +11,7 @@
 
 mod achlioptas;
 mod bootstrap;
+mod firefighter;
 mod incremental;
 mod invasion;
 mod kcore;
@@ -25,6 +26,10 @@ pub use bootstrap::{
     BootstrapDynamics, BootstrapError, BootstrapOutcome, BootstrapPercolationMC, BootstrapSeedRule,
     BootstrapSeeds, BootstrapThreshold, BootstrapThresholdRule, BootstrapWorkspace, UpdateClock,
     UpdateClockError, UpdateStep,
+};
+pub use firefighter::{
+    drive_firefighter, drive_firefighter_with_budget, Firefighter, FirefighterError,
+    FirefighterModel, FirefighterRound, FirefighterState,
 };
 pub use incremental::{
     IncrementalError, IncrementalSummary, IncrementalUnionWorkspace, ProcessTrajectory,
