@@ -23,5 +23,6 @@ pub use carlo_rs::compute;
 pub use cmc_rs;
 pub use qmc_rs;
 
+pub mod physics;
 pub mod research;
 pub mod research_batch;

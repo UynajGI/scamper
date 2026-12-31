@@ -1,5 +1,6 @@
 from .analysis import Analysis, Diagnostics, analyze
 from .jobs import Job
+from .physics import physics
 from .query import Selection
 from .reader import (
     iter_archive,
@@ -13,7 +14,7 @@ from .reader import (
 )
 from .stored import read_records
 
-__version__ = "0.1.0.dev5"
+__version__ = "0.1.0.dev6"
 
 __all__ = [
     "__version__",
@@ -23,6 +24,7 @@ __all__ = [
     "Analysis",
     "Diagnostics",
     "analyze",
+    "physics",
     "iter_archive",
     "ReaderError",
     "read_analysis",
