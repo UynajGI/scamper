@@ -42,9 +42,7 @@ impl ThermalScan {
     }
 
     pub fn append(&mut self, model: &Model, betas: &[f64]) -> Result<(), String> {
-        if self.metadata != provenance(model, self.limit)? {
-            return Err("thermal scan model changed".into());
-        }
+        archive::compare(&self.metadata, &provenance(model, self.limit)?, "thermal")?;
         let results = betas
             .iter()
             .map(|&beta| model.thermal(beta, self.limit))
@@ -63,8 +61,9 @@ impl ThermalScan {
 
     pub fn restore(model: &Model, limit: usize, path: impl AsRef<Path>) -> Result<Self, String> {
         let scan: Self = archive::load(path.as_ref(), KIND)?;
-        if scan.limit != limit || scan.metadata != provenance(model, limit)? {
-            return Err("thermal archive model, truncation or solver changed".into());
+        archive::compare(&scan.metadata, &provenance(model, limit)?, "thermal")?;
+        if scan.limit != limit {
+            return Err("inconsistent thermal dimension limit".into());
         }
         Ok(scan)
     }

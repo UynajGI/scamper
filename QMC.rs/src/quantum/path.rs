@@ -69,7 +69,7 @@ fn identity(id: Identity, weight: Weight) -> Result<Value, String> {
             id.name
         ));
     }
-    Ok(json!({"name":id.name,"version":id.version,"parameters":id.parameters}))
+    serde_json::to_value(id).map_err(|e| e.to_string())
 }
 
 impl System {

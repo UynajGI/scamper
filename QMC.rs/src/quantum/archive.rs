@@ -9,6 +9,32 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+pub(super) fn compare(saved: &Value, current: &Value, path: &str) -> Result<(), String> {
+    match (saved, current) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (key, old) in a {
+                let field = format!("{path}.{key}");
+                let new = b.get(key).ok_or_else(|| format!("removed {field}"))?;
+                compare(old, new, &field)?;
+            }
+            if let Some(key) = b.keys().find(|k| !a.contains_key(*k)) {
+                return Err(format!("added {path}.{key}"));
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                return Err(format!("changed {path} length"));
+            }
+            for (i, (old, new)) in a.iter().zip(b).enumerate() {
+                compare(old, new, &format!("{path}[{i}]"))?;
+            }
+        }
+        _ if saved != current => return Err(format!("changed {path}")),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn schema(kind: &str) -> String {
     format!("qmc-rs/{}/{kind}/1", env!("CARGO_PKG_VERSION"))
 }

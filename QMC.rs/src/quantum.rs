@@ -10,13 +10,27 @@ pub use finite::*;
 pub use path::*;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Parameter {
+    Bool(bool),
+    Integer(i64),
+    Unsigned(u64),
+    Text(String),
+    Vector(Vec<f64>),
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Identity {
     pub name: String,
     pub version: String,
     pub parameters: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed_parameters: BTreeMap<String, Parameter>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_sha256: BTreeMap<String, String>,
 }
 
 impl Identity {
@@ -25,12 +39,48 @@ impl Identity {
             name: name.into(),
             version: version.into(),
             parameters: BTreeMap::new(),
+            typed_parameters: BTreeMap::new(),
+            data_sha256: BTreeMap::new(),
         }
+    }
+
+    pub fn with_data(mut self, name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
+        let key = name.into();
+        if key.trim().is_empty() || self.data_sha256.contains_key(&key) {
+            return Err(format!("empty or duplicate data identifier {key:?}"));
+        }
+        self.data_sha256
+            .insert(key, format!("{:x}", Sha256::digest(bytes)));
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() || self.version.trim().is_empty() {
             return Err("callback name and version must be nonempty".into());
+        }
+        for (key, value) in &self.typed_parameters {
+            if key.trim().is_empty() || self.parameters.contains_key(key) {
+                return Err(format!(
+                    "empty or duplicate parameter {key:?} in {}",
+                    self.name
+                ));
+            }
+            if let Parameter::Vector(values) = value {
+                if values.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("non-finite vector {key:?} in {}", self.name));
+                }
+            }
+        }
+        for (key, hash) in &self.data_sha256 {
+            if key.trim().is_empty()
+                || hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(format!("invalid SHA-256 for {key:?} in {}", self.name));
+            }
         }
         for (key, value) in &self.parameters {
             if key.trim().is_empty() || !value.is_finite() {

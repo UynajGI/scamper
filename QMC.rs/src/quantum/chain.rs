@@ -135,13 +135,13 @@ impl Chain {
     }
 
     fn compatible(&self, system: &System, config: &PimcConfig) -> Result<(), String> {
-        if self.config != *config
-            || self.metadata != provenance(system, config, &self.initial)?.0
-            || self.names != system.names()
-        {
-            return Err(
-                "PIMC parameters, callbacks, model or measurement definitions changed".into(),
-            );
+        let (current, _) = provenance(system, config, &self.initial)?;
+        if self.metadata != current {
+            archive::compare(&self.metadata["model"], &current["model"], "PIMC.model")?;
+            archive::compare(&self.metadata, &current, "PIMC")?;
+        }
+        if self.config != *config || self.names != system.names() {
+            return Err("inconsistent PIMC configuration or measurement names".into());
         }
         if self.sweeps != sweep_count(config, self.samples.len())? {
             return Err("inconsistent sweep count".into());
