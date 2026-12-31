@@ -77,7 +77,7 @@ impl Hamiltonian {
         Ok(h)
     }
 
-    pub(super) fn compile(def: &Definition, parameters: &Fields) -> Outcome<Self> {
+    fn compile_lattice(def: &Definition) -> Outcome<(Topology, CsrLattice)> {
         let q = def.spins.len();
         if q < 2
             || def
@@ -102,6 +102,82 @@ impl Hamiltonian {
             .map(|e| Bond::new(e.from, e.to, BondType::Generic, 1.0))
             .collect();
         let graph = CsrLattice::try_from_edges(n, edges)?;
+        Ok((topology, graph))
+    }
+
+    fn pair_table(
+        def: &Definition,
+        kind: &str,
+        table: &[Vec<f64>],
+        path: &str,
+    ) -> Outcome<Vec<f64>> {
+        let q = def.spins.len();
+        if table.len() != q || table.iter().any(|r| r.len() != q) {
+            return Err(format!("{path}.table: expected {q} by {q}"));
+        }
+        if def
+            .lattice
+            .bonds
+            .iter()
+            .any(|b| b.kind == kind && !b.directed)
+            && (0..q).any(|i| (0..i).any(|j| table[i][j] != table[j][i]))
+        {
+            return Err(format!("{path}.table: undirected bonds require symmetry"));
+        }
+        Ok(table.iter().flatten().copied().collect())
+    }
+
+    fn index_local_term(
+        local: &mut [Vec<usize>],
+        sites: &[usize],
+        index: usize,
+        path: &str,
+    ) -> Outcome<()> {
+        if sites.is_empty() {
+            for list in local {
+                list.push(index);
+            }
+        } else {
+            for &site in sites {
+                if site >= local.len() || local[site].last() == Some(&index) {
+                    return Err(format!("{path}.sites: repeated or invalid site {site}"));
+                }
+                local[site].push(index);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_factor(
+        coefficient: &Coefficient,
+        table: Vec<f64>,
+        parameters: &Fields,
+        used: &mut BTreeSet<String>,
+        path: &str,
+    ) -> Outcome<Factor> {
+        let coefficient = match coefficient {
+            Coefficient::Constant(x) => *x,
+            Coefficient::Parameter(key) => {
+                if key.trim().is_empty() || key == "beta" || key == "passes" {
+                    return Err(format!("{path}.coefficient: reserved or empty name {key}"));
+                }
+                used.insert(key.clone());
+                parameters
+                    .get(key)
+                    .and_then(|x| x.as_f64())
+                    .ok_or_else(|| format!("parameters.{key}: expected number for {path}"))?
+            }
+        };
+        if table.iter().any(|x| !(x * coefficient).is_finite()) {
+            return Err(format!("{path}: non-finite energy"));
+        }
+        Ok(Factor { coefficient, table })
+    }
+
+    pub(super) fn compile(def: &Definition, parameters: &Fields) -> Outcome<Self> {
+        let (topology, graph) = Self::compile_lattice(def)?;
+        let q = def.spins.len();
+        let n = topology.sites.len();
         let mut kinds = BTreeMap::<&str, Vec<usize>>::new();
         let mut local = vec![Vec::new(); n];
         let mut used = BTreeSet::new();
@@ -118,19 +194,7 @@ impl Hamiltonian {
                     }
                     kinds.entry(kind).or_default().push(index);
                     let table = if let Term::Pair { table, .. } = term {
-                        if table.len() != q || table.iter().any(|r| r.len() != q) {
-                            return Err(format!("{path}.table: expected {q} by {q}"));
-                        }
-                        if def
-                            .lattice
-                            .bonds
-                            .iter()
-                            .any(|b| b.kind == *kind && !b.directed)
-                            && (0..q).any(|i| (0..i).any(|j| table[i][j] != table[j][i]))
-                        {
-                            return Err(format!("{path}.table: undirected bonds require symmetry"));
-                        }
-                        table.iter().flatten().copied().collect()
+                        Self::pair_table(def, kind, table, &path)?
                     } else {
                         def.spins
                             .iter()
@@ -143,20 +207,7 @@ impl Hamiltonian {
                 | Term::Local {
                     coefficient, sites, ..
                 } => {
-                    if sites.is_empty() {
-                        for list in &mut local {
-                            list.push(index);
-                        }
-                    } else {
-                        for &site in sites {
-                            if site >= n || local[site].last() == Some(&index) {
-                                return Err(format!(
-                                    "{path}.sites: repeated or invalid site {site}"
-                                ));
-                            }
-                            local[site].push(index);
-                        }
-                    }
+                    Self::index_local_term(&mut local, sites, index, &path)?;
                     let table = if let Term::Local { table, .. } = term {
                         if table.len() != q {
                             return Err(format!("{path}.table: expected {q} entries"));
@@ -168,23 +219,13 @@ impl Hamiltonian {
                     (coefficient, table)
                 }
             };
-            let coefficient = match coefficient {
-                Coefficient::Constant(x) => *x,
-                Coefficient::Parameter(key) => {
-                    if key.trim().is_empty() || key == "beta" || key == "passes" {
-                        return Err(format!("{path}.coefficient: reserved or empty name {key}"));
-                    }
-                    used.insert(key.clone());
-                    parameters
-                        .get(key)
-                        .and_then(|x| x.as_f64())
-                        .ok_or_else(|| format!("parameters.{key}: expected number for {path}"))?
-                }
-            };
-            if table.iter().any(|x| !(x * coefficient).is_finite()) {
-                return Err(format!("{path}: non-finite energy"));
-            }
-            factors.push(Factor { coefficient, table });
+            factors.push(Self::compile_factor(
+                coefficient,
+                table,
+                parameters,
+                &mut used,
+                &path,
+            )?);
         }
         for bond in &def.lattice.bonds {
             if !kinds.contains_key(bond.kind.as_str()) {

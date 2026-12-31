@@ -72,41 +72,71 @@ pub fn execute(
         let result = if counts[&id] != 1 {
             Err("duplicate point id".into())
         } else {
-            plan(registry, point, remote).and_then(|plan| {
-                if group.width > 1 && plan.metadata.get("intra_chain_parallel").and_then(Value::as_bool) != Some(true) {
-                    return Err(format!("point {id} update {} does not declare cooperative MPI support; set SCAMPER_RANKS_PER_CHAIN=1",plan.point.update));
-                }
-                Ok(plan)
-            })
+            plan_for_group(registry, point, remote, &group)
         };
         (id, result)
     });
     if remote || command == "preview" {
-        let mut rows = Vec::with_capacity(points.len());
-        for ((id, result), request) in planned.zip(&points) {
-            let result = group.agree(result).and_then(|plan| {
-                let ranks = group.rank_plans(&plan)?;
-                Ok((plan, ranks))
-            });
-            let mut row = json!({"id": id, "request": request, "actual": null,
-                "status": "not_executed", "plan": null, "error": null,
-                "schedule": {"mode": group.mode, "world_size": group.size,
-                    "ranks_per_chain": group.width, "chains": request.chains}});
-            match result {
-                Ok((plan, ranks)) => {
-                    row["resource_check"] = json!(if remote { "pending_launch" } else { "local" });
-                    row["plan"] = json!(plan);
-                    row["rank_plans"] = json!(ranks);
-                }
-                Err(error) => row["error"] = json!(error),
-            }
-            rows.push(row);
-        }
-        return Ok(json!({"points":rows}));
+        return Ok(preview(&group, &points, planned, remote));
     }
     if !matches!(command, "run" | "resume" | "append") {
         return Err(format!("unknown extension command {command}"));
     }
+    let plans = collect_plans(&group, planned)?;
+    configure_group(&mut group, command, &plans)?;
+    run_plans(registry, command, points, root, &group, plans)
+}
+
+fn plan_for_group(registry: &Registry, point: Point, remote: bool, group: &Group) -> Outcome<Plan> {
+    let plan = plan(registry, point, remote)?;
+    if group.width > 1
+        && plan
+            .metadata
+            .get("intra_chain_parallel")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(format!(
+            "point {} update {} does not declare cooperative MPI support; set SCAMPER_RANKS_PER_CHAIN=1",
+            plan.point.id, plan.point.update
+        ));
+    }
+    Ok(plan)
+}
+
+fn preview(
+    group: &Group,
+    points: &[Point],
+    planned: impl Iterator<Item = (u64, Outcome<Plan>)>,
+    remote: bool,
+) -> Value {
+    let mut rows = Vec::with_capacity(points.len());
+    for ((id, result), request) in planned.zip(points) {
+        let result = group.agree(result).and_then(|plan| {
+            let ranks = group.rank_plans(&plan)?;
+            Ok((plan, ranks))
+        });
+        let mut row = json!({"id": id, "request": request, "actual": null,
+                "status": "not_executed", "plan": null, "error": null,
+                "schedule": {"mode": group.mode, "world_size": group.size,
+                    "ranks_per_chain": group.width, "chains": request.chains}});
+        match result {
+            Ok((plan, ranks)) => {
+                row["resource_check"] = json!(if remote { "pending_launch" } else { "local" });
+                row["plan"] = json!(plan);
+                row["rank_plans"] = json!(ranks);
+            }
+            Err(error) => row["error"] = json!(error),
+        }
+        rows.push(row);
+    }
+    json!({"points":rows})
+}
+
+fn collect_plans(
+    group: &Group,
+    planned: impl Iterator<Item = (u64, Outcome<Plan>)>,
+) -> Outcome<Vec<Plan>> {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
     for (id, result) in planned {
@@ -123,6 +153,10 @@ pub fn execute(
     } else {
         Err(errors.join("\n"))
     })?;
+    Ok(plans)
+}
+
+fn configure_group(group: &mut Group, command: &str, plans: &[Plan]) -> Outcome<()> {
     group.split()?;
     if group.size > 1 {
         let identities = plans
@@ -131,15 +165,26 @@ pub fn execute(
             .collect::<Vec<_>>();
         group.same_request(command, &identities)?;
         if group.width > 1 {
-            for plan in &plans {
+            for plan in plans {
                 group
                     .rank_plans(plan)
                     .map_err(|e| format!("point {}: {e}", plan.point.id))?;
             }
         }
     }
+    Ok(())
+}
+
+fn run_plans(
+    registry: &Registry,
+    command: &str,
+    points: Vec<Point>,
+    root: &Path,
+    group: &Group,
+    plans: Vec<Plan>,
+) -> Outcome<Value> {
     let mut archive = group.primary(|| Archive::load(root))?;
-    let jobs = group.agree(prepare(registry, command, &plans, &archive, &group))?;
+    let jobs = group.agree(prepare(registry, command, &plans, &archive, group))?;
     let ids: Vec<_> = plans.iter().map(|p| p.point.id).collect();
     if command == "resume"
         && group.primary(|| {
@@ -150,11 +195,27 @@ pub fn execute(
     {
         return archive.report(ids);
     }
+    let changes = sample_plans(group, command, &archive, &plans, jobs, &points)?;
+    let plans = group.primary(|| Ok(plans))?;
+    update_records(&mut archive, registry, command, plans, changes, points)?;
+    archive.validate()?;
+    group.primary(|| archive.commit(root))?;
+    archive.report(ids)
+}
+
+fn sample_plans(
+    group: &Group,
+    command: &str,
+    archive: &Archive,
+    plans: &[Plan],
+    jobs: Vec<Vec<Job>>,
+    points: &[Point],
+) -> Outcome<Vec<Vec<Chain>>> {
     let mut changes = Vec::new();
-    for ((plan, batch), request) in plans.iter().zip(jobs).zip(&points) {
+    for ((plan, batch), request) in plans.iter().zip(jobs).zip(points) {
         let id = plan.point.id;
         let local =
-            sample_batch(plan, request, batch, &group).map_err(|e| format!("point {id}: {e}"));
+            sample_batch(plan, request, batch, group).map_err(|e| format!("point {id}: {e}"));
         let mut chains = group.collect(local)?;
         chains.sort_by_key(|c| c.chain);
         let start = if command == "append" {
@@ -167,7 +228,17 @@ pub fn execute(
         }
         changes.push(chains);
     }
-    let plans = group.primary(|| Ok(plans))?;
+    Ok(changes)
+}
+
+fn update_records(
+    archive: &mut Archive,
+    registry: &Registry,
+    command: &str,
+    plans: Vec<Plan>,
+    changes: Vec<Vec<Chain>>,
+    points: Vec<Point>,
+) -> Outcome<()> {
     for ((plan, mut chains), request) in plans.into_iter().zip(changes).zip(points) {
         let id = plan.point.id;
         let mut record = archive.points.remove(&id).unwrap_or_else(|| Record {
@@ -186,9 +257,7 @@ pub fn execute(
         record.plan = plan;
         archive.points.insert(id, record);
     }
-    archive.validate()?;
-    group.primary(|| archive.commit(root))?;
-    archive.report(ids)
+    Ok(())
 }
 
 fn plan(registry: &Registry, point: Point, remote: bool) -> Outcome<Plan> {
@@ -397,13 +466,6 @@ fn sample(
     team: Option<&Group>,
 ) -> Outcome<Chain> {
     let leader = team.is_none_or(Group::leader);
-    let on_leader = |action: &mut dyn FnMut() -> Outcome<()>| {
-        let local = if leader { action() } else { Ok(()) };
-        match team {
-            Some(group) => group.sync(local),
-            None => local,
-        }
-    };
     let Job {
         mut state,
         mut chain,
@@ -430,32 +492,15 @@ fn sample(
             })
             .with_substream(sweep)
             .seed();
-        match team {
-            #[cfg(feature = "mpi")]
-            Some(group) => {
-                let comm = group.team.as_ref().ok_or("missing chain communicator")?;
-                group.sync(state.update_group(&step, comm))
-            }
-            #[cfg(not(feature = "mpi"))]
-            Some(_) => Err("MPI unavailable".into()),
-            None => state.update(&step),
-        }
-        .map_err(|e| format!("update sweep {sweep}: {e}"))?;
+        update_sweep(state.as_mut(), &step, team)?;
         if sweep > p.thermalization && (sweep - p.thermalization).is_multiple_of(p.interval) {
-            on_leader(&mut || {
-                let mut values = Fields::new();
-                for name in &p.observables {
-                    let value = state
-                        .measure(&step, name)
-                        .map_err(|e| format!("measure {name} sweep {sweep}: {e}"))?;
-                    values.insert(name.clone(), value);
-                }
-                chain.samples.push(Sample { sweep, values });
+            on_leader(team, leader, || {
+                chain.samples.push(measure_sweep(state.as_mut(), &step)?);
                 Ok(())
             })?;
         }
     }
-    on_leader(&mut || {
+    on_leader(team, leader, || {
         chain.checkpoint = state.checkpoint()?;
         Ok(())
     })?;
@@ -492,4 +537,42 @@ fn sample(
         local_peak: 0,
     });
     Ok(chain)
+}
+
+fn on_leader(
+    team: Option<&Group>,
+    leader: bool,
+    action: impl FnOnce() -> Outcome<()>,
+) -> Outcome<()> {
+    let local = if leader { action() } else { Ok(()) };
+    match team {
+        Some(group) => group.sync(local),
+        None => local,
+    }
+}
+
+fn update_sweep(state: &mut dyn State, step: &Step<'_>, team: Option<&Group>) -> Outcome<()> {
+    match team {
+        #[cfg(feature = "mpi")]
+        Some(group) => {
+            let comm = group.team.as_ref().ok_or("missing chain communicator")?;
+            group.sync(state.update_group(step, comm))
+        }
+        #[cfg(not(feature = "mpi"))]
+        Some(_) => Err("MPI unavailable".into()),
+        None => state.update(step),
+    }
+    .map_err(|e| format!("update sweep {}: {e}", step.sweep))
+}
+
+fn measure_sweep(state: &mut dyn State, step: &Step<'_>) -> Outcome<Sample> {
+    let sweep = step.sweep;
+    let mut values = Fields::new();
+    for name in &step.plan.point.observables {
+        let value = state
+            .measure(step, name)
+            .map_err(|e| format!("measure {name} sweep {sweep}: {e}"))?;
+        values.insert(name.clone(), value);
+    }
+    Ok(Sample { sweep, values })
 }
