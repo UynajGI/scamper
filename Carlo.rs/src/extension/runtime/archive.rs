@@ -96,64 +96,84 @@ impl Chain {
         let mut through = 0;
         let mut samples = self.samples.iter();
         for span in &self.intervals {
-            if through >= self.sweep
-                || span.first != through + 1
-                || span.last <= through
-                || span.last > self.sweep
-                || span.last != end(&span.effective)?
-                || span.effective.id != p.id
-                || span.effective.interval != p.interval
-                || span.effective.thermalization != p.thermalization
-                || span.effective.seed != p.seed
-                || span.local_peak == 0
-                || span.rank >= span.world_size
-            {
-                return Err("inconsistent execution interval".into());
-            }
-            if let Some(team) = &span.participation {
-                let width = team.ranks_per_chain;
-                if span.mode != "mpi"
-                    || width == 0
-                    || !span.world_size.is_multiple_of(width)
-                    || !span.rank.is_multiple_of(width)
-                    || team.group != span.rank / width
-                    || team.measurement_rank != span.rank
-                    || !team
-                        .update_ranks
-                        .iter()
-                        .copied()
-                        .eq(span.rank..span.rank + width)
-                {
-                    return Err("inconsistent MPI participation".into());
-                }
-            }
-            through = through.max(p.thermalization);
-            if through.checked_add(p.interval) != Some(span.first_measurement) {
-                return Err("inconsistent first measurement".into());
-            }
-            while through < span.last {
-                let sample = samples.next().ok_or("missing sample")?;
-                if through.checked_add(p.interval) != Some(sample.sweep)
-                    || sample.values.len() != span.effective.observables.len()
-                    || !span
-                        .effective
-                        .observables
-                        .iter()
-                        .all(|name| sample.values.contains_key(name))
-                {
-                    return Err("inconsistent sample coordinates or observables".into());
-                }
-                through = sample.sweep;
-            }
-            if through != span.last {
-                return Err("misaligned interval".into());
-            }
+            validate_interval(span, p, through, self.sweep)?;
+            validate_participation(span)?;
+            through = validate_samples(span, p, through, &mut samples)?;
         }
         if through != self.sweep || samples.next().is_some() {
             return Err("missing execution history".into());
         }
         Ok(())
     }
+}
+
+fn validate_interval(span: &Interval, p: &Point, through: u64, sweep: u64) -> Outcome<()> {
+    if through >= sweep
+        || span.first != through + 1
+        || span.last <= through
+        || span.last > sweep
+        || span.last != end(&span.effective)?
+        || span.effective.id != p.id
+        || span.effective.interval != p.interval
+        || span.effective.thermalization != p.thermalization
+        || span.effective.seed != p.seed
+        || span.local_peak == 0
+        || span.rank >= span.world_size
+    {
+        return Err("inconsistent execution interval".into());
+    }
+    Ok(())
+}
+
+fn validate_participation(span: &Interval) -> Outcome<()> {
+    if let Some(team) = &span.participation {
+        let width = team.ranks_per_chain;
+        if span.mode != "mpi"
+            || width == 0
+            || !span.world_size.is_multiple_of(width)
+            || !span.rank.is_multiple_of(width)
+            || team.group != span.rank / width
+            || team.measurement_rank != span.rank
+            || !team
+                .update_ranks
+                .iter()
+                .copied()
+                .eq(span.rank..span.rank + width)
+        {
+            return Err("inconsistent MPI participation".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_samples(
+    span: &Interval,
+    p: &Point,
+    through: u64,
+    samples: &mut std::slice::Iter<'_, Sample>,
+) -> Outcome<u64> {
+    let mut through = through.max(p.thermalization);
+    if through.checked_add(p.interval) != Some(span.first_measurement) {
+        return Err("inconsistent first measurement".into());
+    }
+    while through < span.last {
+        let sample = samples.next().ok_or("missing sample")?;
+        if through.checked_add(p.interval) != Some(sample.sweep)
+            || sample.values.len() != span.effective.observables.len()
+            || !span
+                .effective
+                .observables
+                .iter()
+                .all(|name| sample.values.contains_key(name))
+        {
+            return Err("inconsistent sample coordinates or observables".into());
+        }
+        through = sample.sweep;
+    }
+    if through != span.last {
+        return Err("misaligned interval".into());
+    }
+    Ok(through)
 }
 
 #[derive(Serialize, Deserialize)]

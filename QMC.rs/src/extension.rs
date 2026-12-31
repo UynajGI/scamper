@@ -126,6 +126,33 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
     } = serde_json::from_value(point.definition.clone()).map_err(|e| format!("definition: {e}"))?;
     let topology = lattice.expand()?;
     let n = topology.sites.len();
+    let (beta, key, count) = update_parameters(point)?;
+    let (solver, details) = prepare_solver(point, &topology, hamiltonian, beta, key, count)?;
+    let observables = prepare_observables(point, &topology, &solver, &correlations, beta)?;
+    let metadata = json!({
+        "mode": "full_sampling",
+        "solver": point.update,
+        "details": details,
+        "topology": topology,
+        "site_count": n,
+        "edge_count": topology.edges.len(),
+        "boundary": lattice.periodic,
+        "parameters": point.parameters,
+        "algorithm_parameter": key,
+        "rng": "Xoshiro256PlusPlus(Step.seed)",
+        "operator_order": "rightmost acts first; later imaginary time on left; ties preserve input order",
+        "independent_chains": true,
+        "intra_chain_parallel": false
+    });
+    Ok(Prepared {
+        solver,
+        correlations,
+        metadata,
+        observables,
+    })
+}
+
+fn update_parameters(point: &Point) -> Outcome<(f64, &'static str, usize)> {
     let beta = point
         .parameters
         .get("beta")
@@ -144,6 +171,17 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
         .and_then(|x| usize::try_from(x).ok())
         .filter(|x| *x >= minimum)
         .ok_or_else(|| format!("parameters.{key} must be an integer >= {minimum}"))?;
+    Ok((beta, key, count))
+}
+
+fn prepare_solver(
+    point: &Point,
+    topology: &Topology,
+    hamiltonian: Hamiltonian,
+    beta: f64,
+    key: &str,
+    count: usize,
+) -> Outcome<(Solver, Value)> {
     let mut params = Parameters {
         values: &point.parameters,
         used: BTreeSet::from(["beta".into(), key.into()]),
@@ -155,7 +193,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
             terms,
         } if key == "cutoff" => {
             let catalog =
-                series::compile(&topology, basis, operators, terms, &mut params, beta, count)?;
+                series::compile(topology, basis, operators, terms, &mut params, beta, count)?;
             let details = catalog.metadata();
             (Solver::Series(Box::new(catalog)), details)
         }
@@ -172,7 +210,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
                 }
             }
             let model = determinant::compile(
-                &topology,
+                topology,
                 t,
                 params.resolve(&interaction)?,
                 params.resolve(&chemical_potential)?,
@@ -209,12 +247,16 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
             return Err(format!("unused parameters.{name}"));
         }
     }
-    let signed = matches!(solver, Solver::Determinant(_));
-    let mut observables = BTreeMap::new();
-    if point.observables.is_empty() || (signed && !point.observables.iter().any(|v| v == "sign")) {
-        return Err("observables required, include sign for dqmc reweighting".into());
-    }
-    for (name, c) in &correlations {
+    Ok((solver, details))
+}
+
+fn validate_correlations(
+    correlations: &BTreeMap<String, Correlation>,
+    solver: &Solver,
+    n: usize,
+    beta: f64,
+) -> Outcome<()> {
+    for (name, c) in correlations {
         let path = format!("definition.correlations.{name}");
         if name.trim().is_empty()
             || matches!(
@@ -224,31 +266,46 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
         {
             return Err(format!("{path}: reserved or empty name"));
         }
-        if c.sites.iter().any(|i| *i >= n)
-            || c.times.is_empty()
-            || c.times
-                .iter()
-                .flatten()
-                .any(|&t| !t.is_finite() || t < 0.0 || t >= beta)
-        {
-            return Err(format!(
-                "{path}: sites must be in 0..{n} and times in [0,beta)"
-            ));
-        }
-        if c.ordering != "time"
-            || !matches!(c.normalization.as_str(), "raw" | "per_site")
-            || c.unit.trim().is_empty()
-        {
-            return Err(format!(
-                "{path}: require ordering=time, normalization=raw or per_site and unit"
-            ));
-        }
-        match &solver {
-            Solver::Series(s) => s.validate(c),
-            Solver::Determinant(m) => determinant::grid(m, c).map(|_| ()),
-        }
-        .map_err(|e| format!("{path}: {e}"))?;
+        validate_correlation(c, solver, n, beta).map_err(|e| format!("{path}: {e}"))?;
     }
+    Ok(())
+}
+
+fn validate_correlation(c: &Correlation, solver: &Solver, n: usize, beta: f64) -> Outcome<()> {
+    if c.sites.iter().any(|i| *i >= n)
+        || c.times.is_empty()
+        || c.times
+            .iter()
+            .flatten()
+            .any(|&t| !t.is_finite() || t < 0.0 || t >= beta)
+    {
+        return Err(format!("sites must be in 0..{n} and times in [0,beta)"));
+    }
+    if c.ordering != "time"
+        || !matches!(c.normalization.as_str(), "raw" | "per_site")
+        || c.unit.trim().is_empty()
+    {
+        return Err("require ordering=time, normalization=raw or per_site and unit".into());
+    }
+    match solver {
+        Solver::Series(s) => s.validate(c),
+        Solver::Determinant(m) => determinant::grid(m, c).map(|_| ()),
+    }
+}
+
+fn prepare_observables(
+    point: &Point,
+    topology: &Topology,
+    solver: &Solver,
+    correlations: &BTreeMap<String, Correlation>,
+    beta: f64,
+) -> Outcome<BTreeMap<String, Value>> {
+    let signed = matches!(solver, Solver::Determinant(_));
+    let mut observables = BTreeMap::new();
+    if point.observables.is_empty() || (signed && !point.observables.iter().any(|v| v == "sign")) {
+        return Err("observables required, include sign for dqmc reweighting".into());
+    }
+    validate_correlations(correlations, solver, topology.sites.len(), beta)?;
     for name in &point.observables {
         let mut spec = match name.as_str() {
             "energy" => json!({"unit":"energy","normalization":"per_site"}),
@@ -261,22 +318,7 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
                 let c = correlations.get(name).ok_or_else(|| {
                     format!("observables.{name} unavailable for {}", point.update)
                 })?;
-                let [i, j] = c.sites;
-                let mut spec = serde_json::to_value(c).map_err(text)?;
-                spec["coordinates"] = json!([topology.sites[i], topology.sites[j]]);
-                spec["shape"] = json!([c.times.len()]);
-                spec["time_unit"] = json!("inverse_energy");
-                match &solver {
-                    Solver::Determinant(model) => {
-                        spec["slice_indices"] = json!(determinant::grid(model, c)?)
-                    }
-                    Solver::Series(_) => {
-                        let ops = &point.definition["hamiltonian"]["operators"];
-                        spec["matrices"] =
-                            json!(c.operators.each_ref().map(|name| &ops[name.as_str()]));
-                    }
-                }
-                spec
+                correlation_spec(point, topology, solver, c)?
             }
         };
         spec["signed_numerator"] = json!(signed && name != "sign");
@@ -284,27 +326,28 @@ fn prepare(point: &Point) -> Outcome<Prepared> {
             return Err(format!("duplicate observable {name}"));
         }
     }
-    let metadata = json!({
-        "mode": "full_sampling",
-        "solver": point.update,
-        "details": details,
-        "topology": topology,
-        "site_count": n,
-        "edge_count": topology.edges.len(),
-        "boundary": lattice.periodic,
-        "parameters": point.parameters,
-        "algorithm_parameter": key,
-        "rng": "Xoshiro256PlusPlus(Step.seed)",
-        "operator_order": "rightmost acts first; later imaginary time on left; ties preserve input order",
-        "independent_chains": true,
-        "intra_chain_parallel": false
-    });
-    Ok(Prepared {
-        solver,
-        correlations,
-        metadata,
-        observables,
-    })
+    Ok(observables)
+}
+
+fn correlation_spec(
+    point: &Point,
+    topology: &Topology,
+    solver: &Solver,
+    c: &Correlation,
+) -> Outcome<Value> {
+    let [i, j] = c.sites;
+    let mut spec = serde_json::to_value(c).map_err(text)?;
+    spec["coordinates"] = json!([topology.sites[i], topology.sites[j]]);
+    spec["shape"] = json!([c.times.len()]);
+    spec["time_unit"] = json!("inverse_energy");
+    match solver {
+        Solver::Determinant(model) => spec["slice_indices"] = json!(determinant::grid(model, c)?),
+        Solver::Series(_) => {
+            let ops = &point.definition["hamiltonian"]["operators"];
+            spec["matrices"] = json!(c.operators.each_ref().map(|name| &ops[name.as_str()]));
+        }
+    }
+    Ok(spec)
 }
 
 fn plan_for(mut point: Point, prepared: &Prepared) -> Outcome<Plan> {

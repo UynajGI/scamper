@@ -427,50 +427,13 @@ pub fn result_report(root: &Path, spec: &Spec) -> Result<Value, CarloError> {
     let mut generations = Vec::new();
     let directory = spec.directory(root);
     scan(root, spec, &mut head, |cp, segment| {
-        let stored = &cp.spec;
-        let b = cp.boundary;
-        let segment = segment.as_ref();
-        let archive = segment.map(|_| directory.join(format!("{:020}", b.generation)));
+        let archive = segment
+            .as_ref()
+            .map(|_| directory.join(format!("{:020}", cp.boundary.generation)));
         if let Some(path) = &archive {
             archives.push(serde_json::to_value(path)?);
         }
-        let plan = segment
-            .and_then(|s| s.results.attribute("compute_execution_plan"))
-            .or(cp.compute_execution_plan.as_ref());
-        let mut row = serde_json::to_value(b)?;
-        row["archive"] = serde_json::to_value(archive)?;
-        row["compute_execution_plan"] = serde_json::to_value(plan)?;
-        row["model"] = cp.model.into();
-        row["stream"] = serde_json::to_value(stored.stream)?;
-        row["base_seed"] = stored.stream.base_seed.into();
-        row["derived_seed"] = cp.seed.into();
-        row["thermalization"] = stored.thermalization.into();
-        if let Some(s) = segment {
-            row["parameters"] = serde_json::to_value(&s.parameters)?;
-            row["versions"] = serde_json::to_value(&s.versions)?;
-            row["versions"]["carlo-rs"] = serde_json::to_value(&cp.carlo)?;
-        } else {
-            row["parameters"] = serde_json::to_value(stored.parameters())?;
-            row["versions"] = serde_json::json!({"carlo-rs": cp.carlo, "solver": stored.schema});
-        }
-        row["name"] = stored.name.clone().into();
-        row["unit"] = stored.observable.unit.clone().into();
-        row["normalization"] = stored.observable.normalization.clone().into();
-        row["range"] = serde_json::to_value(segment.map(|s| &s.range))?;
-        row["samples"] = serde_json::to_value(samples(segment, &stored.name))?;
-        row["statistics"] =
-            serde_json::to_value(segment.and_then(|s| s.results.get(&stored.name)))?;
-        if let Some(segment) = segment {
-            row["observables"] = serde_json::to_value(&segment.observables)?;
-            row["series"] = serde_json::to_value(&segment.samples)?;
-        }
-        row["stride"] = 1.into();
-        let record = super::record::Record::from_generation(
-            &row,
-            super::record::Sampling::IndependentChain,
-        )?;
-        row["record"] = serde_json::to_value(record)?;
-        generations.push(row);
+        generations.push(generation_report(cp, segment.as_ref(), archive)?);
         Ok(())
     })?;
     let mut report = serde_json::json!({
@@ -482,6 +445,58 @@ pub fn result_report(root: &Path, spec: &Spec) -> Result<Value, CarloError> {
     report["archives"] = Value::Array(archives);
     report["generations"] = Value::Array(generations);
     Ok(report)
+}
+
+fn generation_report(
+    cp: Checkpoint,
+    segment: Option<&Segment>,
+    archive: Option<PathBuf>,
+) -> Result<Value, CarloError> {
+    let stored = &cp.spec;
+    let b = cp.boundary;
+    let plan = segment
+        .and_then(|s| s.results.attribute("compute_execution_plan"))
+        .or(cp.compute_execution_plan.as_ref());
+    let mut row = serde_json::to_value(b)?;
+    row["archive"] = serde_json::to_value(archive)?;
+    row["compute_execution_plan"] = serde_json::to_value(plan)?;
+    row["model"] = cp.model.into();
+    row["stream"] = serde_json::to_value(stored.stream)?;
+    row["base_seed"] = stored.stream.base_seed.into();
+    row["derived_seed"] = cp.seed.into();
+    row["thermalization"] = stored.thermalization.into();
+    if let Some(s) = segment {
+        row["parameters"] = serde_json::to_value(&s.parameters)?;
+        row["versions"] = serde_json::to_value(&s.versions)?;
+        row["versions"]["carlo-rs"] = serde_json::to_value(&cp.carlo)?;
+    } else {
+        row["parameters"] = serde_json::to_value(stored.parameters())?;
+        row["versions"] = serde_json::json!({"carlo-rs": cp.carlo, "solver": stored.schema});
+    }
+    add_generation_samples(&mut row, stored, segment)?;
+    let record =
+        super::record::Record::from_generation(&row, super::record::Sampling::IndependentChain)?;
+    row["record"] = serde_json::to_value(record)?;
+    Ok(row)
+}
+
+fn add_generation_samples(
+    row: &mut Value,
+    stored: &Spec,
+    segment: Option<&Segment>,
+) -> Result<(), CarloError> {
+    row["name"] = stored.name.clone().into();
+    row["unit"] = stored.observable.unit.clone().into();
+    row["normalization"] = stored.observable.normalization.clone().into();
+    row["range"] = serde_json::to_value(segment.map(|s| &s.range))?;
+    row["samples"] = serde_json::to_value(samples(segment, &stored.name))?;
+    row["statistics"] = serde_json::to_value(segment.and_then(|s| s.results.get(&stored.name)))?;
+    if let Some(segment) = segment {
+        row["observables"] = serde_json::to_value(&segment.observables)?;
+        row["series"] = serde_json::to_value(&segment.samples)?;
+    }
+    row["stride"] = 1.into();
+    Ok(())
 }
 
 /// The pool is available to model operators, not to concurrent sweeps of this chain.

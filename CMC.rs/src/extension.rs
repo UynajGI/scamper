@@ -94,6 +94,11 @@ impl Model for ClassicalModel {
     }
 }
 
+struct BoundComponents {
+    versions: BTreeMap<String, String>,
+    observables: BTreeMap<String, Value>,
+}
+
 struct Prepared {
     plan: Plan,
     h: Hamiltonian,
@@ -172,7 +177,7 @@ impl ExtendedModel {
         Ok((component, info))
     }
 
-    fn prepare(&self, mut point: Point, remote: bool) -> Outcome<Prepared> {
+    fn validate_point(point: &Point) -> Outcome<()> {
         if point.model != "classical" {
             return Err(format!("model: expected classical, got {}", point.model));
         }
@@ -183,10 +188,10 @@ impl ExtendedModel {
         {
             return Err("chains, interval, target and observable count must be positive".into());
         }
-        device::check(&point.device)?;
-        let def: Definition = serde_json::from_value(point.definition.clone())
-            .map_err(|e| format!("definition: {e}"))?;
-        let h = Hamiltonian::compile(&def, &point.parameters)?;
+        device::check(&point.device)
+    }
+
+    fn bind_components(&self, point: &mut Point, h: &Hamiltonian) -> Outcome<BoundComponents> {
         let update = self.update_component(&point.update)?;
         let mut allowed = h.parameters.clone();
         allowed.insert("beta".into());
@@ -209,6 +214,18 @@ impl ExtendedModel {
             bind(&component, &mut point.parameters, &mut allowed)?;
             versions.insert(format!("observable.{name}"), component.version);
         }
+        Self::validate_bindings(point, &allowed, &observables)?;
+        Ok(BoundComponents {
+            versions,
+            observables,
+        })
+    }
+
+    fn validate_bindings(
+        point: &Point,
+        allowed: &BTreeSet<String>,
+        observables: &BTreeMap<String, Value>,
+    ) -> Outcome<()> {
         for key in point.parameters.keys() {
             if !allowed.contains(key) {
                 return Err(format!("parameters.{key}: unknown or unused"));
@@ -219,14 +236,32 @@ impl ExtendedModel {
                 return Err(format!("devices.{key}: operation not requested"));
             }
         }
+        Ok(())
+    }
+
+    fn validate_components(&self, h: &Hamiltonian, point: &Point) -> Outcome<()> {
         if let Some(u) = self.updates.get(&point.update) {
-            (u.validate)(&h, &point)?;
+            (u.validate)(h, point)?;
         }
         for name in &point.observables {
             if let Some(o) = self.observables.get(name) {
-                (o.validate)(&h, &point)?;
+                (o.validate)(h, point)?;
             }
         }
+        Ok(())
+    }
+
+    fn prepare(&self, mut point: Point, remote: bool) -> Outcome<Prepared> {
+        Self::validate_point(&point)?;
+        let def: Definition = serde_json::from_value(point.definition.clone())
+            .map_err(|e| format!("definition: {e}"))?;
+        let h = Hamiltonian::compile(&def, &point.parameters)?;
+        let BoundComponents {
+            versions,
+            observables,
+        } = self.bind_components(&mut point, &h)?;
+        self.validate_components(&h, &point)?;
+
         let mut operations = BTreeMap::new();
         let mut reasons = BTreeMap::new();
         let mut gpu = BTreeMap::new();

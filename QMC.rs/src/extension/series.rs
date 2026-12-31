@@ -54,6 +54,24 @@ pub(super) fn compile(
         .iter()
         .flat_map(|term| term.factors.iter().map(|(_, name)| name.clone()))
         .collect();
+    let operators = compile_operators(&basis, entries)?;
+    let d = basis.len();
+    let blocks = accumulate_terms(topology, terms, params, &operators, d)?;
+    let model = build_model(topology.sites.len(), &basis, blocks)?;
+    Ok(Catalog {
+        model,
+        operators,
+        beta,
+        cutoff,
+        sampling_operators,
+        basis,
+    })
+}
+
+fn compile_operators(
+    basis: &[String],
+    entries: BTreeMap<String, Vec<Entry>>,
+) -> Outcome<BTreeMap<String, Matrix>> {
     let d = basis.len();
     if !(2..=65536).contains(&d)
         || basis.iter().any(|v| v.trim().is_empty())
@@ -77,10 +95,22 @@ pub(super) fn compile(
             .collect();
         operators.insert(name, Matrix::from_row_slice(d, d, &values));
     }
+    Ok(operators)
+}
+
+type Blocks = BTreeMap<(usize, usize), (Matrix, BTreeSet<usize>)>;
+
+fn accumulate_terms(
+    topology: &Topology,
+    terms: Vec<Term>,
+    params: &mut Parameters<'_>,
+    operators: &BTreeMap<String, Matrix>,
+    d: usize,
+) -> Outcome<Blocks> {
     let n = topology.sites.len();
     // CSR sorts undirected endpoints. Canonicalize after mapping factor indices,
     // and sum every occurrence, including repeated templates and windings.
-    let mut blocks = BTreeMap::<(usize, usize), (Matrix, BTreeSet<usize>)>::new();
+    let mut blocks = Blocks::new();
     for (index, term) in terms.into_iter().enumerate() {
         let path = format!("hamiltonian.terms[{index}]");
         if term.factors.is_empty() {
@@ -102,26 +132,9 @@ pub(super) fn compile(
             return Err(format!("{path}: no expanded bonds for {:?}", term.bond));
         }
         for sites in targets {
-            let i = sites[0].min(sites[1]);
-            let j = sites[0].max(sites[1]);
-            let mut a = Matrix::identity(d, d);
-            let mut b = Matrix::identity(d, d);
-            for (endpoint, name) in &term.factors {
-                if *endpoint > usize::from(term.bond.is_some()) {
-                    return Err(format!("{path}: invalid endpoint {endpoint}"));
-                }
-                let op = operators
-                    .get(name)
-                    .ok_or_else(|| format!("{path}: unknown operator {name}"))?;
-                if sites[*endpoint] == i {
-                    a = &a * op;
-                } else {
-                    b = &b * op;
-                }
-            }
-            let mut product = if i == j { a } else { a.kronecker(&b) };
+            let (pair, mut product) = term_product(&term, sites, operators, d, &path)?;
             product *= Number::new(coefficient, 0.0);
-            let (matrix, sources) = blocks.entry((i, j)).or_insert_with(|| {
+            let (matrix, sources) = blocks.entry(pair).or_insert_with(|| {
                 (
                     Matrix::zeros(product.nrows(), product.ncols()),
                     BTreeSet::new(),
@@ -131,6 +144,39 @@ pub(super) fn compile(
             sources.insert(index);
         }
     }
+    Ok(blocks)
+}
+
+fn term_product(
+    term: &Term,
+    sites: [usize; 2],
+    operators: &BTreeMap<String, Matrix>,
+    d: usize,
+    path: &str,
+) -> Outcome<((usize, usize), Matrix)> {
+    let i = sites[0].min(sites[1]);
+    let j = sites[0].max(sites[1]);
+    let mut a = Matrix::identity(d, d);
+    let mut b = Matrix::identity(d, d);
+    for (endpoint, name) in &term.factors {
+        if *endpoint > usize::from(term.bond.is_some()) {
+            return Err(format!("{path}: invalid endpoint {endpoint}"));
+        }
+        let op = operators
+            .get(name)
+            .ok_or_else(|| format!("{path}: unknown operator {name}"))?;
+        if sites[*endpoint] == i {
+            a = &a * op;
+        } else {
+            b = &b * op;
+        }
+    }
+    let product = if i == j { a } else { a.kronecker(&b) };
+    Ok(((i, j), product))
+}
+
+fn build_model(n: usize, basis: &[String], blocks: Blocks) -> Outcome<Model> {
+    let d = basis.len();
     let graph = CsrGraph::from_edges(
         n,
         blocks
@@ -168,7 +214,7 @@ pub(super) fn compile(
     }
     let space = SpinSpace::uniform(n, (d - 1) as u16).map_err(text)?;
     let magnetization: Vec<_> = (0..d).map(|q| q as f64 - (d - 1) as f64 / 2.0).collect();
-    let model = Model::new(
+    Model::new(
         "quantum",
         json!(basis).to_string(),
         graph,
@@ -176,15 +222,7 @@ pub(super) fn compile(
         matrices,
         vec![magnetization; n],
     )
-    .map_err(text)?;
-    Ok(Catalog {
-        model,
-        operators,
-        beta,
-        cutoff,
-        sampling_operators,
-        basis,
-    })
+    .map_err(text)
 }
 
 impl Catalog {
