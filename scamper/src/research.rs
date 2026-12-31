@@ -14,6 +14,7 @@ use std::io;
 use std::path::Path;
 mod adaptive;
 mod cluster;
+pub(crate) mod native;
 mod scan;
 pub use cluster::{scheduler_status, SlurmOptions};
 pub type Fallible<T> = Result<T, Box<dyn Error>>;

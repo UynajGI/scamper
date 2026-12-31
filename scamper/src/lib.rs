@@ -27,6 +27,7 @@ pub fn extensions() -> carlo_rs::extension::Outcome<carlo_rs::extension::Registr
     let mut registry = carlo_rs::extension::Registry::new();
     registry.register("classical", cmc_rs::extension::ClassicalModel)?;
     registry.register("quantum", qmc_rs::extension::QuantumModel)?;
+    research::native::register(&mut registry)?;
     Ok(registry)
 }
 
