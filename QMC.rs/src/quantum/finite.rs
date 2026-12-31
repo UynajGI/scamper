@@ -262,6 +262,62 @@ struct Basis<'a> {
     size: usize,
 }
 impl Basis<'_> {
+    fn jordan_wigner_sign(&self, s: usize, mut left: usize) -> f64 {
+        let mut sign = 1.0;
+        for k in (0..s).rev() {
+            if matches!(self.sites[k], Site::Fermion { .. }) && left % 2 == 1 {
+                sign = -sign;
+            }
+            left /= self.dims[k];
+        }
+        sign
+    }
+
+    fn fill_local_column(op: &Expr, n: usize, d: usize, sign: f64, mut put: impl FnMut(usize, C)) {
+        let v = n as f64;
+        match op {
+            Expr::Local(_, a) => {
+                for i in 0..d {
+                    put(i, a[(i, n)]);
+                }
+            }
+            Expr::Unit(_, i, j) => {
+                if n == *j {
+                    put(*i, 1.0.into());
+                }
+            }
+            Expr::Mode(_, Kind::Number) => put(n, v.into()),
+            Expr::Mode(_, Kind::Annihilate) => {
+                if n > 0 {
+                    put(n - 1, (sign * v.sqrt()).into());
+                }
+            }
+            Expr::Mode(_, Kind::Create) => {
+                if n + 1 < d {
+                    put(n + 1, (sign * (v + 1.0).sqrt()).into());
+                }
+            }
+            Expr::Mode(_, Kind::Position) => {
+                if n > 0 {
+                    put(n - 1, (v / 2.0).sqrt().into());
+                }
+                if n + 1 < d {
+                    put(n + 1, ((v + 1.0) / 2.0).sqrt().into());
+                }
+            }
+            Expr::Mode(_, Kind::ProjectedPositionSquared) => {
+                put(n, (v + 0.5).into());
+                if n > 1 {
+                    put(n - 2, (0.5 * (v * (v - 1.0)).sqrt()).into());
+                }
+                if n + 2 < d {
+                    put(n + 2, (0.5 * ((v + 1.0) * (v + 2.0)).sqrt()).into());
+                }
+            }
+            _ => unreachable!("only local factors are embedded"),
+        }
+    }
+
     // Fill one tensor column at a time, with the JW string evaluated on the ket.
     fn embed(&self, s: usize, op: &Expr) -> Matrix {
         let d = self.dims[s];
@@ -272,59 +328,12 @@ impl Basis<'_> {
         for col in 0..self.size {
             let n = (col / stride) % d;
             let base = col - n * stride;
-            let mut sign = 1.0;
-            if odd {
-                let mut left = col / stride / d;
-                for k in (0..s).rev() {
-                    if matches!(self.sites[k], Site::Fermion { .. }) && left % 2 == 1 {
-                        sign = -sign;
-                    }
-                    left /= self.dims[k];
-                }
-            }
-            let mut put = |i: usize, c: C| m[(base + i * stride, col)] = c;
-            let v = n as f64;
-            match op {
-                Expr::Local(_, a) => {
-                    for i in 0..d {
-                        put(i, a[(i, n)]);
-                    }
-                }
-                Expr::Unit(_, i, j) => {
-                    if n == *j {
-                        put(*i, 1.0.into());
-                    }
-                }
-                Expr::Mode(_, Kind::Number) => put(n, v.into()),
-                Expr::Mode(_, Kind::Annihilate) => {
-                    if n > 0 {
-                        put(n - 1, (sign * v.sqrt()).into());
-                    }
-                }
-                Expr::Mode(_, Kind::Create) => {
-                    if n + 1 < d {
-                        put(n + 1, (sign * (v + 1.0).sqrt()).into());
-                    }
-                }
-                Expr::Mode(_, Kind::Position) => {
-                    if n > 0 {
-                        put(n - 1, (v / 2.0).sqrt().into());
-                    }
-                    if n + 1 < d {
-                        put(n + 1, ((v + 1.0) / 2.0).sqrt().into());
-                    }
-                }
-                Expr::Mode(_, Kind::ProjectedPositionSquared) => {
-                    put(n, (v + 0.5).into());
-                    if n > 1 {
-                        put(n - 2, (0.5 * (v * (v - 1.0)).sqrt()).into());
-                    }
-                    if n + 2 < d {
-                        put(n + 2, (0.5 * ((v + 1.0) * (v + 2.0)).sqrt()).into());
-                    }
-                }
-                _ => unreachable!("only local factors are embedded"),
-            }
+            let sign = if odd {
+                self.jordan_wigner_sign(s, col / stride / d)
+            } else {
+                1.0
+            };
+            Self::fill_local_column(op, n, d, sign, |i, c| m[(base + i * stride, col)] = c);
         }
         m
     }

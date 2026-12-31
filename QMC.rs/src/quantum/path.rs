@@ -171,6 +171,31 @@ impl System {
 
     pub(super) fn identities(&self, config: &PimcConfig) -> Result<(Value, Value), String> {
         self.layout(config)?;
+        let axes = self.axis_identities()?;
+        let (target, insertions) = self.target_identity()?;
+        let additions = self
+            .additions
+            .iter()
+            .map(|a| identity(a.identity(), a.weight()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (names, measurements) = self.measurement_identities()?;
+        let sampling = json!({"axes":axes,"target":target,"additive_actions":additions,"weight":"real_scalar",
+            "statistics":"distinguishable","hbar":1,"time":"closed",
+            "algorithm":"metropolis-local-translation-v1","bridge":if self.bridge_enabled(config) {"dyadic-and-full-free-v1"} else {"off"},
+            "beta":config.beta,"beads":config.beads,"local_step":config.local_step,"global_step":config.global_step,
+            "warmup":config.warmup,"stride":config.stride,"seed":config.seed,"chain":config.chain});
+        let mut archive = sampling.clone();
+        archive["columns"] = json!(names);
+        archive["defaults"] = json!("bead means of x, x^2 per axis and primitive V when present");
+        archive["measurements"] = Value::Array(measurements);
+        if let Some(definitions) = insertions {
+            archive["target"]["ordered_trace"]["observables"] = definitions;
+            archive["target"]["estimator"] = json!("insertion at bead zero");
+        }
+        Ok((archive, sampling))
+    }
+
+    fn axis_identities(&self) -> Result<Vec<Value>, String> {
         let mut ids = HashSet::new();
         let mut axes = vec![];
         for axis in &self.axes {
@@ -184,6 +209,10 @@ impl System {
             };
             axes.push(json!({"id":axis.id,"unit":axis.unit,"mass":axis.mass,"boundary":boundary}));
         }
+        Ok(axes)
+    }
+
+    fn target_identity(&self) -> Result<(Value, Option<Value>), String> {
         let mut insertions = None;
         let target = match &self.target {
             Target::Primitive(p) => {
@@ -201,11 +230,10 @@ impl System {
             }
             Target::Full(a) => json!({"full_action":identity(a.identity(),a.weight())?}),
         };
-        let additions = self
-            .additions
-            .iter()
-            .map(|a| identity(a.identity(), a.weight()))
-            .collect::<Result<Vec<_>, _>>()?;
+        Ok((target, insertions))
+    }
+
+    fn measurement_identities(&self) -> Result<(Vec<String>, Vec<Value>), String> {
         let names = self.names();
         let mut seen = HashSet::new();
         if names.iter().any(|n| n.trim().is_empty() || !seen.insert(n)) {
@@ -219,20 +247,7 @@ impl System {
                 Measurement::Correlation(a,b,lag) => json!({"name":name,"periodic_product":[identity(a.identity(),Weight::Real)?,identity(b.identity(),Weight::Real)?],"lag_beads":lag}),
             });
         }
-        let sampling = json!({"axes":axes,"target":target,"additive_actions":additions,"weight":"real_scalar",
-            "statistics":"distinguishable","hbar":1,"time":"closed",
-            "algorithm":"metropolis-local-translation-v1","bridge":if self.bridge_enabled(config) {"dyadic-and-full-free-v1"} else {"off"},
-            "beta":config.beta,"beads":config.beads,"local_step":config.local_step,"global_step":config.global_step,
-            "warmup":config.warmup,"stride":config.stride,"seed":config.seed,"chain":config.chain});
-        let mut archive = sampling.clone();
-        archive["columns"] = json!(names);
-        archive["defaults"] = json!("bead means of x, x^2 per axis and primitive V when present");
-        archive["measurements"] = Value::Array(measurements);
-        if let Some(definitions) = insertions {
-            archive["target"]["ordered_trace"]["observables"] = definitions;
-            archive["target"]["estimator"] = json!("insertion at bead zero");
-        }
-        Ok((archive, sampling))
+        Ok((names, measurements))
     }
 
     fn bridge_enabled(&self, c: &PimcConfig) -> bool {
@@ -587,10 +602,26 @@ impl Sampler {
     }
 
     fn update(&mut self, s: &System, c: &PimcConfig, rng: &mut impl Rng) -> Result<(), String> {
-        let d = s.axes.len();
-        let n = c.beads;
         let mut trial = self.path.clone();
-        for t in 0..n {
+        self.update_local(s, c, &mut trial, rng)?;
+        for j in 0..s.axes.len() {
+            self.translate_axis(s, c, j, &mut trial, rng)?;
+            if s.bridge_enabled(c) {
+                self.update_bridges(s, c, j, &mut trial, rng)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_local(
+        &mut self,
+        s: &System,
+        c: &PimcConfig,
+        trial: &mut [f64],
+        rng: &mut impl Rng,
+    ) -> Result<(), String> {
+        let d = s.axes.len();
+        for t in 0..c.beads {
             for (j, axis) in s.axes.iter().enumerate() {
                 let i = t * d + j;
                 trial[i] += displacement(c.local_step, rng);
@@ -601,7 +632,7 @@ impl Sampler {
                     ));
                 }
                 let delta = if axis.contains(trial[i]) {
-                    s.delta(c, &self.path, &trial, Proposal::Local(t, j))
+                    s.delta(c, &self.path, trial, Proposal::Local(t, j))
                         .map_err(context)?
                 } else {
                     None
@@ -613,84 +644,106 @@ impl Sampler {
                 }
             }
         }
-        for (j, axis) in s.axes.iter().enumerate() {
-            let shift = displacement(c.global_step, rng);
+        Ok(())
+    }
+
+    fn translate_axis(
+        &mut self,
+        s: &System,
+        c: &PimcConfig,
+        j: usize,
+        trial: &mut [f64],
+        rng: &mut impl Rng,
+    ) -> Result<(), String> {
+        let d = s.axes.len();
+        let axis = &s.axes[j];
+        let shift = displacement(c.global_step, rng);
+        let mut valid = true;
+        let context = |e: String| format!("global translation proposal axis={}: {e}", axis.id);
+        for (t, x) in trial[j..].iter_mut().step_by(d).enumerate() {
+            *x += shift;
+            if !x.is_finite() {
+                return Err(context(s.before_trace(format!(
+                    "non-finite trial coordinate {x} at bead {t}"
+                ))));
+            }
+            valid &= axis.contains(*x);
+        }
+        let delta = if valid {
+            s.delta(c, &self.path, trial, Proposal::Translation)
+                .map_err(context)?
+        } else {
+            None
+        };
+        if self.global.decide(delta, rng).map_err(context)? {
+            self.path.copy_from_slice(trial);
+        } else {
+            trial.copy_from_slice(&self.path);
+        }
+        Ok(())
+    }
+
+    fn update_bridges(
+        &mut self,
+        s: &System,
+        c: &PimcConfig,
+        j: usize,
+        trial: &mut [f64],
+        rng: &mut impl Rng,
+    ) -> Result<(), String> {
+        let d = s.axes.len();
+        let n = c.beads;
+        let axis = &s.axes[j];
+        let sigma = (c.beta / n as f64 / axis.mass).sqrt();
+        let mut span = 2;
+        loop {
+            let start = rng.random_range(0..n);
+            let context = |e: String| {
+                format!(
+                    "bridge proposal axis={} start={start} span={span}: {e}",
+                    axis.id
+                )
+            };
+            let end = self.path[((start + span) % n) * d + j];
+            let mut prev = self.path[start * d + j];
             let mut valid = true;
-            let context = |e: String| format!("global translation proposal axis={}: {e}", axis.id);
-            for (t, x) in trial[j..].iter_mut().step_by(d).enumerate() {
-                *x += shift;
+            for k in 1..span {
+                // Conditional Gaussian with r links left including this one.
+                let r = (span - k + 1) as f64;
+                let mean = prev + (end - prev) / r;
+                let x = mean + sigma * (1.0 - 1.0 / r).sqrt() * normal(rng);
                 if !x.is_finite() {
                     return Err(context(s.before_trace(format!(
-                        "non-finite trial coordinate {x} at bead {t}"
+                        "non-finite trial coordinate {x} at bead {}",
+                        (start + k) % n
                     ))));
                 }
-                valid &= axis.contains(*x);
+                if !axis.contains(x) {
+                    valid = false;
+                    break;
+                }
+                trial[((start + k) % n) * d + j] = x;
+                prev = x;
             }
             let delta = if valid {
-                s.delta(c, &self.path, &trial, Proposal::Translation)
+                s.delta(c, &self.path, trial, Proposal::Bridge { start, span })
                     .map_err(context)?
             } else {
                 None
             };
-            if self.global.decide(delta, rng).map_err(context)? {
-                self.path.copy_from_slice(&trial);
-            } else {
-                trial.copy_from_slice(&self.path);
-            }
-            if !s.bridge_enabled(c) {
-                continue;
-            }
-            let sigma = (c.beta / n as f64 / axis.mass).sqrt();
-            let mut span = 2;
-            loop {
-                let start = rng.random_range(0..n);
-                let context = |e: String| {
-                    format!(
-                        "bridge proposal axis={} start={start} span={span}: {e}",
-                        axis.id
-                    )
-                };
-                let end = self.path[((start + span) % n) * d + j];
-                let mut prev = self.path[start * d + j];
-                let mut valid = true;
-                for k in 1..span {
-                    // Conditional Gaussian with r links left including this one.
-                    let r = (span - k + 1) as f64;
-                    let mean = prev + (end - prev) / r;
-                    let x = mean + sigma * (1.0 - 1.0 / r).sqrt() * normal(rng);
-                    if !x.is_finite() {
-                        return Err(context(s.before_trace(format!(
-                            "non-finite trial coordinate {x} at bead {}",
-                            (start + k) % n
-                        ))));
-                    }
-                    if !axis.contains(x) {
-                        valid = false;
-                        break;
-                    }
-                    trial[((start + k) % n) * d + j] = x;
-                    prev = x;
-                }
-                let delta = if valid {
-                    s.delta(c, &self.path, &trial, Proposal::Bridge { start, span })
-                        .map_err(context)?
+            let accept = self.bridge.decide(delta, rng).map_err(context)?;
+            for k in 1..span {
+                let i = ((start + k) % n) * d + j;
+                if accept {
+                    self.path[i] = trial[i];
                 } else {
-                    None
-                };
-                let accept = self.bridge.decide(delta, rng).map_err(context)?;
-                for k in 1..span {
-                    let i = ((start + k) % n) * d + j;
-                    if accept {
-                        self.path[i] = trial[i];
-                    } else {
-                        trial[i] = self.path[i];
-                    }
+                    trial[i] = self.path[i];
                 }
-                if span == n {
-                    break;
-                }
-                span = (2 * span).min(n);
             }
+            if span == n {
+                break;
+            }
+            span = (2 * span).min(n);
         }
         Ok(())
     }

@@ -127,6 +127,42 @@ impl Model {
         errors
     }
 
+    fn accumulate_diagonal(h: &Matrix, dt: f64, logs: &mut [Sum]) -> bool {
+        let size = logs.len();
+        if !(0..size).all(|i| (0..size).all(|j| i == j || h[(i, j)] == C::default())) {
+            return false;
+        }
+        for (i, log) in logs.iter_mut().enumerate() {
+            log.add(-dt * h[(i, i)].re);
+        }
+        true
+    }
+
+    fn push_propagator(product: &mut Product, h: Matrix, dt: f64) -> Result<(), String> {
+        let (energies, vectors) = Self::diagonalize(h)?;
+        let ground = energies.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut weighted = vectors.clone();
+        let mut min_exponent = 0.0_f64;
+        for (mut v, e) in weighted.column_iter_mut().zip(energies) {
+            let gap = e - ground;
+            let exponent = if gap.is_finite() {
+                -dt * gap
+            } else {
+                dt * ground - dt * e
+            };
+            if !e.is_finite() || !exponent.is_finite() {
+                return Err("non-finite energy or propagator exponent".into());
+            }
+            min_exponent = min_exponent.min(exponent);
+            v.scale_mut(exponent.exp());
+        }
+        if min_exponent < f64::MIN_POSITIVE.ln() {
+            return Err("ordered propagator exponent underflow".into());
+        }
+        product.log_min_bound += min_exponent;
+        product.push(&(weighted * vectors.adjoint()), -dt * ground)
+    }
+
     fn ordered_product(&self, path: &[f64], beta: f64, limit: usize) -> Result<Product, String> {
         let d = self.axes.len();
         if d == 0 || path.is_empty() || !path.chunks_exact(d).remainder().is_empty() {
@@ -155,12 +191,7 @@ impl Model {
                 .matrix(x, limit)
                 .map_err(|e| format!("slice {t}: {e}"))?;
             if let Some(logs) = &mut diagonal {
-                if (0..basis.size)
-                    .all(|i| (0..basis.size).all(|j| i == j || h[(i, j)] == C::default()))
-                {
-                    for (i, log) in logs.iter_mut().enumerate() {
-                        log.add(-dt * h[(i, i)].re);
-                    }
+                if Self::accumulate_diagonal(&h, dt, logs) {
                     continue;
                 }
                 product
@@ -168,33 +199,7 @@ impl Model {
                     .map_err(|e| format!("slice {t}: {e}"))?;
                 diagonal = None;
             }
-            let (energies, vectors) =
-                Self::diagonalize(h).map_err(|e| format!("slice {t}: {e}"))?;
-            let ground = energies.iter().copied().fold(f64::INFINITY, f64::min);
-            let mut weighted = vectors.clone();
-            let mut min_exponent = 0.0_f64;
-            for (mut v, e) in weighted.column_iter_mut().zip(energies) {
-                let gap = e - ground;
-                let exponent = if gap.is_finite() {
-                    -dt * gap
-                } else {
-                    dt * ground - dt * e
-                };
-                if !e.is_finite() || !exponent.is_finite() {
-                    return Err(format!(
-                        "slice {t}: non-finite energy or propagator exponent"
-                    ));
-                }
-                min_exponent = min_exponent.min(exponent);
-                v.scale_mut(exponent.exp());
-            }
-            if min_exponent < f64::MIN_POSITIVE.ln() {
-                return Err(format!("slice {t}: ordered propagator exponent underflow"));
-            }
-            product.log_min_bound += min_exponent;
-            product
-                .push(&(weighted * vectors.adjoint()), -dt * ground)
-                .map_err(|e| format!("slice {t}: {e}"))?;
+            Self::push_propagator(&mut product, h, dt).map_err(|e| format!("slice {t}: {e}"))?;
         }
         if let Some(logs) = diagonal {
             product.set_diagonal(&logs)?;
