@@ -4,7 +4,7 @@
 use carlo_rs::{CarloError, Context, FromParams, MonteCarlo, Params};
 use rand::RngExt;
 
-use crate::adapters::carlo::{csv_f64, reject_unknown_keys, required_named as required};
+use crate::adapters::carlo::{csv_f64, invalid, reject_unknown_keys, required_named as required};
 use crate::impurity::spin_boson::bath::{Bath, PowerLawBath, SingleModeBath, TabulatedBath};
 use crate::impurity::spin_boson::cluster::cluster_builder::ContinuousTimeClusterEngine;
 use crate::impurity::spin_boson::cluster::retarded_bonds::LongitudinalSpinBosonModel;
@@ -217,18 +217,13 @@ const CLUSTER_KNOWN_KEYS: &[&str] = &[
 
 impl FromParams for LongitudinalSpinBosonClusterQmc {
     fn from_params(params: &Params, rng: &mut Self::Rng) -> Result<Self, CarloError> {
-        Self::validate_params(params)?;
-        let beta = required::<f64>(params, "beta")?;
-        let bath = bath_from_params(params).map_err(to_carlo_error)?;
-        let lambda = effective_longitudinal_coupling(params, &bath)?;
-        let tunnelling = params
-            .get::<f64>("tunnelling")
-            .or_else(|| params.get::<f64>("delta"))
-            .unwrap_or(0.0);
-        let bias = params
-            .get::<f64>("epsilon")
-            .or_else(|| params.get::<f64>("bias"))
-            .unwrap_or(0.0);
+        let ClusterFields {
+            beta,
+            tunnelling,
+            bias,
+            bath,
+            lambda,
+        } = cluster_fields(params)?;
         let model = LongitudinalSpinBosonModel::new(
             bath,
             lambda,
@@ -257,71 +252,142 @@ impl FromParams for LongitudinalSpinBosonClusterQmc {
     }
 
     fn validate_params(params: &Params) -> Result<(), CarloError> {
-        reject_unknown_keys(params, CLUSTER_KNOWN_KEYS)?;
-        let beta = required::<f64>(params, "beta")?;
-        if !beta.is_finite() || beta <= 0.0 {
-            return Err(CarloError::InvalidConfig {
-                field: "beta".into(),
-                reason: format!("must be finite and positive, got {beta}"),
-            });
+        cluster_fields(params).map(|_| ())
+    }
+}
+
+struct ClusterFields {
+    beta: f64,
+    tunnelling: f64,
+    bias: f64,
+    bath: Bath,
+    lambda: f64,
+}
+
+fn cluster_fields(params: &Params) -> Result<ClusterFields, CarloError> {
+    reject_unknown_keys(params, CLUSTER_KNOWN_KEYS)?;
+    let beta = required::<f64>(params, "beta")?;
+    if !beta.is_finite() || beta <= 0.0 {
+        return Err(invalid("beta", format!("must be finite and positive, got {beta}")));
+    }
+    let tunnelling = aliased_field(params, "tunnelling", "delta")?;
+    let bias = aliased_field(params, "epsilon", "bias")?;
+    let (bath, lambda) = bath_and_coupling(params)?;
+    Ok(ClusterFields {
+        beta,
+        tunnelling,
+        bias,
+        bath,
+        lambda,
+    })
+}
+
+fn optional_field(params: &Params, key: &str) -> Result<Option<f64>, CarloError> {
+    params
+        .get::<String>(key)
+        .map(|raw| {
+            raw.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid(key, format!("got `{raw}`, supply a finite number")))
+        })
+        .transpose()
+}
+
+fn conflict(params: &Params, field: &str, other: &str, advice: &str) -> CarloError {
+    let value = params.get::<String>(field).unwrap_or_default();
+    let second = params.get::<String>(other).unwrap_or_default();
+    invalid(
+        field,
+        format!("`{field}={value}` conflicts with `{other}={second}`. {advice}"),
+    )
+}
+
+fn aliased_field(params: &Params, field: &str, alias: &str) -> Result<f64, CarloError> {
+    // An explicit zero participates in comparison just like any other value.
+    match (optional_field(params, field)?, optional_field(params, alias)?) {
+        (Some(a), Some(b)) if a != b => Err(conflict(
+            params,
+            field,
+            alias,
+            "Supply only one key or set both to the same value.",
+        )),
+        (Some(value), _) | (None, Some(value)) => Ok(value),
+        (None, None) => Ok(0.0),
+    }
+}
+
+fn bath_and_coupling(params: &Params) -> Result<(Bath, f64), CarloError> {
+    let bath = params
+        .get::<String>("bath")
+        .unwrap_or_else(|| "powerlaw".into());
+    // Check presence before converting couplings, including explicitly supplied zeros.
+    for (field, alternatives) in [
+        ("lambda", &["alpha", "g", "g_sigma", "g_s"][..]),
+        ("g_s", &["g", "g_sigma"][..]),
+    ] {
+        if !params.contains(field) {
+            continue;
+        }
+        if let Some(&other) = alternatives.iter().find(|key| params.contains(key)) {
+            return Err(conflict(params, field, other, "Supply only one coupling."));
+        }
+    }
+    let reject = |keys: &[&str], advice: &str| {
+        if let Some(&key) = keys.iter().find(|key| params.contains(key)) {
+            let value = params.get::<String>(key).unwrap_or_default();
+            return Err(invalid(
+                key,
+                format!("`{key}={value}` is incompatible with `bath={bath}`. {advice}"),
+            ));
         }
         Ok(())
-    }
-}
-
-fn bath_from_params(params: &Params) -> Result<Bath, ImpurityError> {
-    let bath_name = params
-        .get::<String>("bath")
-        .unwrap_or_else(|| "powerlaw".into())
-        .to_ascii_lowercase();
-    match bath_name.as_str() {
+    };
+    let lambda = optional_field(params, "lambda")?;
+    match bath.to_ascii_lowercase().as_str() {
         "single" | "single_mode" | "single-mode" => {
+            reject(&["alpha"], "Use g, g_sigma, g_s or lambda.")?;
+            let g = aliased_field(params, "g_sigma", "g")?;
+            let g_s = optional_field(params, "g_s")?;
             let omega = params.get::<f64>("omega0").unwrap_or(1.0);
-            Ok(Bath::SingleMode(SingleModeBath::new(omega)?))
+            let mode = SingleModeBath::new(omega).map_err(to_carlo_error)?;
+            let coupling = if let Some(value) = lambda {
+                value
+            } else if let Some(g_s) = g_s {
+                // `g_s S_z (b+b^dagger)` equals `(g_s/2) sigma_z (b+b^dagger)`.
+                0.25 * g_s * g_s / mode.omega()
+            } else {
+                g * g / mode.omega()
+            };
+            Ok((Bath::SingleMode(mode), coupling))
         }
         "powerlaw" | "power_law" | "power-law" => {
+            reject(&["g", "g_sigma", "g_s"], "Use alpha or lambda.")?;
             let exponent = params.get::<f64>("s").unwrap_or(0.8);
             let cutoff = params.get::<f64>("omega_c").unwrap_or(1.0);
-            Ok(Bath::PowerLaw(PowerLawBath::new(exponent, cutoff)?))
+            let power = PowerLawBath::new(exponent, cutoff).map_err(to_carlo_error)?;
+            let coupling = if let Some(value) = lambda {
+                value
+            } else {
+                let alpha = optional_field(params, "alpha")?.unwrap_or(0.0);
+                2.0 * alpha * power.cutoff() / power.exponent()
+            };
+            Ok((Bath::PowerLaw(power), coupling))
         }
         "tabulated" | "discrete" => {
-            let frequencies = parse_csv(params, "bath_omegas")?;
-            let weights = parse_csv(params, "bath_weights")?;
-            Ok(Bath::Tabulated(TabulatedBath::new(frequencies, weights)?))
+            reject(&["alpha", "g", "g_sigma", "g_s"], "Use explicit lambda.")?;
+            let coupling = lambda.ok_or_else(|| {
+                invalid("lambda", format!("`bath={bath}` requires explicit `lambda`"))
+            })?;
+            let frequencies = parse_csv(params, "bath_omegas").map_err(to_carlo_error)?;
+            let weights = parse_csv(params, "bath_weights").map_err(to_carlo_error)?;
+            let table = TabulatedBath::new(frequencies, weights).map_err(to_carlo_error)?;
+            Ok((Bath::Tabulated(table), coupling))
         }
-        other => Err(ImpurityError::parameter(
+        _ => Err(invalid(
             "bath",
-            format!("unsupported bath `{other}`"),
+            format!("unsupported bath `{bath}`. Use single, powerlaw or tabulated."),
         )),
-    }
-}
-
-fn effective_longitudinal_coupling(params: &Params, bath: &Bath) -> Result<f64, CarloError> {
-    if let Some(lambda) = params.get::<f64>("lambda") {
-        return Ok(lambda);
-    }
-    match bath {
-        Bath::SingleMode(mode) => {
-            if let Some(coupling_s) = params.get::<f64>("g_s") {
-                // `g_s S_z (b+b^dagger)` equals `(g_s/2) sigma_z (b+b^dagger)`.
-                return Ok(0.25 * coupling_s * coupling_s / mode.omega());
-            }
-            let coupling_sigma = params
-                .get::<f64>("g_sigma")
-                .or_else(|| params.get::<f64>("g"))
-                .unwrap_or(0.0);
-            // `g` and `g_sigma` multiply sigma_z directly in the documented
-            // longitudinal Hamiltonian.
-            Ok(coupling_sigma * coupling_sigma / mode.omega())
-        }
-        Bath::PowerLaw(power) => {
-            let alpha = params.get::<f64>("alpha").unwrap_or(0.0);
-            Ok(2.0 * alpha * power.cutoff() / power.exponent())
-        }
-        Bath::Tabulated(_) => Err(CarloError::InvalidConfig {
-            field: "lambda".into(),
-            reason: "a tabulated normalized bath requires explicit `lambda`".into(),
-        }),
     }
 }
 
