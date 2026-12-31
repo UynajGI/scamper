@@ -164,6 +164,7 @@ mod estimate;
 pub mod evaluable;
 pub mod job;
 pub mod lattice;
+pub mod topology;
 mod measurements;
 pub mod merge;
 mod monte_carlo;
