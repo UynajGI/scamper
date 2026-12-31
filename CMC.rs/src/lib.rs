@@ -69,6 +69,9 @@
 
 // Top-level adapter modules
 pub mod classical_mc;
+pub mod critical;
+pub mod geometry_analysis;
+pub mod histogram;
 pub mod multi_spin;
 pub mod postprocess;
 pub mod statistics;
