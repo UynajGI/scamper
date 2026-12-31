@@ -1,0 +1,315 @@
+use super::chain::Chain;
+use super::*;
+use carlo_rs::evaluable::paired_ratio;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus as Rng;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sampling {
+    pub seed: u64,
+    pub warmup: usize,
+    pub bins: usize,
+    pub bin_size: usize,
+}
+
+impl Sampling {
+    fn count(self) -> Outcome<usize> {
+        if self.bins < 2 || self.bin_size == 0 {
+            return Err("require at least two nonempty bins".into());
+        }
+        self.bins
+            .checked_mul(self.bin_size)
+            .filter(|n| self.warmup.checked_add(*n).is_some())
+            .ok_or_else(|| "sweep count overflow".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub sweep: usize,
+    pub accepted: u64,
+    pub proposed: u64,
+    pub sample: Sample,
+    pub custom: BTreeMap<String, f64>,
+}
+
+impl Record {
+    fn value(&self, name: &str) -> Outcome<f64> {
+        let sample = &self.sample;
+        let value = match name {
+            "density" => Some(sample.density),
+            "double_occupancy" => Some(sample.double_occupancy),
+            "energy_per_site" => sample.energy_per_site,
+            _ => self.custom.get(name).copied().or_else(|| {
+                let i = name
+                    .strip_prefix("green[")?
+                    .strip_suffix(']')?
+                    .parse::<usize>()
+                    .ok()?;
+                sample.green.get(i).copied()
+            }),
+        };
+        value
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("missing or nonfinite {name} at sweep {}", self.sweep))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Archive {
+    pub plan: Plan,
+    pub sampling: Sampling,
+    pub records: Vec<Record>,
+    pub resumed_at: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Estimate {
+    pub mean: f64,
+    pub standard_error: f64,
+    pub average_sign: f64,
+    pub sign_error: f64,
+    pub signed_mean: f64,
+    pub numerator_sign_covariance: f64,
+    pub samples: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    pub observable: String,
+    pub left: Estimate,
+    pub right: Estimate,
+    pub difference: f64,
+    pub independent_error: f64,
+    pub delta_tau: [Option<f64>; 2],
+}
+
+impl Study {
+    pub fn run(&self, solver: Solver, sampling: Sampling) -> Outcome<Archive> {
+        let plan = self.compatibility(solver, solver.update())?;
+        self.execute(plan, sampling, None)
+    }
+
+    pub fn scan<'a>(
+        points: impl IntoIterator<Item = (&'a Self, Solver, Sampling)>,
+    ) -> Outcome<Vec<Archive>> {
+        points
+            .into_iter()
+            .enumerate()
+            .map(|(index, (study, solver, sampling))| {
+                study
+                    .run(solver, sampling)
+                    .map_err(|reason| format!("scan point {index}: {reason}"))
+            })
+            .collect()
+    }
+
+    pub fn resume(&self, archive: &Archive, additional_bins: usize) -> Outcome<Archive> {
+        let p = &archive.plan.parameters;
+        let plan = self.compatibility(p.solver, p.update)?;
+        if archive.plan != plan {
+            return Err("checkpoint physical inputs, effective parameters, grid or observable definitions changed".into());
+        }
+        archive.validate()?;
+        let mut sampling = archive.sampling;
+        sampling.bins = sampling
+            .bins
+            .checked_add(additional_bins)
+            .ok_or("bin count overflow")?;
+        self.execute(plan, sampling, Some(archive))
+    }
+
+    fn execute(
+        &self,
+        plan: Plan,
+        sampling: Sampling,
+        history: Option<&Archive>,
+    ) -> Outcome<Archive> {
+        let count = sampling.count()?;
+        let mut rng = Rng::seed_from_u64(sampling.seed);
+        let mut integration_rng = rng.clone();
+        integration_rng.jump();
+        let mut chain = Chain::new(&plan, &mut rng)?;
+        for _ in 0..sampling.warmup {
+            chain.sweep(&mut rng);
+        }
+        let mut records = Vec::new();
+        records.try_reserve_exact(count).map_err(text)?;
+        // Deterministic replay reconstructs all private solver caches without serializing an ABI.
+        for index in 0..count {
+            let sweep = sampling.warmup + index + 1;
+            let (accepted, proposed) = chain.sweep(&mut rng);
+            let sample = chain
+                .measure(&plan, &mut integration_rng)
+                .map_err(|reason| format!("sweep {sweep}: {reason}"))?;
+            let mut custom = BTreeMap::new();
+            for obs in &self.custom {
+                let value = obs
+                    .measure(&sample)
+                    .map_err(|reason| format!("{} at sweep {sweep}: {reason}", obs.name()))?;
+                custom.insert(obs.name().to_owned(), value);
+            }
+            let row = Record {
+                sweep,
+                accepted,
+                proposed,
+                sample,
+                custom,
+            };
+            for name in plan.observables.keys() {
+                row.value(name)?;
+            }
+            if let Some(old) = history.and_then(|a| a.records.get(index)) {
+                if old != &row {
+                    return Err(format!("checkpoint replay mismatch at sweep {sweep}"));
+                }
+            }
+            records.push(row);
+        }
+        let mut resumed_at = Vec::new();
+        if let Some(old) = history {
+            resumed_at.clone_from(&old.resumed_at);
+            resumed_at.push(old.records.len());
+        }
+        Ok(Archive {
+            plan,
+            sampling,
+            records,
+            resumed_at,
+        })
+    }
+}
+
+impl Archive {
+    fn validate(&self) -> Outcome<()> {
+        if self.records.len() != self.sampling.count()?
+            || self.records.iter().enumerate().any(|(i, r)| {
+                r.sweep != self.sampling.warmup + i + 1
+                    || r.sample.sign.abs() != 1.0
+                    || r.accepted > r.proposed
+                    || r.proposed == 0
+                    || r.sample.green.len() != self.plan.grid.as_ref().map_or(0, Grid::len)
+            })
+        {
+            return Err("inconsistent checkpoint coordinates, sign, grid or update counters".into());
+        }
+        if let Some(grid) = &self.plan.grid {
+            grid.validate(self.plan.physical.beta(), self.plan.parameters.solver)?;
+        }
+        if self.resumed_at.windows(2).any(|v| v[0] > v[1])
+            || self
+                .resumed_at
+                .iter()
+                .any(|&v| v > self.records.len() || v % self.sampling.bin_size != 0)
+        {
+            return Err("invalid checkpoint history boundary".into());
+        }
+        Ok(())
+    }
+
+    pub fn estimate(&self, name: &str) -> Outcome<Estimate> {
+        self.validate()?;
+        if !self.plan.observables.contains_key(name) {
+            return Err(format!("unregistered observable {name}"));
+        }
+        let mut bins = Vec::with_capacity(self.sampling.bins);
+        for chunk in self.records.chunks_exact(self.sampling.bin_size) {
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for row in chunk {
+                num += row.sample.sign * row.value(name)?;
+                den += row.sample.sign;
+            }
+            let size = chunk.len() as f64;
+            bins.push([num / size, 0.0, den / size, 0.0]);
+        }
+        let ratio =
+            paired_ratio(&bins, 0.0).map_err(|e| format!("{name} sign denominator: {e}"))?;
+        let sign = ratio.denominator[0];
+        if sign.abs() <= ratio.denominator_error {
+            return Err(format!(
+                "{name} unresolved average sign {sign} +/- {}",
+                ratio.denominator_error
+            ));
+        }
+        let n = bins.len() as f64;
+        let signed_mean = bins.iter().map(|x| x[0]).sum::<f64>() / n;
+        let covariance = bins
+            .iter()
+            .map(|x| (x[0] - signed_mean) * (x[2] - sign))
+            .sum::<f64>()
+            / (n * (n - 1.0));
+        let standard_error = ratio.covariance[0][0].sqrt();
+        if ![
+            ratio.mean[0],
+            standard_error,
+            sign,
+            ratio.denominator_error,
+            signed_mean,
+            covariance,
+        ]
+        .iter()
+        .all(|x| x.is_finite())
+        {
+            return Err(format!("nonfinite ratio statistics for {name}"));
+        }
+        Ok(Estimate {
+            mean: ratio.mean[0],
+            standard_error,
+            average_sign: sign,
+            sign_error: ratio.denominator_error,
+            signed_mean,
+            numerator_sign_covariance: covariance,
+            samples: self.records.len(),
+        })
+    }
+
+    pub fn compare(&self, other: &Self, name: &str) -> Outcome<Comparison> {
+        if self.plan.physical != other.plan.physical || self.plan.model != other.plan.model {
+            return Err("physical model or parameters differ".into());
+        }
+        if self.plan.grid != other.plan.grid {
+            if let (Some(Grid::BinEdges(a)), Some(Grid::BinEdges(b))) =
+                (&self.plan.grid, &other.plan.grid)
+            {
+                if let Some((i, (x, y))) = a
+                    .windows(2)
+                    .zip(b.windows(2))
+                    .enumerate()
+                    .find(|(_, (x, y))| x != y)
+                {
+                    return Err(format!("Green bin {i} boundaries differ: {x:?} vs {y:?}"));
+                }
+                return Err("Green bin counts differ".into());
+            }
+            return Err("Green point coordinates or point/bin definitions differ".into());
+        }
+        if self.sampling.seed == other.sampling.seed {
+            return Err("independent error requires distinct random streams".into());
+        }
+        if self.plan.parameters.update == other.plan.parameters.update {
+            return Err("cross-solver comparison requires independent kernels".into());
+        }
+        if self
+            .records
+            .first()
+            .is_some_and(|r| r.custom.contains_key(name))
+            && self.plan.observables.get(name) != other.plan.observables.get(name)
+        {
+            return Err(format!("observable definitions differ for {name}"));
+        }
+        let left = self.estimate(name)?;
+        let right = other.estimate(name)?;
+        Ok(Comparison {
+            observable: name.to_owned(),
+            difference: left.mean - right.mean,
+            independent_error: left.standard_error.hypot(right.standard_error),
+            left,
+            right,
+            delta_tau: [
+                self.plan.parameters.delta_tau,
+                other.plan.parameters.delta_tau,
+            ],
+        })
+    }
+}

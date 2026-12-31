@@ -77,4 +77,5 @@ pub mod prelude;
 pub mod sampling_analysis;
 pub mod spectral_analysis;
 pub mod steady;
+pub mod thermal;
 pub mod variational;
