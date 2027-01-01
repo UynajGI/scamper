@@ -250,15 +250,17 @@ def _checksum(raw):
     return value
 
 
-def read_archive(directory):
+def read_archive(directory, *, tail="drop"):
     """Return verified segments in manifest order, preserving coordinate gaps.
 
     A StatisticsArchive has one cumulative segment per published CURRENT, not
     one per commit. Its range covers complete blocks and the committed partial
-    block. Generation zero has no commit. Online snapshots use retention
+    block. For CURRENT, tail="drop" excludes partial rows from both mean
+    and stderr; tail="reject" refuses incomplete blocks. The separate
+    all_sample_mean includes every row. Generation zero has no commit. Online snapshots use retention
     'Summary' and samples={}, but still support observable_statistics().
     """
-    return [segment for _, segment in iter_archive(directory)]
+    return [segment for _, segment in iter_archive(directory, tail=tail)]
 
 
 def observable_statistics(segment, name):
@@ -270,10 +272,11 @@ def observable_statistics(segment, name):
     results = segment["results"]
     count = segment["range"]["end"] - segment["range"]["start"]
     if name in results.get("estimates", {}):
-        mean = results["estimates"][name]["mean"]
+        item = results["estimates"][name]
+        mean = item.get("all_sample_mean", item["mean"])
     elif name in results.get("array_estimates", {}):
         elements = results["array_estimates"][name]["elements"]
-        mean = [element["mean"] for element in elements] if count else None
+        mean = [e.get("all_sample_mean", e["mean"]) for e in elements] if count else None
     elif name in results.get("complex_estimates", {}):
         pair = results["complex_estimates"][name]
         mean = {part: pair[part]["mean"] for part in ("re", "im")}
@@ -334,7 +337,7 @@ def _iter_manifests(root, manifests, filters):
             _require(previous[1] <= current[0], f"overlapping ranges in stream {stream}")
 
 
-def iter_archive(directory, *, points=None, chains=None, start=None, end=None, names=None):
+def iter_archive(directory, *, points=None, chains=None, start=None, end=None, names=None, tail="drop"):
     """Yield (manifest, verified segment) for intersecting half-open ranges.
 
     Filters apply to manifest coordinates. Only selected manifest payloads are
@@ -342,6 +345,7 @@ def iter_archive(directory, *, points=None, chains=None, start=None, end=None, n
     Exhaust the iterator to finish cross-segment validation.
     """
     root = Path(directory)
+    _require(tail in ("drop", "reject"), "tail must be drop or reject")
     filters = points, chains, start, end, names
     with _at(root):
         entries = {path.name for path in root.iterdir()}
@@ -350,6 +354,8 @@ def iter_archive(directory, *, points=None, chains=None, start=None, end=None, n
 
             snapshot = read_snapshot(root)
             if snapshot is not None and _selected(snapshot[0], *filters):
+                if tail == "reject" and snapshot[0]["partial_len"]:
+                    raise ReaderError(f"incomplete final block: {snapshot[0]['partial_len']} samples")
                 yield snapshot
             return
         manifests = {name for name in entries if name.endswith(_SUFFIX)}

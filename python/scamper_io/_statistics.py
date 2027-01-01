@@ -229,13 +229,25 @@ def _estimate(cp, i, count):
     if count:
         a, b = level["mean"][i], cp["partial_mean"][i]
         weight = cp["partial_len"] / count
-        if math.copysign(1, a) == math.copysign(1, b):
+        if not blocks:
+            mean = b
+        elif math.copysign(1, a) == math.copysign(1, b):
             mean = a + (b - a) * weight
         else:
             mean = a * (1 - weight) + b * weight
     if blocks >= 2:
         stderr = math.sqrt(level["m2"][i] / (blocks - 1) / blocks)
-    return {"mean": mean, "stderr": stderr, "n_bins": blocks, "autocorr_time": None}
+    excluded = cp["partial_len"]
+    return {
+        "mean": level["mean"][i] if blocks else None,
+        "stderr": stderr,
+        "n_bins": blocks,
+        "autocorr_time": None,
+        "sample_count": count - excluded,
+        "excluded": excluded,
+        "tail_sum": cp["partial_mean"][i] * excluded,
+        "all_sample_mean": mean,
+    }
 
 
 def _results(cp, columns, count):
