@@ -158,6 +158,19 @@ impl DqmcHubbard {
         }
         out
     }
+    fn verify_legacy_layouts(
+        &self,
+        legacy: &crate::adapters::carlo::Replay,
+        bytes: &[u8],
+    ) -> Result<(), CarloError> {
+        let model = self.sampler.model();
+        let original = super::hubbard::ReplayV1Model(model);
+        if self.legacy_bytes(legacy, &original)? != bytes {
+            verify_state(self.legacy_bytes(legacy, model)?, bytes)?;
+        }
+        Ok(())
+    }
+
     fn legacy_bytes(
         &self,
         history: &crate::adapters::carlo::Replay,
@@ -276,11 +289,7 @@ impl MonteCarlo for DqmcHubbard {
             d.anchor_rebuilds = n;
         }
         candidate.steps = legacy.steps;
-        let model = candidate.sampler.model();
-        let original = super::hubbard::ReplayV1Model(model);
-        if candidate.legacy_bytes(&legacy, &original)? != bytes {
-            verify_state(candidate.legacy_bytes(&legacy, model)?, bytes)?;
-        }
+        candidate.verify_legacy_layouts(&legacy, bytes)?;
         *self = candidate;
         Ok(())
     }
