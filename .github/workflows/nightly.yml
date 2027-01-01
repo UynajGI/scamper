@@ -68,7 +68,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
-      - run: cargo test --release -p cmc-rs --all-features --no-fail-fast -- --ignored --nocapture
+      - name: CMC ignored tests with verified discovery
+        run: python3 -B .github/scripts/qmc-nightly.py cmc
 
   # ── QMC.rs long-running physics tests ──────────────────────────────────
   qmc-physics:
@@ -92,7 +93,44 @@ jobs:
       # Trusted source comparisons and historical writer samples have explicit
       # local commands (qmc-nightly.py upstream / replay). No downloads here.
       - name: QMC ignored tests with verified discovery
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: python3 .github/scripts/qmc-nightly.py qmc
+
+  # CUDA is a separate real-hardware gate, not a hosted-runner capability.
+  # On allocated hosts use qmc-nightly.py gpu-single / gpu-dual / mpi-dual.
+  # gpu-single also needs CuPy in python3 -I; all need CARLO_CUDA_WORKER.
+  lavapipe:
+    name: Software Vulkan (Mesa Lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin libvulkan1 mesa-vulkan-drivers vulkan-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-lavapipe
+      - name: Pin the Mesa CPU ICD and verify all software Vulkan cases
+        run: python3 -B .github/scripts/qmc-nightly.py lavapipe
+
+  mpi-compute:
+    name: CPU MPI placement and checkpoint restart (2 to 4 ranks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev libopenmpi-dev openmpi-bin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-mpi-compute
+      - name: Verify per-rank results for Carlo, CMC and QMC
+        run: python3 -B .github/scripts/qmc-nightly.py mpi-compute
 
   # ── StatMC.rs long-running statistical tests ─────────────────────────────
   mcmc-physics:
