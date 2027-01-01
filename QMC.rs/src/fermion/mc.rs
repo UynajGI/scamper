@@ -163,6 +163,8 @@ impl DqmcHubbard {
         legacy: &crate::adapters::carlo::Replay,
         bytes: &[u8],
     ) -> Result<(), CarloError> {
+        use crate::adapters::carlo::verify_state;
+
         let model = self.sampler.model();
         let original = super::hubbard::ReplayV1Model(model);
         if self.legacy_bytes(legacy, &original)? != bytes {
@@ -220,7 +222,7 @@ impl MonteCarlo for DqmcHubbard {
 
     #[cfg(feature = "hdf5")]
     fn restore_checkpoint_bytes(&mut self, bytes: &[u8]) -> Result<(), CarloError> {
-        use crate::adapters::carlo::{corrupt, verify_state, Replay};
+        use crate::adapters::carlo::{corrupt, Replay};
         if !bytes.starts_with(b"[") {
             let s = &self.sampler;
             let mut candidate = Self::with_update_path(
