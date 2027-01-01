@@ -5,6 +5,7 @@ from .query import Selection
 from .extensions import ExtensionError, ExtensionJob, bond, lattice, point, scan
 from .reader import (
     iter_archive,
+    observable_statistics,
     ReaderError,
     read_analysis,
     read_archive,
@@ -28,6 +29,7 @@ __all__ = [
     "physics",
     "PhysicsReport",
     "iter_archive",
+    "observable_statistics",
     "ExtensionError",
     "ExtensionJob",
     "bond",

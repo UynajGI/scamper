@@ -195,8 +195,9 @@ impl Storage {
             suffix as u64,
             payload.len() as u64,
         ];
-        for (chunk, word) in header.chunks_exact_mut(8).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        let (chunks, _) = header[..32].as_chunks_mut::<8>();
+        for (chunk, word) in chunks.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
         }
         header[32..64].copy_from_slice(&Sha256::digest(payload));
         let digest = chain(cursor.chain, &header[..64]);
@@ -266,22 +267,53 @@ impl Storage {
     }
 }
 
-fn replay(
-    mut file: &File,
-    path: &Path,
-    cursor: &Cursor,
-    count: u64,
-    start: Replay,
-) -> Result<Replay> {
-    let Replay {
-        count: first,
-        mut previous,
-        mut digest,
-        mut offset,
-    } = start;
-    file.seek(SeekFrom::Start(offset)).map_err(io_error(path))?;
-    let mut reader = BufReader::new(file.take(cursor.end - offset));
-    for index in first..count {
+struct FrameLayout {
+    prefix: usize,
+    suffix: usize,
+    inserted: usize,
+    size: usize,
+    end: u64,
+}
+
+impl Replay {
+    fn invalid_frame(&self) -> super::CarloError {
+        corrupt(format!(
+            "invalid trajectory frame {} at byte {}",
+            self.count, self.offset
+        ))
+    }
+
+    fn frame_layout(&self, header: &[u8; HEADER], cursor: &Cursor) -> Result<FrameLayout> {
+        let bad = || self.invalid_frame();
+        let (words, _) = header[..32].as_chunks::<8>();
+        let word = |i: usize| usize::try_from(u64::from_le_bytes(words[i])).map_err(|_| bad());
+        let (prefix, suffix, inserted) = (word(1)?, word(2)?, word(3)?);
+        let kept = prefix.checked_add(suffix).ok_or_else(bad)?;
+        let size = kept.checked_add(inserted).ok_or_else(bad)?;
+        let end = self
+            .offset
+            .checked_add(HEADER as u64)
+            .and_then(|n| n.checked_add(inserted as u64))
+            .ok_or_else(bad)?;
+        if end > cursor.end
+            || kept > self.previous.len()
+            || size == 0
+            || (cursor.mode != TrajectoryMode::Delta && kept != 0)
+        {
+            return Err(bad());
+        }
+        Ok(FrameLayout {
+            prefix,
+            suffix,
+            inserted,
+            size,
+            end,
+        })
+    }
+
+    fn read_frame(&mut self, reader: &mut impl Read, path: &Path, cursor: &Cursor) -> Result<()> {
+        let index = self.count;
+        let offset = self.offset;
         let read_error = |e: io::Error| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 corrupt(format!(
@@ -293,33 +325,21 @@ fn replay(
         };
         let mut header = [0; HEADER];
         reader.read_exact(&mut header).map_err(read_error)?;
-        digest = chain(digest, &header[..64]);
-        let bad = || corrupt(format!("invalid trajectory frame {index} at byte {offset}"));
+        let digest = chain(self.digest, &header[..64]);
         if digest != header[64..] || header[..8] != index.to_le_bytes() {
-            return Err(bad());
+            return Err(self.invalid_frame());
         }
-        let word = |start: usize| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&header[start..start + 8]);
-            usize::try_from(u64::from_le_bytes(bytes)).map_err(|_| bad())
-        };
-        let (prefix, suffix, inserted) = (word(8)?, word(16)?, word(24)?);
-        let kept = prefix.checked_add(suffix).ok_or_else(bad)?;
-        let size = kept.checked_add(inserted).ok_or_else(bad)?;
-        let end = offset
-            .checked_add(HEADER as u64)
-            .and_then(|n| n.checked_add(inserted as u64))
-            .ok_or_else(bad)?;
-        if end > cursor.end
-            || kept > previous.len()
-            || size == 0
-            || (cursor.mode != TrajectoryMode::Delta && kept != 0)
-        {
-            return Err(bad());
-        }
+        let FrameLayout {
+            prefix,
+            suffix,
+            inserted,
+            size,
+            end,
+        } = self.frame_layout(&header, cursor)?;
         let mut next = Vec::new();
-        next.try_reserve_exact(size).map_err(|_| bad())?;
-        next.extend_from_slice(&previous[..prefix]);
+        next.try_reserve_exact(size)
+            .map_err(|_| self.invalid_frame())?;
+        next.extend_from_slice(&self.previous[..prefix]);
         next.resize(prefix + inserted, 0);
         reader.read_exact(&mut next[prefix..]).map_err(read_error)?;
         if Sha256::digest(&next[prefix..])[..] != header[32..64] {
@@ -327,19 +347,32 @@ fn replay(
                 "checksum mismatch in trajectory frame {index} at byte {offset}"
             )));
         }
-        next.extend_from_slice(&previous[previous.len() - suffix..]);
-        previous = next;
-        offset = end;
+        next.extend_from_slice(&self.previous[self.previous.len() - suffix..]);
+        self.previous = next;
+        self.offset = end;
+        self.digest = digest;
+        self.count += 1;
+        Ok(())
     }
-    if count == cursor.len && (offset != cursor.end || digest != cursor.chain) {
+}
+
+fn replay(
+    mut file: &File,
+    path: &Path,
+    cursor: &Cursor,
+    count: u64,
+    mut state: Replay,
+) -> Result<Replay> {
+    file.seek(SeekFrom::Start(state.offset))
+        .map_err(io_error(path))?;
+    let mut reader = BufReader::new(file.take(cursor.end - state.offset));
+    while state.count < count {
+        state.read_frame(&mut reader, path, cursor)?;
+    }
+    if count == cursor.len && (state.offset != cursor.end || state.digest != cursor.chain) {
         return Err(corrupt(format!(
             "committed trajectory chain or length mismatch for frames 0..{count}"
         )));
     }
-    Ok(Replay {
-        count,
-        offset,
-        digest,
-        previous,
-    })
+    Ok(state)
 }

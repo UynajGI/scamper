@@ -363,10 +363,8 @@ impl Storage {
                 location(index, rows)
             )));
         }
-        let values: Vec<_> = bytes[HEADER..]
-            .chunks_exact(8)
-            .map(|v| f64::from_bits(word(v)))
-            .collect();
+        let (chunks, _) = bytes[HEADER..].as_chunks::<8>();
+        let values: Vec<_> = chunks.iter().copied().map(f64::from_le_bytes).collect();
         if !values.iter().all(|x| x.is_finite()) {
             return Err(corrupt(format!(
                 "nonfinite data in {}",

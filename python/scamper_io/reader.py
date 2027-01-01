@@ -1,9 +1,11 @@
 """Read Carlo archives without a Rust runtime. Readers return plain dicts and lists.
 
-read_archive(directory) returns segments in manifest order. read_legacy(file)
-and read_analysis(file) preserve the original field names and absent metadata.
+read_archive(directory) returns manifest segments or one committed statistics
+snapshot. read_legacy(file) and read_analysis(file) preserve the original field
+names and absent metadata.
 Optional conversions take a validated segment and one retained observable name.
-FNV detects accidental corruption. Only open HDF5 from trusted producers.
+FNV (segments) and SHA-256 (statistics) detect accidental corruption.
+Only open HDF5 from trusted producers.
 """
 import importlib
 import io
@@ -14,11 +16,28 @@ import re
 from contextlib import contextmanager
 from datetime import datetime
 
-__all__ = ["ReaderError", "iter_archive", "read_archive", "read_legacy", "read_analysis",
-           "to_numpy", "to_pandas", "to_xarray"]
+__all__ = [
+    "ReaderError",
+    "iter_archive",
+    "read_archive",
+    "observable_statistics",
+    "read_legacy",
+    "read_analysis",
+    "to_numpy",
+    "to_pandas",
+    "to_xarray",
+]
 
 _MAX = (1 << 64) - 1
 _SUFFIX = ".manifest.json"
+_SNAPSHOT_FILES = {
+    "archive.lock",
+    "blocks.bin",
+    "trajectory.bin",
+    "PREVIOUS",
+    "CURRENT.tmp",
+    "PREVIOUS.tmp",
+}
 _STREAM = ("task_id", "chain", "replica", "base_seed")
 _SHARED = ("stream", "range", "thermalization_end", "retention", "parameters",
            "versions", "observables")
@@ -232,54 +251,111 @@ def _checksum(raw):
 
 
 def read_archive(directory):
-    """Verify all committed entries. Gaps in sample coordinates are preserved."""
-    root = Path(directory)
-    return [segment for _, segment in iter_archive(root)]
+    """Return verified segments in manifest order, preserving coordinate gaps.
+
+    A StatisticsArchive has one cumulative segment per published CURRENT, not
+    one per commit. Its range covers complete blocks and the committed partial
+    block. Generation zero has no commit. Online snapshots use retention
+    'Summary' and samples={}, but still support observable_statistics().
+    """
+    return [segment for _, segment in iter_archive(directory)]
+
+
+def observable_statistics(segment, name):
+    """Return sample_count and mean for a named observable, even in summaries.
+
+    Count measures original rows, not bins or array elements. Array means are
+    flat in row-major order; complex means are {re, im}. Empty means are None.
+    """
+    results = segment["results"]
+    count = segment["range"]["end"] - segment["range"]["start"]
+    if name in results.get("estimates", {}):
+        mean = results["estimates"][name]["mean"]
+    elif name in results.get("array_estimates", {}):
+        elements = results["array_estimates"][name]["elements"]
+        mean = [element["mean"] for element in elements] if count else None
+    elif name in results.get("complex_estimates", {}):
+        pair = results["complex_estimates"][name]
+        mean = {part: pair[part]["mean"] for part in ("re", "im")}
+    else:
+        raise ReaderError(f"unknown observable {name!r}")
+    return {"sample_count": count, "mean": mean}
+
+
+def _selected(manifest, points, chains, start, end, names):
+    stream = manifest["stream"]
+    span = manifest["range"]
+    return (
+        (points is None or stream["task_id"] in points)
+        and (chains is None or stream["chain"] in chains)
+        and (start is None or span["end"] > start)
+        and (end is None or span["start"] < end)
+        and (names is None or not set(names).isdisjoint(manifest["observables"]))
+    )
+
+
+def _payload(root, manifest, tasks, streams):
+    directory = _text(manifest["directory"], "directory")
+    _require(re.fullmatch(r"data-[A-Za-z0-9-]+", directory), "directory")
+    fmt = manifest["format"]
+    _require(fmt in ("Json", "Hdf5"), "format")
+    data = root / directory / ("segment.json" if fmt == "Json" else "segment.h5")
+    with _at(f"{data} {manifest['stream']}"):
+        _require(
+            not data.parent.is_symlink() and not data.is_symlink() and data.is_file(),
+            "segment path",
+        )
+        raw = data.read_bytes()
+        _require(
+            _checksum(raw) == _uint(manifest["checksum_fnv1a64"], "checksum"),
+            "checksum mismatch",
+        )
+        segment = _json(raw) if fmt == "Json" else _hdf5(raw, False)
+        _segment(segment, manifest, tasks, streams)
+        return segment
+
+
+def _iter_manifests(root, manifests, filters):
+    tasks, streams = {}, {}
+    for index in range(len(manifests)):
+        path = root / f"{index}{_SUFFIX}"
+        _require(path.name in manifests and not path.is_symlink(), f"manifest index {index}")
+        with _at(path.name):
+            m = _json(path.read_bytes())
+            _uint(m["major"], "major", 1, 1)
+            _uint(m["minor"], "minor", 0, 2**32 - 1)
+            _uint(m["index"], "index", index, index)
+            _coordinates(m)
+            if _selected(m, *filters):
+                yield m, _payload(root, m, tasks, streams)
+    for stream, (_, _, ranges) in streams.items():
+        ranges.sort()
+        for previous, current in zip(ranges, ranges[1:]):
+            _require(previous[1] <= current[0], f"overlapping ranges in stream {stream}")
 
 
 def iter_archive(directory, *, points=None, chains=None, start=None, end=None, names=None):
     """Yield (manifest, verified segment) for intersecting half-open ranges.
 
-    Filters apply to manifest coordinates. Only selected payloads are opened.
+    Filters apply to manifest coordinates. Only selected manifest payloads are
+    opened. A CURRENT snapshot is verified as a whole and has no stream IDs.
     Exhaust the iterator to finish cross-segment validation.
     """
     root = Path(directory)
-    tasks, streams = {}, {}
+    filters = points, chains, start, end, names
     with _at(root):
-        manifests = {p.name for p in root.iterdir() if p.name.endswith(_SUFFIX)}
-        for index in range(len(manifests)):
-            path = root / f"{index}{_SUFFIX}"
-            _require(path.name in manifests and not path.is_symlink(), f"manifest index {index}")
-            with _at(path.name):
-                m = _json(path.read_bytes())
-                _uint(m["major"], "major", 1, 1)
-                _uint(m["minor"], "minor", 0, 2**32-1)
-                _uint(m["index"], "index", index, index)
-                stream, lo, hi = _coordinates(m)
-                if ((points is not None and stream[0] not in points)
-                        or (chains is not None and stream[1] not in chains)
-                        or (start is not None and hi <= start)
-                        or (end is not None and lo >= end)
-                        or (names is not None and not set(names).intersection(m['observables']))):
-                    continue
-                directory_name = _text(m["directory"], "directory")
-                _require(re.fullmatch(r"data-[A-Za-z0-9-]+", directory_name), "directory")
-                fmt = m["format"]
-                _require(fmt in ("Json", "Hdf5"), "format")
-                data = root / directory_name / ("segment.json" if fmt == "Json" else "segment.h5")
-                with _at(f"{data} {m['stream']}"):
-                    _require(not data.parent.is_symlink() and not data.is_symlink()
-                             and data.is_file(), "segment path")
-                    raw = data.read_bytes()
-                    _require(_checksum(raw) == _uint(m["checksum_fnv1a64"], "checksum"),
-                             "checksum mismatch")
-                    s = _json(raw) if fmt == "Json" else _hdf5(raw, False)
-                    _segment(s, m, tasks, streams)
-                    yield m, s
-        for stream, (_, _, ranges) in streams.items():
-            ranges.sort()
-            for previous, current in zip(ranges, ranges[1:]):
-                _require(previous[1] <= current[0], f"overlapping ranges in stream {stream}")
+        entries = {path.name for path in root.iterdir()}
+        if "CURRENT" in entries:
+            from ._statistics import read_snapshot
+
+            snapshot = read_snapshot(root)
+            if snapshot is not None and _selected(snapshot[0], *filters):
+                yield snapshot
+            return
+        manifests = {name for name in entries if name.endswith(_SUFFIX)}
+        if not manifests and not entries.isdisjoint(_SNAPSHOT_FILES):
+            raise ReaderError("missing CURRENT checkpoint")
+        yield from _iter_manifests(root, manifests, filters)
 
 
 def _optional(name):

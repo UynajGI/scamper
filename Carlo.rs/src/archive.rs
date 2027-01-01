@@ -170,6 +170,42 @@ impl Checkpoint {
         Ok((width, size))
     }
 
+    fn valid_generation(&self) -> bool {
+        if self.generation == 0 {
+            self.state.is_none()
+                && self.blocks == 0
+                && self.batches == 0
+                && self.partial_len == 0
+                && self.trajectory.len == 0
+        } else {
+            self.state.is_some()
+        }
+    }
+
+    fn valid_levels(&self, width: usize) -> bool {
+        let depth = self.levels.len();
+        (1..=64).contains(&depth)
+            && self.levels.iter().enumerate().all(|(i, level)| {
+                let pending = i + 1 < depth && (self.blocks >> i) & 1 != 0;
+                level.valid(width, pending)
+            })
+    }
+
+    fn valid_partial(&self, width: usize) -> bool {
+        if self.partial_len >= self.block_size {
+            return false;
+        }
+        let expected = if self.retain_blocks {
+            self.partial_len * width
+        } else {
+            0
+        };
+        self.partial_mean.len() == width
+            && self.partial_mean.iter().all(|x| x.is_finite())
+            && self.partial.len() == expected
+            && self.partial.iter().all(|x| x.is_finite())
+    }
+
     fn range(&self, name: &str) -> Result<std::ops::Range<usize>> {
         let mut start = 0;
         for field in &self.observables {
@@ -361,30 +397,10 @@ impl StatisticsArchive {
         let (mut storage, mut checkpoint) = Storage::open(root.as_ref())?;
         let (width, size) = checkpoint.layout().map_err(corrupt)?;
         let committed = checkpoint.blocks;
-        let depth = checkpoint.levels.len();
         if checkpoint.version != 1
-            || (checkpoint.generation == 0) != checkpoint.state.is_none()
-            || (checkpoint.generation == 0
-                && (committed != 0
-                    || checkpoint.batches != 0
-                    || checkpoint.partial_len != 0
-                    || checkpoint.trajectory.len != 0))
-            || !(1..=64).contains(&depth)
-            || checkpoint
-                .levels
-                .iter()
-                .enumerate()
-                .any(|(i, level)| !level.valid(width, i + 1 < depth && (committed >> i) & 1 != 0))
-            || checkpoint.partial_len >= checkpoint.block_size
-            || checkpoint.partial_mean.len() != width
-            || !checkpoint.partial_mean.iter().all(|x| x.is_finite())
-            || checkpoint.partial.len()
-                != if checkpoint.retain_blocks {
-                    checkpoint.partial_len * width
-                } else {
-                    0
-                }
-            || !checkpoint.partial.iter().all(|x| x.is_finite())
+            || !checkpoint.valid_generation()
+            || !checkpoint.valid_levels(width)
+            || !checkpoint.valid_partial(width)
             || committed
                 .checked_mul(checkpoint.block_size as u64)
                 .and_then(|n| n.checked_add(checkpoint.partial_len as u64))

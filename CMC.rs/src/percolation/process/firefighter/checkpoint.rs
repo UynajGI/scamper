@@ -324,12 +324,12 @@ where
         Self::restore_mode(graph, saved, None)
     }
 
-    pub(super) fn restore_mode(
-        graph: &'g G,
-        saved: FirefighterCheckpoint<S, B, T>,
-        preset: Option<PresetView<B>>,
-    ) -> Result<Self, FirefighterError> {
-        if saved.offline != preset.is_some() {
+    fn validate_boundary(
+        graph: &G,
+        saved: &FirefighterCheckpoint<S, B, T>,
+        offline: bool,
+    ) -> Result<(), FirefighterError> {
+        if saved.offline != offline {
             return Err(InvalidCheckpoint("online/offline mode mismatch"));
         }
         if saved.states.len() != graph.vertex_count()
@@ -345,7 +345,13 @@ where
         {
             return Err(InvalidCheckpoint("inconsistent round or budget cursor"));
         }
+        Ok(())
+    }
 
+    fn replay_rounds(
+        graph: &'g G,
+        saved: &FirefighterCheckpoint<S, B, T>,
+    ) -> Result<Firefighter<'g, G>, FirefighterError> {
         // Reuse the model's legality checks and synchronous spread rather than
         // accepting locally plausible but unreachable states or reordered deltas.
         let mut model = Firefighter::new(graph, &saved.seeds)?;
@@ -363,6 +369,16 @@ where
         {
             return Err(InvalidCheckpoint("model does not match committed rounds"));
         }
+        Ok(model)
+    }
+
+    pub(super) fn restore_mode(
+        graph: &'g G,
+        saved: FirefighterCheckpoint<S, B, T>,
+        preset: Option<PresetView<B>>,
+    ) -> Result<Self, FirefighterError> {
+        Self::validate_boundary(graph, &saved, preset.is_some())?;
+        let model = Self::replay_rounds(graph, &saved)?;
         saved
             .budget_source
             .validate(&saved.budget_history, saved.budget_exhausted)
