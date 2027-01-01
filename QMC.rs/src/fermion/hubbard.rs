@@ -39,6 +39,30 @@ pub struct HubbardKernel {
     eigenvectors: DenseMatrix,
 }
 
+// The original replay-v1 writer persisted Debug output before HubbardKernel was split out.
+#[cfg(feature = "hdf5")]
+pub(super) struct ReplayV1Model<'a>(pub(super) &'a HubbardModel);
+
+#[cfg(feature = "hdf5")]
+impl std::fmt::Debug for ReplayV1Model<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let m = self.0;
+        f.debug_struct("HubbardModel")
+            .field("graph", &m.graph)
+            .field("hopping", &m.hopping)
+            .field("interaction", &m.interaction)
+            .field("chemical_potential", &m.chemical_potential)
+            .field("beta", &m.beta)
+            .field("slices", &m.slices)
+            .field("delta_tau", &m.delta_tau)
+            .field("lambda", &m.lambda)
+            .field("half_hop", &m.half_hop)
+            .field("eigenvalues", &m.eigenvalues)
+            .field("eigenvectors", &m.eigenvectors)
+            .finish()
+    }
+}
+
 impl HubbardKernel {
     pub fn new(
         graph: CsrGraph,

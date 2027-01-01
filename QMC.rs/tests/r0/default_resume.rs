@@ -102,6 +102,16 @@ fn check_samples(prefix: Option<&str>) {
             writer.write_checkpoint(&path).unwrap();
             path
         };
+        if dqmc_rebuilds.is_some() {
+            // A probe changes the saved identity without changing a single RNG draw.
+            let mut mismatch = p.clone();
+            mismatch.set("green_a", 0);
+            mismatch.set("green_b", 1);
+            assert!(matches!(
+                Run::<M, Rng>::resume(&path, &mismatch, &cfg, SEED + 1),
+                Err(carlo_rs::CarloError::CheckpointCorrupted { .. })
+            ));
+        }
         let restored = Run::<M, Rng>::resume(&path, p, &cfg, SEED + 1);
         if prefix.is_none() {
             std::fs::remove_file(&path).unwrap();
