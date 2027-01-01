@@ -4,9 +4,15 @@ use std::borrow::Borrow;
 use std::collections::TryReserveError;
 
 mod checkpoint;
+mod recording;
+
 pub use checkpoint::{
     FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterStatistics,
     FirefighterStrategy,
+};
+pub use recording::{
+    FirefighterFrame, FirefighterRecorder, FirefighterRecordingCheckpoint,
+    FirefighterRecordingConfig,
 };
 
 /// Dynamics for [`drive_firefighter`]. The model owns its state and defines legality,

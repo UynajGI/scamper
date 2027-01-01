@@ -1,5 +1,5 @@
-//! One append-only file of fixed-width, individually checksummed frames. The
-//! checkpoint seals their ordered digest chain. CURRENT is the only commit
+//! Fixed-width statistics blocks and an optional variable-length trajectory.
+//! The checkpoint seals their ordered digest chains. CURRENT is the only commit
 //! point; PREVIOUS and staging files never participate in recovery.
 
 use std::fs::{self, File, OpenOptions};
@@ -27,7 +27,7 @@ fn chain(previous: Hash, digest: Hash) -> Hash {
         .into()
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CarloError + '_ {
+pub(super) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CarloError + '_ {
     |source| CarloError::IoError {
         path: path.to_owned(),
         source,
@@ -49,6 +49,21 @@ fn offset(blocks: u64, size: usize) -> Result<u64> {
     blocks
         .checked_mul((size * 8 + OVERHEAD) as u64)
         .ok_or_else(|| corrupt("block offset overflow"))
+}
+
+fn location(index: u64, rows: u64) -> String {
+    let start = index * rows;
+    format!("block {index} (samples {start}..{})", start + rows)
+}
+
+fn truncated(cp: &Checkpoint, len: u64, expected: u64) -> CarloError {
+    // Called only for a nonempty prefix. A cut on a record boundary loses
+    // the next block, not the last complete one.
+    let index = len / (expected / cp.blocks);
+    corrupt(format!(
+        "truncated block file at {}: expected {expected} bytes, found {len}",
+        location(index, cp.block_size as u64)
+    ))
 }
 
 fn encode(cp: &Checkpoint) -> Result<Vec<u8>> {
@@ -92,7 +107,9 @@ pub(super) struct Frame {
 }
 
 pub(super) struct Storage {
-    root: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) trajectory: super::trajectory::Log,
+    pub(super) isolated_bytes: u64,
     _lock: File,
     head: Hash,
     end: u64,
@@ -111,6 +128,8 @@ impl Storage {
         lock.try_lock().map_err(|err| io_error(&path)(err.into()))?;
         Ok(Self {
             root,
+            trajectory: Default::default(),
+            isolated_bytes: 0,
             _lock: lock,
             head: [0; DIGEST],
             end: 0,
@@ -148,71 +167,108 @@ impl Storage {
     }
 
     pub fn recover(&mut self, cp: &Checkpoint, size: usize) -> Result<()> {
-        if cp.retain_blocks {
-            self.recover_log(cp, size)?;
-        } else if cp.chain != [0; DIGEST] {
-            return Err(corrupt("unexpected online block chain"));
+        let blocks = if cp.retain_blocks {
+            Some(self.recover_log(cp, size)?)
+        } else {
+            if cp.chain != [0; DIGEST] {
+                return Err(corrupt("unexpected online block chain"));
+            }
+            None
+        };
+        // Verify both published prefixes before mutating either file.
+        self.recover_trajectory(&cp.trajectory)?;
+        if let Some((file, len)) = blocks {
+            self.isolate_tail(LOG, file, len, self.end)?;
         }
         for name in [HEAD, PREVIOUS] {
             let tmp = self.root.join(format!("{name}.tmp"));
             if tmp.try_exists().map_err(io_error(&tmp))? {
                 let mut orphan = self.orphan_file(name)?;
                 let mut file = File::open(&tmp).map_err(io_error(&tmp))?;
-                io::copy(&mut file, &mut orphan)
-                    .and_then(|_| orphan.sync_all())
-                    .map_err(io_error(&tmp))?;
+                let copied = io::copy(&mut file, &mut orphan).map_err(io_error(&tmp))?;
+                orphan.sync_all().map_err(io_error(&self.root))?;
+                sync_dir(&self.root)?;
                 drop(file);
                 fs::remove_file(&tmp).map_err(io_error(&tmp))?;
+                self.isolated_bytes = self.isolated_bytes.saturating_add(copied);
+                tracing::warn!(path = %tmp.display(), isolated_bytes = copied,
+                    "isolated {copied} bytes of uncommitted archive staging data");
             }
         }
         Ok(())
     }
 
-    fn recover_log(&mut self, cp: &Checkpoint, size: usize) -> Result<()> {
+    fn recover_log(&mut self, cp: &Checkpoint, size: usize) -> Result<(File, u64)> {
         let path = self.root.join(LOG);
+        self.end = offset(cp.blocks, size)?;
         let mut log = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(io_error(&path))?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound && self.end > 0 {
+                    truncated(cp, 0, self.end)
+                } else {
+                    io_error(&path)(e)
+                }
+            })?;
         let len = log.metadata().map_err(io_error(&path))?.len();
-        self.end = offset(cp.blocks, size)?;
         if len < self.end {
-            return Err(corrupt("truncated committed block file"));
+            return Err(truncated(cp, len, self.end));
         }
+        let rows = cp.block_size as u64;
         let mut hash = [0; DIGEST];
         let mut generation = 1;
         let mut batches = 0;
         for index in 0..cp.blocks {
-            let frame = Self::read_frame(&mut log, &path, index, size)?;
+            let frame = Self::read_frame(&mut log, &path, index, size, rows)?;
             if !(generation..=cp.generation).contains(&frame.generation)
                 || !(batches..=cp.batches).contains(&frame.batches)
             {
-                return Err(corrupt(format!("invalid block sequence at {index}")));
+                return Err(corrupt(format!(
+                    "invalid block sequence at {}",
+                    location(index, rows)
+                )));
             }
             generation = frame.generation;
             batches = frame.batches;
             hash = chain(hash, frame.digest);
         }
         if hash != cp.chain {
-            return Err(corrupt("committed block chain mismatch"));
+            return Err(corrupt(format!(
+                "committed block chain mismatch: blocks 0..{}, samples 0..{}",
+                cp.blocks,
+                cp.blocks * rows
+            )));
         }
+        Ok((log, len))
+    }
 
-        // Never inspect or adopt orphan data, even if it contains valid frames.
-        // Keep the source untouched until its quarantine copy is durable.
-        if len > self.end {
-            log.seek(SeekFrom::Start(self.end))
-                .map_err(io_error(&path))?;
-            let mut orphan = self.orphan_file(LOG)?;
+    // Never inspect or adopt orphan data, even if it contains valid frames.
+    // Keep the source untouched until its quarantine copy is durable.
+    pub(super) fn isolate_tail(
+        &mut self,
+        name: &str,
+        mut log: File,
+        len: u64,
+        end: u64,
+    ) -> Result<()> {
+        if len > end {
+            let path = self.root.join(name);
+            log.seek(SeekFrom::Start(end)).map_err(io_error(&path))?;
+            let mut orphan = self.orphan_file(name)?;
             let copied = io::copy(&mut log, &mut orphan).map_err(io_error(&path))?;
-            if copied != len - self.end {
-                return Err(corrupt("block file changed during recovery"));
+            if copied != len - end {
+                return Err(corrupt("log changed during recovery"));
             }
             orphan.sync_all().map_err(io_error(&self.root))?;
             sync_dir(&self.root)?;
-            log.set_len(self.end)
+            log.set_len(end)
                 .and_then(|_| log.sync_all())
                 .map_err(io_error(&path))?;
+            self.isolated_bytes = self.isolated_bytes.saturating_add(copied);
+            tracing::warn!(path = %path.display(), isolated_bytes = copied, committed_bytes = end,
+                "isolated {copied} uncommitted bytes from {name} at offset {end}");
         }
         Ok(())
     }
@@ -248,9 +304,8 @@ impl Storage {
             .write(true)
             .open(&path)
             .map_err(io_error(&path))?;
-        if log.seek(SeekFrom::End(0)).map_err(io_error(&path))? != self.end {
-            return Err(corrupt("block file length changed before append"));
-        }
+        let len = log.seek(SeekFrom::End(0)).map_err(io_error(&path))?;
+        self.check_block_length(cp, len)?;
         log.write_all(&bytes)
             .and_then(|_| log.sync_all())
             .map_err(io_error(&path))?;
@@ -258,20 +313,45 @@ impl Storage {
         Ok(chain(cp.chain, digest))
     }
 
-    pub fn read(&self, index: u64, size: usize) -> Result<Frame> {
+    fn check_block_length(&self, cp: &Checkpoint, len: u64) -> Result<()> {
+        if len < self.end {
+            return Err(truncated(cp, len, self.end));
+        }
+        if len > self.end {
+            return Err(corrupt(format!(
+                "block file grew unexpectedly: expected {} bytes, found {len}",
+                self.end
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, index: u64, size: usize, rows: u64) -> Result<Frame> {
         let path = self.root.join(LOG);
         let mut log = File::open(&path).map_err(io_error(&path))?;
         log.seek(SeekFrom::Start(offset(index, size)?))
             .map_err(io_error(&path))?;
-        Self::read_frame(&mut log, &path, index, size)
+        Self::read_frame(&mut log, &path, index, size, rows)
     }
 
-    fn read_frame(log: &mut File, path: &Path, index: u64, size: usize) -> Result<Frame> {
+    fn read_frame(
+        log: &mut File,
+        path: &Path,
+        index: u64,
+        size: usize,
+        rows: u64,
+    ) -> Result<Frame> {
         let mut bytes = vec![0; HEADER + size * 8];
         let mut digest = [0; DIGEST];
         log.read_exact(&mut bytes)
             .and_then(|_| log.read_exact(&mut digest))
-            .map_err(io_error(path))?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    corrupt(format!("truncated {}", location(index, rows)))
+                } else {
+                    io_error(path)(e)
+                }
+            })?;
         let word = |chunk: &[u8]| {
             let mut buf = [0; 8];
             buf.copy_from_slice(chunk);
@@ -279,7 +359,8 @@ impl Storage {
         };
         if Sha256::digest(&bytes)[..] != digest || word(&bytes[..8]) != index {
             return Err(corrupt(format!(
-                "checksum or index mismatch in block {index}"
+                "checksum or index mismatch in {}",
+                location(index, rows)
             )));
         }
         let values: Vec<_> = bytes[HEADER..]
@@ -287,7 +368,10 @@ impl Storage {
             .map(|v| f64::from_bits(word(v)))
             .collect();
         if !values.iter().all(|x| x.is_finite()) {
-            return Err(corrupt(format!("nonfinite data in block {index}")));
+            return Err(corrupt(format!(
+                "nonfinite data in {}",
+                location(index, rows)
+            )));
         }
         Ok(Frame {
             generation: word(&bytes[8..16]),
@@ -300,12 +384,14 @@ impl Storage {
     pub fn publish(&mut self, cp: &Checkpoint) -> Result<()> {
         let path = self.root.join(HEAD);
         let previous = fs::read(&path).map_err(io_error(&path))?;
-        let log = self.root.join(LOG);
-        if Sha256::digest(&previous)[..] != self.head
-            || (cp.retain_blocks && fs::metadata(&log).map_err(io_error(&log))?.len() != self.end)
-        {
-            return Err(corrupt("archive changed since opening"));
+        if Sha256::digest(&previous)[..] != self.head {
+            return Err(corrupt("CURRENT changed since opening"));
         }
+        if cp.retain_blocks {
+            let log = self.root.join(LOG);
+            self.check_block_length(cp, fs::metadata(&log).map_err(io_error(&log))?.len())?;
+        }
+        self.sync_trajectory(&cp.trajectory)?;
         let bytes = encode(cp)?;
         replace(&self.root, PREVIOUS, &previous)?;
         replace(&self.root, HEAD, &bytes)?;

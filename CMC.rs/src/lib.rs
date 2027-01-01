@@ -229,8 +229,9 @@ pub use percolation::{
     ContactProcessModel, ContactRun, ContactState, TemporalError,
 };
 pub use percolation::{
-    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterStatistics,
-    FirefighterStrategy,
+    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterFrame,
+    FirefighterRecorder, FirefighterRecordingCheckpoint, FirefighterRecordingConfig,
+    FirefighterStatistics, FirefighterStrategy,
 };
 #[cfg(feature = "allocation-probe")]
 #[doc(hidden)]

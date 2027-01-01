@@ -181,8 +181,9 @@ pub use process::{
     ProcessTrajectory, StampFlags, TiePolicy, UpdateClock, UpdateClockError, UpdateStep,
 };
 pub use process::{
-    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterStatistics,
-    FirefighterStrategy,
+    FirefighterBudgetSource, FirefighterCheckpoint, FirefighterDriver, FirefighterFrame,
+    FirefighterRecorder, FirefighterRecordingCheckpoint, FirefighterRecordingConfig,
+    FirefighterStatistics, FirefighterStrategy,
 };
 pub use query::{BoundaryQuery, BoundaryQueryError};
 pub use random_cluster::{ClusterQ, RandomClusterError, RandomClusterMC};

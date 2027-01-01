@@ -9,6 +9,11 @@
 //! On restart discard any external progress newer than that state. Never infer
 //! progress from the length of the block file or fall back to an older commit.
 //!
+//! For a persistent archive, select a [`TrajectoryMode`] before recording the
+//! initial state with [`StatisticsArchive::push_frame`]. The first push is frame
+//! zero; frames need not coincide with rows, blocks, or batches. A single commit
+//! publishes the trajectory, statistics and caller state together.
+//!
 //! ```no_run
 //! use carlo_rs::archive::{Observable, StatisticsArchive};
 //! # fn run() -> Result<(), carlo_rs::CarloError> {
@@ -33,7 +38,15 @@
 //! # Ok(()) }
 //! ```
 
+mod estimate;
 mod storage;
+
+pub use crate::output::reanalyze::Tail;
+pub use estimate::BlockEstimate;
+mod trajectory;
+
+use trajectory::Cursor;
+pub use trajectory::TrajectoryMode;
 
 use std::path::Path;
 
@@ -117,6 +130,8 @@ struct Checkpoint {
     blocks: u64,
     chain: [u8; 32],
     retain_blocks: bool,
+    #[serde(default)] // Version 1 archives written before trajectory support.
+    trajectory: Cursor,
     levels: Vec<Level>,
     partial_len: usize,
     partial_mean: Vec<f64>,
@@ -246,7 +261,8 @@ fn weighted_mean(a: f64, b: f64, weight: f64) -> f64 {
 }
 
 /// An exclusively locked archive. Memory is bounded by the schema, one block
-/// and the serialized continuation state, independent of the number of blocks.
+/// and a constant number of serialized states, independent of the number of
+/// blocks or frames.
 /// Dropping the handle does **not** commit. After a storage failure reopen
 /// before continuing; a failed final directory sync may have published the head.
 pub struct StatisticsArchive {
@@ -254,6 +270,8 @@ pub struct StatisticsArchive {
     checkpoint: Checkpoint,
     width: usize,
     committed: u64,
+    committed_frames: u64,
+    reopened: bool,
     failed: bool,
 }
 
@@ -313,6 +331,7 @@ impl StatisticsArchive {
             blocks: 0,
             chain: [0; 32],
             retain_blocks,
+            trajectory: Cursor::default(),
             levels: Vec::new(),
             partial_len: 0,
             partial_mean: Vec::new(),
@@ -330,6 +349,8 @@ impl StatisticsArchive {
             checkpoint,
             width,
             committed: 0,
+            committed_frames: 0,
+            reopened: false,
             failed: false,
         })
     }
@@ -344,7 +365,10 @@ impl StatisticsArchive {
         if checkpoint.version != 1
             || (checkpoint.generation == 0) != checkpoint.state.is_none()
             || (checkpoint.generation == 0
-                && (committed != 0 || checkpoint.batches != 0 || checkpoint.partial_len != 0))
+                && (committed != 0
+                    || checkpoint.batches != 0
+                    || checkpoint.partial_len != 0
+                    || checkpoint.trajectory.len != 0))
             || !(1..=64).contains(&depth)
             || checkpoint
                 .levels
@@ -377,6 +401,8 @@ impl StatisticsArchive {
         Ok((
             Self {
                 storage: Some(storage),
+                committed_frames: checkpoint.trajectory.len,
+                reopened: true,
                 checkpoint,
                 width,
                 committed,
@@ -384,6 +410,14 @@ impl StatisticsArchive {
             },
             state,
         ))
+    }
+
+    /// Bytes quarantined by this open across both logs and checkpoint staging
+    /// files. Excludes orphan files left by earlier recovery attempts.
+    pub fn isolated_bytes(&self) -> u64 {
+        self.storage
+            .as_ref()
+            .map_or(0, |storage| storage.isolated_bytes)
     }
 
     pub fn observables(&self) -> &[Observable] {
@@ -521,6 +555,7 @@ impl StatisticsArchive {
             return Err(error);
         }
         self.committed = self.blocks();
+        self.committed_frames = self.trajectory_len();
         self.failed = false;
         Ok(next)
     }
@@ -580,7 +615,7 @@ impl StatisticsArchive {
             .storage
             .as_ref()
             .ok_or_else(|| invalid("missing storage"))?
-            .read(index, size)?;
+            .read(index, size, self.block_size() as u64)?;
         let samples: Vec<_> = frame
             .values
             .chunks_exact(self.width)

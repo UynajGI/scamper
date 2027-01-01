@@ -149,7 +149,7 @@ pub struct FirefighterCheckpoint<S, B, T> {
 }
 
 // Only the Vec specialization can install this capability.
-type PresetView<B> = fn(&B) -> &[usize];
+pub(super) type PresetView<B> = fn(&B) -> &[usize];
 
 /// Stateful online driver. Use [`Self::new`] only at ignition, [`Self::restore`]
 /// for a saved boundary, and [`Self::step`] once per additional round. Call
@@ -324,7 +324,7 @@ where
         Self::restore_mode(graph, saved, None)
     }
 
-    fn restore_mode(
+    pub(super) fn restore_mode(
         graph: &'g G,
         saved: FirefighterCheckpoint<S, B, T>,
         preset: Option<PresetView<B>>,
@@ -421,7 +421,7 @@ where
 
 // Stable FNV-1a over fixed-width words. Incidence order affects the frontier
 // seen by the strategy. This identifies the graph view, not archive integrity.
-fn fingerprint(graph: &impl UndirectedGraphView) -> u64 {
+pub(super) fn fingerprint(graph: &impl UndirectedGraphView) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut add = |word: usize| {
         for byte in (word as u64).to_le_bytes() {
