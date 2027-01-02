@@ -81,8 +81,12 @@ impl MpiBackend {
         let mut counts = Vec::new();
         let mut displacements = Vec::new();
         let local = callback("shard evaluation", || {
+            let allocation = |e| MpiError::Worker(format!("MPI gather allocation: {e}"));
             let values = if shard.is_empty() {
-                Vec::new()
+                // For byte-sized types an unallocated buffer can alias MPI_IN_PLACE.
+                let mut empty = Vec::new();
+                empty.try_reserve_exact(1).map_err(allocation)?;
+                empty
             } else {
                 evaluate(shard)?
             };
@@ -90,7 +94,6 @@ impl MpiBackend {
                 return Err(MpiError::InvalidTopology("MPI shard length mismatch".into()).into());
             }
             if self.is_controller() {
-                let allocation = |e| MpiError::Worker(format!("MPI gather allocation: {e}"));
                 output.try_reserve_exact(len as usize).map_err(allocation)?;
                 counts
                     .try_reserve_exact(self.size() as usize)

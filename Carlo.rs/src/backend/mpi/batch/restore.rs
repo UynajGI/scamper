@@ -109,8 +109,9 @@ impl Window {
             staged
                 .try_reserve((shard.end - shard.start) as usize)
                 .map_err(allocation)?;
+            // An unallocated Vec<u8> can alias Open MPI's MPI_IN_PLACE even at count zero.
             bytes
-                .try_reserve_exact(count as usize)
+                .try_reserve_exact(count.max(1) as usize)
                 .map_err(allocation)?;
             bytes.resize(count as usize, 0);
             Ok(())

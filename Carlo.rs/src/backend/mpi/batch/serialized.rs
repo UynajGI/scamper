@@ -111,6 +111,10 @@ impl MpiBackend {
             for (id, value) in shard.zip(values) {
                 serde_json::to_writer(&mut send, &(id, value)).map_err(|e| codec_error(id, e))?;
             }
+            // Open MPI checks MPI_IN_PLACE even for an idle sender with count zero.
+            if send.bytes.is_empty() {
+                send.bytes.try_reserve_exact(1).map_err(allocation)?;
+            }
             let reservation = context
                 .reserve_bytes(send.bytes.len())
                 .map_err(compute_error)?;
